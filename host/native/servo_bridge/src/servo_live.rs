@@ -8,11 +8,13 @@ use servo::{
     Code, DeviceIntRect, DeviceIntSize, DevicePoint, EventLoopWaker, InputEvent, Key, KeyState,
     KeyboardEvent, LoadStatus, Location, Modifiers, MouseButton, MouseButtonAction,
     MouseButtonEvent, MouseMoveEvent, NamedKey, Opts, Preferences, RefreshDriver, RenderingContext,
-    RgbaImage, Servo, ServoBuilder, SoftwareRenderingContext, UserContentManager, UserScript,
-    WebView, WebViewBuilder, WebViewDelegate, WheelDelta, WheelEvent, WheelMode,
+    Servo, ServoBuilder, SoftwareRenderingContext, UserContentManager, UserScript, WebView,
+    WebViewBuilder, WebViewDelegate, WheelDelta, WheelEvent, WheelMode,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::ControlFlow;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
@@ -27,11 +29,63 @@ const SERVO_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 const VIEW_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const RESET_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_SPIN_INTERVAL: Duration = Duration::from_millis(100);
+const REQUESTS_PER_TURN: usize = 64;
+const MAILBOX_STATE_CAPACITY: usize = 64;
+const PAGE_THREAD_PREFIXES: [&str; 3] = ["Script#", "WW:", "SWW:"];
 
 const MODIFIER_SHIFT: u32 = 1;
 const MODIFIER_CONTROL: u32 = 2;
 const MODIFIER_ALT: u32 = 4;
 const MODIFIER_META: u32 = 8;
+const SHORTCUT_MODIFIERS: u32 = MODIFIER_CONTROL | MODIFIER_ALT | MODIFIER_META;
+
+const VIRTUAL_KEY_SPACE: u32 = 32;
+const VIRTUAL_KEY_DIGIT_ZERO: u32 = 48;
+const VIRTUAL_KEY_DIGIT_NINE: u32 = 57;
+const VIRTUAL_KEY_LETTER_A: u32 = 65;
+const VIRTUAL_KEY_LETTER_Z: u32 = 90;
+
+const DIGIT_CODES: [Code; 10] = [
+    Code::Digit0,
+    Code::Digit1,
+    Code::Digit2,
+    Code::Digit3,
+    Code::Digit4,
+    Code::Digit5,
+    Code::Digit6,
+    Code::Digit7,
+    Code::Digit8,
+    Code::Digit9,
+];
+
+const LETTER_CODES: [Code; 26] = [
+    Code::KeyA,
+    Code::KeyB,
+    Code::KeyC,
+    Code::KeyD,
+    Code::KeyE,
+    Code::KeyF,
+    Code::KeyG,
+    Code::KeyH,
+    Code::KeyI,
+    Code::KeyJ,
+    Code::KeyK,
+    Code::KeyL,
+    Code::KeyM,
+    Code::KeyN,
+    Code::KeyO,
+    Code::KeyP,
+    Code::KeyQ,
+    Code::KeyR,
+    Code::KeyS,
+    Code::KeyT,
+    Code::KeyU,
+    Code::KeyV,
+    Code::KeyW,
+    Code::KeyX,
+    Code::KeyY,
+    Code::KeyZ,
+];
 
 const OBS_STUDIO_SHIM: &str = "(()=>{if(window.obsstudio)return;window.obsstudio={\
 pluginVersion:'2.24.0',\
@@ -40,11 +94,22 @@ onVisibilityChange:null,\
 onActiveChange:null};})()";
 
 static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-pub struct ServoBackend;
+pub struct ServoBackend {
+    generation: u64,
+}
+
+impl ServoBackend {
+    pub fn start() -> Self {
+        Self {
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
 
 impl Backend for ServoBackend {
-    fn create_view(&mut self, spec: &ViewSpec<'_>) -> Option<Box<dyn BrowserView>> {
+    fn create_view(&self, spec: &ViewSpec<'_>) -> Option<Box<dyn BrowserView>> {
         let url = Url::parse(spec.url).ok()?;
         let requests = runtime()?.clone();
         let page = NEXT_PAGE.fetch_add(1, Ordering::Relaxed);
@@ -53,6 +118,7 @@ impl Backend for ServoBackend {
         requests
             .send(Request::Open {
                 page,
+                generation: self.generation,
                 width: spec.width,
                 height: spec.height,
                 frames_per_second: spec.frames_per_second,
@@ -65,6 +131,7 @@ impl Backend for ServoBackend {
             page,
             requests,
             mailbox,
+            suspended: false,
         };
         (opened.recv_timeout(VIEW_OPEN_TIMEOUT) == Ok(true))
             .then(|| Box::new(view) as Box<dyn BrowserView>)
@@ -77,7 +144,11 @@ impl Drop for ServoBackend {
             return;
         };
         let (reply, reset) = mpsc::sync_channel(1);
-        if requests.send(Request::Reset { reply }).is_ok() {
+        let request = Request::Reset {
+            generation: self.generation,
+            reply,
+        };
+        if requests.send(request).is_ok() {
             let _ = reset.recv_timeout(RESET_TIMEOUT);
         }
     }
@@ -88,6 +159,31 @@ struct Mailbox {
     states: Vec<(u32, Vec<u8>)>,
     frame: Option<(Arc<SharedSurface>, u64)>,
     crashed: bool,
+}
+
+fn is_terminal_state(code: u32) -> bool {
+    matches!(code, abi::WEB_STATE_CRASHED | abi::WEB_STATE_FAILED)
+}
+
+impl Mailbox {
+    fn push_state(&mut self, code: u32, detail: Vec<u8>) {
+        if self.states.len() >= MAILBOX_STATE_CAPACITY {
+            let disposable = self
+                .states
+                .iter()
+                .position(|(queued, _)| !is_terminal_state(*queued));
+            match disposable {
+                Some(index) => {
+                    self.states.remove(index);
+                }
+                None if is_terminal_state(code) => {
+                    self.states.remove(0);
+                }
+                None => return,
+            }
+        }
+        self.states.push((code, detail));
+    }
 }
 
 fn lock(mailbox: &Mutex<Mailbox>) -> MutexGuard<'_, Mailbox> {
@@ -107,6 +203,7 @@ enum PageCommand {
 enum Request {
     Open {
         page: u64,
+        generation: u64,
         width: u32,
         height: u32,
         frames_per_second: u32,
@@ -130,6 +227,7 @@ enum Request {
         page: u64,
     },
     Reset {
+        generation: u64,
         reply: SyncSender<()>,
     },
     Wake,
@@ -139,6 +237,7 @@ struct ServoView {
     page: u64,
     requests: Sender<Request>,
     mailbox: Arc<Mutex<Mailbox>>,
+    suspended: bool,
 }
 
 impl ServoView {
@@ -153,6 +252,10 @@ impl BrowserView for ServoView {
         if lock(&self.mailbox).crashed && !restarts_page {
             return false;
         }
+        let suspension = match command {
+            Command::SetSuspended(suspended) => Some(suspended),
+            _ => None,
+        };
         let command = match command {
             Command::Reload => PageCommand::Reload,
             Command::Navigate(address) => match Url::parse(address) {
@@ -170,25 +273,37 @@ impl BrowserView for ServoView {
             }
             Command::ProbeAlpha => PageCommand::ProbeAlpha,
         };
-        if restarts_page {
-            lock(&self.mailbox).crashed = false;
-        }
-        self.send(Request::Command {
+        let request = Request::Command {
             page: self.page,
             command,
-        })
+        };
+        if !restarts_page {
+            let sent = self.send(request);
+            if let (true, Some(suspended)) = (sent, suspension) {
+                self.suspended = suspended;
+            }
+            return sent;
+        }
+        let mut mailbox = lock(&self.mailbox);
+        let sent = self.send(request);
+        if sent {
+            mailbox.crashed = false;
+        }
+        sent
     }
 
     fn forward(&mut self, kind: InputKind, event: &BhInput) -> bool {
         if lock(&self.mailbox).crashed {
             return false;
         }
-        input_events(kind, event).into_iter().all(|event| {
-            self.send(Request::Input {
-                page: self.page,
-                event,
+        let events = input_events(kind, event);
+        !events.is_empty()
+            && events.into_iter().all(|event| {
+                self.send(Request::Input {
+                    page: self.page,
+                    event,
+                })
             })
-        })
     }
 
     fn tick(&mut self, target_ns: u64, outbox: &mut Vec<Emission>) -> bool {
@@ -207,6 +322,9 @@ impl BrowserView for ServoView {
         };
         if crashed {
             return false;
+        }
+        if self.suspended {
+            return true;
         }
         let embedder_alive = self.send(Request::Tick {
             page: self.page,
@@ -257,6 +375,7 @@ fn named_key(virtual_key: u32) -> NamedKey {
         16 => NamedKey::Shift,
         17 => NamedKey::Control,
         18 => NamedKey::Alt,
+        20 => NamedKey::CapsLock,
         27 => NamedKey::Escape,
         33 => NamedKey::PageUp,
         34 => NamedKey::PageDown,
@@ -269,15 +388,58 @@ fn named_key(virtual_key: u32) -> NamedKey {
         45 => NamedKey::Insert,
         46 => NamedKey::Delete,
         91 => NamedKey::Meta,
+        112 => NamedKey::F1,
+        113 => NamedKey::F2,
+        114 => NamedKey::F3,
+        115 => NamedKey::F4,
+        116 => NamedKey::F5,
+        117 => NamedKey::F6,
+        118 => NamedKey::F7,
+        119 => NamedKey::F8,
+        120 => NamedKey::F9,
+        121 => NamedKey::F10,
+        122 => NamedKey::F11,
+        123 => NamedKey::F12,
         _ => NamedKey::Unidentified,
     }
 }
 
-fn keyboard(state: KeyState, key: Key, mask: u32) -> InputEvent {
+fn virtual_key_press(virtual_key: u32, mask: u32) -> (Key, Code) {
+    let printable = |character: char, code: Code| {
+        let key = if mask & SHORTCUT_MODIFIERS == 0 {
+            Key::Named(NamedKey::Unidentified)
+        } else {
+            Key::Character(character.to_string())
+        };
+        (key, code)
+    };
+    match virtual_key {
+        VIRTUAL_KEY_SPACE => printable(' ', Code::Space),
+        VIRTUAL_KEY_DIGIT_ZERO..=VIRTUAL_KEY_DIGIT_NINE => {
+            let offset = (virtual_key - VIRTUAL_KEY_DIGIT_ZERO) as u8;
+            printable(char::from(b'0' + offset), DIGIT_CODES[usize::from(offset)])
+        }
+        VIRTUAL_KEY_LETTER_A..=VIRTUAL_KEY_LETTER_Z => {
+            let offset = (virtual_key - VIRTUAL_KEY_LETTER_A) as u8;
+            let first = if mask & MODIFIER_SHIFT == 0 {
+                b'a'
+            } else {
+                b'A'
+            };
+            printable(
+                char::from(first + offset),
+                LETTER_CODES[usize::from(offset)],
+            )
+        }
+        _ => (Key::Named(named_key(virtual_key)), Code::Unidentified),
+    }
+}
+
+fn keyboard(state: KeyState, key: Key, code: Code, mask: u32) -> InputEvent {
     InputEvent::Keyboard(KeyboardEvent::new_without_event(
         state,
         key,
-        Code::Unidentified,
+        code,
         Location::Standard,
         modifiers_of(mask),
         false,
@@ -294,6 +456,10 @@ fn input_events(kind: InputKind, event: &BhInput) -> Vec<InputEvent> {
             point.into(),
         ))
     };
+    let physical_key = |state| {
+        let (key, code) = virtual_key_press(event.key, event.mods);
+        keyboard(state, key, code, event.mods)
+    };
     match kind {
         InputKind::PointerMove => vec![InputEvent::MouseMove(MouseMoveEvent::new(point.into()))],
         InputKind::PointerDown => vec![button(MouseButtonAction::Down)],
@@ -308,21 +474,16 @@ fn input_events(kind: InputKind, event: &BhInput) -> Vec<InputEvent> {
             point.into(),
             modifiers_of(event.mods),
         ))],
-        InputKind::KeyDown => vec![keyboard(
-            KeyState::Down,
-            Key::Named(named_key(event.key)),
-            event.mods,
-        )],
-        InputKind::KeyUp => vec![keyboard(
-            KeyState::Up,
-            Key::Named(named_key(event.key)),
-            event.mods,
-        )],
+        InputKind::KeyDown => vec![physical_key(KeyState::Down)],
+        InputKind::KeyUp => vec![physical_key(KeyState::Up)],
         InputKind::Text => char::from_u32(event.text_utf32)
             .filter(|character| !character.is_control())
             .map(|character| {
                 [KeyState::Down, KeyState::Up]
-                    .map(|state| keyboard(state, Key::Character(character.to_string()), event.mods))
+                    .map(|state| {
+                        let key = Key::Character(character.to_string());
+                        keyboard(state, key, Code::Unidentified, 0)
+                    })
                     .to_vec()
             })
             .unwrap_or_default(),
@@ -381,83 +542,136 @@ fn build_servo(waker: ChannelWaker) -> Servo {
         .build()
 }
 
+fn on_page_thread() -> bool {
+    std::thread::current().name().is_some_and(|name| {
+        PAGE_THREAD_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    })
+}
+
 fn route_page_panics_to(servo: &Servo) {
     servo.setup_logging();
-    let report_to_stderr = std::panic::take_hook();
+    let report_to_host = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
-        log::error!("{panic}");
-        report_to_stderr(panic);
+        report_to_host(panic);
+        if on_page_thread() {
+            log::error!("{panic}");
+        }
     }));
 }
 
-fn run_embedder(requests: Sender<Request>, inbox: &Receiver<Request>) {
-    let wake_pending = Arc::new(AtomicBool::new(false));
-    let servo = build_servo(ChannelWaker {
-        requests,
-        pending: Arc::clone(&wake_pending),
-    });
-    route_page_panics_to(&servo);
-    let mut pages: HashMap<u64, Page> = HashMap::new();
-    loop {
-        let first = if pages.is_empty() {
+struct Embedder {
+    pages: HashMap<u64, Page>,
+    servo: Servo,
+    wake_pending: Arc<AtomicBool>,
+}
+
+impl Embedder {
+    fn start(requests: Sender<Request>) -> Self {
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let servo = build_servo(ChannelWaker {
+            requests,
+            pending: Arc::clone(&wake_pending),
+        });
+        route_page_panics_to(&servo);
+        Self {
+            pages: HashMap::new(),
+            servo,
+            wake_pending,
+        }
+    }
+
+    fn turn(&mut self, inbox: &Receiver<Request>) -> ControlFlow<()> {
+        let parked = self.pages.values().all(|page| page.events.suspended.get());
+        let first = if parked {
             inbox.recv().map_err(|_| RecvTimeoutError::Disconnected)
         } else {
             inbox.recv_timeout(IDLE_SPIN_INTERVAL)
         };
         if matches!(first, Err(RecvTimeoutError::Disconnected)) {
-            return;
+            return ControlFlow::Break(());
         }
-        for request in first.into_iter().chain(inbox.try_iter()) {
-            match request {
-                Request::Open {
-                    page,
-                    width,
-                    height,
-                    frames_per_second,
-                    url,
-                    mailbox,
-                    reply,
-                } => {
-                    let size = PhysicalSize::new(width, height);
-                    let opened = Page::open(&servo, size, frames_per_second, url, mailbox);
-                    let succeeded = opened.is_some();
-                    if let Some(opened) = opened {
-                        pages.insert(page, opened);
-                    }
-                    let _ = reply.send(succeeded);
-                }
-                Request::Command { page, command } => {
-                    if let Some(page) = pages.get_mut(&page) {
-                        page.apply(command);
-                    }
-                }
-                Request::Input { page, event } => {
-                    if let Some(page) = pages.get(&page) {
-                        page.webview.notify_input_event(event);
-                    }
-                }
-                Request::Tick { page, target_ns } => {
-                    if let Some(page) = pages.get_mut(&page) {
-                        page.tick(target_ns);
-                    }
-                }
-                Request::Close { page } => {
-                    pages.remove(&page);
-                }
-                Request::Reset { reply } => {
-                    pages.clear();
-                    servo.spin_event_loop();
-                    let _ = reply.send(());
-                }
-                Request::Wake => wake_pending.store(false, Ordering::Release),
-            }
+        for request in first
+            .into_iter()
+            .chain(inbox.try_iter())
+            .take(REQUESTS_PER_TURN)
+        {
+            self.handle(request);
         }
-        servo.spin_event_loop();
-        for page in pages.values_mut() {
+        self.servo.spin_event_loop();
+        for page in self.pages.values_mut() {
             page.finish_load();
             page.produce_frame();
         }
+        ControlFlow::Continue(())
     }
+
+    fn handle(&mut self, request: Request) {
+        match request {
+            Request::Open {
+                page,
+                generation,
+                width,
+                height,
+                frames_per_second,
+                url,
+                mailbox,
+                reply,
+            } => {
+                let size = PhysicalSize::new(width, height);
+                let opened = Page::open(
+                    &self.servo,
+                    generation,
+                    size,
+                    frames_per_second,
+                    url,
+                    mailbox,
+                );
+                let succeeded = opened.is_some();
+                if let Some(opened) = opened {
+                    self.pages.insert(page, opened);
+                }
+                let _ = reply.send(succeeded);
+            }
+            Request::Command { page, command } => {
+                if let Some(page) = self.pages.get_mut(&page) {
+                    page.apply(command);
+                }
+            }
+            Request::Input { page, event } => {
+                if let Some(page) = self.pages.get(&page) {
+                    page.input(event);
+                }
+            }
+            Request::Tick { page, target_ns } => {
+                if let Some(page) = self.pages.get_mut(&page) {
+                    page.tick(target_ns);
+                }
+            }
+            Request::Close { page } => {
+                self.pages.remove(&page);
+            }
+            Request::Reset { generation, reply } => {
+                self.pages.retain(|_, page| page.generation > generation);
+                self.servo.spin_event_loop();
+                let _ = reply.send(());
+            }
+            Request::Wake => self.wake_pending.store(false, Ordering::Release),
+        }
+    }
+}
+
+fn survive_panics(mut turn: impl FnMut() -> ControlFlow<()>) {
+    while !matches!(
+        catch_unwind(AssertUnwindSafe(&mut turn)),
+        Ok(ControlFlow::Break(()))
+    ) {}
+}
+
+fn run_embedder(requests: Sender<Request>, inbox: &Receiver<Request>) {
+    let mut embedder = Embedder::start(requests);
+    survive_panics(|| embedder.turn(inbox));
 }
 
 #[derive(Default)]
@@ -486,12 +700,29 @@ struct PageEvents {
     loading: Cell<bool>,
     just_loaded: Cell<bool>,
     crashed: Cell<bool>,
+    suspended: Cell<bool>,
 }
 
 impl PageEvents {
+    fn new(mailbox: Arc<Mutex<Mailbox>>, address: String) -> Self {
+        Self {
+            mailbox,
+            address: RefCell::new(address),
+            frame_ready: Cell::new(false),
+            loading: Cell::new(false),
+            just_loaded: Cell::new(false),
+            crashed: Cell::new(false),
+            suspended: Cell::new(false),
+        }
+    }
+
+    fn detail(&self) -> Vec<u8> {
+        self.address.borrow().clone().into_bytes()
+    }
+
     fn report(&self, code: u32) {
-        let detail = self.address.borrow().clone().into_bytes();
-        lock(&self.mailbox).states.push((code, detail));
+        let detail = self.detail();
+        lock(&self.mailbox).push_state(code, detail);
     }
 
     fn begin_load(&self) {
@@ -499,6 +730,47 @@ impl PageEvents {
         self.loading.set(true);
         self.just_loaded.set(false);
         self.report(abi::WEB_STATE_LOADING);
+    }
+
+    fn complete_load(&self) {
+        if !self.loading.replace(false) {
+            return;
+        }
+        self.just_loaded.set(true);
+        if !self.suspended.get() {
+            self.report(abi::WEB_STATE_READY);
+        }
+    }
+
+    fn suspend(&self) {
+        self.suspended.set(true);
+        let detail = self.detail();
+        let mut mailbox = lock(&self.mailbox);
+        mailbox.frame = None;
+        mailbox.push_state(abi::WEB_STATE_SUSPENDED, detail);
+    }
+
+    fn resume(&self) {
+        self.suspended.set(false);
+        self.frame_ready.set(true);
+        self.report(if self.loading.get() {
+            abi::WEB_STATE_LOADING
+        } else {
+            abi::WEB_STATE_READY
+        });
+    }
+
+    fn record_crash(&self) {
+        if self.crashed.replace(true) {
+            return;
+        }
+        self.loading.set(false);
+        self.just_loaded.set(false);
+        let detail = self.detail();
+        let mut mailbox = lock(&self.mailbox);
+        mailbox.crashed = true;
+        mailbox.frame = None;
+        mailbox.push_state(abi::WEB_STATE_CRASHED, detail);
     }
 }
 
@@ -519,21 +791,13 @@ impl WebViewDelegate for PageEvents {
         }
         match status {
             LoadStatus::Started if !self.loading.get() => self.begin_load(),
-            LoadStatus::Complete if self.loading.replace(false) => {
-                self.just_loaded.set(true);
-                self.report(abi::WEB_STATE_READY);
-            }
+            LoadStatus::Complete => self.complete_load(),
             _ => {}
         }
     }
 
     fn notify_crashed(&self, _webview: WebView, _reason: String, _backtrace: Option<String>) {
-        if self.crashed.replace(true) {
-            return;
-        }
-        self.loading.set(false);
-        lock(&self.mailbox).crashed = true;
-        self.report(abi::WEB_STATE_CRASHED);
+        self.record_crash();
     }
 }
 
@@ -560,13 +824,14 @@ fn script_string_literal(text: &str) -> String {
 
 fn custom_css_script(css: &str) -> String {
     format!(
-        "(()=>{{window.__bobsCustomCss={literal};\
+        "(()=>{{const css={literal};\
 const apply=()=>{{const parent=document.head||document.documentElement;if(!parent)return;\
-let style=document.getElementById('__bobs_custom_css');\
-if(!style){{style=document.createElement('style');style.id='__bobs_custom_css';}}\
-style.textContent=window.__bobsCustomCss;parent.appendChild(style);}};\
-apply();document.addEventListener('DOMContentLoaded',apply,{{once:true}});\
-window.addEventListener('load',apply,{{once:true}});}})()",
+let style=document.querySelector('style#__bobs_custom_css');\
+if(!(style instanceof HTMLStyleElement)){{style=document.createElement('style');style.id='__bobs_custom_css';}}\
+style.textContent=css;parent.appendChild(style);}};\
+apply();\
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',apply,{{once:true}});\
+if(document.readyState!=='complete')window.addEventListener('load',apply,{{once:true}});}})()",
         literal = script_string_literal(css)
     )
 }
@@ -585,19 +850,48 @@ fn mute_script(muted: bool) -> String {
     format!("document.querySelectorAll('audio,video').forEach(media=>{{media.muted={muted};}})")
 }
 
-fn alpha_counts(image: &RgbaImage) -> Vec<u8> {
-    let (transparent, translucent) = image.pixels().fold(
-        (0u64, 0u64),
-        |(transparent, translucent), pixel| match pixel.0[3] {
-            0 => (transparent + 1, translucent),
-            u8::MAX => (transparent, translucent),
-            _ => (transparent, translucent + 1),
-        },
-    );
-    [transparent.to_ne_bytes(), translucent.to_ne_bytes()].concat()
+#[derive(Clone, Copy)]
+struct AlphaCounts {
+    transparent: u64,
+    translucent: u64,
+}
+
+impl AlphaCounts {
+    fn of_rgba(pixels: &[u8]) -> Self {
+        let empty = Self {
+            transparent: 0,
+            translucent: 0,
+        };
+        pixels.chunks_exact(4).fold(empty, |counts, pixel| {
+            let alpha = pixel[3];
+            Self {
+                transparent: counts.transparent + u64::from(alpha == 0),
+                translucent: counts.translucent + u64::from(alpha != 0 && alpha != u8::MAX),
+            }
+        })
+    }
+
+    fn payload(self) -> Vec<u8> {
+        [
+            self.transparent.to_ne_bytes(),
+            self.translucent.to_ne_bytes(),
+        ]
+        .concat()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn upload(surface: &SharedSurface, rgba: &[u8]) -> bool {
+    dxgi::with_producer_gpu(|gpu| surface.upload_rgba(gpu, rgba)) == Some(true)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn upload(surface: &SharedSurface, rgba: &[u8]) -> bool {
+    surface.upload_rgba(rgba)
 }
 
 struct Page {
+    generation: u64,
     webview: WebView,
     content: Rc<UserContentManager>,
     context: Rc<SoftwareRenderingContext>,
@@ -606,16 +900,16 @@ struct Page {
     css_script: Option<Rc<UserScript>>,
     css: String,
     muted: bool,
-    suspended: bool,
     pacer: FramePacer,
     granted_ns: Option<u64>,
     surfaces: SurfaceRing,
-    last_image: Option<RgbaImage>,
+    alpha: Option<AlphaCounts>,
 }
 
 impl Page {
     fn open(
         servo: &Servo,
+        generation: u64,
         size: PhysicalSize<u32>,
         frames_per_second: u32,
         url: Url,
@@ -627,14 +921,7 @@ impl Page {
         context.make_current().ok()?;
         let content = Rc::new(UserContentManager::new(servo));
         content.add_script(Rc::new(UserScript::new(OBS_STUDIO_SHIM.to_owned(), None)));
-        let events = Rc::new(PageEvents {
-            mailbox,
-            address: RefCell::new(url.to_string()),
-            frame_ready: Cell::new(false),
-            loading: Cell::new(false),
-            just_loaded: Cell::new(false),
-            crashed: Cell::new(false),
-        });
+        let events = Rc::new(PageEvents::new(mailbox, url.to_string()));
         events.begin_load();
         let webview = WebViewBuilder::new(servo, context.clone())
             .url(url)
@@ -642,6 +929,7 @@ impl Page {
             .user_content_manager(content.clone())
             .build();
         Some(Self {
+            generation,
             webview,
             content,
             context,
@@ -650,11 +938,10 @@ impl Page {
             css_script: None,
             css: String::new(),
             muted: false,
-            suspended: false,
             pacer: FramePacer::new(frames_per_second),
             granted_ns: None,
             surfaces: SurfaceRing::new(size.width, size.height),
-            last_image: None,
+            alpha: None,
         })
     }
 
@@ -669,6 +956,10 @@ impl Page {
     }
 
     fn apply(&mut self, command: PageCommand) {
+        let restarts_page = matches!(command, PageCommand::Reload | PageCommand::Navigate(_));
+        if self.events.crashed.get() && !restarts_page {
+            return;
+        }
         match command {
             PageCommand::Reload => {
                 let recovery = Url::parse(&self.events.address.borrow()).ok();
@@ -689,13 +980,16 @@ impl Page {
             }
             PageCommand::SetSuspended(suspended) => self.set_suspended(suspended),
             PageCommand::ProbeAlpha => {
-                if let Some(image) = &self.last_image {
-                    let counts = alpha_counts(image);
-                    lock(&self.events.mailbox)
-                        .states
-                        .push((abi::WEB_STATE_ALPHA, counts));
+                if let Some(counts) = self.alpha {
+                    lock(&self.events.mailbox).push_state(abi::WEB_STATE_ALPHA, counts.payload());
                 }
             }
+        }
+    }
+
+    fn input(&self, event: InputEvent) {
+        if !self.events.crashed.get() {
+            self.webview.notify_input_event(event);
         }
     }
 
@@ -712,25 +1006,24 @@ impl Page {
     }
 
     fn set_suspended(&mut self, suspended: bool) {
-        if suspended == self.suspended {
+        if suspended == self.events.suspended.get() {
             return;
         }
-        self.suspended = suspended;
         self.granted_ns = None;
         self.pacer.reset();
         self.run(visibility_script(!suspended));
         if suspended {
             self.webview.hide();
-            self.events.report(abi::WEB_STATE_SUSPENDED);
+            self.events.suspend();
         } else {
             self.webview.show();
-            self.events.frame_ready.set(true);
-            self.events.report(abi::WEB_STATE_READY);
+            self.events.resume();
         }
     }
 
     fn tick(&mut self, target_ns: u64) {
-        if !self.suspended && self.pacer.is_due(target_ns) {
+        let idle = self.events.suspended.get() || self.events.crashed.get();
+        if !idle && self.pacer.is_due(target_ns) {
             self.granted_ns = Some(target_ns);
             self.refresh.start_frame();
         }
@@ -749,7 +1042,8 @@ impl Page {
     }
 
     fn produce_frame(&mut self) {
-        if self.suspended || !self.events.frame_ready.get() {
+        let idle = self.events.suspended.get() || self.events.crashed.get();
+        if idle || !self.events.frame_ready.get() {
             return;
         }
         let Some(pts_ns) = self.granted_ns.take() else {
@@ -768,12 +1062,14 @@ impl Page {
         let Some(image) = image else {
             return;
         };
-        if let Some(surface) = self.surfaces.advance() {
-            if surface.upload_rgba(image.as_raw()) {
+        let rgba = image.as_raw();
+        match self.surfaces.publish(|surface| upload(surface, rgba)) {
+            Some(surface) => {
                 lock(&self.events.mailbox).frame = Some((surface, pts_ns));
+                self.alpha = Some(AlphaCounts::of_rgba(rgba));
             }
+            None => self.events.frame_ready.set(true),
         }
-        self.last_image = Some(image);
     }
 }
 

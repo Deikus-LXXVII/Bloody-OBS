@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub mod abi {
     use std::ffi::c_void;
@@ -211,6 +211,7 @@ mod surface {
         static kIOSurfacePixelFormat: CfRef;
         fn IOSurfaceCreate(properties: CfRef) -> IoSurfaceRef;
         fn IOSurfaceGetID(surface: IoSurfaceRef) -> u32;
+        fn IOSurfaceIsInUse(surface: IoSurfaceRef) -> u8;
         fn IOSurfaceLock(surface: IoSurfaceRef, options: u32, seed: *mut u32) -> i32;
         fn IOSurfaceUnlock(surface: IoSurfaceRef, options: u32, seed: *mut u32) -> i32;
         fn IOSurfaceGetBaseAddress(surface: IoSurfaceRef) -> *mut c_void;
@@ -244,36 +245,52 @@ mod surface {
                 let values = numbers.map(|number| {
                     CFNumberCreate(ptr::null(), CF_NUMBER_SINT32, ptr::from_ref(&number).cast())
                 });
-                let properties = CFDictionaryCreate(
-                    ptr::null(),
-                    keys.as_ptr(),
-                    values.as_ptr(),
-                    keys.len() as isize,
-                    &raw const kCFTypeDictionaryKeyCallBacks,
-                    &raw const kCFTypeDictionaryValueCallBacks,
-                );
-                let raw = IOSurfaceCreate(properties);
-                CFRelease(properties);
-                for value in values {
-                    CFRelease(value);
+                let properties = if values.iter().any(|value| value.is_null()) {
+                    ptr::null()
+                } else {
+                    CFDictionaryCreate(
+                        ptr::null(),
+                        keys.as_ptr(),
+                        values.as_ptr(),
+                        keys.len() as isize,
+                        &raw const kCFTypeDictionaryKeyCallBacks,
+                        &raw const kCFTypeDictionaryValueCallBacks,
+                    )
+                };
+                let raw = if properties.is_null() {
+                    ptr::null_mut()
+                } else {
+                    IOSurfaceCreate(properties)
+                };
+                for object in values.into_iter().chain([properties]) {
+                    if !object.is_null() {
+                        CFRelease(object);
+                    }
                 }
                 (!raw.is_null()).then_some(Self { raw, width, height })
             }
         }
 
+        pub fn in_use(&self) -> bool {
+            unsafe { IOSurfaceIsInUse(self.raw) != 0 }
+        }
+
         pub fn write(&self, paint: impl FnOnce(&mut [u8], usize)) -> bool {
-            unsafe {
-                if IOSurfaceLock(self.raw, 0, ptr::null_mut()) != 0 {
-                    return false;
-                }
-                let stride = IOSurfaceGetBytesPerRow(self.raw);
-                let pixels = std::slice::from_raw_parts_mut(
-                    IOSurfaceGetBaseAddress(self.raw).cast::<u8>(),
-                    stride * self.height as usize,
-                );
-                paint(pixels, stride);
-                IOSurfaceUnlock(self.raw, 0, ptr::null_mut()) == 0
+            let Some(_locked) = LockedSurface::acquire(self.raw) else {
+                return false;
+            };
+            let stride = unsafe { IOSurfaceGetBytesPerRow(self.raw) };
+            let base = unsafe { IOSurfaceGetBaseAddress(self.raw) }.cast::<u8>();
+            let row_fits = (self.width as usize)
+                .checked_mul(BYTES_PER_PIXEL)
+                .is_some_and(|row_bytes| stride >= row_bytes);
+            if base.is_null() || !row_fits {
+                return false;
             }
+            let pixels =
+                unsafe { std::slice::from_raw_parts_mut(base, stride * self.height as usize) };
+            paint(pixels, stride);
+            true
         }
 
         #[cfg(feature = "servo-live")]
@@ -313,6 +330,21 @@ mod surface {
             unsafe { CFRelease(self.raw) }
         }
     }
+
+    struct LockedSurface(IoSurfaceRef);
+
+    impl LockedSurface {
+        fn acquire(surface: IoSurfaceRef) -> Option<Self> {
+            let status = unsafe { IOSurfaceLock(surface, 0, ptr::null_mut()) };
+            (status == 0).then(|| Self(surface))
+        }
+    }
+
+    impl Drop for LockedSurface {
+        fn drop(&mut self) {
+            unsafe { IOSurfaceUnlock(self.0, 0, ptr::null_mut()) };
+        }
+    }
 }
 
 #[cfg(all(target_os = "windows", feature = "servo-live"))]
@@ -332,6 +364,10 @@ mod surface {
     impl SharedSurface {
         pub fn create(_width: u32, _height: u32) -> Option<Self> {
             None
+        }
+
+        pub fn in_use(&self) -> bool {
+            match *self {}
         }
 
         #[cfg(not(feature = "servo-live"))]
@@ -355,7 +391,8 @@ mod backend {
     use crate::surface::SharedSurface;
     use std::sync::Arc;
 
-    const SURFACE_RING_LENGTH: usize = 3;
+    const SURFACE_RING_LENGTH: usize = if cfg!(target_os = "windows") { 4 } else { 3 };
+    const SURFACE_RING_CAPACITY: usize = 4;
     const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
 
     pub struct FramePacer {
@@ -395,6 +432,7 @@ mod backend {
         height: u32,
         surfaces: Vec<Arc<SharedSurface>>,
         cursor: usize,
+        latest: Option<usize>,
     }
 
     impl SurfaceRing {
@@ -404,17 +442,42 @@ mod backend {
                 height,
                 surfaces: Vec::new(),
                 cursor: 0,
+                latest: None,
             }
         }
 
-        pub fn advance(&mut self) -> Option<Arc<SharedSurface>> {
-            let slot = self.cursor % SURFACE_RING_LENGTH;
-            if slot == self.surfaces.len() {
-                self.surfaces
-                    .push(Arc::new(SharedSurface::create(self.width, self.height)?));
+        pub fn publish(
+            &mut self,
+            write: impl FnOnce(&SharedSurface) -> bool,
+        ) -> Option<Arc<SharedSurface>> {
+            let slot = self.claim()?;
+            let surface = self.surfaces.get(slot)?;
+            if !write(surface) {
+                return None;
             }
-            self.cursor += 1;
-            self.surfaces.get(slot).cloned()
+            self.cursor = slot + 1;
+            self.latest = Some(slot);
+            Some(Arc::clone(surface))
+        }
+
+        fn claim(&mut self) -> Option<usize> {
+            let allocated = self.surfaces.len();
+            if allocated >= SURFACE_RING_LENGTH {
+                let free = (0..allocated)
+                    .map(|offset| (self.cursor + offset) % allocated)
+                    .find(|&slot| {
+                        let surface = &self.surfaces[slot];
+                        self.latest != Some(slot)
+                            && Arc::strong_count(surface) == 1
+                            && !surface.in_use()
+                    });
+                if free.is_some() || allocated >= SURFACE_RING_CAPACITY {
+                    return free;
+                }
+            }
+            self.surfaces
+                .push(Arc::new(SharedSurface::create(self.width, self.height)?));
+            Some(allocated)
         }
     }
 
@@ -506,8 +569,8 @@ mod backend {
         fn tick(&mut self, target_ns: u64, outbox: &mut Vec<Emission>) -> bool;
     }
 
-    pub trait Backend: Send {
-        fn create_view(&mut self, spec: &ViewSpec<'_>) -> Option<Box<dyn BrowserView>>;
+    pub trait Backend: Send + Sync {
+        fn create_view(&self, spec: &ViewSpec<'_>) -> Option<Box<dyn BrowserView>>;
     }
 }
 
@@ -532,7 +595,7 @@ mod deterministic {
     pub struct DeterministicBackend;
 
     impl Backend for DeterministicBackend {
-        fn create_view(&mut self, spec: &ViewSpec<'_>) -> Option<Box<dyn BrowserView>> {
+        fn create_view(&self, spec: &ViewSpec<'_>) -> Option<Box<dyn BrowserView>> {
             let mut view = DeterministicView {
                 width: spec.width,
                 height: spec.height,
@@ -606,7 +669,6 @@ mod deterministic {
         }
 
         fn paint_next_surface(&mut self) -> Option<Arc<SharedSurface>> {
-            let surface = self.surfaces.advance()?;
             let scene = Scene {
                 width: self.width as usize,
                 height: self.height as usize,
@@ -614,9 +676,8 @@ mod deterministic {
                 tint: self.fingerprint().to_le_bytes(),
                 pointer: self.pointer,
             };
-            surface
-                .write(|pixels, stride| scene.paint(pixels, stride))
-                .then_some(surface)
+            self.surfaces
+                .publish(|surface| surface.write(|pixels, stride| scene.paint(pixels, stride)))
         }
 
         fn tone(&mut self, pts_ns: u64) -> Emission {
@@ -770,13 +831,13 @@ mod deterministic {
 mod servo_live;
 
 #[cfg(not(feature = "servo-live"))]
-fn selected_backend() -> Box<dyn backend::Backend> {
-    Box::new(deterministic::DeterministicBackend)
+fn selected_backend() -> Arc<dyn backend::Backend> {
+    Arc::new(deterministic::DeterministicBackend)
 }
 
 #[cfg(feature = "servo-live")]
-fn selected_backend() -> Box<dyn backend::Backend> {
-    Box::new(servo_live::ServoBackend)
+fn selected_backend() -> Arc<dyn backend::Backend> {
+    Arc::new(servo_live::ServoBackend::start())
 }
 
 use abi::{BhInput, BhWebDesc, BhWebEngine, BhWebHost};
@@ -842,8 +903,8 @@ impl HostLink {
 
 struct Engine {
     host: HostLink,
-    backend: Box<dyn Backend>,
     views: HashMap<u64, Box<dyn BrowserView>>,
+    backend: Arc<dyn Backend>,
     last_view: u64,
 }
 
@@ -895,17 +956,32 @@ unsafe extern "C" fn open_view(desc: *const BhWebDesc, url: *const u8, url_len: 
             },
             url,
         };
-        let mut slot = engine_slot();
-        let Some(engine) = slot.as_mut() else {
-            return 0;
-        };
-        let Some(view) = engine.backend.create_view(&spec) else {
-            return 0;
-        };
-        engine.last_view += 1;
-        engine.views.insert(engine.last_view, view);
-        engine.last_view
+        open_outside_engine_lock(&spec)
     })
+}
+
+fn open_outside_engine_lock(spec: &ViewSpec<'_>) -> u64 {
+    let Some(backend) = engine_slot()
+        .as_ref()
+        .map(|engine| Arc::clone(&engine.backend))
+    else {
+        return 0;
+    };
+    let Some(view) = backend.create_view(spec) else {
+        return 0;
+    };
+    let mut slot = engine_slot();
+    let Some(engine) = slot
+        .as_mut()
+        .filter(|engine| Arc::ptr_eq(&engine.backend, &backend))
+    else {
+        drop(slot);
+        drop(view);
+        return 0;
+    };
+    engine.last_view += 1;
+    engine.views.insert(engine.last_view, view);
+    engine.last_view
 }
 
 unsafe extern "C" fn command_view(view: u64, op: u32, arg: *const u8, len: usize) -> u32 {
@@ -978,8 +1054,8 @@ pub extern "C" fn bh_web_engine_entry(host: *const BhWebHost, out: *mut BhWebEng
         }
         let replaced = engine_slot().replace(Engine {
             host: HostLink(*host),
-            backend: selected_backend(),
             views: HashMap::new(),
+            backend: selected_backend(),
             last_view: 0,
         });
         drop(replaced);
@@ -1134,13 +1210,165 @@ mod test_harness;
 #[cfg(all(test, not(feature = "servo-live")))]
 mod engine_tests {
     use crate::abi::*;
-    use crate::bh_web_engine_entry;
+    use crate::backend::{Backend, BrowserView, Command, Emission, InputKind, ViewSpec};
+    use crate::deterministic::DeterministicBackend;
     use crate::test_harness::{CapturedFrame, Harness, ENGINE_IN_USE, TICK_NS};
+    use crate::{bh_web_engine_entry, engine_slot};
     use std::mem::MaybeUninit;
-    use std::sync::PoisonError;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
 
     const WIDTH: u32 = 128;
     const HEIGHT: u32 = 64;
+    const GATED_URL: &str = "https://gated.test/";
+    const DEADLOCK_PATIENCE: Duration = Duration::from_secs(10);
+
+    struct GatedBackend {
+        entered: Sender<()>,
+        release: Mutex<Receiver<()>>,
+        dropped: Sender<&'static str>,
+    }
+
+    impl Backend for GatedBackend {
+        fn create_view(&self, spec: &ViewSpec<'_>) -> Option<Box<dyn BrowserView>> {
+            if spec.url == GATED_URL {
+                self.entered.send(()).ok()?;
+                self.release.lock().ok()?.recv().ok()?;
+            }
+            let inner = DeterministicBackend.create_view(spec)?;
+            Some(Box::new(TrackedView {
+                inner,
+                dropped: self.dropped.clone(),
+            }))
+        }
+    }
+
+    impl Drop for GatedBackend {
+        fn drop(&mut self) {
+            let _ = self.dropped.send("backend");
+        }
+    }
+
+    struct TrackedView {
+        inner: Box<dyn BrowserView>,
+        dropped: Sender<&'static str>,
+    }
+
+    impl BrowserView for TrackedView {
+        fn apply(&mut self, command: Command<'_>) -> bool {
+            self.inner.apply(command)
+        }
+
+        fn forward(&mut self, kind: InputKind, event: &BhInput) -> bool {
+            self.inner.forward(kind, event)
+        }
+
+        fn tick(&mut self, target_ns: u64, outbox: &mut Vec<Emission>) -> bool {
+            self.inner.tick(target_ns, outbox)
+        }
+    }
+
+    impl Drop for TrackedView {
+        fn drop(&mut self) {
+            let _ = self.dropped.send("view");
+        }
+    }
+
+    struct OpenGate {
+        entered: Receiver<()>,
+        release: Sender<()>,
+        dropped: Receiver<&'static str>,
+    }
+
+    impl OpenGate {
+        fn install() -> Self {
+            let (entered_sender, entered) = mpsc::channel();
+            let (release, release_receiver) = mpsc::channel();
+            let (dropped_sender, dropped) = mpsc::channel();
+            engine_slot().as_mut().expect("running engine").backend = Arc::new(GatedBackend {
+                entered: entered_sender,
+                release: Mutex::new(release_receiver),
+                dropped: dropped_sender,
+            });
+            Self {
+                entered,
+                release,
+                dropped,
+            }
+        }
+
+        fn begin_open(&self, harness: &Harness) -> std::thread::JoinHandle<u64> {
+            let open = harness.engine.open.expect("open");
+            let opening = std::thread::spawn(move || {
+                let desc = description(60);
+                unsafe { open(&desc, GATED_URL.as_ptr(), GATED_URL.len()) }
+            });
+            self.entered
+                .recv_timeout(DEADLOCK_PATIENCE)
+                .expect("open reaches the backend");
+            opening
+        }
+
+        fn drops(&self) -> Vec<&'static str> {
+            self.dropped.try_iter().collect()
+        }
+    }
+
+    fn start_replacement_engine() -> BhWebEngine {
+        let host = BhWebHost {
+            abi: BH_ABI_VERSION,
+            reserved: 0,
+            ctx: std::ptr::null_mut(),
+            frame: None,
+            audio: None,
+            event: None,
+            now_ns: None,
+        };
+        let mut engine = MaybeUninit::<BhWebEngine>::uninit();
+        assert_eq!(bh_web_engine_entry(&host, engine.as_mut_ptr()), 1);
+        unsafe { engine.assume_init() }
+    }
+
+    #[cfg(target_os = "macos")]
+    struct ConsumerHold(*mut std::ffi::c_void);
+
+    #[cfg(target_os = "macos")]
+    mod consumer {
+        use std::ffi::c_void;
+
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            pub fn CFRelease(object: *const c_void);
+        }
+
+        #[link(name = "IOSurface", kind = "framework")]
+        extern "C" {
+            pub fn IOSurfaceLookup(id: u32) -> *mut c_void;
+            pub fn IOSurfaceIncrementUseCount(surface: *mut c_void);
+            pub fn IOSurfaceDecrementUseCount(surface: *mut c_void);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl ConsumerHold {
+        fn new(handle: u64) -> Self {
+            let surface = unsafe { consumer::IOSurfaceLookup(handle as u32) };
+            assert!(!surface.is_null(), "surface id does not resolve");
+            unsafe { consumer::IOSurfaceIncrementUseCount(surface) };
+            Self(surface)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for ConsumerHold {
+        fn drop(&mut self) {
+            unsafe {
+                consumer::IOSurfaceDecrementUseCount(self.0);
+                consumer::CFRelease(self.0);
+            }
+        }
+    }
 
     fn description(fps: u32) -> BhWebDesc {
         crate::test_harness::description(WIDTH, HEIGHT, fps)
@@ -1398,6 +1626,84 @@ mod engine_tests {
         assert_eq!(harness.command(view, WEB_CMD_RELOAD, b""), 1);
         assert_eq!(harness.tick(view), 1);
         assert_eq!(harness.state_codes().last(), Some(&WEB_STATE_READY));
+    }
+
+    #[test]
+    fn a_slow_open_does_not_block_ticks_on_other_views() {
+        let mut harness = start();
+        let ready = harness.open("https://ready.test/", 60);
+        let gate = OpenGate::install();
+        let opening = gate.begin_open(&harness);
+        let tick = harness.engine.tick.expect("tick");
+        let (ticked, tick_result) = mpsc::channel();
+        let ticker = std::thread::spawn(move || ticked.send(unsafe { tick(ready, 0) }));
+        assert_eq!(tick_result.recv_timeout(DEADLOCK_PATIENCE), Ok(1));
+        gate.release.send(()).expect("opener waits");
+        let opened = opening.join().expect("opener");
+        ticker.join().expect("ticker").expect("tick result");
+        assert_ne!(opened, 0);
+        assert_eq!(harness.tick(opened), 1);
+    }
+
+    #[test]
+    fn a_view_finishing_after_shutdown_is_closed_before_its_backend() {
+        let harness = start();
+        let gate = OpenGate::install();
+        let opening = gate.begin_open(&harness);
+        unsafe { harness.engine.shutdown.expect("shutdown")() }
+        gate.release.send(()).expect("opener waits");
+        assert_eq!(opening.join().expect("opener"), 0);
+        assert_eq!(gate.drops(), ["view", "backend"]);
+    }
+
+    #[test]
+    fn a_view_finishing_after_engine_replacement_is_discarded() {
+        let harness = start();
+        let gate = OpenGate::install();
+        let opening = gate.begin_open(&harness);
+        let replacement = start_replacement_engine();
+        gate.release.send(()).expect("opener waits");
+        assert_eq!(opening.join().expect("opener"), 0);
+        assert_eq!(gate.drops(), ["view", "backend"]);
+        let url = b"https://next.test/";
+        let desc = description(60);
+        let open = replacement.open.expect("open");
+        assert_ne!(unsafe { open(&desc, url.as_ptr(), url.len()) }, 0);
+    }
+
+    #[test]
+    fn shutdown_closes_views_before_the_backend() {
+        let harness = start();
+        let gate = OpenGate::install();
+        harness.open("https://one.test/", 60);
+        unsafe { harness.engine.shutdown.expect("shutdown")() }
+        assert_eq!(gate.drops(), ["view", "backend"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn surfaces_held_by_the_consumer_are_not_overwritten() {
+        let mut ring = crate::backend::SurfaceRing::new(WIDTH, HEIGHT);
+        let mut publish = || {
+            ring.publish(|_| true)
+                .map(|surface| surface.descriptor().handle)
+        };
+        let first = publish().expect("first surface");
+        let first_held = ConsumerHold::new(first);
+        let second = publish().expect("second surface");
+        let third = publish().expect("third surface");
+        for _ in 0..6 {
+            let reused = publish().expect("a free surface");
+            assert!(reused == second || reused == third);
+        }
+        let second_held = ConsumerHold::new(second);
+        let third_held = ConsumerHold::new(third);
+        let spare = publish().expect("a fourth surface");
+        assert!(![first, second, third].contains(&spare));
+        assert_eq!(publish(), None);
+        drop(second_held);
+        assert_eq!(publish(), Some(second));
+        drop((first_held, third_held));
     }
 
     #[test]
