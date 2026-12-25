@@ -41,6 +41,10 @@ priv fn web_origin(url: http.Url) -> str {
     "$scheme://${web_authority(url)}"
 }
 
+priv fn same_origin(endpoint: http.Url, target: http.Url) -> bool {
+    is_secure(endpoint) == is_secure(target) && std.text.eq_ignore_ascii_case(endpoint.host, target.host) && endpoint.port == target.port
+}
+
 priv fn push_header(mut out: std.bytes.Bytes, name: str, value: str) {
     out.push_str(name)
     out.push_str(": ")
@@ -48,20 +52,23 @@ priv fn push_header(mut out: std.bytes.Bytes, name: str, value: str) {
     out.push_str(LINE_BREAK)
 }
 
-priv fn begin_request(method: str, url: http.Url, token: Option<str>) -> std.bytes.Bytes {
+priv fn begin_request(method: str, url: http.Url, token: Option<str>) -> std.bytes.Bytes fails { NetError } {
     let out = std.bytes.Bytes.new()
     out.push_str("$method ${url.target} HTTP/1.1\r\n")
     push_header(mut out, "Host", web_authority(url))
     push_header(mut out, "User-Agent", "Bloody-OBS")
     if token is .Some(secret) {
+        if !is_visible_ascii(secret) {
+            fail .InvalidCredential
+        }
         push_header(mut out, "Authorization", "Bearer $secret")
     }
     push_header(mut out, "Connection", "close")
     out
 }
 
-pub fn whip_offer_request(url: http.Url, offer: str, token: Option<str>) -> std.bytes.Bytes {
-    let out = begin_request("POST", url, token)
+pub fn whip_offer_request(url: http.Url, offer: str, token: Option<str>) -> std.bytes.Bytes fails { NetError } {
+    let out = begin_request("POST", url, token)?
     push_header(mut out, "Content-Type", "application/sdp")
     push_header(mut out, "Accept", "application/sdp")
     push_header(mut out, "Content-Length", "${offer.len()}")
@@ -70,8 +77,8 @@ pub fn whip_offer_request(url: http.Url, offer: str, token: Option<str>) -> std.
     out
 }
 
-pub fn whip_teardown_request(url: http.Url, token: Option<str>) -> std.bytes.Bytes {
-    let out = begin_request("DELETE", url, token)
+pub fn whip_teardown_request(url: http.Url, token: Option<str>) -> std.bytes.Bytes fails { NetError } {
+    let out = begin_request("DELETE", url, token)?
     push_header(mut out, "Content-Length", "0")
     out.push_str(LINE_BREAK)
     out
@@ -124,6 +131,23 @@ priv fn chunk_size(line: [u8]) -> u64 fails { NetError } {
     size
 }
 
+priv fn trailer_section_is_complete(data: [u8], from: u64) -> bool fails { NetError } {
+    let at = from
+    loop {
+        let line_end = std.bytes.find(data, at, data.len(), std.bytes.of_str(LINE_BREAK).view_of())
+        if line_end == data.len() {
+            break false
+        }
+        if line_end == at {
+            break true
+        }
+        if std.bytes.find(data, at, line_end, std.bytes.of_str(":").view_of()) == line_end {
+            fail .ProtocolViolation
+        }
+        at = line_end + LINE_BREAK.len()
+    }
+}
+
 priv fn decode_chunks(data: [u8], from: u64) -> Option<std.bytes.Bytes> fails { NetError } {
     let body = std.bytes.Bytes.new()
     let at = from
@@ -135,10 +159,16 @@ priv fn decode_chunks(data: [u8], from: u64) -> Option<std.bytes.Bytes> fails { 
         let size = chunk_size(data[at..line_end])?
         at = line_end + LINE_BREAK.len()
         if size == 0u64 {
+            if !trailer_section_is_complete(data, at)? {
+                break Option<std.bytes.Bytes>.None
+            }
             break Option<std.bytes.Bytes>.Some(move body)
         }
         if data.len() - at < size + LINE_BREAK.len() {
             break Option<std.bytes.Bytes>.None
+        }
+        if data[at + size] != '\r' || data[at + size + 1u64] != '\n' {
+            fail .ProtocolViolation
         }
         body.push_bytes(data[at..at + size])
         at += size + LINE_BREAK.len()
@@ -300,7 +330,7 @@ pub fn WhipClient.start_publish(mut client: WhipClient, offer: str) needs { std.
         fail .NotReady
     }
     let url = parse_web_url(client.endpoint)?
-    let request = whip_offer_request(url, offer, client.token)
+    let request = whip_offer_request(url, offer, client.token)?
     client.answer = Option<str>.None
     begin_exchange(mut client, url, request, .Offering)?
 }
@@ -310,8 +340,10 @@ pub fn WhipClient.start_teardown(mut client: WhipClient) needs { std.sys.Net, st
         fail .NotReady
     }
     let .Some(resource) = client.resource.clone() else { fail .NotReady }
+    let endpoint = parse_web_url(client.endpoint)?
     let url = parse_web_url(resource)?
-    let request = whip_teardown_request(url, client.token)
+    let token = if same_origin(endpoint, url) { client.token.clone() } else { Option<str>.None }
+    let request = whip_teardown_request(url, token)?
     begin_exchange(mut client, url, request, .Deleting)?
 }
 
@@ -342,7 +374,7 @@ priv fn drive_exchange(mut client: WhipClient) needs { std.sys.Net, std.sys.Poll
     if client.link.peer_closed {
         fail .PeerClosed
     }
-    if std.sys.Clock.now() - client.started_ns > client.timeout_ms * NANOS_PER_MILLI {
+    if std.sys.Clock.now() - client.started_ns > millis_to_nanos(client.timeout_ms) {
         fail .TimedOut
     }
 }

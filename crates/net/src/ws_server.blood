@@ -8,6 +8,8 @@ priv const FRAME_HEADER_LIMIT: u64 = 14u64
 priv const CONTROL_PAYLOAD_LIMIT: u64 = 125u64
 priv const FRAMES_PER_POLL: u64 = 64u64
 priv const NANOS_PER_SECOND: u64 = 1_000_000_000u64
+priv const MAX_PAUSE_NS: u64 = 10_000_000_000_000u64
+priv const LOCAL_ORIGIN_HOSTS: [str; 3] = ["localhost", "127.0.0.1", "[::1]"]
 
 priv const FINAL_TEXT_HEADER: u8 = 0x81u8
 priv const OPCODE_CONTINUATION: u8 = 0u8
@@ -48,6 +50,9 @@ priv fn parse_head(data: [u8], end: u64) -> HttpHead fails { NetError } {
     let values: Vec<str> = []
     let first = true
     for line in text.split("\r\n") {
+        if line.contains("\r") || line.contains("\n") {
+            fail .ProtocolViolation
+        }
         if first {
             start_line = line.clone()
             first = false
@@ -68,6 +73,16 @@ priv fn head_value(head: HttpHead, name: str) -> Option<str> {
         }
     }
     Option<str>.None
+}
+
+priv fn head_count(head: HttpHead, name: str) -> u64 {
+    let count: u64 = 0u64
+    for index in 0u64..head.names.len() {
+        if std.text.eq_ignore_ascii_case(head.names[index], name) {
+            count += 1u64
+        }
+    }
+    count
 }
 
 priv fn head_lists_token(head: HttpHead, name: str, token: str) -> bool {
@@ -102,9 +117,43 @@ priv fn is_client_nonce(key: str) -> bool {
     }
 }
 
-priv fn answer_upgrade(head: HttpHead) -> UpgradeAnswer {
-    if !head.start_line.starts_with("GET ") || !head.start_line.ends_with(" HTTP/1.1") {
+priv fn is_upgrade_request_line(line: str) -> bool {
+    let parts: Vec<str> = []
+    for part in line.split(" ") {
+        parts.push(part.clone())
+    }
+    parts.len() == 3u64 && parts[0u64] == "GET" && is_visible_ascii(parts[1u64]) && parts[2u64] == "HTTP/1.1"
+}
+
+priv fn is_local_origin(origin: str) -> bool {
+    let parsed = try parse_web_url(origin)
+    let .Ok(url) = move parsed else { return false }
+    for index in 0u64..LOCAL_ORIGIN_HOSTS.len() {
+        if url.host == LOCAL_ORIGIN_HOSTS[index] {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_foreign_origin(head: HttpHead) -> bool {
+    for index in 0u64..head.names.len() {
+        if std.text.eq_ignore_ascii_case(head.names[index], "Origin") && !is_local_origin(head.values[index]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn answer_upgrade(head: HttpHead, local_origins_only: bool) -> UpgradeAnswer {
+    if !is_upgrade_request_line(head.start_line) || (head_value(head, "Host") ?? "").is_empty() {
         return refused("400 Bad Request")
+    }
+    if head_count(head, "Sec-WebSocket-Key") > 1u64 || head_count(head, "Sec-WebSocket-Version") > 1u64 {
+        return refused("400 Bad Request")
+    }
+    if local_origins_only && has_foreign_origin(head) {
+        return refused("403 Forbidden")
     }
     if !head_lists_token(head, "Upgrade", "websocket") || !head_lists_token(head, "Connection", "Upgrade") {
         return refused("400 Bad Request")
@@ -158,6 +207,7 @@ priv linear struct WsPeer {
     peer_closed: bool
     write_closed: bool
     deadline_ns: u64
+    local_origins_only: bool
     pauses: Vec<PendingPause>
 }
 
@@ -250,7 +300,8 @@ priv fn admit(mut server: WsServer, platform: bobs.ctl.Platform, move fd: std.os
                 fragmented: false,
                 peer_closed: false,
                 write_closed: false,
-                deadline_ns: now + server.options.handshake_timeout_ms * NANOS_PER_MILLI,
+                deadline_ns: deadline_after(now, server.options.handshake_timeout_ms),
+                local_origins_only: server.password.is_none(),
                 pauses: [],
             })
         }
@@ -269,7 +320,7 @@ priv fn accept_pending(mut server: WsServer, platform: bobs.ctl.Platform, now: u
 }
 
 priv fn read_peer(mut peer: WsPeer, options: WsServerOptions) needs { std.sys.Net } {
-    if peer.stage == .Dead || peer.peer_closed || peer.inbound.len() > options.max_message_bytes + FRAME_HEADER_LIMIT {
+    if peer.stage == .Dead || peer.stage == .Closing || peer.peer_closed || peer.inbound.len() > options.max_message_bytes + FRAME_HEADER_LIMIT {
         return
     }
     let received = try read_available(peer.fd, mut peer.inbound)
@@ -293,7 +344,7 @@ priv fn queue_text(mut peer: WsPeer, text: str) {
 
 priv fn enter_closing(mut peer: WsPeer, options: WsServerOptions, now: u64) {
     peer.stage = .Closing
-    peer.deadline_ns = now + options.close_timeout_ms * NANOS_PER_MILLI
+    peer.deadline_ns = deadline_after(now, options.close_timeout_ms)
     peer.inbound.clear()
     peer.fragments.clear()
 }
@@ -317,7 +368,7 @@ priv fn upgrade_peer(mut peer: WsPeer, options: WsServerOptions, now: u64) -> bo
     let parsed = try parse_head(peer.inbound.view_of(), end)
     match parsed {
         .Ok(head) => {
-            let answer = answer_upgrade(head)
+            let answer = answer_upgrade(head, peer.local_origins_only)
             peer.outbox.push_str(answer.response)
             if !answer.accepted {
                 enter_closing(mut peer, options, now)
@@ -337,10 +388,18 @@ priv fn upgrade_peer(mut peer: WsPeer, options: WsServerOptions, now: u64) -> bo
     }
 }
 
+priv fn frames_to_nanos(frames: u64, video: bobs.ctl.VideoSettings) -> u64 {
+    let rate = std.num.max(video.fps_numerator, 1u64)
+    let periods = std.u64.saturating_mul(frames, video.fps_denominator)
+    let whole_seconds_ns = std.u64.saturating_mul(periods / rate, NANOS_PER_SECOND)
+    let remainder_ns = std.u64.saturating_mul(periods % rate, NANOS_PER_SECOND) / rate
+    std.u64.saturating_add(whole_seconds_ns, remainder_ns)
+}
+
 priv fn wait_nanos(wait: bobs.ctl.Wait, video: bobs.ctl.VideoSettings) -> u64 {
     match wait {
-        .Millis(millis) => millis * NANOS_PER_MILLI
-        .Frames(frames) => frames * NANOS_PER_SECOND * video.fps_denominator / std.num.max(video.fps_numerator, 1u64)
+        .Millis(millis) => std.num.min(millis_to_nanos(millis), MAX_PAUSE_NS)
+        .Frames(frames) => std.num.min(frames_to_nanos(frames, video), MAX_PAUSE_NS)
     }
 }
 
@@ -378,7 +437,7 @@ priv fn settle(
         queue_text(mut peer, message)
     }
     if pause is .Some(suspended) {
-        peer.pauses.push(PendingPause { token: suspended.token, due_ns: now + wait_nanos(suspended.wait, state.video) })
+        peer.pauses.push(PendingPause { token: suspended.token, due_ns: std.u64.saturating_add(now, wait_nanos(suspended.wait, state.video)) })
     }
     if close is .Some(code) {
         start_close(mut peer, code.code().to_u16(), "$code", options, now)
@@ -454,6 +513,26 @@ priv fn serve_data(
     serve_text(mut peer, whole.view_of(), mut state, mut actions, options, now)
 }
 
+priv fn is_well_formed_text_header(data: [u8]) -> bool {
+    if data.len() < 2u64 || data[0u64] != FINAL_TEXT_HEADER || (data[1u64] & 0x80u8) == 0u8 {
+        return false
+    }
+    let short_length = data[1u64] & 0x7fu8
+    if short_length < 126u8 {
+        return true
+    }
+    let width: u64 = if short_length == 126u8 { 2u64 } else { 8u64 }
+    let shortest: u64 = if short_length == 126u8 { 126u64 } else { 65_536u64 }
+    if data.len() < 2u64 + width || (short_length == 127u8 && (data[2u64] & 0x80u8) != 0u8) {
+        return false
+    }
+    let length: u64 = 0u64
+    for index in 0u64..width {
+        length = (length << 8u64) | data[2u64 + index].to_u64()
+    }
+    length >= shortest
+}
+
 priv fn serve_frame(mut peer: WsPeer, mut state: bobs.ctl.State, mut actions: Vec<bobs.ctl.Action>, options: WsServerOptions, now: u64) -> Served {
     if peer.stage == .Upgrading {
         let upgraded = upgrade_peer(mut peer, options, now)
@@ -471,7 +550,7 @@ priv fn serve_frame(mut peer: WsPeer, mut state: bobs.ctl.State, mut actions: Ve
             Served { advanced: false, events: [] }
         }
         .Malformed => {
-            let code = if peer.inbound.byte(0u64) == FINAL_TEXT_HEADER { CLOSE_INVALID_PAYLOAD } else { CLOSE_PROTOCOL_ERROR }
+            let code = if is_well_formed_text_header(peer.inbound.view_of()) { CLOSE_INVALID_PAYLOAD } else { CLOSE_PROTOCOL_ERROR }
             start_close(mut peer, code, "malformed frame", options, now)
             Served { advanced: false, events: [] }
         }
@@ -497,12 +576,20 @@ priv fn serve_frame(mut peer: WsPeer, mut state: bobs.ctl.State, mut actions: Ve
     }
 }
 
-priv fn publish_to(mut peers: Vec<WsPeer>, events: Vec<bobs.ctl.Event>) {
+priv fn condemn_if_congested(mut peer: WsPeer, backlog_limit: u64) {
+    if peer.outbox.len() > backlog_limit {
+        peer.stage = .Dead
+        peer.outbox = std.bytes.Bytes.new()
+    }
+}
+
+priv fn publish_to(mut peers: Vec<WsPeer>, events: Vec<bobs.ctl.Event>, backlog_limit: u64) {
     for event_index in 0u64..events.len() {
         for index in 0u64..peers.len() {
             if peers[index].stage == .Open {
                 if peers[index].session.publish(events[event_index]) is .Some(message) {
                     queue_text(mut peers[index], message)
+                    condemn_if_congested(mut peers[index], backlog_limit)
                 }
             }
         }
@@ -548,14 +635,17 @@ priv fn flush_peer(mut peer: WsPeer, options: WsServerOptions, now: u64) needs {
             peer.stage = .Dead
         }
     }
-    let expired = (peer.stage == .Upgrading || peer.stage == .Closing) && now > peer.deadline_ns
-    if peer.peer_closed || expired {
+    let unidentified = peer.stage == .Open && peer.session.phase == bobs.ctl.Phase.AwaitingIdentify
+    let expired = (peer.stage == .Upgrading || peer.stage == .Closing || unidentified) && now > peer.deadline_ns
+    if expired || (peer.peer_closed && peer.outbox.is_empty()) {
         peer.stage = .Dead
+    } else if peer.peer_closed && peer.stage != .Closing {
+        enter_closing(mut peer, options, now)
     }
 }
 
 priv fn close_peer(move peer: WsPeer) needs { std.sys.Net } {
-    let WsPeer { fd, session: _, hello: _, stage: _, inbound: _, outbox: _, fragments: _, fragmented: _, peer_closed: _, write_closed: _, deadline_ns: _, pauses: _ } = move peer
+    let WsPeer { fd, session: _, hello: _, stage: _, inbound: _, outbox: _, fragments: _, fragmented: _, peer_closed: _, write_closed: _, deadline_ns: _, local_origins_only: _, pauses: _ } = move peer
     std.sys.Net.close_quiet(move fd)
 }
 
@@ -583,14 +673,14 @@ pub fn WsServer.poll_once(mut server: WsServer, mut state: bobs.ctl.State) -> Ve
         read_peer(mut server.peers[index], server.options)
         for _ in 0u64..FRAMES_PER_POLL {
             let served = serve_frame(mut server.peers[index], mut state, mut actions, server.options, now)
-            publish_to(mut server.peers, served.events)
+            publish_to(mut server.peers, served.events, server.options.max_backlog_bytes)
             if !served.advanced {
                 break
             }
         }
         for _ in 0u64..FRAMES_PER_POLL {
             let resumed = resume_due(mut server.peers[index], mut state, mut actions, server.options, now)
-            publish_to(mut server.peers, resumed.events)
+            publish_to(mut server.peers, resumed.events, server.options.max_backlog_bytes)
             if !resumed.advanced {
                 break
             }
@@ -602,7 +692,7 @@ pub fn WsServer.poll_once(mut server: WsServer, mut state: bobs.ctl.State) -> Ve
 
 pub fn WsServer.broadcast(mut server: WsServer, event: bobs.ctl.Event) {
     let events: Vec<bobs.ctl.Event> = [bobs.ctl.Event { kind: event.kind.clone(), intent: event.intent, data: event.data.clone() }]
-    publish_to(mut server.peers, events)
+    publish_to(mut server.peers, events, server.options.max_backlog_bytes)
 }
 
 pub fn WsServer.close(move server: WsServer) needs { std.sys.Net, std.sys.Clock } {
