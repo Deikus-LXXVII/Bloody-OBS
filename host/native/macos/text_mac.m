@@ -1,0 +1,409 @@
+#import <CoreText/CoreText.h>
+#import <ImageIO/ImageIO.h>
+#include <string.h>
+#include <sys/stat.h>
+#import "mac_internal.h"
+
+#define BH_MAC_STILL_MAX_EDGE 16384u
+#define BH_MAC_TEXT_MAX_FILE_BYTES 1048576
+#define BH_MAC_TEXT_CHAT_TAIL_BYTES 65536
+#define BH_MAC_TEXT_DEFAULT_SIZE 48.0
+#define BH_MAC_TEXT_MAX_SIZE 1024.0
+#define BH_MAC_TEXT_MAX_OUTLINE 64.0
+#define BH_MAC_TEXT_POLL_NS 200000000ull
+
+static CGContextRef bh_mac_still_context(CVPixelBufferRef buffer) CF_RETURNS_RETAINED {
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef context = CGBitmapContextCreate(
+        CVPixelBufferGetBaseAddress(buffer), CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer), 8,
+        CVPixelBufferGetBytesPerRow(buffer), space,
+        (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(space);
+    return context;
+}
+
+static bool bh_mac_publish_drawing(BhMacSource *source, size_t width, size_t height, void (^draw)(CGContextRef context)) {
+    CVPixelBufferRef buffer = bh_mac_new_bgra_buffer(width, height);
+    if (buffer == NULL) {
+        bh_common_set_error("cannot allocate the source surface");
+        return false;
+    }
+    CVPixelBufferLockBaseAddress(buffer, 0);
+    CGContextRef context = bh_mac_still_context(buffer);
+    if (context != NULL) {
+        CGContextClearRect(context, CGRectMake(0, 0, (CGFloat)width, (CGFloat)height));
+        draw(context);
+        CGContextRelease(context);
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, 0);
+    if (context != NULL) {
+        [source publishPixelBuffer:buffer ptsNs:bh_now_ns() flags:BH_MAC_FRAME_PREMULTIPLIED];
+    }
+    CVPixelBufferRelease(buffer);
+    return context != NULL;
+}
+
+static CGColorRef bh_mac_color(NSString *value, uint32_t fallback) CF_RETURNS_RETAINED {
+    uint32_t rgba = fallback;
+    NSString *digits = [value hasPrefix:@"#"] ? [value substringFromIndex:1u] : value;
+    if (digits.length == 6u || digits.length == 8u) {
+        NSScanner *scanner = [NSScanner scannerWithString:digits];
+        unsigned int parsed = 0u;
+        if ([scanner scanHexInt:&parsed] && scanner.atEnd) {
+            rgba = digits.length == 6u ? (parsed << 8) | 0xffu : parsed;
+        }
+    }
+    return CGColorCreateSRGB((CGFloat)((rgba >> 24) & 0xffu) / 255.0, (CGFloat)((rgba >> 16) & 0xffu) / 255.0,
+                             (CGFloat)((rgba >> 8) & 0xffu) / 255.0, (CGFloat)(rgba & 0xffu) / 255.0);
+}
+
+typedef struct BhMacTextStyle {
+    double size;
+    double outline;
+    bool shadow;
+    CTTextAlignment alignment;
+} BhMacTextStyle;
+
+static BhMacTextStyle bh_mac_text_style(NSDictionary<NSString *, NSString *> *settings) {
+    double size = bh_mac_setting_number(settings, @"size", BH_MAC_TEXT_DEFAULT_SIZE);
+    double outline = bh_mac_setting_number(settings, @"outline_px", 0.0);
+    NSString *align = settings[@"align"];
+    CTTextAlignment alignment = kCTTextAlignmentLeft;
+    if ([align isEqualToString:@"center"]) {
+        alignment = kCTTextAlignmentCenter;
+    } else if ([align isEqualToString:@"right"]) {
+        alignment = kCTTextAlignmentRight;
+    }
+    return (BhMacTextStyle){
+        .size = MIN(MAX(size, 1.0), BH_MAC_TEXT_MAX_SIZE),
+        .outline = MIN(MAX(outline, 0.0), BH_MAC_TEXT_MAX_OUTLINE),
+        .shadow = bh_mac_setting_flag(settings, @"shadow", false),
+        .alignment = alignment
+    };
+}
+
+static NSAttributedString *bh_mac_attributed(NSString *text, CTFontRef font, CGColorRef color, BhMacTextStyle style, double stroke) {
+    CTParagraphStyleSetting setting = {kCTParagraphStyleSpecifierAlignment, sizeof(style.alignment), &style.alignment};
+    CTParagraphStyleRef paragraph = CTParagraphStyleCreate(&setting, 1u);
+    NSMutableDictionary *attributes = [NSMutableDictionary dictionary];
+    attributes[(__bridge NSString *)kCTFontAttributeName] = (__bridge id)font;
+    attributes[(__bridge NSString *)kCTForegroundColorAttributeName] = (__bridge id)color;
+    attributes[(__bridge NSString *)kCTParagraphStyleAttributeName] = (__bridge_transfer id)paragraph;
+    if (stroke > 0.0) {
+        attributes[(__bridge NSString *)kCTStrokeWidthAttributeName] = @(stroke);
+        attributes[(__bridge NSString *)kCTStrokeColorAttributeName] = (__bridge id)color;
+    }
+    return [[NSAttributedString alloc] initWithString:text attributes:attributes];
+}
+
+static void bh_mac_draw_frame(CGContextRef context, NSAttributedString *text, CGRect box) {
+    CTFramesetterRef setter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)text);
+    CGPathRef path = CGPathCreateWithRect(box, NULL);
+    CTFrameRef frame = CTFramesetterCreateFrame(setter, CFRangeMake(0, 0), path, NULL);
+    CTFrameDraw(frame, context);
+    CFRelease(frame);
+    CGPathRelease(path);
+    CFRelease(setter);
+}
+
+static CGSize bh_mac_measure(NSAttributedString *text, CGFloat widthLimit) {
+    CTFramesetterRef setter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)text);
+    CGSize fit = CTFramesetterSuggestFrameSizeWithConstraints(setter, CFRangeMake(0, 0), NULL,
+                                                              CGSizeMake(widthLimit, CGFLOAT_MAX), NULL);
+    CFRelease(setter);
+    return fit;
+}
+
+static bool bh_mac_render_text(
+    BhMacSource *source,
+    NSString *text,
+    NSDictionary<NSString *, NSString *> *settings,
+    CGSize fixed
+) {
+    BhMacTextStyle style = bh_mac_text_style(settings);
+    NSString *name = settings[@"font"].length > 0u ? settings[@"font"] : @"Helvetica";
+    CTFontRef font = CTFontCreateWithName((__bridge CFStringRef)name, style.size, NULL);
+    CGColorRef fill = bh_mac_color(settings[@"color"], 0xffffffffu);
+    CGColorRef edge = bh_mac_color(settings[@"outline_color"], 0x000000ffu);
+    CGColorRef shade = bh_mac_color(nil, 0x000000b0u);
+    double offset = style.shadow ? ceil(style.size * 0.08) : 0.0;
+    double blur = style.shadow ? ceil(style.size * 0.08) : 0.0;
+    CGFloat padding = (CGFloat)(ceil(style.outline) + offset + blur + 2.0);
+    NSAttributedString *body = bh_mac_attributed(text, font, fill, style, 0.0);
+    CGFloat limit = fixed.width > 0 ? MAX(fixed.width - 2 * padding, 1) : CGFLOAT_MAX;
+    CGSize fit = text.length > 0u ? bh_mac_measure(body, limit) : CGSizeZero;
+    CGFloat width = fixed.width > 0 ? fixed.width : ceil(fit.width) + 1 + 2 * padding;
+    CGFloat height = fixed.height > 0 ? fixed.height : ceil(fit.height) + 2 * padding;
+    size_t pixelWidth = (size_t)MIN(MAX(width, 2), BH_MAC_STILL_MAX_EDGE);
+    size_t pixelHeight = (size_t)MIN(MAX(height, 2), BH_MAC_STILL_MAX_EDGE);
+    CGRect box = CGRectMake(padding, padding, MAX((CGFloat)pixelWidth - 2 * padding, 1),
+                            MAX((CGFloat)pixelHeight - 2 * padding, 1));
+    NSAttributedString *rim = style.outline > 0.0
+        ? bh_mac_attributed(text, font, edge, style, style.outline * 200.0 / style.size)
+        : nil;
+    bool published = bh_mac_publish_drawing(source, pixelWidth, pixelHeight, ^(CGContextRef context) {
+        if (text.length == 0u) {
+            return;
+        }
+        CGContextSetShouldSmoothFonts(context, false);
+        CGContextSetLineJoin(context, kCGLineJoinRound);
+        if (style.shadow) {
+            CGContextSetShadowWithColor(context, CGSizeMake((CGFloat)offset, (CGFloat)-offset), (CGFloat)blur, shade);
+            CGContextBeginTransparencyLayer(context, NULL);
+        }
+        if (rim != nil) {
+            bh_mac_draw_frame(context, rim, box);
+        }
+        bh_mac_draw_frame(context, body, box);
+        if (style.shadow) {
+            CGContextEndTransparencyLayer(context);
+        }
+    });
+    CGColorRelease(shade);
+    CGColorRelease(edge);
+    CGColorRelease(fill);
+    CFRelease(font);
+    return published;
+}
+
+static NSString *bh_mac_read_text_file(NSString *path, bool tailOnly) {
+    NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (handle == nil) {
+        return @"";
+    }
+    unsigned long long size = 0u;
+    [handle seekToEndReturningOffset:&size error:NULL];
+    unsigned long long limit = tailOnly ? BH_MAC_TEXT_CHAT_TAIL_BYTES : BH_MAC_TEXT_MAX_FILE_BYTES;
+    bool clipped = tailOnly && size > limit;
+    [handle seekToOffset:clipped ? size - limit : 0u error:NULL];
+    NSData *data = [handle readDataUpToLength:(NSUInteger)limit error:NULL] ?: [NSData data];
+    [handle closeAndReturnError:NULL];
+    if (clipped) {
+        const uint8_t *bytes = data.bytes;
+        const uint8_t *newline = memchr(bytes, '\n', data.length);
+        NSUInteger skip = newline != NULL ? (NSUInteger)(newline - bytes) + 1u : 0u;
+        data = [data subdataWithRange:NSMakeRange(skip, data.length - skip)];
+    }
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+
+static NSString *bh_mac_last_lines(NSString *text, NSUInteger count) {
+    NSMutableArray<NSString *> *lines = [[text componentsSeparatedByString:@"\n"] mutableCopy];
+    while (lines.count > 0u && lines.lastObject.length == 0u) {
+        [lines removeLastObject];
+    }
+    if (lines.count > count) {
+        [lines removeObjectsInRange:NSMakeRange(0u, lines.count - count)];
+    }
+    return [lines componentsJoinedByString:@"\n"];
+}
+
+@interface BhMacTextSource : NSObject {
+@public
+    __weak BhMacSource *source;
+    dispatch_queue_t queue;
+    dispatch_source_t watcher;
+    NSMutableDictionary<NSString *, NSString *> *settings;
+    CGSize fixed;
+    NSString *shown;
+    struct stat stamp;
+    BOOL active;
+    BOOL closed;
+}
+@end
+
+@implementation BhMacTextSource
+- (BOOL)fileChanged {
+    NSString *path = bh_mac_setting_path(settings, @"file");
+    if (path == nil) {
+        return NO;
+    }
+    struct stat current = {0};
+    if (stat(path.fileSystemRepresentation, &current) != 0) {
+        memset(&current, 0, sizeof(current));
+    }
+    BOOL changed = current.st_ino != stamp.st_ino || current.st_size != stamp.st_size
+        || current.st_mtimespec.tv_sec != stamp.st_mtimespec.tv_sec
+        || current.st_mtimespec.tv_nsec != stamp.st_mtimespec.tv_nsec;
+    stamp = current;
+    return changed;
+}
+
+- (NSString *)currentText {
+    NSString *path = bh_mac_setting_path(settings, @"file");
+    double lines = bh_mac_setting_number(settings, @"chat_log", 0.0);
+    NSUInteger tail = (NSUInteger)MIN(MAX(lines, 0.0), 1000.0);
+    NSString *text = path != nil ? bh_mac_read_text_file(path, tail > 0u) : (settings[@"text"] ?: @"");
+    if (text == nil) {
+        return nil;
+    }
+    text = [text stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
+    return tail > 0u ? bh_mac_last_lines(text, tail) : text;
+}
+
+- (BOOL)render {
+    NSString *text = [self currentText] ?: shown ?: @"";
+    shown = text;
+    BhMacSource *target = source;
+    return target != nil && bh_mac_render_text(target, text, settings, fixed);
+}
+
+- (void)poll {
+    if (closed || !active || ![self fileChanged]) {
+        return;
+    }
+    NSString *text = [self currentText];
+    if (text == nil) {
+        memset(&stamp, 0, sizeof(stamp));
+        return;
+    }
+    if (![text isEqualToString:shown]) {
+        [self render];
+    }
+}
+
+- (BOOL)apply:(NSDictionary<NSString *, NSString *> *)update {
+    __block BOOL applied = NO;
+    dispatch_sync(queue, ^{
+        if (self->closed) {
+            return;
+        }
+        if (update[@"text"] != nil && update[@"file"] == nil) {
+            [self->settings removeObjectForKey:@"file"];
+        }
+        [self->settings addEntriesFromDictionary:update];
+        memset(&self->stamp, 0, sizeof(self->stamp));
+        [self fileChanged];
+        applied = [self render];
+    });
+    return applied;
+}
+
+- (void)setActive:(BOOL)value {
+    dispatch_sync(queue, ^{
+        self->active = value;
+        @autoreleasepool {
+            [self poll];
+        }
+    });
+}
+
+- (void)close {
+    dispatch_sync(queue, ^{
+        if (self->closed) {
+            return;
+        }
+        self->closed = YES;
+        dispatch_source_cancel(self->watcher);
+    });
+}
+@end
+
+bool bh_mac_text_attach(BhMacSource *source, const BhSourceDesc *desc, NSDictionary<NSString *, NSString *> *settings) {
+    BhMacTextSource *text = [[BhMacTextSource alloc] init];
+    text->source = source;
+    text->queue = dispatch_queue_create("bloody.text", DISPATCH_QUEUE_SERIAL);
+    text->settings = [NSMutableDictionary dictionary];
+    text->fixed = CGSizeMake((CGFloat)MIN(desc->w, BH_MAC_STILL_MAX_EDGE), (CGFloat)MIN(desc->h, BH_MAC_STILL_MAX_EDGE));
+    text->active = YES;
+    text->watcher = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, text->queue);
+    dispatch_source_set_timer(text->watcher, dispatch_time(DISPATCH_TIME_NOW, BH_MAC_TEXT_POLL_NS), BH_MAC_TEXT_POLL_NS,
+                              BH_MAC_TEXT_POLL_NS / 4u);
+    __weak BhMacTextSource *weakText = text;
+    dispatch_source_set_event_handler(text->watcher, ^{
+        @autoreleasepool {
+            [weakText poll];
+        }
+    });
+    dispatch_resume(text->watcher);
+    if (![text apply:settings]) {
+        [text close];
+        return false;
+    }
+    return bh_mac_source_install(source, ^(BOOL active) {
+        [text setActive:active];
+    }, ^{
+        [text close];
+    }, ^BOOL(NSDictionary<NSString *, NSString *> *update) {
+        return [text apply:update];
+    });
+}
+
+static CGImageRef bh_mac_decode_image(NSString *path) CF_RETURNS_RETAINED {
+    CGImageSourceRef file = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
+    if (file == NULL) {
+        return NULL;
+    }
+    NSDictionary *properties = (__bridge_transfer NSDictionary *)CGImageSourceCopyPropertiesAtIndex(file, 0, NULL);
+    NSUInteger width = [properties[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedIntegerValue];
+    NSUInteger height = [properties[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntegerValue];
+    NSUInteger orientation = [properties[(__bridge NSString *)kCGImagePropertyOrientation] unsignedIntegerValue];
+    CGImageRef image = NULL;
+    if (width > 0u && height > 0u && width <= BH_MAC_STILL_MAX_EDGE && height <= BH_MAC_STILL_MAX_EDGE) {
+        NSDictionary *upright = @{
+            (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(MAX(width, height))
+        };
+        image = orientation > 1u ? CGImageSourceCreateThumbnailAtIndex(file, 0, (__bridge CFDictionaryRef)upright)
+                                 : CGImageSourceCreateImageAtIndex(file, 0, NULL);
+    }
+    CFRelease(file);
+    return image;
+}
+
+@interface BhMacImageSource : NSObject {
+@public
+    __weak BhMacSource *source;
+    NSString *path;
+    BOOL closed;
+}
+@end
+
+@implementation BhMacImageSource
+- (BOOL)apply:(NSDictionary<NSString *, NSString *> *)update {
+    @synchronized(self) {
+        NSString *requested = update[@"path"] != nil ? bh_mac_setting_path(update, @"path") : path;
+        BhMacSource *target = source;
+        CGImageRef image = !closed && requested != nil ? bh_mac_decode_image(requested) : NULL;
+        if (image == NULL || target == nil) {
+            CGImageRelease(image);
+            bh_common_set_error("image source needs path= naming a readable PNG, JPEG, BMP, WebP or GIF file");
+            return NO;
+        }
+        size_t width = CGImageGetWidth(image);
+        size_t height = CGImageGetHeight(image);
+        bool published = bh_mac_publish_drawing(target, width, height, ^(CGContextRef context) {
+            CGContextSetBlendMode(context, kCGBlendModeCopy);
+            CGContextSetInterpolationQuality(context, kCGInterpolationNone);
+            CGContextDrawImage(context, CGRectMake(0, 0, (CGFloat)width, (CGFloat)height), image);
+        });
+        CGImageRelease(image);
+        if (published) {
+            path = requested;
+        }
+        return published;
+    }
+}
+
+- (void)close {
+    @synchronized(self) {
+        closed = YES;
+    }
+}
+@end
+
+bool bh_mac_image_attach(BhMacSource *source, NSDictionary<NSString *, NSString *> *settings) {
+    BhMacImageSource *image = [[BhMacImageSource alloc] init];
+    image->source = source;
+    if (![image apply:settings]) {
+        return false;
+    }
+    return bh_mac_source_install(source, ^(BOOL active) {
+        (void)active;
+    }, ^{
+        [image close];
+    }, ^BOOL(NSDictionary<NSString *, NSString *> *update) {
+        return [image apply:update];
+    });
+}

@@ -286,12 +286,18 @@ BhMacSource *bh_mac_source_create(uint32_t kind) {
     return source;
 }
 
-bool bh_mac_source_install(BhMacSource *source, void (^activate)(BOOL active), dispatch_block_t close) {
+bool bh_mac_source_install(
+    BhMacSource *source,
+    void (^activate)(BOOL active),
+    dispatch_block_t close,
+    BOOL (^update)(NSDictionary<NSString *, NSString *> *settings)
+) {
     os_unfair_lock_lock(&g_source_lock);
     bool open = !source->closed;
     if (open) {
         source->activeHandler = activate;
         source->closeHandler = close;
+        source->updateHandler = update;
     }
     os_unfair_lock_unlock(&g_source_lock);
     if (!open) {
@@ -417,6 +423,7 @@ void bh_source_close(uint64_t handle) {
         dispatch_block_t close = source->closeHandler;
         source->closeHandler = nil;
         source->activeHandler = nil;
+        source->updateHandler = nil;
         os_unfair_lock_unlock(&g_source_lock);
         if (close != nil) {
             close();
@@ -430,29 +437,49 @@ void bh_mac_source_close_all(void) {
     }
 }
 
+static bool bh_mac_attach_device(BhMacSource *source, const BhSourceDesc *desc, const uint8_t *config, size_t config_len) {
+    bool named = config != NULL && config_len > 0u;
+    NSString *identifier = named ? [[NSString alloc] initWithBytes:config length:config_len encoding:NSUTF8StringEncoding]
+                                 : nil;
+    if (named && identifier == nil) {
+        bh_common_set_error("source config is not valid UTF-8");
+        return false;
+    }
+    return desc->kind == BH_SRC_CAMERA ? bh_mac_camera_attach(source, desc, identifier)
+                                       : bh_mac_capture_attach(source, desc, identifier);
+}
+
+static bool bh_mac_attach_content(BhMacSource *source, const BhSourceDesc *desc, const uint8_t *config, size_t config_len) {
+    NSDictionary<NSString *, NSString *> *settings = bh_mac_parse_settings(config, config_len);
+    if (settings == nil) {
+        return false;
+    }
+    switch (desc->kind) {
+        case BH_SRC_MEDIA:
+            return bh_mac_media_attach(source, settings);
+        case BH_SRC_IMAGE:
+            return bh_mac_image_attach(source, settings);
+        default:
+            return bh_mac_text_attach(source, desc, settings);
+    }
+}
+
 uint64_t bh_source_open(const BhSourceDesc *desc, const uint8_t *config, size_t config_len) {
     @autoreleasepool {
-        if (desc == NULL || desc->kind < BH_SRC_DISPLAY || desc->kind > BH_SRC_CAMERA) {
-            bh_common_set_error("macOS host opens display, window, app and camera sources through bh_source_open");
+        if (desc == NULL || desc->kind < BH_SRC_DISPLAY || desc->kind > BH_SRC_TEXT) {
+            bh_common_set_error("macOS host opens display, window, app, camera, media, image and text sources through bh_source_open");
             return 0u;
         }
         if (desc->fps_num > INT32_MAX) {
             bh_common_set_error("source frame rate is out of range");
             return 0u;
         }
-        bool named = config != NULL && config_len > 0u;
-        NSString *identifier = named ? [[NSString alloc] initWithBytes:config length:config_len encoding:NSUTF8StringEncoding]
-                                     : nil;
-        if (named && identifier == nil) {
-            bh_common_set_error("source config is not valid UTF-8");
-            return 0u;
-        }
         BhMacSource *source = bh_mac_source_create(desc->kind);
         if (source == nil) {
             return 0u;
         }
-        bool attached = desc->kind == BH_SRC_CAMERA ? bh_mac_camera_attach(source, desc, identifier)
-                                                    : bh_mac_capture_attach(source, desc, identifier);
+        bool attached = desc->kind <= BH_SRC_CAMERA ? bh_mac_attach_device(source, desc, config, config_len)
+                                                    : bh_mac_attach_content(source, desc, config, config_len);
         if (!attached) {
             bh_source_close(source->handle);
             return 0u;
@@ -462,9 +489,20 @@ uint64_t bh_source_open(const BhSourceDesc *desc, const uint8_t *config, size_t 
 }
 
 uint32_t bh_source_update(uint64_t source, const uint8_t *config, size_t config_len) {
-    (void)config;
-    (void)config_len;
-    return bh_mac_source_find(source) != nil ? 1u : 0u;
+    @autoreleasepool {
+        BhMacSource *found = bh_mac_source_find(source);
+        if (found == nil) {
+            return 0u;
+        }
+        os_unfair_lock_lock(&g_source_lock);
+        BOOL (^update)(NSDictionary<NSString *, NSString *> *) = found->updateHandler;
+        os_unfair_lock_unlock(&g_source_lock);
+        if (update == nil) {
+            return 1u;
+        }
+        NSDictionary<NSString *, NSString *> *settings = bh_mac_parse_settings(config, config_len);
+        return settings != nil && update(settings) ? 1u : 0u;
+    }
 }
 
 uint32_t bh_source_active(uint64_t source, uint32_t active) {
@@ -498,11 +536,14 @@ uint32_t bh_init(const BhInit *init) {
 
 void bh_shutdown(void) {
     @autoreleasepool {
+        bh_mac_hotkey_close_all();
         bh_mac_web_close_all();
         bh_mac_source_close_all();
         bh_mac_audio_close_all();
         bh_mac_encoders_close_all();
         bh_mac_preview_close_all();
+        bh_mac_vcam_close_all();
+        bh_mac_fx_close_all();
         bh_mac_gfx_release_scratch();
         os_unfair_lock_lock(&g_registry_lock);
         NSMutableDictionary<NSNumber *, id> *remaining = g_registry;
@@ -564,6 +605,7 @@ uint32_t bh_thread_promote(uint32_t role) {
 }
 
 uint64_t bh_events_poll(BhEvent *out, size_t cap) {
+    bh_mac_hotkey_pump();
     return bh_common_event_poll(out, cap);
 }
 
@@ -772,16 +814,6 @@ void bh_clock_close(uint64_t clock_handle) {
             bh_mac_clock_set_demand(clock, 1u);
         }
     }
-}
-
-uint64_t bh_vcam_open(const BhTargetDesc *desc) {
-    (void)desc;
-    bh_common_set_error("virtual camera is not implemented on the macOS host");
-    return 0u;
-}
-
-void bh_vcam_close(uint64_t vcam) {
-    (void)vcam;
 }
 
 static void bh_mac_race_step(uint32_t action, uint64_t object, uint32_t round) {

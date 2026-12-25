@@ -16,6 +16,8 @@
 #define BH_MAC_NS_PER_SECOND 1000000000ull
 #define BH_MAC_FRAME_PREMULTIPLIED 1u
 #define BH_MAC_FRAME_FLIP_Y 2u
+#define BH_MAC_CODEC_PRORES 6u
+#define BH_MAC_EV_HOTKEY 9u
 
 enum {
     BH_MAC_PACKET_KEYFRAME = 1,
@@ -78,6 +80,7 @@ enum {
     NSMutableDictionary<NSNumber *, NSNumber *> *textureHandles;
     void (^closeHandler)(void);
     void (^activeHandler)(BOOL active);
+    BOOL (^updateHandler)(NSDictionary<NSString *, NSString *> *settings);
     BOOL closed;
 }
 - (void)publishPixelBuffer:(CVPixelBufferRef)buffer ptsNs:(uint64_t)ptsNs flags:(uint32_t)flags;
@@ -117,6 +120,17 @@ enum {
 }
 @end
 
+@interface BhMacVirtualCam : NSObject {
+@public
+    uint64_t handle;
+    uint32_t width;
+    uint32_t height;
+}
+- (id<MTLTexture>)acquireBackTexture:(uint32_t *)index;
+- (void)finishBuffer:(uint32_t)index ptsNs:(uint64_t)ptsNs completed:(BOOL)completed;
+- (void)close;
+@end
+
 uint64_t bh_mac_register(id object);
 id bh_mac_lookup(uint64_t handle, Class expected);
 id bh_mac_claim(uint64_t handle, Class expected);
@@ -136,7 +150,12 @@ void bh_mac_copy_text(uint8_t *destination, size_t capacity, NSString *text);
 
 BhMacSource *bh_mac_source_create(uint32_t kind);
 BhMacSource *bh_mac_source_find(uint64_t handle);
-bool bh_mac_source_install(BhMacSource *source, void (^activate)(BOOL active), dispatch_block_t close);
+bool bh_mac_source_install(
+    BhMacSource *source,
+    void (^activate)(BOOL active),
+    dispatch_block_t close,
+    BOOL (^update)(NSDictionary<NSString *, NSString *> *settings)
+);
 void bh_mac_source_close_all(void);
 
 bool bh_mac_gfx_start(void);
@@ -168,5 +187,19 @@ void bh_mac_audio_feed_passive(uint64_t port, const float *pcm, size_t frames, u
 uint64_t bh_mac_web_engines_mask(void);
 void bh_mac_web_close_all(void);
 void bh_mac_preview_close_all(void);
+
+NSDictionary<NSString *, NSString *> *bh_mac_parse_settings(const uint8_t *config, size_t length);
+double bh_mac_setting_number(NSDictionary<NSString *, NSString *> *settings, NSString *key, double fallback);
+bool bh_mac_setting_flag(NSDictionary<NSString *, NSString *> *settings, NSString *key, bool fallback);
+NSString *bh_mac_setting_path(NSDictionary<NSString *, NSString *> *settings, NSString *key);
+CVPixelBufferRef bh_mac_new_bgra_buffer(size_t width, size_t height) CF_RETURNS_RETAINED;
+
+bool bh_mac_media_attach(BhMacSource *source, NSDictionary<NSString *, NSString *> *settings);
+bool bh_mac_text_attach(BhMacSource *source, const BhSourceDesc *desc, NSDictionary<NSString *, NSString *> *settings);
+bool bh_mac_image_attach(BhMacSource *source, NSDictionary<NSString *, NSString *> *settings);
+void bh_mac_vcam_close_all(void);
+void bh_mac_fx_close_all(void);
+void bh_mac_hotkey_close_all(void);
+void bh_mac_hotkey_pump(void);
 
 #endif
