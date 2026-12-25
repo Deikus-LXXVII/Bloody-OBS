@@ -4,7 +4,6 @@
 
 #define BH_APP_DEFAULT_PERIOD_NS 16666667ull
 #define BH_APP_RETRY_NS 250000000ull
-#define BH_APP_CAPTURE_BACKOFF_LIMIT_NS 8000000000ull
 #define BH_APP_TITLE_CAP 256
 #define BH_APP_WINDOW_ON_SCREEN 1u
 
@@ -27,10 +26,7 @@ typedef struct BhApp {
     _Atomic uint32_t active;
     uint64_t period_ns;
     DWORD process;
-    HWND window;
-    BhWgc capture;
-    uint64_t capture_retry_ns;
-    uint64_t capture_backoff_ns;
+    bool show_cursor;
     bool minimized;
 } BhApp;
 
@@ -91,7 +87,7 @@ static HWND bh_app_primary_window(DWORD process) {
     return window;
 }
 
-static void bh_app_executable(DWORD process, uint8_t *out, size_t cap) {
+void bh_process_executable(DWORD process, uint8_t *out, size_t cap) {
     HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process);
     if (handle == NULL) {
         return;
@@ -119,124 +115,42 @@ void bh_capture_enum_apps(BhDevice *out, size_t cap, uint64_t *count) {
             wchar_t title[BH_APP_TITLE_CAP] = {0};
             GetWindowTextW(list.items[i].window, title, BH_APP_TITLE_CAP);
             bh_win_utf8(title, device->name, sizeof(device->name));
-            bh_app_executable(list.items[i].process, device->uid, sizeof(device->uid));
+            bh_process_executable(list.items[i].process, device->uid, sizeof(device->uid));
         }
         *count += 1u;
     }
     free(list.items);
 }
 
-static bool bh_app_start_capture(BhApp *app) {
-    HRESULT result = bh_wgc_item_for_window(app->window, &app->capture.item);
-    if (SUCCEEDED(result)) {
-        ID3D11Device *device = bh_gfx_retain_device();
-        result = device != NULL ? bh_wgc_start(&app->capture, device) : E_NOINTERFACE;
-        BH_RELEASE(device);
-    }
-    if (FAILED(result)) {
-        bh_wgc_stop(&app->capture);
-        bh_win_fail("window graphics capture", result);
-    }
-    return SUCCEEDED(result);
-}
-
-static void bh_app_copy(BhApp *app, ID3D11Texture2D *source, BhSizeInt32 content) {
-    D3D11_TEXTURE2D_DESC desc;
-    ID3D11Texture2D_GetDesc(source, &desc);
-    uint32_t width = (uint32_t)content.width < desc.Width ? (uint32_t)content.width : desc.Width;
-    uint32_t height = (uint32_t)content.height < desc.Height ? (uint32_t)content.height : desc.Height;
-    if (content.width <= 0 || content.height <= 0 || IsIconic(app->window)) {
-        return;
-    }
-    ID3D11Texture2D *target = bh_publisher_begin(&app->publisher, width, height);
-    if (target != NULL) {
-        D3D11_BOX box = {0, 0, 0, width, height, 1};
-        ID3D11DeviceContext_CopySubresourceRegion(bh_gfx_context(), (ID3D11Resource *)target, 0, 0, 0, 0,
-                                                  (ID3D11Resource *)source, 0, &box);
-        ID3D11DeviceContext_Flush(bh_gfx_context());
-        bh_publisher_end(&app->publisher, true, bh_now_ns(), 0u);
-        bh_publisher_report(&app->publisher, BH_SOURCE_STATE_ACTIVE, S_OK, 0u);
-    }
-}
-
-static void bh_app_drain_capture(BhApp *app) {
-    void *frame = bh_wgc_latest_frame(&app->capture);
-    if (frame == NULL) {
-        return;
-    }
-    ID3D11Texture2D *source = NULL;
-    BhSizeInt32 content = {0, 0};
-    if (SUCCEEDED(bh_wgc_frame_texture(frame, &source, &content))) {
-        bh_app_copy(app, source, content);
-    }
-    BH_RELEASE(source);
-    bh_wgc_close_frame(&frame);
-    if (content.width > 0 && content.height > 0 &&
-        (content.width != app->capture.size.width || content.height != app->capture.size.height)) {
-        bh_wgc_stop(&app->capture);
-    }
-}
-
-static void bh_app_retry_capture_now(BhApp *app) {
-    app->capture_retry_ns = 0u;
-    app->capture_backoff_ns = 0u;
-}
-
-static void bh_app_resume_capture(BhApp *app, BhWindowSurface *surface) {
-    if (bh_now_ns() < app->capture_retry_ns) {
-        return;
-    }
-    if (bh_app_start_capture(app)) {
-        bh_app_retry_capture_now(app);
-        surface->published = false;
-        return;
-    }
-    uint64_t backoff_ns = app->capture_backoff_ns != 0u ? app->capture_backoff_ns * 2u : BH_APP_RETRY_NS;
-    app->capture_backoff_ns = backoff_ns < BH_APP_CAPTURE_BACKOFF_LIMIT_NS ? backoff_ns : BH_APP_CAPTURE_BACKOFF_LIMIT_NS;
-    app->capture_retry_ns = bh_now_ns() + app->capture_backoff_ns;
-}
-
-static void bh_app_lose_window(BhApp *app, BhWindowSurface *surface) {
-    bh_wgc_stop(&app->capture);
-    surface->published = false;
-    app->window = NULL;
+static void bh_app_lose_window(BhApp *app, BhWindowGrab *grab) {
+    bh_window_grab_stop(grab);
+    grab->window = NULL;
     app->minimized = false;
     bh_publisher_blank(&app->publisher);
     bh_publisher_report(&app->publisher, BH_SOURCE_STATE_UNAVAILABLE, HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE), 0u);
 }
 
-static uint64_t bh_app_tick(BhApp *app, BhWindowSurface *surface) {
-    if (app->window != NULL && (!IsWindow(app->window) || !IsWindowVisible(app->window))) {
-        bh_app_lose_window(app, surface);
+static uint64_t bh_app_tick(BhApp *app, BhWindowGrab *grab) {
+    if (grab->window != NULL && (!IsWindow(grab->window) || !IsWindowVisible(grab->window))) {
+        bh_app_lose_window(app, grab);
     }
-    if (app->window == NULL) {
-        app->window = bh_app_primary_window(app->process);
-        if (app->window == NULL) {
+    if (grab->window == NULL) {
+        grab->window = bh_app_primary_window(app->process);
+        if (grab->window == NULL) {
             return BH_APP_RETRY_NS;
         }
-        bh_app_retry_capture_now(app);
     }
-    bool minimized = IsIconic(app->window) != FALSE;
+    bool minimized = IsIconic(grab->window) != FALSE;
     if (minimized != app->minimized) {
         app->minimized = minimized;
-        surface->published = false;
-        bh_app_retry_capture_now(app);
+        bh_window_grab_stop(grab);
         if (minimized) {
-            bh_wgc_stop(&app->capture);
             bh_publisher_blank(&app->publisher);
             bh_publisher_report(&app->publisher, BH_SOURCE_STATE_UNAVAILABLE, S_OK, 0u);
         }
     }
-    if (minimized) {
-        return app->period_ns;
-    }
-    if (app->capture.session == NULL) {
-        bh_app_resume_capture(app, surface);
-    }
-    if (app->capture.session == NULL) {
-        bh_window_capture(&app->publisher, app->window, surface);
-    } else {
-        bh_app_drain_capture(app);
+    if (!minimized) {
+        bh_window_grab_poll(grab, &app->publisher);
     }
     return app->period_ns;
 }
@@ -245,20 +159,18 @@ static void bh_app_run(void *owner) {
     BhApp *app = (BhApp *)owner;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    BhWindowSurface surface;
-    bh_window_surface_init(&surface);
+    BhWindowGrab grab;
+    bh_window_grab_init(&grab, NULL, app->show_cursor);
     uint64_t pause_ns = 0u;
     while (bh_worker_wait(&app->worker, pause_ns)) {
         if (atomic_load_explicit(&app->active, memory_order_acquire) != 0u) {
-            pause_ns = bh_app_tick(app, &surface);
+            pause_ns = bh_app_tick(app, &grab);
         } else {
-            bh_wgc_stop(&app->capture);
-            surface.published = false;
+            bh_window_grab_stop(&grab);
             pause_ns = UINT64_MAX;
         }
     }
-    bh_wgc_stop(&app->capture);
-    bh_window_surface_destroy(&surface);
+    bh_window_grab_destroy(&grab);
     CoUninitialize();
 }
 
@@ -293,6 +205,7 @@ static void *bh_app_open(const BhSourceDesc *desc, const uint8_t *config, size_t
     bh_publisher_init(&app->publisher, slot, handle, BH_TEXTURE_OPAQUE);
     atomic_store_explicit(&app->active, 1u, memory_order_relaxed);
     app->process = (DWORD)desc->device;
+    app->show_cursor = (desc->flags & BH_SOURCE_FLAG_CURSOR) != 0u;
     app->period_ns = desc->fps_num != 0u && desc->fps_den != 0u ? 1000000000ull * desc->fps_den / desc->fps_num
                                                                  : BH_APP_DEFAULT_PERIOD_NS;
     app->period_ns = app->period_ns != 0u ? app->period_ns : BH_APP_DEFAULT_PERIOD_NS;

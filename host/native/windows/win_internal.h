@@ -19,6 +19,7 @@
 #define BH_VENC_OP_KEYFRAME 1u
 #define BH_VENC_OP_BITRATE_KBPS 2u
 #define BH_VENC_OP_DRAIN 3u
+#define BH_SOURCE_FLAG_CURSOR 1u
 #define BH_SOURCE_STATE_ACTIVE 1u
 #define BH_SOURCE_STATE_UNAVAILABLE 2u
 #define BH_TEXTURE_PREMULTIPLIED 1u
@@ -130,6 +131,11 @@ typedef struct BhWgc {
     BhSizeInt32 size;
 } BhWgc;
 
+typedef struct BhWgcRetry {
+    uint64_t at_ns;
+    uint64_t backoff_ns;
+} BhWgcRetry;
+
 typedef struct BhWindowSurface {
     HDC context;
     HBITMAP bitmap;
@@ -140,6 +146,14 @@ typedef struct BhWindowSurface {
     uint32_t height;
     bool published;
 } BhWindowSurface;
+
+typedef struct BhWindowGrab {
+    HWND window;
+    bool show_cursor;
+    BhWgc capture;
+    BhWgcRetry retry;
+    BhWindowSurface surface;
+} BhWindowGrab;
 
 uint64_t bh_handle_add(BhHandleKind kind, void *object);
 void *bh_handle_get(uint64_t handle, BhHandleKind kind);
@@ -243,17 +257,22 @@ bool bh_config_path(const BhConfig *config, const char *key, wchar_t *path_out, 
 
 HRESULT bh_winrt_factory(const wchar_t *name, const GUID *iid, void **factory);
 HRESULT bh_wgc_item_for_window(HWND window, void **item);
-HRESULT bh_wgc_start(BhWgc *capture, ID3D11Device *device);
+HRESULT bh_wgc_item_for_monitor(HMONITOR monitor, void **item);
+HRESULT bh_wgc_start(BhWgc *capture, ID3D11Device *device, bool show_cursor);
+bool bh_wgc_resized(const BhWgc *capture, BhSizeInt32 content);
+bool bh_wgc_retry_due(const BhWgcRetry *retry);
+bool bh_wgc_settle(BhWgc *capture, BhWgcRetry *retry, HRESULT result);
 void *bh_wgc_latest_frame(BhWgc *capture);
 HRESULT bh_wgc_frame_texture(void *frame, ID3D11Texture2D **texture_out, BhSizeInt32 *content_out);
 void bh_wgc_close_frame(void **frame);
 void bh_wgc_stop(BhWgc *capture);
 
-void bh_window_surface_init(BhWindowSurface *surface);
-void bh_window_surface_release(BhWindowSurface *surface);
-void bh_window_surface_destroy(BhWindowSurface *surface);
-void bh_window_capture(BhPublisher *publisher, HWND window, BhWindowSurface *surface);
+void bh_window_grab_init(BhWindowGrab *grab, HWND window, bool show_cursor);
+void bh_window_grab_poll(BhWindowGrab *grab, BhPublisher *publisher);
+void bh_window_grab_stop(BhWindowGrab *grab);
+void bh_window_grab_destroy(BhWindowGrab *grab);
 bool bh_dwm_cloaked(HWND window);
+void bh_process_executable(DWORD process, uint8_t *out, size_t cap);
 
 void bh_vcam_frame_locked(BhVcam *vcam, ID3D11Texture2D *source, uint64_t pts_ns);
 void bh_vcam_close_all(void);

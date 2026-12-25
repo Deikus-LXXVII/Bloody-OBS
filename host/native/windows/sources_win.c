@@ -3,6 +3,8 @@
 #include <string.h>
 #include "win_internal.h"
 
+#define BH_WORKER_CLOSE_TIMEOUT_MS 3000u
+
 typedef struct BhSource {
     uint32_t slot;
     const BhSourceProvider *provider;
@@ -288,6 +290,7 @@ ID3D11Texture2D *bh_publisher_begin(BhPublisher *publisher, uint32_t width, uint
 }
 
 void bh_publisher_end(BhPublisher *publisher, bool publish, uint64_t pts_ns, uint32_t rotation) {
+    ID3D11DeviceContext_Flush(bh_gfx_context());
     bh_gfx_unlock();
     if (publish) {
         BhSourceFrame frame = {0};
@@ -423,9 +426,13 @@ void bh_worker_wake(BhWorker *worker) {
 }
 
 static void bh_worker_join(HANDLE thread) {
-    while (MsgWaitForMultipleObjectsEx(1u, &thread, INFINITE, QS_SENDMESSAGE, 0u) == WAIT_OBJECT_0 + 1u) {
+    ULONGLONG deadline = GetTickCount64() + BH_WORKER_CLOSE_TIMEOUT_MS;
+    ULONGLONG now = GetTickCount64();
+    while (now < deadline &&
+           MsgWaitForMultipleObjectsEx(1u, &thread, (DWORD)(deadline - now), QS_SENDMESSAGE, 0u) == WAIT_OBJECT_0 + 1u) {
         MSG message;
         PeekMessageW(&message, NULL, 0u, 0u, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+        now = GetTickCount64();
     }
 }
 
