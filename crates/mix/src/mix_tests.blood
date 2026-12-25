@@ -750,3 +750,170 @@ test "warm mix quanta with all filters, signed sync, monitoring and meters alloc
     counter_probe.push(1u64)
     assert std.perf.heap_allocs() > after
 }
+
+priv fn run_one(mut mixer: Mixer, meters: MeterBank, pcm: [f32]) fails { MixError } {
+    mixer.push(0u64, pcm)?
+    mixer.mix_quantum(meters)
+}
+
+priv fn assert_quantum_level(mixer: Mixer, expected: f32) {
+    for index in 0u64..QUANTUM_SAMPLES {
+        assert close_to(mixer.track_output(0u64)[index], expected, 0.000001)
+    }
+}
+
+priv fn assert_click_free_ramp(mixer: Mixer, from: f32, to: f32) {
+    let output = mixer.track_output(0u64)
+    let previous = from
+    let largest_allowed = std.f32.abs(to - from) / QUANTUM_FRAMES.to_f32() + 0.000001
+    for frame in 0u64..QUANTUM_FRAMES {
+        let sample = output[frame * CHANNEL_COUNT]
+        assert std.f32.abs(sample - previous) <= largest_allowed
+        previous = sample
+    }
+    assert close_to(previous, to, 0.000001)
+}
+
+priv fn talk_controls(pressed: bool) -> StripControls {
+    StripControls { ptt_enabled: true, ptt_active: pressed, ptt_delay_ms: 200u32, monitor_mode: MonitorMode.MonitorAndOutput }
+}
+
+priv fn mute_controls(pressed: bool) -> StripControls {
+    StripControls { ptm_enabled: true, ptm_active: pressed, ptm_delay_ms: 100u32 }
+}
+
+test "push to talk holds the strip open for its release delay, then ramps to silence" {
+    let mixer = default_mixer(1u64)?
+    let meters = MeterBank.new(1u64)
+    let pcm = constant_pcm(QUANTUM_FRAMES, 0.5, 0.5)
+    mixer.set_controls(0u64, talk_controls(false))?
+    for _ in 0u64..6u64 {
+        run_one(mut mixer, meters, pcm.view_of())?
+    }
+    assert_quantum_level(mixer, 0.0)
+
+    mixer.set_controls(0u64, talk_controls(true))?
+    run_one(mut mixer, meters, pcm.view_of())?
+    assert_click_free_ramp(mixer, 0.0, 0.5)
+    run_one(mut mixer, meters, pcm.view_of())?
+    assert_quantum_level(mixer, 0.5)
+
+    mixer.set_controls(0u64, talk_controls(false))?
+    for _ in 0u64..20u64 {
+        run_one(mut mixer, meters, pcm.view_of())?
+        assert_quantum_level(mixer, 0.5)
+        assert close_to(mixer.monitor_output()[0u64], 0.5, 0.000001)
+    }
+    run_one(mut mixer, meters, pcm.view_of())?
+    assert_click_free_ramp(mixer, 0.5, 0.0)
+    run_one(mut mixer, meters, pcm.view_of())?
+    assert_quantum_level(mixer, 0.0)
+    assert mixer.monitor_output()[0u64] == 0.0
+}
+
+test "push to mute silences the strip and reopens after its release delay" {
+    let mixer = default_mixer(1u64)?
+    let meters = MeterBank.new(1u64)
+    let pcm = constant_pcm(QUANTUM_FRAMES, 0.5, 0.5)
+    mixer.set_controls(0u64, mute_controls(false))?
+    for _ in 0u64..6u64 {
+        run_one(mut mixer, meters, pcm.view_of())?
+    }
+    assert_quantum_level(mixer, 0.5)
+
+    mixer.set_controls(0u64, mute_controls(true))?
+    run_one(mut mixer, meters, pcm.view_of())?
+    assert_click_free_ramp(mixer, 0.5, 0.0)
+
+    mixer.set_controls(0u64, mute_controls(false))?
+    for _ in 0u64..10u64 {
+        run_one(mut mixer, meters, pcm.view_of())?
+        assert_quantum_level(mixer, 0.0)
+    }
+    run_one(mut mixer, meters, pcm.view_of())?
+    assert_click_free_ramp(mixer, 0.0, 0.5)
+}
+
+test "warm mix quanta with noise suppression, every other filter, talk gates and loudness allocate nothing" {
+    let mixer = default_mixer(3u64)?
+    let meters = MeterBank.new(3u64)
+    mixer.add_filter(0u64, FilterKind.NoiseSuppression { params: NoiseSuppressParams {} })?
+    loaded_strip(mut mixer, 1u64, 0u64)?
+    mixer.add_filter(2u64, FilterKind.NoiseSuppression { params: NoiseSuppressParams { method: NoiseSuppressMethod.SpectralFast } })?
+    mixer.set_controls(0u64, StripControls { monitor_mode: MonitorMode.MonitorAndOutput, track_mask: ALL_TRACKS_MASK, ptt_enabled: true, ptt_active: true, ptt_delay_ms: 50u32 })?
+    mixer.set_controls(1u64, StripControls { monitor_mode: MonitorMode.MonitorOnly, track_mask: ALL_TRACKS_MASK, ptm_enabled: true, ptm_delay_ms: 50u32 })?
+    mixer.set_controls(2u64, StripControls { track_mask: ALL_TRACKS_MASK })?
+    for strip in 0u64..3u64 {
+        mixer.set_strip_loudness(strip, true)?
+    }
+    for track in 0u64..TRACK_COUNT {
+        mixer.set_track_loudness(track, true)?
+    }
+    let pcm = constant_pcm(QUANTUM_FRAMES, 0.4, -0.3)
+    fill_sine(mut pcm.items.slice_mut(0u64, pcm.len()), 0u64, 1_000u64, 0.3)
+    for _ in 0u64..10u64 {
+        for strip in 0u64..3u64 {
+            mixer.push(strip, pcm.view_of())?
+        }
+        mixer.mix_quantum(meters)
+    }
+
+    let before = std.perf.heap_allocs()
+    for quantum in 0u64..400u64 {
+        for strip in 0u64..3u64 {
+            mixer.push(strip, pcm.view_of())?
+        }
+        if quantum == 100u64 {
+            mixer.set_controls(0u64, StripControls { track_mask: ALL_TRACKS_MASK, ptt_enabled: true, ptt_delay_ms: 50u32 })?
+        }
+        mixer.mix_quantum(meters)
+    }
+    let after = std.perf.heap_allocs()
+
+    assert after - before == 0u64
+    assert meters.track(5u64).loudness.is_some()
+    let counter_probe: Vec<u64> = Vec.with_capacity(64u64)
+    counter_probe.push(1u64)
+    assert std.perf.heap_allocs() > after
+}
+
+test "loudness is reported only for enabled strips and tracks and restarts on enable" {
+    let mixer = default_mixer(1u64)?
+    let meters = MeterBank.new(1u64)
+    let pcm = silent_pcm(QUANTUM_FRAMES)
+    fill_sine(mut pcm.items.slice_mut(0u64, pcm.len()), 0u64, 1_000u64, db_to_linear(-23.0))
+    assert meters.strip(0u64).loudness.is_none()
+    assert mixer.strip_loudness(0u64)?.is_none()
+
+    mixer.set_strip_loudness(0u64, true)?
+    mixer.set_track_loudness(0u64, true)?
+    for _ in 0u64..60u64 {
+        run_one(mut mixer, meters, pcm.view_of())?
+    }
+    let strip = meters.strip(0u64).loudness.unwrap_or(LoudnessReading {})
+    let track = meters.track(0u64).loudness.unwrap_or(LoudnessReading {})
+    assert close_to(strip.momentary_lufs, -23.0, 0.1)
+    assert close_to(track.momentary_lufs, -23.0, 0.1)
+    assert close_to(track.true_peak_dbtp, -23.0, 0.1)
+    assert close_to(mixer.track_loudness(0u64)?.unwrap_or(LoudnessReading {}).momentary_lufs, -23.0, 0.1)
+    assert meters.track(1u64).loudness.is_none()
+
+    mixer.set_strip_loudness(0u64, false)?
+    run_one(mut mixer, meters, pcm.view_of())?
+    assert meters.strip(0u64).loudness.is_none()
+    mixer.set_strip_loudness(0u64, true)?
+    assert mixer.strip_loudness(0u64)?.unwrap_or(LoudnessReading { momentary_lufs: 0.0 }).momentary_lufs == SILENCE_DB
+
+    let unknown_strip = try mixer.set_strip_loudness(1u64, true)
+    assert unknown_strip.is_err()
+    let unknown_track = try mixer.set_track_loudness(TRACK_COUNT, true)
+    assert unknown_track.is_err()
+}
+
+test "latency includes the noise suppressor's one quantum only while it is enabled" {
+    let mixer = default_mixer(2u64)?
+    mixer.add_filter(0u64, FilterKind.NoiseSuppression { params: NoiseSuppressParams {} })?
+    mixer.add_filter(1u64, FilterKind.NoiseSuppression { params: NoiseSuppressParams { enabled: false } })?
+    assert mixer.latency_frames(0u64)? == QUANTUM_FRAMES
+    assert mixer.latency_frames(1u64)? == 0u64
+}
