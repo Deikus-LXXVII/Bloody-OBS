@@ -14,7 +14,7 @@ Status legend:
 |---|---|---|---|
 | Base/output canvas, integer & fractional FPS, PLL clock | `crates/engine`, `host/` | `verified` | 3600-tick jitter <= 1.0 ms (0.0078 ms measured) |
 | Zero-copy preview display underlay | `crates/shell`, `host/native/{macos,windows}` | `verified` | macOS G1 + Windows child swapchain |
-| Scenes, source list, order, visibility, lock | `crates/doc`, `crates/shell` | `in-progress` | Add/reorder/toggle/lock in live app |
+| Scenes, source list, order, visibility, lock | `crates/doc`, `crates/shell` | `crate-verified` | Add/reorder/toggle/lock in live app |
 | OBS Transforms (pos, scale, rot, align, flip, crop, bounds) | `crates/doc`, `crates/compose` | `crate-verified` | Fix-R2 + live transform visual check |
 | Preview editing (drag, handles, snapping, zoom, lock) | `crates/shell`, `app/` | `missing` | Interactive drag/resize/snap in app |
 | Shared source references, copy/paste (ref or duplicate) | `crates/doc`, `crates/shell` | `crate-verified` | Duplicate ref/copy in live UI |
@@ -23,7 +23,7 @@ Status legend:
 | Per-item scale filtering and blend modes (sRGB off) | `crates/compose`, `host/` | `crate-verified` | All 7 blend modes verified Metal + D3D11 |
 | Deinterlacing modes | `crates/fx`, `host/` | `crate-verified` | Metal + D3D11 filter check |
 | Undo / redo stack (128 levels) | `crates/doc`, `crates/shell` | `crate-verified` | Undo/redo across all doc mutations |
-| Studio Mode, T-bar, quick transitions | `crates/compose`, `crates/shell` | `in-progress` | Live dual preview/program + T-bar scrub |
+| Studio Mode, T-bar, quick transitions | `crates/compose`, `crates/shell` | `crate-verified` | Live dual preview/program + T-bar scrub |
 | Color formats (NV12/I420/I444/P010/BGRA), 601/709/2100, HDR PQ/HLG | `crates/fx`, `host/` | `in-progress` | NV12 verified; P010/HDR encode pending |
 | Projectors (source/scene/preview/program) & Multiview | `crates/compose`, `app/` | `crate-verified` | Open live projector & multiview OS windows |
 | Multi-canvas (16:9 + 9:16 vertical + custom) | `crates/studio`, `app/` | `in-progress` | Dual-canvas encode & linked scene switch |
@@ -93,7 +93,7 @@ Status legend:
 | Feature | Crate / Host | Status | Live verification target |
 |---|---|---|---|
 | VideoToolbox H.264 & HEVC (macOS, zero readback) | `host/native/macos` | `verified` | GPU p50 0.11 ms, `readback_bytes == 0` |
-| NVENC H.264, HEVC & AV1 (Windows RTX 5080, zero readback) | `host/native/windows` | `in-progress` | H.264/HEVC verified; AV1 in C2 |
+| NVENC H.264, HEVC & AV1 (Windows RTX 5080, zero readback) | `host/native/windows` | `verified` | H.264/HEVC/AV1 90f decoded on RTX 5080, `readback_bytes == 0` |
 | ProRes (macOS) & optional software encoders (x264/SVT-AV1/Opus/FLAC) | `host/` | `missing` | Encode + decode verification |
 | AAC audio encode + `edts`/`elst` A/V priming sync | `host/`, `crates/mux` | `verified` | macOS 0.146 ms offset (<= 20 ms gate) |
 | fMP4, Hybrid MP4 (pause/split/chapters), MKV, FLV, HLS | `crates/mux` | `in-progress` | `ffprobe` + full `ffmpeg` decode |
@@ -108,7 +108,7 @@ Status legend:
 
 | Feature | Crate / Host | Status | Live verification target |
 |---|---|---|---|
-| Lxxvii GPU UI (scenes, sources, mixer, transitions, controls, settings, stats) | `crates/shell`, `app/` | `in-progress` | Live interactive macOS + Windows window |
+| Lxxvii GPU UI (scenes, sources, mixer, transitions, controls, settings, stats) | `crates/shell`, `app/` | `crate-verified` | Live interactive macOS + Windows window |
 | Docks (float/lock/reset), right-click context menus, Custom Browser Docks | `crates/shell`, `host/` | `missing` | Float/dock + context menu interaction |
 | Profiles, Scene Collections JSON, real OBS Studio 33 importer | `crates/doc`, `app/` | `crate-verified` | Imported all 4 real macOS OBS collections |
 | Auto-Configuration Wizard, Safe Mode, Crash Reports, Missing Files check | `crates/studio`, `app/` | `in-progress` | Dirty exit -> Safe Mode + relink missing |
