@@ -35,16 +35,19 @@ priv const WINDOW_W: f32 = 1280.0f32
 priv const WINDOW_H: f32 = 800.0f32
 priv const UI_NODES: u64 = 1_024u64
 priv const BROWSER_DEMO_URL: str = "https://example.test/overlay"
-priv const USAGE: str = "usage: bloody-obs [--ws-port N] [--ws-password PW] [--safe-mode] [--import-obs FILE] [--script FILE] [--autoconfig UPLOAD_KBPS]\n       bloody-obs --screenshot <output.png> <collection.json>\n       bloody-obs --record-test <output> [--frames N] [--record-format fmp4|hybrid|mkv] [--codec h264|hevc|av1]\n       bloody-obs --headless-ui-check"
+priv const USAGE: str = "usage: bloody-obs [--ws-port N] [--ws-password-env VAR | --ws-password PW] [--safe-mode] [--import-obs FILE] [--script FILE] [--autoconfig UPLOAD_KBPS]\n       bloody-obs --screenshot <output.png> <collection.json>\n       bloody-obs --record-test <output> [--frames N] [--record-format fmp4|hybrid|mkv] [--codec h264|hevc|av1]\n       bloody-obs --remux <input> <output.mp4>\n       bloody-obs --headless-ui-check"
 priv const OUTPUT_WAIT_MS: u64 = 8u64
 priv const CONTROL_WAIT_MS: u64 = 16u64
 priv const METER_WAIT_MS: u64 = 50u64
 priv const NANOS_PER_MILLI: u64 = 1_000_000u64
+priv const MAX_COLLECTION_BYTES: u64 = 16_777_216u64
+priv const KNOWN_OPTIONS: [str; 14] = ["--safe-mode", "--ws-port", "--ws-password", "--ws-password-env", "--import-obs", "--script", "--autoconfig", "--screenshot", "--record-test", "--frames", "--record-format", "--codec", "--remux", "--headless-ui-check"]
 
 @derive(Eq)
 pub struct WindowOptions {
     pub ws_port: u16 = 0u16
     pub ws_password: str = ""
+    pub ws_password_env: str = ""
     pub safe_mode: bool = false
     pub import_obs: str = ""
     pub script: str = ""
@@ -57,6 +60,7 @@ pub enum Mode {
     HeadlessUiCheck
     RecordTest { path: str, frames: u64, format: bobs.doc.RecordFormat, codec: bobs.mux.VideoCodec }
     Screenshot { path: str, collection: str }
+    Remux { input: str, output: str }
 }
 
 pub struct UsageError { pub why: str }
@@ -84,8 +88,17 @@ priv fn parse_frame_count(text: str) -> u64 fails { UsageError } {
     count
 }
 
+priv fn is_known_option(text: str) -> bool {
+    for option in KNOWN_OPTIONS {
+        if option == text {
+            return true
+        }
+    }
+    false
+}
+
 priv fn option_value(args: [str], index: u64, why: str) -> str fails { UsageError } {
-    if index + 1u64 >= args.len() || args[index + 1u64].starts_with("--") {
+    if index + 1u64 >= args.len() || is_known_option(args[index + 1u64]) {
         fail usage_error(why)
     }
     args[index + 1u64].clone()
@@ -110,12 +123,16 @@ priv fn parse_codec(text: str) -> bobs.mux.VideoCodec fails { UsageError } {
 }
 
 priv fn parse_port(text: str) -> u16 fails { UsageError } {
-    try {
+    let port = try {
         std.num.parse_u16(text)?
     } catch {
         std.Malformed { .. } => fail usage_error("--ws-port needs a port number")
         std.Overflow { .. } => fail usage_error("--ws-port must be at most 65535")
     }
+    if port == 0u16 {
+        fail usage_error("--ws-port must be between 1 and 65535")
+    }
+    port
 }
 
 priv fn parse_upload_kbps(text: str) -> u32 fails { UsageError } {
@@ -136,6 +153,13 @@ priv fn parse_screenshot(args: [str]) -> Mode fails { UsageError } {
         fail usage_error("--screenshot needs an output path and a collection file")
     }
     Mode.Screenshot { path: args[1u64].clone(), collection: args[2u64].clone() }
+}
+
+priv fn parse_remux(args: [str]) -> Mode fails { UsageError } {
+    if args.len() != 3u64 {
+        fail usage_error("--remux needs an input recording and an output path")
+    }
+    Mode.Remux { input: args[1u64].clone(), output: args[2u64].clone() }
 }
 
 priv fn parse_record_test(args: [str]) -> Mode fails { UsageError } {
@@ -172,6 +196,7 @@ priv fn parse_window(args: [str]) -> Mode fails { UsageError } {
                 port_given = true
             }
             "--ws-password" => options.ws_password = option_value(args, index, "--ws-password needs a value")?
+            "--ws-password-env" => options.ws_password_env = option_value(args, index, "--ws-password-env needs a variable name")?
             "--import-obs" => options.import_obs = option_value(args, index, "--import-obs needs a file")?
             "--script" => options.script = option_value(args, index, "--script needs a file")?
             "--autoconfig" => options.autoconfig_upload_kbps = parse_upload_kbps(option_value(args, index, "--autoconfig needs an upload speed in kbps")?)?
@@ -179,7 +204,10 @@ priv fn parse_window(args: [str]) -> Mode fails { UsageError } {
         }
         index += 2u64
     }
-    if !port_given && !options.ws_password.is_empty() {
+    if !options.ws_password.is_empty() && !options.ws_password_env.is_empty() {
+        fail usage_error("use either --ws-password or --ws-password-env")
+    }
+    if !port_given && (!options.ws_password.is_empty() || !options.ws_password_env.is_empty()) {
         options.ws_port = DEFAULT_WS_PORT
     }
     Mode.Window { options }
@@ -200,6 +228,9 @@ pub fn parse_arguments(args: [str]) -> Mode fails { UsageError } {
     }
     if args[0u64] == "--screenshot" {
         return parse_screenshot(args)?
+    }
+    if args[0u64] == "--remux" {
+        return parse_remux(args)?
     }
     parse_window(args)?
 }
@@ -889,12 +920,39 @@ priv fn unused_path(wanted: str) -> str needs { std.sys.Fs } {
     }
 }
 
+priv fn ends_with_separator(path: str) -> bool {
+    path.ends_with("/") || path.ends_with("\\")
+}
+
+priv fn parent_of(path: str) -> Option<str> {
+    let cut: u64 = 0u64
+    for index in 0u64..path.len() {
+        if path.byte(index) == '/' || path.byte(index) == '\\' {
+            cut = index
+        }
+    }
+    if cut == 0u64 { .None } else { .Some(path[0u64..cut].clone()) }
+}
+
+priv fn record_directory(configured: str, fallback_dir: str) -> str needs { std.sys.Fs } {
+    if configured.is_empty() {
+        return fallback_dir.clone()
+    }
+    if ends_with_separator(configured) || is_directory(configured) {
+        return configured.clone()
+    }
+    match parent_of(configured) {
+        .Some(parent) => parent
+        .None => "."
+    }
+}
+
 pub fn output_path(configured: str, fallback_dir: str, prefix: str, stamp: i64, format: bobs.doc.RecordFormat) -> str needs { std.sys.Fs } {
     let name = "$prefix-$stamp.${extension_of(format)}"
     if configured.is_empty() {
         return unused_path("$fallback_dir/$name")
     }
-    if configured.ends_with("/") {
+    if ends_with_separator(configured) {
         return unused_path("$configured$name")
     }
     if is_directory(configured) {
@@ -906,27 +964,11 @@ pub fn output_path(configured: str, fallback_dir: str, prefix: str, stamp: i64, 
 priv fn ensure_directory(path: str) needs { std.sys.Fs } fails { OutputError } {
     if !is_directory(path) {
         try {
-            std.sys.Fs.create_dir(path)?
+            std.sys.Fs.make_dir_all(path)?
         } catch {
             std.sys.IoError { .. } => fail output_error("The folder $path could not be created")
         }
     }
-}
-
-priv fn replay_directory(configured: str, fallback_dir: str) -> str needs { std.sys.Fs } {
-    if configured.is_empty() {
-        return fallback_dir.clone()
-    }
-    if is_directory(configured) {
-        return configured.clone()
-    }
-    let cut: u64 = 0u64
-    for index in 0u64..configured.len() {
-        if configured.byte(index) == '/' || configured.byte(index) == '\\' {
-            cut = index
-        }
-    }
-    if cut == 0u64 { fallback_dir.clone() } else { configured[0u64..cut].clone() }
 }
 
 priv fn perform_request(mut manager: OutputManager, mut shell: bobs.shell.ShellState, request: OutputRequest, places: OutputPlaces, now_ns: u64) -> str needs { bobs.port.Encoders, bobs.port.Packets, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { OutputError } {
@@ -934,7 +976,7 @@ priv fn perform_request(mut manager: OutputManager, mut shell: bobs.shell.ShellS
     match request {
         .StartRecord => {
             if !manager.is_recording() {
-                ensure_directory(places.record_dir)?
+                ensure_directory(record_directory(shell.profile.record.path, places.record_dir))?
                 let path = output_path(shell.profile.record.path, places.record_dir, "bloody-obs", stamp, shell.profile.record.format)
                 manager.start_recording(shell.profile, path)?
                 return "Recording to $path"
@@ -951,15 +993,16 @@ priv fn perform_request(mut manager: OutputManager, mut shell: bobs.shell.ShellS
         .StopStream => manager.stop_streaming()
         .StartReplay => {
             if !manager.is_replaying() {
-                manager.start_replay(shell.profile, "${places.temp_dir}/bloody-obs-replay-${std.time.wall_ns()}.ring")?
+                ensure_directory(places.temp_dir)?
+                manager.start_replay(shell.profile, replay_ring_path(places.temp_dir)?)?
                 return "Replay buffer running"
             }
         }
         .StopReplay => manager.stop_replay()
         .SaveReplay => {
-            ensure_directory(places.record_dir)?
             let format = if Muxer.supports(shell.profile.record.format) { shell.profile.record.format } else { bobs.doc.RecordFormat.HybridMp4 }
-            let directory = replay_directory(shell.profile.record.path, places.record_dir)
+            let directory = record_directory(shell.profile.record.path, places.record_dir)
+            ensure_directory(directory)?
             let path = output_path("", directory, "replay", stamp, format)
             manager.save_replay(path, format)?
             return "Replay saved to $path"
@@ -969,8 +1012,12 @@ priv fn perform_request(mut manager: OutputManager, mut shell: bobs.shell.ShellS
         .SplitRecord => {
             let _ = manager.split_recording()
         }
-        .Chapter => {
-            let _ = manager.add_chapter("Chapter")
+        .Chapter { name } => {
+            let given = match name {
+                .Some(text) => Option<str>.Some(text.clone())
+                .None => Option<str>.None
+            }
+            let _ = manager.add_chapter(given)
         }
     }
     ""
@@ -1018,7 +1065,7 @@ pub fn perform_requests(mut manager: OutputManager, mut shell: bobs.shell.ShellS
 }
 
 pub fn output_flags(manager: OutputManager) -> OutputFlags {
-    OutputFlags { recording: manager.is_recording(), paused: manager.is_recording_paused(), streaming: manager.is_streaming(), replaying: manager.is_replaying() }
+    OutputFlags { recording: manager.is_recording(), paused: manager.is_recording_paused(), streaming: manager.is_streaming(), replaying: manager.is_replaying(), splittable: manager.is_recording(), chaptered: manager.records_chapters() }
 }
 
 priv fn sync_profile(mut shell: bobs.shell.ShellState) -> bool {
@@ -1054,6 +1101,11 @@ priv struct LoopMarks {
     plan_edits: u64 = 0u64
     plan_encoder: u64 = 0u64
     plan_sent: bool = false
+    plan_sequence: u64 = 0u64
+    meter_updates: u64 = 0u64
+    refused_ports: u64 = 0u64
+    monitor_refused: bool = false
+    noted: str = ""
     filter_rev: u64 = 0u64
     missing_filters: u64 = 0u64
     fps_since_ns: u64
@@ -1068,31 +1120,52 @@ priv fn LoopMarks.elapsed_ms(mut marks: LoopMarks, now_ns: u64) -> u64 {
     elapsed
 }
 
-priv fn send_audio_plan(mut marks: LoopMarks, desktop: Desktop, encoder: u64, link: AudioLink) {
-    if marks.plan_sent && marks.plan_rev == desktop.shell.doc.rev && marks.plan_edits == desktop.edits && marks.plan_encoder == encoder {
-        return
+priv fn send_audio_plan(mut marks: LoopMarks, desktop: Desktop, mut manager: OutputManager, link: AudioLink) {
+    let encoder = manager.audio_encoder()
+    if !(marks.plan_sent && marks.plan_rev == desktop.shell.doc.rev && marks.plan_edits == desktop.edits && marks.plan_encoder == encoder) {
+        let plan = audio_plan(desktop.shell.doc, desktop.shell.profile, encoder)
+        plan.sequence = marks.plan_sequence + 1u64
+        let sent = link.plans.try_send(move plan)
+        if sent is .Ok(_) {
+            marks.plan_sequence += 1u64
+            marks.plan_sent = true
+            marks.plan_rev = desktop.shell.doc.rev
+            marks.plan_edits = desktop.edits
+            marks.plan_encoder = encoder
+        }
     }
-    let sent = link.plans.try_send(audio_plan(desktop.shell.doc, desktop.shell.profile, encoder))
-    if sent is .Ok(_) {
-        marks.plan_sent = true
-        marks.plan_rev = desktop.shell.doc.rev
-        marks.plan_edits = desktop.edits
-        marks.plan_encoder = encoder
+    if marks.plan_sent && marks.plan_encoder == encoder {
+        manager.audio_plan_sent(marks.plan_sequence, encoder)
     }
 }
 
-priv fn receive_meters(mut shell: bobs.shell.ShellState, link: AudioLink) -> bool {
-    let received = false
-    loop {
-        match link.reports.try_recv() {
-            .Ok(meters) => {
-                received = !meters.is_empty() || !shell.meters.is_empty()
-                shell.meters = move meters
-            }
-            .Err(_) => break
+priv fn receive_meters(mut marks: LoopMarks, mut shell: bobs.shell.ShellState, link: AudioLink) -> bool {
+    let changed = false
+    let refused = link.refused.load(.Acquire)
+    if refused != marks.refused_ports {
+        if refused > marks.refused_ports {
+            shell.status_notice = "An audio device could not be opened"
+            changed = true
         }
+        marks.refused_ports = refused
     }
-    received
+    let monitor_refused = link.monitor_refused.load(.Acquire)
+    if monitor_refused != marks.monitor_refused {
+        if monitor_refused {
+            shell.status_notice = "The audio monitoring device could not be opened"
+            changed = true
+        }
+        marks.monitor_refused = monitor_refused
+    }
+    let updates = link.meters.updates.load(.Acquire)
+    if updates != marks.meter_updates && link.meters.read() is .Some(meters) {
+        marks.meter_updates = updates
+        if !meters.is_empty() || !shell.meters.is_empty() {
+            changed = true
+        }
+        shell.meters = move meters
+    }
+    changed
 }
 
 priv fn update_stats(mut marks: LoopMarks, mut shell: bobs.shell.ShellState, manager: OutputManager, control: bobs.engine.LoopControl, now_ns: u64) {
@@ -1127,6 +1200,8 @@ pub struct Stage {
     preview_refused: bool
     published_rev: u64
     stale: bool
+    unfit: bool
+    targets_published: bool
 }
 
 priv fn create_canvas(width: u32, height: u32) -> u64 needs { bobs.port.Gfx } fails { bobs.port.HostError } {
@@ -1140,7 +1215,7 @@ priv fn create_scratch(width: u32, height: u32) -> u64 needs { bobs.port.Gfx } f
 pub fn Stage.open(doc: bobs.doc.Document) -> Stage needs { bobs.port.Gfx } fails { bobs.port.HostError } {
     let targets = bobs.compose.RenderTargets.none()
     targets.canvas = create_canvas(doc.canvas_w, doc.canvas_h)?
-    Stage { targets, canvas_w: doc.canvas_w, canvas_h: doc.canvas_h, retired_targets: [], bindings: [], sources: SourceSet { open: [] }, preview: .None, preview_refused: false, published_rev: 0u64, stale: true }
+    Stage { targets, canvas_w: doc.canvas_w, canvas_h: doc.canvas_h, retired_targets: [], bindings: [], sources: SourceSet { open: [] }, preview: .None, preview_refused: false, published_rev: 0u64, stale: true, unfit: false, targets_published: false }
 }
 
 priv fn animates(switch: bobs.doc.ProgramSwitch) -> bool {
@@ -1156,21 +1231,29 @@ priv fn has_enabled_filters(doc: bobs.doc.Document) -> bool {
     false
 }
 
-priv fn retire_target(mut retired: Vec<RetiredTarget>, handle: u64, rev: u64) {
+priv fn retire_target(mut retired: Vec<RetiredTarget>, handle: u64) {
     if handle != 0u64 {
-        retired.push(RetiredTarget { handle, retired_at_rev: rev })
+        retired.push(RetiredTarget { handle, retired_at_rev: std.u64.MAX })
+    }
+}
+
+priv fn Stage.mark_retired(mut stage: Stage, rev: u64) {
+    for index in 0u64..stage.retired_targets.len() {
+        if stage.retired_targets[index].retired_at_rev == std.u64.MAX {
+            stage.retired_targets[index].retired_at_rev = rev
+        }
     }
 }
 
 priv fn Stage.fit_targets(mut stage: Stage, doc: bobs.doc.Document) needs { bobs.port.Gfx } fails { bobs.port.HostError } {
     if stage.canvas_w != doc.canvas_w || stage.canvas_h != doc.canvas_h {
         let next_canvas = create_canvas(doc.canvas_w, doc.canvas_h)?
-        retire_target(mut stage.retired_targets, stage.targets.canvas, doc.rev)
-        retire_target(mut stage.retired_targets, stage.targets.studio_canvas, doc.rev)
-        retire_target(mut stage.retired_targets, stage.targets.transition_from, doc.rev)
-        retire_target(mut stage.retired_targets, stage.targets.transition_to, doc.rev)
-        retire_target(mut stage.retired_targets, stage.targets.filter_scratch_a, doc.rev)
-        retire_target(mut stage.retired_targets, stage.targets.filter_scratch_b, doc.rev)
+        retire_target(mut stage.retired_targets, stage.targets.canvas)
+        retire_target(mut stage.retired_targets, stage.targets.studio_canvas)
+        retire_target(mut stage.retired_targets, stage.targets.transition_from)
+        retire_target(mut stage.retired_targets, stage.targets.transition_to)
+        retire_target(mut stage.retired_targets, stage.targets.filter_scratch_a)
+        retire_target(mut stage.retired_targets, stage.targets.filter_scratch_b)
         stage.targets.canvas = next_canvas
         stage.targets.studio_canvas = 0u64
         stage.targets.transition_from = 0u64
@@ -1182,7 +1265,7 @@ priv fn Stage.fit_targets(mut stage: Stage, doc: bobs.doc.Document) needs { bobs
     }
     if doc.preview_scene.is_none() {
         if stage.targets.studio_canvas != 0u64 {
-            retire_target(mut stage.retired_targets, stage.targets.studio_canvas, doc.rev)
+            retire_target(mut stage.retired_targets, stage.targets.studio_canvas)
             stage.targets.studio_canvas = 0u64
         }
     } else if stage.targets.studio_canvas == 0u64 {
@@ -1255,6 +1338,7 @@ priv fn sync_stage(mut stage: Stage, mut state: bobs.shell.ShellState, link: bob
         if moved {
             let _ = state.sync_preview(preview)
             stage.stale = true
+            stage.unfit = false
         }
     } else if !stage.preview_refused && state.preview_rect.w > 0u32 && state.preview_rect.h > 0u32 {
         try {
@@ -1280,18 +1364,30 @@ priv fn sync_stage(mut stage: Stage, mut state: bobs.shell.ShellState, link: bob
         stage.stale = true
     }
     if stage.stale {
-        try {
+        let fitted = try {
             stage.fit_targets(state.doc)?
+            true
         } catch {
-            bobs.port.HostError { .. } => {
-                state.status_notice = "Studio mode or transitions are unavailable"
-                redraw = true
-            }
+            bobs.port.HostError { .. } => false
         }
-        state.size_preview_target(mut stage.targets)
-        if link.publish(state.doc, stage.bindings, stage.targets) {
-            stage.published_rev = state.doc.rev
-            stage.stale = false
+        if !fitted && !stage.unfit {
+            state.status_notice = "Studio mode or transitions are unavailable"
+            redraw = true
+        }
+        let publish_due = fitted || !stage.unfit || state.doc.rev != stage.published_rev
+        stage.unfit = !fitted
+        if publish_due {
+            let floor = std.num.max(seen_rev, stage.published_rev)
+            if state.doc.rev <= floor {
+                state.doc.rev = floor + 1u64
+            }
+            state.size_preview_target(mut stage.targets)
+            if link.publish(state.doc, stage.bindings, stage.targets) {
+                stage.published_rev = state.doc.rev
+                stage.targets_published = true
+                stage.mark_retired(state.doc.rev)
+                stage.stale = !fitted
+            }
         }
     }
     let stats = bobs.port.Gfx.stats()
@@ -1316,7 +1412,7 @@ priv fn audio_worker(link: AudioLink) -> bool needs { bobs.host.Sys, bobs.port.C
     audio_thread(link)
 }
 
-priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, audio: AudioLink, mut desktop: Desktop, mut manager: OutputManager, mut control: ControlRuntime, mut filters: FxCache, places: OutputPlaces, os: bobs.base.Os, servo_installed: bool) needs { bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx, bobs.port.Encoders, bobs.port.Packets, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { AppError } {
+priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, audio: AudioLink, mut desktop: Desktop, mut manager: OutputManager, mut control: ControlRuntime, mut filters: FxCache, mut safety: SafetySession, places: OutputPlaces, os: bobs.base.Os, servo_installed: bool) needs { bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx, bobs.port.Encoders, bobs.port.Packets, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { AppError } {
     let runner = ui.app.Runner.open<ui.app.Main, bobs.shell.ShellMsg>()
     defer runner.close()
     runner.wake_now()
@@ -1333,7 +1429,7 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         progress.skipped_frames = desktop.shell.stats.dropped_frames
         control.progress = move progress
         for request in control.poll(mut desktop.shell, flags, marks.elapsed_ms(now_ns)) {
-            desktop.requests.push(request)
+            desktop.requests.push(request.clone())
         }
         let requests = std.mem.take(mut desktop.requests)
         manager.pump(now_ns)
@@ -1341,14 +1437,15 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             redraw = true
         }
         for notice in control.take_notices() {
+            std.sys.Stdio.eprintln("bloody-obs: $notice")
             desktop.shell.status_notice = notice.clone()
             redraw = true
         }
         if !manager.is_active() && sync_profile(mut desktop.shell) {
             redraw = true
         }
-        send_audio_plan(mut marks, desktop, manager.audio_encoder(), audio)
-        if receive_meters(mut desktop.shell, audio) {
+        send_audio_plan(mut marks, desktop, mut manager, audio)
+        if receive_meters(mut marks, mut desktop.shell, audio) {
             redraw = true
         }
         update_stats(mut marks, mut desktop.shell, manager, control_loop, now_ns)
@@ -1367,21 +1464,27 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             if !same_targets(stage.targets.encoders, targets) {
                 stage.targets.encoders = move targets
                 stage.stale = true
+                stage.unfit = false
+                stage.targets_published = false
             }
             let size = ui.Size { w: info.w, h: info.h }
             let seen_rev = control_loop.seen_rev.load(.Acquire)
             if sync_stage(mut stage, mut desktop.shell, link, seen_rev, size, info.scale, runner.window_handle(ui.app.MAIN), os, servo_installed) {
                 redraw = true
             }
-            if !stage.stale {
-                manager.published(now_ns)
+            if stage.targets_published {
+                manager.published(stage.published_rev)
             }
-            manager.reclaim(now_ns)
+        }
+        manager.reclaim(control_loop.seen_rev.load(.Acquire), audio.acknowledged_plan.load(.Acquire))
+        if desktop.shell.status_notice != marks.noted {
+            marks.noted = desktop.shell.status_notice.clone()
+            safety.note(marks.noted)
         }
         if redraw {
             runner.invalidate(ui.app.MAIN)
         }
-        if stage.stale {
+        if stage.stale && !stage.unfit {
             runner.wake_now()
         }
         let wait_ms = if manager.is_active() {
@@ -1403,15 +1506,30 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
     }
 }
 
-priv fn open_control(mut shell: bobs.shell.ShellState, options: WindowOptions, policy: bobs.studio.SafeModePolicy) -> ControlRuntime needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+priv fn websocket_password(options: WindowOptions) -> Option<str> needs { std.sys.Env, std.sys.Stdio } fails { OutputError } {
+    if !options.ws_password_env.is_empty() {
+        let password = environment(options.ws_password_env, "")
+        if password.is_empty() {
+            fail output_error("The WebSocket password variable ${options.ws_password_env} is not set, so the server stays off")
+        }
+        return .Some(password)
+    }
+    if !options.ws_password.is_empty() {
+        std.sys.Stdio.eprintln("bloody-obs: warning: --ws-password is visible to other local processes; use --ws-password-env VAR")
+        return .Some(options.ws_password.clone())
+    }
+    std.sys.Stdio.eprintln("bloody-obs: warning: the WebSocket server runs without a password, so any local process can control this application")
+    .None
+}
+
+priv fn open_control(mut shell: bobs.shell.ShellState, options: WindowOptions, policy: bobs.studio.SafeModePolicy) -> ControlRuntime needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Stdio } {
     let control = ControlRuntime.new(shell.doc, policy)
     if options.ws_port != 0u16 {
         if policy.disable_websocket_auto {
             shell.status_notice = "Safe mode: the WebSocket server is off"
         } else {
-            let password = if options.ws_password.is_empty() { Option<str>.None } else { Option<str>.Some(options.ws_password.clone()) }
             try {
-                control.listen(options.ws_port, password)?
+                control.listen(options.ws_port, websocket_password(options)?)?
                 if control.ws_port() is .Some(port) {
                     std.sys.Stdio.eprintln("bloody-obs: WebSocket server on 127.0.0.1:$port")
                 }
@@ -1443,13 +1561,13 @@ priv fn open_control(mut shell: bobs.shell.ShellState, options: WindowOptions, p
 priv fn import_collection_file(mut shell: bobs.shell.ShellState, path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     let previous_rev = shell.doc.rev
     try {
-        let json = std.sys.Fs.read_text(path)?
+        let json = read_bounded_text(path, MAX_COLLECTION_BYTES)?
         let cmds = ui.Cmds.new<bobs.shell.ShellMsg>()
         bobs.shell.update_shell(mut shell, .ImportObsCollection { json }, mut cmds)
         shell.profile.fps_num = shell.doc.rate.num
         shell.profile.fps_den = shell.doc.rate.den
     } catch {
-        std.sys.IoError { .. } => shell.status_notice = "Cannot read the collection file"
+        std.sys.IoError { .. } => shell.status_notice = "Cannot read the collection file (16 MiB at most)"
         std.Malformed { .. } => shell.status_notice = "The collection file is not valid UTF-8"
     }
     std.sys.Stdio.eprintln("bloody-obs: ${shell.status_notice}")
@@ -1517,6 +1635,19 @@ priv fn run_window(options: WindowOptions) needs { bobs.host.Sys, bobs.port.Cloc
     if !safety.problem.is_empty() {
         shell.status_notice = safety.problem.clone()
     }
+    let platform = match os {
+        .MacOs => "macos"
+        .Windows => "windows"
+    }
+    if safety.crash_report(platform) is .Some(report) {
+        let report_path = "${places.state_dir}/crash-report.txt"
+        try {
+            std.sys.Fs.write_atomic(report_path, std.bytes.of_str(report).view_of())?
+            std.sys.Stdio.eprintln("bloody-obs: the previous session did not exit cleanly; a redacted report is at $report_path")
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloody-obs: the crash report could not be saved")
+        }
+    }
     let control = open_control(mut shell, options, safety.policy)
     let manager = OutputManager.new(os)
     let filters = FxCache.new(os)
@@ -1525,7 +1656,7 @@ priv fn run_window(options: WindowOptions) needs { bobs.host.Sys, bobs.port.Cloc
     let rendered = scope {
         let render = fork { render_thread(link, control_loop) }
         let mixing = fork { audio_worker(audio) }
-        let driven = try drive_window(mut stage, link, control_loop, audio, mut desktop, mut manager, mut control, mut filters, places, os, servo_installed)
+        let driven = try drive_window(mut stage, link, control_loop, audio, mut desktop, mut manager, mut control, mut filters, mut safety, places, os, servo_installed)
         control_loop.stop.store(true, .Release)
         audio.stop.store(true, .Release)
         let finished = render.join_ok()
@@ -1584,6 +1715,73 @@ priv fn report_record(path: str, frames: u64, format: bobs.doc.RecordFormat, cod
     }
 }
 
+@derive(std.Json)
+pub struct RemuxSummary {
+    pub mode: str
+    pub format: str
+    pub video_packets: u64
+    pub audio_packets: u64
+    pub output_bytes: u64
+    pub ok: bool
+}
+
+priv fn remux_format_name(format: bobs.mux.RemuxSourceFormat) -> str {
+    match format {
+        .Auto => "auto"
+        .Mkv => "mkv"
+        .Fmp4 => "fmp4"
+        .Flv => "flv"
+    }
+}
+
+priv fn write_new_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { AppError } {
+    let fd = try {
+        std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    } catch {
+        std.sys.IoError { .. } => fail failed("the output file already exists or cannot be created")
+    }
+    let written = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close_quiet(move fd)
+    if written is .Err(_) {
+        remove_if_present(path)
+        fail failed("cannot write the output file")
+    }
+}
+
+pub fn remux_file(input: str, output: str) -> RemuxSummary needs { std.sys.Fs } fails { AppError } {
+    let data = try {
+        std.sys.Fs.read(input)?
+    } catch {
+        std.sys.IoError { .. } => fail failed("cannot read the input file")
+    }
+    match move bobs.mux.remux_to_mp4(data.view_of(), .Auto) {
+        .Ok(remuxed) => {
+            write_new_file(output, remuxed.bytes.view_of())?
+            RemuxSummary {
+                mode: "remux"
+                format: remux_format_name(remuxed.report.format)
+                video_packets: remuxed.report.video_packets
+                audio_packets: remuxed.report.audio_packets
+                output_bytes: remuxed.report.output_bytes
+                ok: true
+            }
+        }
+        .Err(refused) => fail failed("the recording cannot be remuxed: ${refused.kind}")
+    }
+}
+
+priv fn report_remux(input: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let summary = remux_file(input, output)?
+        exit_code(emit(std.json.encode(summary)))
+    } catch {
+        AppError { stage } => {
+            let _ = emit(failure_line("remux", stage))
+            1u8
+        }
+    }
+}
+
 priv fn report_headless_ui() -> u8 needs { bobs.host.Sys, ui.WindowHost, std.sys.Stdio } {
     try {
         start_host()?
@@ -1630,6 +1828,7 @@ pub fn main() -> u8 {
                     }
                 }
                 .Screenshot { path, collection } => report_screenshot(path, collection)
+                .Remux { input, output } => report_remux(input, output)
             }
         } catch {
             UsageError { why } => {

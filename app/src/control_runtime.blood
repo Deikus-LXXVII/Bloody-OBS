@@ -9,8 +9,12 @@ priv const PNG_STORED_LIMIT: u64 = 65_535u64
 priv const ADLER_MODULUS: u32 = 65_521u32
 priv const CRC_POLYNOMIAL: u32 = 0xedb8_8320u32
 priv const NANOS_PER_MILLISECOND: u64 = 1_000_000u64
+priv const MAX_JOURNAL_BYTES: u64 = 65_536u64
+priv const MAX_MARKER_BYTES: u64 = 4_096u64
+priv const MAX_SCREENSHOT_SIDE: u32 = 8_192u32
+priv const CRASH_REPORT_VERSION: str = "dev"
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub enum OutputRequest {
     StartRecord
     StopRecord
@@ -22,7 +26,7 @@ pub enum OutputRequest {
     PauseRecord
     ResumeRecord
     SplitRecord
-    Chapter
+    Chapter { name: Option<str> }
 }
 
 @derive(Copy, Eq)
@@ -31,6 +35,8 @@ pub struct OutputFlags {
     pub paused: bool = false
     pub streaming: bool = false
     pub replaying: bool = false
+    pub splittable: bool = false
+    pub chaptered: bool = false
 }
 
 pub struct OutputProgress {
@@ -42,10 +48,14 @@ pub struct OutputProgress {
     pub active_fps: f64 = 0.0
     pub render_ms: f64 = 0.0
     pub skipped_frames: u64 = 0u64
+    pub stream_reconnecting: bool = false
+    pub stream_congestion: f64 = 0.0
+    pub last_replay_path: str = ""
+    pub replay_saves: u64 = 0u64
 }
 
 priv fn shown_flags(mirror: bobs.ctl.State) -> OutputFlags {
-    OutputFlags { recording: mirror.record.active, paused: mirror.record.paused, streaming: mirror.stream.active, replaying: mirror.replay_buffer_active }
+    OutputFlags { recording: mirror.record.active, paused: mirror.record.paused, streaming: mirror.stream.active, replaying: mirror.replay_buffer_active, splittable: mirror.record_file_splitting, chaptered: mirror.record_chapters }
 }
 
 priv fn mirror_progress(mut mirror: bobs.ctl.State, progress: OutputProgress) {
@@ -54,6 +64,9 @@ priv fn mirror_progress(mut mirror: bobs.ctl.State, progress: OutputProgress) {
     mirror.record_path = progress.record_path.clone()
     mirror.stream.duration_ms = progress.stream_ms
     mirror.stream.bytes = progress.stream_bytes
+    mirror.stream.reconnecting = progress.stream_reconnecting
+    mirror.stream.congestion = progress.stream_congestion
+    mirror.last_replay_path = progress.last_replay_path.clone()
     mirror.stats.active_fps = progress.active_fps
     mirror.stats.average_render_ms = progress.render_ms
     mirror.stats.render_skipped_frames = progress.skipped_frames
@@ -277,6 +290,10 @@ priv fn set_item_transform(mut state: bobs.shell.ShellState, item: bobs.base.Ite
     }
 }
 
+priv fn gain_from_multiplier(mul: f64) -> f32 {
+    std.num.clamp(bobs.ctl.decibels_from_multiplier(mul), bobs.doc.MIN_GAIN_DB.to_f64(), bobs.doc.MAX_GAIN_DB.to_f64()).to_f32()
+}
+
 priv fn set_strip(mut state: bobs.shell.ShellState, source: bobs.base.SourceId, gain_db: Option<f32>, muted: Option<bool>) {
     let .Some(index) = state.doc.strip_index(source) else {
         return
@@ -339,7 +356,7 @@ priv fn request_for_output(action: bobs.ctl.OutputAction) -> Option<OutputReques
         .PauseRecord => .Some(OutputRequest.PauseRecord)
         .ResumeRecord => .Some(OutputRequest.ResumeRecord)
         .SplitRecordFile => .Some(OutputRequest.SplitRecord)
-        .CreateRecordChapter { .. } => .Some(OutputRequest.Chapter)
+        .CreateRecordChapter { name } => .Some(OutputRequest.Chapter { name: name.clone() })
         _ => .None
     }
 }
@@ -349,7 +366,7 @@ pub fn apply_action(mut state: bobs.shell.ShellState, action: bobs.ctl.Action, m
         .SetProgramScene { scene } => switch_program(mut state, scene)
         .SetSceneItemEnabled { item, enabled, .. } => set_item_visible(mut state, item, enabled)
         .SetInputMute { input, muted } => set_strip(mut state, input, .None, .Some(muted))
-        .SetInputVolume { input, mul } => set_strip(mut state, input, .Some(bobs.ctl.decibels_from_multiplier(mul).to_f32()), .None)
+        .SetInputVolume { input, mul } => set_strip(mut state, input, .Some(gain_from_multiplier(mul)), .None)
         .StartRecord => requests.push(.StartRecord)
         .StopRecord => requests.push(.StopRecord)
         .StartStream => requests.push(.StartStream)
@@ -426,7 +443,7 @@ pub fn apply_script_command(mut state: bobs.shell.ShellState, command: bobs.scri
         }
         .SetSourceVolume { source, volume } => {
             if source_named(state.doc, source) is .Some(id) {
-                set_strip(mut state, id, .Some(bobs.ctl.decibels_from_multiplier(volume).to_f32()), .None)
+                set_strip(mut state, id, .Some(gain_from_multiplier(volume)), .None)
             }
         }
         .SetSceneItemVisible { scene, source, visible } => {
@@ -437,6 +454,19 @@ pub fn apply_script_command(mut state: bobs.shell.ShellState, command: bobs.scri
             }
         }
     }
+}
+
+priv fn source_enabled(doc: bobs.doc.Document, source: bobs.base.SourceId) -> bool {
+    let placed = false
+    for item in doc.items {
+        if item.source == source {
+            if item.visible {
+                return true
+            }
+            placed = true
+        }
+    }
+    !placed
 }
 
 pub fn script_engine_state(state: bobs.shell.ShellState, flags: OutputFlags) -> bobs.script.EngineState {
@@ -464,7 +494,7 @@ pub fn script_engine_state(state: bobs.shell.ShellState, flags: OutputFlags) -> 
             muted = state.doc.audio_strips[index].muted
             volume = bobs.ctl.multiplier_from_decibels(state.doc.audio_strips[index].gain_db.to_f64())
         }
-        sources.push(bobs.script.SourceState { name: source.name.clone(), enabled: true, muted, volume })
+        sources.push(bobs.script.SourceState { name: source.name.clone(), enabled: source_enabled(state.doc, source.id), muted, volume })
     }
     bobs.script.EngineState { scenes, sources, current_scene: current, recording: flags.recording, streaming: flags.streaming, replay_buffer: flags.replaying }
 }
@@ -487,6 +517,12 @@ pub linear struct ControlRuntime {
     pub timer: bobs.ctl.OutputTimer
     pub policy: bobs.studio.SafeModePolicy
     notices: Vec<str>
+    mirror_stale: bool
+    observed: OutputFlags
+    replay_saves_seen: u64
+    engine_stale: bool
+    engine_rev: u64
+    engine_flags: OutputFlags
 }
 
 pub fn ControlRuntime.new(doc: bobs.doc.Document, policy: bobs.studio.SafeModePolicy) -> ControlRuntime {
@@ -502,6 +538,12 @@ pub fn ControlRuntime.new(doc: bobs.doc.Document, policy: bobs.studio.SafeModePo
         timer: bobs.ctl.OutputTimer.new()
         policy
         notices: []
+        mirror_stale: true
+        observed: OutputFlags {}
+        replay_saves_seen: 0u64
+        engine_stale: true
+        engine_rev: 0u64
+        engine_flags: OutputFlags {}
     }
 }
 
@@ -528,9 +570,14 @@ pub fn ControlRuntime.listen(mut control: ControlRuntime, port: u16, password: O
     }
 }
 
+pub fn read_bounded_text(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, max_bytes)?
+    bytes.to_str()?
+}
+
 pub fn ControlRuntime.load_script(mut control: ControlRuntime, path: str) needs { std.sys.Fs } fails { OutputError } {
     let source = try {
-        std.sys.Fs.read_text(path)?
+        read_bounded_text(path, bobs.script.MAX_SOURCE_BYTES)?
     } catch {
         std.sys.IoError { .. } => fail output_error("Cannot read the script $path")
         std.Malformed { .. } => fail output_error("The script $path is not valid UTF-8")
@@ -545,12 +592,13 @@ pub fn ControlRuntime.load_script(mut control: ControlRuntime, path: str) needs 
         .Ok(id) => control.loaded.push(LoadedScript { id, path: path.clone(), source })
         .Err(refused) => fail output_error("Script $path failed: ${refused.message}")
     }
+    control.engine_stale = true
 }
 
 priv fn ControlRuntime.reload_changed(mut control: ControlRuntime) needs { std.sys.Fs } {
     for index in 0u64..control.loaded.len() {
         let text = try {
-            std.sys.Fs.read_text(control.loaded[index].path)?
+            read_bounded_text(control.loaded[index].path, bobs.script.MAX_SOURCE_BYTES)?
         } catch {
             std.sys.IoError { .. } => control.loaded[index].source.clone()
             std.Malformed { .. } => control.loaded[index].source.clone()
@@ -562,6 +610,14 @@ priv fn ControlRuntime.reload_changed(mut control: ControlRuntime) needs { std.s
         match try control.scripts[0u64].reload_script(control.loaded[index].id, text) {
             .Ok(_) => {}
             .Err(refused) => control.notices.push("Script reload failed: ${refused.message}")
+        }
+    }
+}
+
+priv fn ControlRuntime.surface_script_logs(mut control: ControlRuntime) {
+    for line in control.scripts[0u64].drain_logs() {
+        if line.contains("] error: ") || line.contains("] warning: ") {
+            control.notices.push(line.clone())
         }
     }
 }
@@ -615,8 +671,8 @@ priv fn changed_actions(before: bobs.ctl.State, after: bobs.ctl.State) -> Vec<bo
     actions
 }
 
-priv fn ControlRuntime.refresh(mut control: ControlRuntime, doc: bobs.doc.Document, flags: OutputFlags) {
-    if doc.rev == control.mirrored_rev && flags == shown_flags(control.mirror) {
+priv fn ControlRuntime.refresh(mut control: ControlRuntime, doc: bobs.doc.Document, flags: OutputFlags, replay_available: bool) {
+    if !control.mirror_stale && doc.rev == control.mirrored_rev && flags == shown_flags(control.mirror) && replay_available == control.mirror.replay_buffer_available {
         return
     }
     let next = control_state(doc)
@@ -624,6 +680,9 @@ priv fn ControlRuntime.refresh(mut control: ControlRuntime, doc: bobs.doc.Docume
     next.record.paused = flags.paused
     next.stream.active = flags.streaming
     next.replay_buffer_active = flags.replaying
+    next.replay_buffer_available = replay_available
+    next.record_file_splitting = flags.splittable
+    next.record_chapters = flags.chaptered
     mirror_progress(mut next, control.progress)
     if !control.servers.is_empty() {
         for action in changed_actions(control.mirror, next) {
@@ -634,17 +693,62 @@ priv fn ControlRuntime.refresh(mut control: ControlRuntime, doc: bobs.doc.Docume
     }
     control.mirror = move next
     control.mirrored_rev = doc.rev
+    control.mirror_stale = false
+}
+
+priv fn ControlRuntime.observe_outputs(mut control: ControlRuntime, flags: OutputFlags) {
+    let before = control.observed
+    if before.recording != flags.recording {
+        if flags.recording {
+            control.timer.record_started()
+        } else {
+            control.timer.record_stopped()
+        }
+    }
+    if flags.recording && before.paused != flags.paused {
+        if flags.paused {
+            control.timer.record_paused()
+        } else {
+            control.timer.record_resumed()
+        }
+    }
+    if before.streaming != flags.streaming {
+        if flags.streaming {
+            control.timer.stream_started()
+        } else {
+            control.timer.stream_stopped()
+        }
+    }
+    control.observed = flags
+}
+
+priv fn ControlRuntime.announce_saved_replay(mut control: ControlRuntime) {
+    if control.progress.replay_saves == control.replay_saves_seen {
+        return
+    }
+    control.replay_saves_seen = control.progress.replay_saves
+    if control.servers.is_empty() {
+        return
+    }
+    let saved = bobs.ctl.Action.Output(bobs.ctl.OutputAction.ReplaySaved { path: control.progress.last_replay_path.clone() })
+    for event in bobs.ctl.Event.all_after(control.mirror, saved) {
+        control.servers[0u64].broadcast(event)
+    }
 }
 
 pub fn ControlRuntime.poll(mut control: ControlRuntime, mut state: bobs.shell.ShellState, flags: OutputFlags, elapsed_ms: u64) -> Vec<OutputRequest> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let requests: Vec<OutputRequest> = []
-    control.refresh(state.doc, flags)
+    control.refresh(state.doc, flags, state.profile.replay_seconds > 0u32)
+    control.observe_outputs(flags)
     mirror_progress(mut control.mirror, control.progress)
+    control.announce_saved_replay()
     if !control.servers.is_empty() {
         let actions = control.servers[0u64].poll_once(mut control.mirror)
+        if !actions.is_empty() {
+            control.mirror_stale = true
+        }
         for action in actions {
             apply_action(mut state, action, mut requests)
-            control.timer.observe(action)
         }
     }
     if !control.loaded.is_empty() {
@@ -654,11 +758,18 @@ pub fn ControlRuntime.poll(mut control: ControlRuntime, mut state: bobs.shell.Sh
         } else {
             control.reload_after_ms -= elapsed_ms
         }
-        control.scripts[0u64].set_engine_state(script_engine_state(state, flags))
+        if control.engine_stale || control.engine_rev != state.doc.rev || control.engine_flags != flags {
+            control.scripts[0u64].set_engine_state(script_engine_state(state, flags))
+            control.engine_stale = false
+            control.engine_rev = state.doc.rev
+            control.engine_flags = flags
+        }
         control.scripts[0u64].tick(elapsed_ms)
         for command in control.scripts[0u64].drain_commands() {
             apply_script_command(mut state, command, mut requests)
+            control.engine_stale = true
         }
+        control.surface_script_logs()
     }
     if control.switcher.tick(elapsed_ms, "", state.doc.program_scene) is .Some(scene) {
         switch_program(mut state, scene)
@@ -674,41 +785,128 @@ pub fn ControlRuntime.poll(mut control: ControlRuntime, mut state: bobs.shell.Sh
 }
 
 pub fn ControlRuntime.close(move control: ControlRuntime) needs { std.sys.Net, std.sys.Clock } {
-    let ControlRuntime { servers, .. } = control
+    let ControlRuntime { servers, scripts, loaded, .. } = control
+    let managers = move scripts
+    if !managers.is_empty() {
+        for script in loaded {
+            try {
+                managers[0u64].unload_script(script.id)?
+            } catch {
+                bobs.script.ScriptError { .. } => continue
+            }
+        }
+    }
     servers.drain_with(|move server| { server.close() })
 }
 
 pub linear struct SafetySession {
     guard: bobs.studio.SafeModeGuard
     path: str
+    lock: Vec<std.os.Fd>
+    secondary: bool
+    journal: Vec<str>
+    recovered: Vec<str>
     pub policy: bobs.studio.SafeModePolicy
     pub problem: str
 }
 
+priv fn journal_path(path: str) -> str {
+    "$path.journal"
+}
+
+priv fn saved_text(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try read_bounded_text(path, max_bytes)
+    text
+}
+
+priv fn save_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
 pub fn SafetySession.open(path: str, forced_safe: bool) -> SafetySession needs { std.sys.Fs } {
-    let previous: Option<str> = try std.sys.Fs.read_text(path)
+    let lock = Vec.new_linear<std.os.Fd>()
+    let secondary = false
+    let problem = ""
+    match try std.sys.Fs.open("$path.lock", .ReadWriteCreate) {
+        .Ok(fd) => {
+            let locked = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+            if locked is .Err(refused) {
+                secondary = refused.kind == std.sys.IoKind.WouldBlock
+            }
+            lock.push_linear(move fd)
+        }
+        .Err(_) => problem = "The safe mode state could not be locked"
+    }
+    let previous = if secondary { Option<str>.None } else { saved_text(path, MAX_MARKER_BYTES) }
     let guard = bobs.studio.SafeModeGuard.boot(previous)
     let policy = if forced_safe { bobs.studio.SafeModePolicy.restricted() } else { guard.policy() }
-    let problem = ""
+    let recovered: Vec<str> = []
+    if guard.prior_exit_dirty && saved_text(journal_path(path), MAX_JOURNAL_BYTES) is .Some(entries) {
+        for entry in entries.lines() {
+            recovered.push(entry.clone())
+        }
+    }
     try {
         guard.mark_running()?
-        std.sys.write_text(path, guard.marker())?
     } catch {
         bobs.doc.Rejected { why } => problem = why
-        std.sys.IoError { .. } => problem = "The safe mode state could not be saved"
     }
-    SafetySession { guard, path: path.clone(), policy, problem }
+    if !secondary {
+        if !save_text(path, guard.marker()) {
+            problem = "The safe mode state could not be saved"
+        }
+        let _ = save_text(journal_path(path), "")
+    }
+    SafetySession { guard, path: path.clone(), lock, secondary, journal: [], recovered, policy, problem }
+}
+
+pub fn SafetySession.note(mut session: SafetySession, event: str) needs { std.sys.Fs } {
+    if session.secondary || event.is_empty() {
+        return
+    }
+    let entry = event.replace("\n", " ").replace("\r", " ")
+    if !session.journal.is_empty() && session.journal[session.journal.len() - 1u64] == entry {
+        return
+    }
+    let kept: Vec<str> = []
+    let first: u64 = if session.journal.len() >= bobs.studio.MAX_BREADCRUMBS { session.journal.len() + 1u64 - bobs.studio.MAX_BREADCRUMBS } else { 0u64 }
+    for index in first..session.journal.len() {
+        kept.push(session.journal[index].clone())
+    }
+    kept.push(entry)
+    session.journal = move kept
+    let _ = save_text(journal_path(session.path), std.text.join(session.journal, "\n"))
+}
+
+pub fn SafetySession.crash_report(session: SafetySession, platform: str) -> Option<str> {
+    if !session.guard.prior_exit_dirty {
+        return .None
+    }
+    let report = bobs.studio.CrashReport.new(platform, CRASH_REPORT_VERSION)
+    report.last_error = "The previous session did not shut down cleanly"
+    for entry in session.recovered {
+        report.leave_breadcrumb(0u64, entry.clone())
+    }
+    .Some(report.to_text())
+}
+
+pub fn SafetySession.unlock(move session: SafetySession) needs { std.sys.Fs } {
+    let SafetySession { lock, .. } = session
+    lock.drain_with(|move fd| { std.sys.Fs.close_quiet(move fd) })
 }
 
 pub fn SafetySession.close_clean(move session: SafetySession) -> bool needs { std.sys.Fs } {
-    let SafetySession { guard, path, .. } = session
-    guard.mark_clean_shutdown()
     let saved = true
-    try {
-        std.sys.write_text(path, guard.marker())?
-    } catch {
-        std.sys.IoError { .. } => saved = false
+    if !session.secondary {
+        session.guard.mark_clean_shutdown()
+        saved = save_text(session.path, session.guard.marker())
     }
+    session.unlock()
     saved
 }
 
@@ -762,6 +960,13 @@ pub struct ColorShot {
     pub png: Vec<u8>
 }
 
+priv fn shot_side(wanted: f32, canvas: u32) -> u32 {
+    if !(wanted > 0.0f32) {
+        return std.num.min(canvas, MAX_SCREENSHOT_SIDE)
+    }
+    std.f32.min(wanted, MAX_SCREENSHOT_SIDE.to_f32()).to_u32()
+}
+
 pub fn color_source_screenshot(doc: bobs.doc.Document) -> Option<ColorShot> {
     let width = 0u32
     let height = 0u32
@@ -775,8 +980,8 @@ pub fn color_source_screenshot(doc: bobs.doc.Document) -> Option<ColorShot> {
             if source.id == item.source && source.kind is .Color { rgba: color } {
                 rgba = color
                 name = source.name.clone()
-                width = if item.source_w > 0.0f32 { item.source_w.to_u32() } else { doc.canvas_w }
-                height = if item.source_h > 0.0f32 { item.source_h.to_u32() } else { doc.canvas_h }
+                width = shot_side(item.source_w, doc.canvas_w)
+                height = shot_side(item.source_h, doc.canvas_h)
             }
         }
     }

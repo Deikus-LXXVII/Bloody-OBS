@@ -6,10 +6,13 @@ priv const AUDIO_PORT_CHANNELS: u32 = 2u32
 priv const REPORT_QUANTA: u64 = 5u64
 priv const MAX_AUDIO_BEHIND_QUANTA: u64 = 50u64
 priv const SYNC_STEP_FRAMES: u64 = 48_000u64
+priv const MAX_SYNC_FRAMES: u64 = 960_000u64
+priv const MAX_SYNC_OFFSET_NS: i64 = 20_000_000_000i64
+priv const DEFAULT_DEVICE_UID: str = "default"
+pub const MAX_METERED_STRIPS: u64 = 128u64
 priv const SIGNED_NANOS_PER_SECOND: i64 = 1_000_000_000i64
 priv const PLAN_QUEUE: u64 = 16u64
 priv const IDLE_AUDIO_WAIT_NS: u64 = 100_000_000u64
-priv const REPORT_QUEUE: u64 = 4u64
 
 pub struct StripRequest {
     pub source: bobs.base.SourceId
@@ -22,6 +25,7 @@ pub struct StripRequest {
 pub struct AudioPlan {
     pub strips: Vec<StripRequest>
     pub encoder: u64
+    pub sequence: u64 = 0u64
 }
 
 priv struct OpenStrip {
@@ -62,7 +66,7 @@ priv fn strip_controls(doc: bobs.doc.Document, source: bobs.base.SourceId) -> bo
         muted: doc.audio_strips[index].muted
         mono_downmix: doc.audio_strips[index].mono
         balance: doc.audio_strips[index].balance
-        sync_offset_signed_frames: doc.audio_strips[index].sync_ns * bobs.mix.SAMPLE_RATE_HZ.to_i64() / SIGNED_NANOS_PER_SECOND
+        sync_offset_signed_frames: std.num.clamp(doc.audio_strips[index].sync_ns, -MAX_SYNC_OFFSET_NS, MAX_SYNC_OFFSET_NS) * bobs.mix.SAMPLE_RATE_HZ.to_i64() / SIGNED_NANOS_PER_SECOND
         track_mask: doc.audio_strips[index].tracks
         monitor_mode: mix_monitor(doc.audio_strips[index].monitor)
     }
@@ -73,8 +77,12 @@ priv fn process_id(app: str) -> u64 {
     parsed ?? 0u64
 }
 
+priv fn device_uid(uid: str) -> str {
+    if uid == DEFAULT_DEVICE_UID { "" } else { uid.clone() }
+}
+
 priv fn push_request(mut strips: Vec<StripRequest>, doc: bobs.doc.Document, source: bobs.base.SourceId, kind: u32, uid: str, app: u64) {
-    strips.push(StripRequest { source, kind, uid: uid.clone(), app, controls: strip_controls(doc, source) })
+    strips.push(StripRequest { source, kind, uid: device_uid(uid), app, controls: strip_controls(doc, source) })
 }
 
 priv fn push_device(mut strips: Vec<StripRequest>, doc: bobs.doc.Document, device: Option<str>, kind: u32, slot: u32) {
@@ -185,7 +193,8 @@ priv fn needed_sync_frames(plan: AudioPlan) -> u64 {
         let magnitude = if offset < 0i64 { (0i64 - offset).to_u64() } else { offset.to_u64() }
         widest = std.num.max(widest, magnitude)
     }
-    (widest / SYNC_STEP_FRAMES + 1u64) * SYNC_STEP_FRAMES
+    let rounded = (std.num.min(widest, MAX_SYNC_FRAMES) + SYNC_STEP_FRAMES - 1u64) / SYNC_STEP_FRAMES * SYNC_STEP_FRAMES
+    std.num.min(std.num.max(rounded, SYNC_STEP_FRAMES), MAX_SYNC_FRAMES)
 }
 
 priv fn AudioRuntime.fit_monitor(mut runtime: AudioRuntime, plan: AudioPlan) needs { bobs.port.AudioIo } {
@@ -208,21 +217,30 @@ priv fn AudioRuntime.fit_monitor(mut runtime: AudioRuntime, plan: AudioPlan) nee
     }
 }
 
+priv fn apply_controls(mut mixer: bobs.mix.Mixer, plan: AudioPlan) fails { bobs.mix.MixError } {
+    for index in 0u64..plan.strips.len() {
+        mixer.set_controls(index, plan.strips[index].controls)?
+    }
+}
+
 pub fn AudioRuntime.reconcile(mut runtime: AudioRuntime, plan: AudioPlan) needs { bobs.port.AudioIo } fails { bobs.mix.MixError } {
     let layout_changed = !runtime.same_layout(plan)
     let sync_frames = needed_sync_frames(plan)
-    if layout_changed {
-        runtime.reopen(plan)
-    }
     let count = std.num.max(plan.strips.len(), 1u64)
     if layout_changed || sync_frames > runtime.sync_capacity {
-        runtime.mixer[0u64] = bobs.mix.Mixer.new(count, sync_frames, bobs.mix.JitterPolicy {})?
-        runtime.meters = bobs.mix.MeterBank.new(count)
-        runtime.scratch = bobs.engine.AudioScratch.with_capacity(count)
+        let mixer = bobs.mix.Mixer.new(count, sync_frames, bobs.mix.JitterPolicy {})?
+        apply_controls(mut mixer, plan)?
+        let meters = bobs.mix.MeterBank.new(count)
+        let scratch = bobs.engine.AudioScratch.with_capacity(count)
+        if layout_changed {
+            runtime.reopen(plan)
+        }
+        runtime.mixer[0u64] = move mixer
+        runtime.meters = move meters
+        runtime.scratch = move scratch
         runtime.sync_capacity = sync_frames
-    }
-    for index in 0u64..plan.strips.len() {
-        runtime.mixer[0u64].set_controls(index, plan.strips[index].controls)?
+    } else {
+        apply_controls(mut runtime.mixer[0u64], plan)?
     }
     runtime.fit_monitor(plan)
     runtime.graph.strips.clear()
@@ -249,22 +267,6 @@ pub fn AudioRuntime.tick(mut runtime: AudioRuntime, pts_ns: u64) needs { bobs.po
     bobs.engine.audio_tick(runtime.graph, mut runtime.mixer[0u64], runtime.meters, mut runtime.scratch, runtime.control, pts_ns)?
 }
 
-pub fn AudioRuntime.readings(runtime: AudioRuntime) -> Vec<bobs.shell.StripMeter> {
-    let readings: Vec<bobs.shell.StripMeter> = []
-    for index in 0u64..runtime.ports.len() {
-        let reading = runtime.meters.strip(index)
-        readings.push(bobs.shell.StripMeter {
-            source: runtime.ports[index].source
-            peak_db: reading.peak_db
-            rms_db: reading.rms_db
-            peak_hold_db: reading.peak_hold_db
-            magnitude_db: reading.magnitude_db
-            clipped: reading.clipped
-        })
-    }
-    readings
-}
-
 pub fn AudioRuntime.close(mut runtime: AudioRuntime) needs { bobs.port.AudioIo } {
     for open in runtime.ports {
         if open.port != 0u64 {
@@ -281,20 +283,98 @@ pub fn AudioRuntime.close(mut runtime: AudioRuntime) needs { bobs.port.AudioIo }
     }
 }
 
+pub struct MeterBoard {
+    sequence: Atomic<u32>
+    pub updates: Atomic<u64>
+    count: Atomic<u32>
+    sources: Vec<Atomic<u32>>
+    peak: Vec<Atomic<u32>>
+    rms: Vec<Atomic<u32>>
+    peak_hold: Vec<Atomic<u32>>
+    magnitude: Vec<Atomic<u32>>
+    clipped: Vec<Atomic<u32>>
+}
+
+pub fn MeterBoard.new() -> MeterBoard {
+    MeterBoard {
+        sequence: Atomic.new(0u32)
+        updates: Atomic.new(0u64)
+        count: Atomic.new(0u32)
+        sources: std.Vec.zeroed_atomic_u32(MAX_METERED_STRIPS)
+        peak: std.Vec.zeroed_atomic_u32(MAX_METERED_STRIPS)
+        rms: std.Vec.zeroed_atomic_u32(MAX_METERED_STRIPS)
+        peak_hold: std.Vec.zeroed_atomic_u32(MAX_METERED_STRIPS)
+        magnitude: std.Vec.zeroed_atomic_u32(MAX_METERED_STRIPS)
+        clipped: std.Vec.zeroed_atomic_u32(MAX_METERED_STRIPS)
+    }
+}
+
+priv fn store_board_slot(slot: Atomic<u32>, value: u32) {
+    slot.store(value, .Release)
+}
+
+priv fn load_board_slot(slot: Atomic<u32>) -> u32 {
+    slot.load(.Acquire)
+}
+
+pub fn AudioRuntime.publish_meters(runtime: AudioRuntime, board: MeterBoard) {
+    let count = std.num.min(runtime.ports.len(), MAX_METERED_STRIPS)
+    let sequence = board.sequence.load(.Relaxed)
+    board.sequence.store(sequence.wrapping_add(1u32), .Release)
+    board.count.store(count.to_u32(), .Release)
+    for index in 0u64..count {
+        let reading = runtime.meters.strip(index)
+        store_board_slot(board.sources[index], runtime.ports[index].source.raw)
+        store_board_slot(board.peak[index], std.f32.to_bits(reading.peak_db))
+        store_board_slot(board.rms[index], std.f32.to_bits(reading.rms_db))
+        store_board_slot(board.peak_hold[index], std.f32.to_bits(reading.peak_hold_db))
+        store_board_slot(board.magnitude[index], std.f32.to_bits(reading.magnitude_db))
+        store_board_slot(board.clipped[index], if reading.clipped { 1u32 } else { 0u32 })
+    }
+    board.sequence.store(sequence.wrapping_add(2u32), .Release)
+    let _ = board.updates.fetch_add(1u64, .Release)
+}
+
+pub fn MeterBoard.read(board: MeterBoard) -> Option<Vec<bobs.shell.StripMeter>> {
+    let before = board.sequence.load(.Acquire)
+    if (before & 1u32) != 0u32 {
+        return .None
+    }
+    let count = std.num.min(board.count.load(.Acquire).to_u64(), MAX_METERED_STRIPS)
+    let readings: Vec<bobs.shell.StripMeter> = []
+    for index in 0u64..count {
+        readings.push(bobs.shell.StripMeter {
+            source: bobs.base.SourceId { raw: load_board_slot(board.sources[index]) }
+            peak_db: std.f32.from_bits(load_board_slot(board.peak[index]))
+            rms_db: std.f32.from_bits(load_board_slot(board.rms[index]))
+            peak_hold_db: std.f32.from_bits(load_board_slot(board.peak_hold[index]))
+            magnitude_db: std.f32.from_bits(load_board_slot(board.magnitude[index]))
+            clipped: load_board_slot(board.clipped[index]) != 0u32
+        })
+    }
+    if board.sequence.load(.Acquire) != before {
+        return .None
+    }
+    .Some(readings)
+}
+
 pub struct AudioLink {
     pub plans: std.sync.Channel<AudioPlan>
-    pub reports: std.sync.Channel<Vec<bobs.shell.StripMeter>>
+    pub meters: MeterBoard
+    pub acknowledged_plan: Atomic<u64>
+    pub refused: Atomic<u64>
+    pub monitor_refused: Atomic<bool>
+    pub xruns: Atomic<u64>
     pub stop: Atomic<bool>
 }
 
 pub fn AudioLink.new() -> AudioLink {
-    AudioLink { plans: std.sync.Channel.new(PLAN_QUEUE), reports: std.sync.Channel.new(REPORT_QUEUE), stop: Atomic.new(false) }
+    AudioLink { plans: std.sync.Channel.new(PLAN_QUEUE), meters: MeterBoard.new(), acknowledged_plan: Atomic.new(0u64), refused: Atomic.new(0u64), monitor_refused: Atomic.new(false), xruns: Atomic.new(0u64), stop: Atomic.new(false) }
 }
 
 pub fn AudioLink.close(move link: AudioLink) {
-    let AudioLink { plans, reports, .. } = link
+    let AudioLink { plans, .. } = link
     plans.release()
-    reports.release()
 }
 
 priv fn latest_plan(link: AudioLink) -> Option<AudioPlan> {
@@ -323,11 +403,16 @@ pub fn audio_thread(link: AudioLink) -> bool needs { bobs.port.Clock, bobs.port.
     let quantum: u64 = 0u64
     while !link.stop.load(.Acquire) {
         if latest_plan(link) is .Some(plan) {
+            let sequence = plan.sequence
             try {
                 runtime.reconcile(plan)?
+                link.acknowledged_plan.store(sequence, .Release)
             } catch {
                 bobs.mix.MixError { .. } => healthy = false
             }
+            link.refused.store(runtime.refused, .Release)
+            link.monitor_refused.store(runtime.monitor_refused, .Release)
+            runtime.publish_meters(link.meters)
         }
         if runtime.is_idle() {
             let _ = bobs.port.AudioIo.wait(bobs.port.Clock.now_ns() + IDLE_AUDIO_WAIT_NS)
@@ -352,7 +437,8 @@ pub fn audio_thread(link: AudioLink) -> bool needs { bobs.port.Clock, bobs.port.
         }
         quantum += 1u64
         if quantum % REPORT_QUANTA == 0u64 {
-            let _ = link.reports.try_send(runtime.readings())
+            link.xruns.store(runtime.control.xruns.load(.Relaxed), .Release)
+            runtime.publish_meters(link.meters)
         }
     }
     runtime.close()
