@@ -1,0 +1,578 @@
+namespace bobs.ctl;
+
+priv fn sample_platform() -> Platform {
+    Platform {
+        name: "macos",
+        description: "macOS 27",
+        obs_version: "33.0.1",
+        websocket_version: "5.5.2",
+    }
+}
+
+priv fn sample_state() -> State {
+    let gameplay_items: Vec<SceneItem> = []
+    gameplay_items.push(SceneItem { id: bobs.base.ItemId { raw: 1u32 }, input: bobs.base.SourceId { raw: 10u32 }, enabled: true })
+    gameplay_items.push(SceneItem { id: bobs.base.ItemId { raw: 2u32 }, input: bobs.base.SourceId { raw: 11u32 }, enabled: false })
+    let scenes: Vec<Scene> = []
+    scenes.push(Scene { id: bobs.base.SceneId { raw: 1u32 }, uuid: "scene-gameplay", name: "Gameplay", items: gameplay_items })
+    scenes.push(Scene { id: bobs.base.SceneId { raw: 2u32 }, uuid: "scene-intermission", name: "Intermission", items: [] })
+    let inputs: Vec<Input> = []
+    inputs.push(Input { id: bobs.base.SourceId { raw: 10u32 }, uuid: "input-mic", name: "Mic \"A\"", kind: "coreaudio_input_capture", has_audio: true, muted: false, volume_mul: 1.0 })
+    inputs.push(Input { id: bobs.base.SourceId { raw: 11u32 }, uuid: "input-logo", name: "Logo", kind: "image_source", has_audio: false, muted: false, volume_mul: 1.0 })
+    let profiles: Vec<str> = []
+    profiles.push("Default")
+    let collections: Vec<str> = []
+    collections.push("Untitled")
+    collections.push("Podcast")
+    State {
+        platform: sample_platform(),
+        stats: Stats {
+            cpu_percent: 3.5,
+            memory_megabytes: 118.0,
+            free_disk_megabytes: 1024.0,
+            active_fps: 60.0,
+            average_render_ms: 1.25,
+            render_skipped_frames: 1u64,
+            render_total_frames: 600u64,
+            output_skipped_frames: 2u64,
+            output_total_frames: 598u64,
+        },
+        scenes,
+        inputs,
+        program: bobs.base.SceneId { raw: 1u32 },
+        preview: bobs.base.SceneId { raw: 1u32 },
+        studio_mode: false,
+        record: Output.idle(),
+        record_path: "/tmp/take.mp4",
+        stream: Output.idle(),
+        replay_buffer_available: true,
+        replay_buffer_active: false,
+        profiles: Catalog { current: "Default", names: profiles },
+        collections: Catalog { current: "Untitled", names: collections },
+    }
+}
+
+priv fn parsed(message: str) -> std.json.Value {
+    let outcome = try std.json.Value.parse(message)
+    let .Ok(value) = outcome else {
+        assert false
+        return std.json.Value.Null
+    }
+    value.clone()
+}
+
+priv fn member(value: std.json.Value, key: str) -> std.json.Value {
+    if value.get_view(key) is .Some(found) {
+        found.to_owned()
+    } else {
+        std.json.Value.Null
+    }
+}
+
+priv fn element(value: std.json.Value, index: u64) -> std.json.Value {
+    if value.at_view(index) is .Some(found) {
+        found.to_owned()
+    } else {
+        std.json.Value.Null
+    }
+}
+
+priv fn text_of(value: std.json.Value, key: str) -> str {
+    let found = member(value, key)
+    found.as_str() ?? "<absent>"
+}
+
+priv fn number_of(value: std.json.Value, key: str) -> u64 {
+    let found = member(value, key)
+    found.as_u64() ?? 999_999u64
+}
+
+priv fn flag_of(value: std.json.Value, key: str) -> bool {
+    let found = member(value, key)
+    let .Some(flag) = found.as_bool() else {
+        assert false
+        return false
+    }
+    flag
+}
+
+priv fn identified(mut state: State) -> Session {
+    let greeting = Session.open(sample_platform(), .None)
+    let session = greeting.session
+    let reply = session.receive(mut state, r#"{"op":1,"d":{"rpcVersion":1}}"#)
+    assert reply.close.is_none()
+    assert session.phase == Phase.Identified
+    session
+}
+
+priv fn request(mut session: Session, mut state: State, request_type: str, request_data: str) -> std.json.Value {
+    let message = if request_data.is_empty() {
+        "{\"op\":6,\"d\":{\"requestType\":\"$request_type\",\"requestId\":\"r1\"}}"
+    } else {
+        "{\"op\":6,\"d\":{\"requestType\":\"$request_type\",\"requestId\":\"r1\",\"requestData\":$request_data}}"
+    }
+    let reply = session.receive(mut state, message)
+    assert reply.close.is_none()
+    assert reply.messages.len() == 1
+    let envelope = parsed(reply.messages[0u64])
+    assert number_of(envelope, "op") == 7u64
+    let body = member(envelope, "d")
+    assert text_of(body, "requestType") == request_type
+    assert text_of(body, "requestId") == "r1"
+    body
+}
+
+priv fn expect_status(mut session: Session, mut state: State, request_type: str, request_data: str, code: u64) needs { std.test.Asserts } {
+    let body = request(mut session, mut state, request_type, request_data)
+    let status = member(body, "requestStatus")
+    let actual = number_of(status, "code")
+    std.test.assert_eq("$request_type $request_data", actual, code)
+    assert flag_of(status, "result") == (code == 100u64)
+}
+
+priv fn response_of(mut session: Session, mut state: State, request_type: str, request_data: str) -> std.json.Value {
+    let body = request(mut session, mut state, request_type, request_data)
+    assert number_of(member(body, "requestStatus"), "code") == 100u64
+    member(body, "responseData")
+}
+
+priv fn expect_close(greeting_phase_identified: bool, message: str, expected: CloseCode) needs { std.test.Asserts } {
+    let state = sample_state()
+    let greeting = Session.open(sample_platform(), .None)
+    let session = greeting.session
+    if greeting_phase_identified {
+        session = identified(mut state)
+    }
+    let reply = session.receive(mut state, message)
+    std.test.assert_eq(message, reply.close, Option.Some(expected))
+    assert session.phase == Phase.Closed
+    assert reply.messages.is_empty()
+    assert reply.actions.is_empty()
+}
+
+test "authentication string matches an independently computed vector" {
+    let actual = authentication_string(
+        "supersecretpassword",
+        "lM1GncleQOaCu9lT1yeUZhFYnqhsLLP1G5lAGo3ixaI=",
+        "+IxH4CnCiqpX1rM9scsNynZzbOe4KhDeYcTNS3PDaeY="
+    )
+    assert actual == "1Ct943GAT+6YQUUX47Ia/ncufilbe6+oD6lY+5kaCu4="
+}
+
+test "hello without a password omits authentication" {
+    let greeting = Session.open(sample_platform(), .None)
+    let hello = parsed(greeting.hello)
+    assert number_of(hello, "op") == 0u64
+    let data = member(hello, "d")
+    assert number_of(data, "rpcVersion") == 1u64
+    assert text_of(data, "obsWebSocketVersion") == "5.5.2"
+    assert text_of(data, "obsStudioVersion") == "33.0.1"
+    assert data.get_view("authentication").is_none()
+}
+
+test "hello identify request response round trip with authentication" {
+    let state = sample_state()
+    let greeting = Session.open(sample_platform(), .Some(Credentials { password: "hunter2", salt: "salt-value", challenge: "challenge-value" }))
+    let session = greeting.session
+    let authentication = member(member(parsed(greeting.hello), "d"), "authentication")
+    let answer = authentication_string("hunter2", text_of(authentication, "salt"), text_of(authentication, "challenge"))
+    let identify = session.receive(mut state, "{\"op\":1,\"d\":{\"rpcVersion\":1,\"authentication\":\"$answer\",\"eventSubscriptions\":4}}")
+    assert identify.close.is_none()
+    let identified_message = parsed(identify.messages[0u64])
+    assert number_of(identified_message, "op") == 2u64
+    assert number_of(member(identified_message, "d"), "negotiatedRpcVersion") == 1u64
+    assert session.subscriptions == 4u64
+    let data = response_of(mut session, mut state, "GetSceneList", "")
+    assert text_of(data, "currentProgramSceneName") == "Gameplay"
+    assert member(data, "currentPreviewSceneName").is_null()
+    let scenes = member(data, "scenes")
+    assert scenes.len() == 2
+    assert text_of(element(scenes, 0u64), "sceneName") == "Intermission"
+    assert number_of(element(scenes, 0u64), "sceneIndex") == 0u64
+    assert text_of(element(scenes, 1u64), "sceneName") == "Gameplay"
+}
+
+test "authentication rejects a wrong or missing answer" {
+    let state = sample_state()
+    let attempts: Vec<str> = []
+    attempts.push(r#"{"op":1,"d":{"rpcVersion":1}}"#)
+    attempts.push(r#"{"op":1,"d":{"rpcVersion":1,"authentication":"wrong"}}"#)
+    attempts.push(r#"{"op":1,"d":{"rpcVersion":1,"authentication":7}}"#)
+    for attempt in attempts {
+        let greeting = Session.open(sample_platform(), .Some(Credentials { password: "p", salt: "s", challenge: "c" }))
+        let session = greeting.session
+        let reply = session.receive(mut state, attempt)
+        assert reply.close == Option.Some(CloseCode.AuthenticationFailed)
+        assert session.phase == Phase.Closed
+    }
+}
+
+test "protocol violations close with the obs-websocket close codes" {
+    expect_close(false, "{", .MessageDecodeError)
+    expect_close(false, "[1]", .MessageDecodeError)
+    expect_close(false, r#"{"op":1,"d":{"rpcVersion":1}} trailing"#, .MessageDecodeError)
+    expect_close(false, r#"{"request-type":"GetVersion","message-id":"1"}"#, .UnsupportedRpcVersion)
+    expect_close(false, r#"{"d":{}}"#, .UnknownOpCode)
+    expect_close(false, r#"{"op":4,"d":{}}"#, .UnknownOpCode)
+    expect_close(false, r#"{"op":1}"#, .MissingDataField)
+    expect_close(false, r#"{"op":1,"d":3}"#, .InvalidDataFieldType)
+    expect_close(false, r#"{"op":6,"d":{"requestType":"GetVersion","requestId":"a"}}"#, .NotIdentified)
+    expect_close(false, r#"{"op":1,"d":{}}"#, .MissingDataField)
+    expect_close(false, r#"{"op":1,"d":{"rpcVersion":"1"}}"#, .InvalidDataFieldType)
+    expect_close(false, r#"{"op":1,"d":{"rpcVersion":2}}"#, .UnsupportedRpcVersion)
+    expect_close(false, r#"{"op":1,"d":{"rpcVersion":1,"eventSubscriptions":-1}}"#, .InvalidDataFieldType)
+    expect_close(true, r#"{"op":1,"d":{"rpcVersion":1}}"#, .AlreadyIdentified)
+    expect_close(true, r#"{"op":7,"d":{}}"#, .UnknownOpCode)
+    expect_close(true, r#"{"op":6,"d":{"requestType":"GetVersion"}}"#, .MissingDataField)
+    expect_close(true, r#"{"op":6,"d":{"requestId":"a"}}"#, .MissingDataField)
+    expect_close(true, r#"{"op":6,"d":{"requestType":5,"requestId":"a"}}"#, .InvalidDataFieldType)
+    expect_close(true, r#"{"op":8,"d":{"requests":[]}}"#, .MissingDataField)
+    expect_close(true, r#"{"op":8,"d":{"requestId":"b"}}"#, .MissingDataField)
+    expect_close(true, r#"{"op":8,"d":{"requestId":"b","requests":{}}}"#, .InvalidDataFieldType)
+    expect_close(true, r#"{"op":8,"d":{"requestId":"b","executionType":3,"requests":[]}}"#, .InvalidDataFieldValue)
+    expect_close(true, r#"{"op":8,"d":{"requestId":"b","haltOnFailure":1,"requests":[]}}"#, .InvalidDataFieldType)
+}
+
+test "close and opcode numbers follow the protocol table" {
+    assert CloseCode.MessageDecodeError.code() == 4002u64
+    assert CloseCode.UnsupportedRpcVersion.code() == 4010u64
+    for number in 0u64..10u64 {
+        if OpCode.from_code(number) is .Some(op) {
+            assert op.code() == number
+        } else {
+            assert number == 4u64
+        }
+    }
+}
+
+test "a closed session ignores further messages" {
+    let state = sample_state()
+    let session = identified(mut state)
+    let first = session.receive(mut state, "not json")
+    assert first.close == Option.Some(CloseCode.MessageDecodeError)
+    let second = session.receive(mut state, r#"{"op":6,"d":{"requestType":"StartRecord","requestId":"z"}}"#)
+    assert second.close.is_none()
+    assert second.messages.is_empty()
+    assert !state.record.active
+}
+
+test "every advertised request type is understood by the parser" {
+    let advertised = request_types()
+    assert advertised.len() == 28
+    let absent = std.json.Value.Null
+    for name in advertised {
+        let understood = true
+        try {
+            let _ = parse_command(name, absent)?
+        } catch {
+            Rejection { status, .. } => {
+                understood = status != Status.UnknownRequestType
+            }
+        }
+        std.test.assert_eq(name, understood, true)
+    }
+}
+
+test "version and stats describe the server" {
+    let state = sample_state()
+    let session = identified(mut state)
+    let version = response_of(mut session, mut state, "GetVersion", "")
+    assert number_of(version, "rpcVersion") == 1u64
+    assert member(version, "availableRequests").len() == 28
+    assert text_of(version, "platform") == "macos"
+    let stats = response_of(mut session, mut state, "GetStats", "")
+    assert number_of(stats, "renderTotalFrames") == 600u64
+    let cpu = member(stats, "cpuUsage")
+    assert (cpu.as_f64() ?? 0.0) == 3.5
+    assert number_of(stats, "webSocketSessionIncomingMessages") == 3u64
+    assert number_of(stats, "webSocketSessionOutgoingMessages") == 3u64
+}
+
+test "request errors use the documented status codes" {
+    let state = sample_state()
+    let session = identified(mut state)
+    expect_status(mut session, mut state, "NoSuchRequest", "", 204u64)
+    expect_status(mut session, mut state, "", "", 203u64)
+    expect_status(mut session, mut state, "SetCurrentProgramScene", "", 301u64)
+    expect_status(mut session, mut state, "SetCurrentProgramScene", "{}", 300u64)
+    expect_status(mut session, mut state, "SetCurrentProgramScene", r#"{"sceneName":null}"#, 300u64)
+    expect_status(mut session, mut state, "SetCurrentProgramScene", r#"{"sceneName":4}"#, 401u64)
+    expect_status(mut session, mut state, "SetCurrentProgramScene", r#"{"sceneName":""}"#, 403u64)
+    expect_status(mut session, mut state, "SetCurrentProgramScene", r#"{"sceneName":"Missing"}"#, 600u64)
+    expect_status(mut session, mut state, "SetSceneItemEnabled", r#"{"sceneName":"Gameplay","sceneItemId":99,"sceneItemEnabled":true}"#, 600u64)
+    expect_status(mut session, mut state, "SetSceneItemEnabled", r#"{"sceneName":"Gameplay","sceneItemId":-1,"sceneItemEnabled":true}"#, 402u64)
+    expect_status(mut session, mut state, "SetSceneItemEnabled", r#"{"sceneName":"Gameplay","sceneItemId":1.5,"sceneItemEnabled":true}"#, 401u64)
+    expect_status(mut session, mut state, "SetSceneItemEnabled", r#"{"sceneName":"Gameplay","sceneItemId":1,"sceneItemEnabled":"yes"}"#, 401u64)
+    expect_status(mut session, mut state, "SetInputMute", r#"{"inputName":"Logo","inputMuted":true}"#, 604u64)
+    expect_status(mut session, mut state, "SetInputVolume", r#"{"inputUuid":"input-mic"}"#, 300u64)
+    expect_status(mut session, mut state, "SetInputVolume", r#"{"inputUuid":"input-mic","inputVolumeMul":1,"inputVolumeDb":0}"#, 404u64)
+    expect_status(mut session, mut state, "SetInputVolume", r#"{"inputUuid":"input-mic","inputVolumeMul":20.5}"#, 402u64)
+    expect_status(mut session, mut state, "SetInputVolume", r#"{"inputUuid":"input-mic","inputVolumeDb":-101}"#, 402u64)
+    expect_status(mut session, mut state, "StopRecord", "", 501u64)
+    expect_status(mut session, mut state, "StopStream", "", 501u64)
+    expect_status(mut session, mut state, "TriggerStudioModeTransition", "", 506u64)
+    expect_status(mut session, mut state, "SaveReplayBuffer", "", 501u64)
+    state.replay_buffer_available = false
+    expect_status(mut session, mut state, "SaveReplayBuffer", "", 604u64)
+    expect_status(mut session, mut state, "SetCurrentProfile", r#"{"profileName":"Nope"}"#, 600u64)
+    expect_status(mut session, mut state, "CreateProfile", r#"{"profileName":"Default"}"#, 601u64)
+    expect_status(mut session, mut state, "RemoveProfile", r#"{"profileName":"Default"}"#, 603u64)
+    expect_status(mut session, mut state, "CreateSceneCollection", r#"{"sceneCollectionName":"Podcast"}"#, 601u64)
+    expect_status(mut session, mut state, "SetCurrentSceneCollection", r#"{"sceneCollectionName":"Nope"}"#, 600u64)
+}
+
+test "program scene, scene items and inputs change through typed actions" {
+    let state = sample_state()
+    let session = identified(mut state)
+    let switched = session.receive(mut state, r#"{"op":6,"d":{"requestType":"SetCurrentProgramScene","requestId":"a","requestData":{"sceneUuid":"scene-intermission"}}}"#)
+    assert switched.actions.len() == 1
+    let routed = if switched.actions[0u64] is .SetProgramScene { scene } { scene.raw } else { 0u32 }
+    assert routed == 2u32
+    let current = response_of(mut session, mut state, "GetCurrentProgramScene", "")
+    assert text_of(current, "sceneName") == "Intermission"
+    assert text_of(current, "currentProgramSceneUuid") == "scene-intermission"
+
+    let items = member(response_of(mut session, mut state, "GetSceneItemList", r#"{"sceneName":"Gameplay"}"#), "sceneItems")
+    assert items.len() == 2
+    assert text_of(element(items, 0u64), "sourceName") == "Mic \"A\""
+    assert !flag_of(element(items, 1u64), "sceneItemEnabled")
+    expect_status(mut session, mut state, "SetSceneItemEnabled", r#"{"sceneName":"Gameplay","sceneItemId":2,"sceneItemEnabled":true}"#, 100u64)
+    assert state.scenes[0u64].items[1u64].enabled
+
+    expect_status(mut session, mut state, "SetInputMute", r#"{"inputName":"Mic \"A\"","inputMuted":true}"#, 100u64)
+    assert flag_of(response_of(mut session, mut state, "GetInputMute", r#"{"inputUuid":"input-mic"}"#), "inputMuted")
+
+    expect_status(mut session, mut state, "SetInputVolume", r#"{"inputUuid":"input-mic","inputVolumeDb":-20}"#, 100u64)
+    assert state.inputs[0u64].volume_mul > 0.0999 && state.inputs[0u64].volume_mul < 0.1001
+    expect_status(mut session, mut state, "SetInputVolume", r#"{"inputUuid":"input-mic","inputVolumeDb":-100}"#, 100u64)
+    assert state.inputs[0u64].volume_mul == 0.0
+    expect_status(mut session, mut state, "SetInputVolume", r#"{"inputUuid":"input-mic","inputVolumeMul":0.5}"#, 100u64)
+    assert state.inputs[0u64].volume_mul == 0.5
+}
+
+test "recording and streaming lifecycle" {
+    let state = sample_state()
+    let session = identified(mut state)
+    expect_status(mut session, mut state, "StartRecord", "", 100u64)
+    expect_status(mut session, mut state, "StartRecord", "", 500u64)
+    state.record.duration_ms = 3_723_045u64
+    state.record.bytes = 4096u64
+    let status = response_of(mut session, mut state, "GetRecordStatus", "")
+    assert flag_of(status, "outputActive")
+    assert text_of(status, "outputTimecode") == "01:02:03.045"
+    assert number_of(status, "outputBytes") == 4096u64
+    let stopped = response_of(mut session, mut state, "StopRecord", "")
+    assert text_of(stopped, "outputPath") == "/tmp/take.mp4"
+    assert !state.record.active
+
+    expect_status(mut session, mut state, "StartStream", "", 100u64)
+    expect_status(mut session, mut state, "StartStream", "", 500u64)
+    assert flag_of(response_of(mut session, mut state, "GetStreamStatus", ""), "outputActive")
+    expect_status(mut session, mut state, "StopStream", "", 100u64)
+    assert !state.stream.active
+
+    state.replay_buffer_active = true
+    let saved = session.receive(mut state, r#"{"op":6,"d":{"requestType":"SaveReplayBuffer","requestId":"s"}}"#)
+    assert saved.actions.len() == 1
+    let is_save = if saved.actions[0u64] is .SaveReplayBuffer { true } else { false }
+    assert is_save
+}
+
+test "studio mode toggles and transitions preview to program" {
+    let state = sample_state()
+    let session = identified(mut state)
+    assert flag_of(response_of(mut session, mut state, "ToggleStudioMode", ""), "studioModeEnabled")
+    assert flag_of(response_of(mut session, mut state, "GetStudioModeEnabled", ""), "studioModeEnabled")
+    state.preview = bobs.base.SceneId { raw: 2u32 }
+    let list = response_of(mut session, mut state, "GetSceneList", "")
+    assert text_of(list, "currentPreviewSceneName") == "Intermission"
+    expect_status(mut session, mut state, "TriggerStudioModeTransition", "", 100u64)
+    assert state.program.raw == 2u32
+    assert state.preview.raw == 1u32
+    expect_status(mut session, mut state, "SetStudioModeEnabled", r#"{"studioModeEnabled":false}"#, 100u64)
+    assert !state.studio_mode
+}
+
+test "profiles and scene collections are parsed listed and switched" {
+    let state = sample_state()
+    let session = identified(mut state)
+    expect_status(mut session, mut state, "CreateProfile", r#"{"profileName":"Night"}"#, 100u64)
+    let profiles = response_of(mut session, mut state, "GetProfileList", "")
+    assert text_of(profiles, "currentProfileName") == "Night"
+    assert member(profiles, "profiles").len() == 2
+    expect_status(mut session, mut state, "RemoveProfile", r#"{"profileName":"Night"}"#, 100u64)
+    assert state.profiles.current == "Default"
+    assert state.profiles.names.len() == 1
+    expect_status(mut session, mut state, "SetCurrentSceneCollection", r#"{"sceneCollectionName":"Podcast"}"#, 100u64)
+    expect_status(mut session, mut state, "CreateSceneCollection", r#"{"sceneCollectionName":"Charity"}"#, 100u64)
+    let collections = response_of(mut session, mut state, "GetSceneCollectionList", "")
+    assert text_of(collections, "currentSceneCollectionName") == "Charity"
+    assert member(collections, "sceneCollections").len() == 3
+}
+
+test "a serial batch sees earlier effects and reports each result" {
+    let state = sample_state()
+    let session = identified(mut state)
+    let reply = session.receive(mut state, r#"{"op":8,"d":{"requestId":"batch-1","requests":[{"requestType":"SetCurrentProgramScene","requestId":"one","requestData":{"sceneName":"Intermission"}},{"requestType":"GetCurrentProgramScene"},{"requestType":"StopRecord","requestId":"three"},{"requestType":"StartRecord"}]}}"#)
+    assert reply.close.is_none()
+    assert reply.actions.len() == 2
+    let envelope = parsed(reply.messages[0u64])
+    assert number_of(envelope, "op") == 9u64
+    let body = member(envelope, "d")
+    assert text_of(body, "requestId") == "batch-1"
+    let results = member(body, "results")
+    assert results.len() == 4
+    assert text_of(element(results, 0u64), "requestId") == "one"
+    assert element(results, 1u64).get_view("requestId").is_none()
+    assert text_of(member(element(results, 1u64), "responseData"), "sceneName") == "Intermission"
+    assert number_of(member(element(results, 2u64), "requestStatus"), "code") == 501u64
+    assert number_of(member(element(results, 3u64), "requestStatus"), "code") == 100u64
+    assert state.record.active
+}
+
+test "a halting batch stops at the first failure" {
+    let state = sample_state()
+    let session = identified(mut state)
+    let reply = session.receive(mut state, r#"{"op":8,"d":{"requestId":"batch-2","haltOnFailure":true,"executionType":1,"requests":[{"requestType":"StartStream"},{"requestType":"StartStream"},{"requestType":"StartRecord"}]}}"#)
+    let results = member(member(parsed(reply.messages[0u64]), "d"), "results")
+    assert results.len() == 2
+    assert number_of(member(element(results, 1u64), "requestStatus"), "code") == 500u64
+    assert reply.actions.len() == 1
+    assert !state.record.active
+}
+
+test "events reach only identified sessions that subscribed to their intent" {
+    let state = sample_state()
+    let session = identified(mut state)
+    let change = Action.SetInputMute { input: bobs.base.SourceId { raw: 10u32 }, muted: true }
+    state.apply(change)
+    let .Some(event) = Event.after(state, change) else {
+        assert false
+        return
+    }
+    let .Some(message) = session.publish(event) else {
+        assert false
+        return
+    }
+    let envelope = parsed(message)
+    assert number_of(envelope, "op") == 5u64
+    let body = member(envelope, "d")
+    assert text_of(body, "eventType") == "InputMuteStateChanged"
+    assert number_of(body, "eventIntent") == 8u64
+    assert flag_of(member(body, "eventData"), "inputMuted")
+
+    let reply = session.receive(mut state, r#"{"op":3,"d":{"eventSubscriptions":4}}"#)
+    assert number_of(parsed(reply.messages[0u64]), "op") == 2u64
+    assert session.publish(event).is_none()
+
+    let greeting = Session.open(sample_platform(), .None)
+    let waiting = greeting.session
+    assert waiting.publish(event).is_none()
+}
+
+test "each state changing action has a matching event" {
+    let state = sample_state()
+    state.studio_mode = true
+    let actions: Vec<Action> = []
+    actions.push(Action.SetProgramScene { scene: bobs.base.SceneId { raw: 2u32 } })
+    actions.push(Action.SetSceneItemEnabled { scene: bobs.base.SceneId { raw: 1u32 }, item: bobs.base.ItemId { raw: 1u32 }, enabled: false })
+    actions.push(Action.SetInputVolume { input: bobs.base.SourceId { raw: 10u32 }, mul: 0.0 })
+    actions.push(Action.StartRecord)
+    actions.push(Action.StopStream)
+    actions.push(Action.SetStudioMode { enabled: false })
+    actions.push(Action.TriggerTransition)
+    actions.push(Action.SetProfile { name: "Default" })
+    actions.push(Action.SetSceneCollection { name: "Podcast" })
+    let names: Vec<str> = []
+    for action in actions {
+        state.apply(action)
+        if Event.after(state, action) is .Some(event) {
+            let data = parsed(event.data)
+            assert data.is_object()
+            names.push(event.kind.clone())
+        }
+    }
+    assert std.text.join(names, " ") == "CurrentProgramSceneChanged SceneItemEnableStateChanged InputVolumeChanged RecordStateChanged StreamStateChanged StudioModeStateChanged CurrentProgramSceneChanged CurrentProfileChanged CurrentSceneCollectionChanged"
+    assert Event.after(state, Action.SaveReplayBuffer).is_none()
+}
+
+priv fn expect_hotkey(event: Option<HotkeyEvent>, action: str, phase: HotkeyPhase) {
+    let .Some(found) = event else {
+        assert false
+        return
+    }
+    assert found.action == action
+    assert found.phase == phase
+}
+
+test "hotkey bindings are conflict free" {
+    let registry = HotkeyRegistry.new()
+    let chord = Chord.new(15u32, MODIFIER_CONTROL | MODIFIER_SHIFT)
+    try {
+        registry.bind(chord, "record.toggle", .OnPress)?
+        registry.bind(chord, "record.toggle", .OnPress)?
+        registry.bind(Chord.new(15u32, MODIFIER_CONTROL), "stream.toggle", .OnPress)?
+    } catch {
+        HotkeyConflict { .. } => {
+            assert false
+        }
+    }
+    let conflicting = ""
+    try {
+        registry.bind(chord, "stream.toggle", .OnPress)?
+    } catch {
+        HotkeyConflict { bound_action, .. } => {
+            conflicting = bound_action.clone()
+        }
+    }
+    assert conflicting == "record.toggle"
+    assert registry.action_for(chord) == Option.Some("record.toggle")
+    assert registry.action_for(Chord.new(15u32, MODIFIER_ALT)).is_none()
+    assert registry.unbind(chord)
+    assert !registry.unbind(chord)
+    assert registry.action_for(chord).is_none()
+}
+
+test "press bindings fire once and ignore auto repeat" {
+    let registry = HotkeyRegistry.new()
+    try {
+        registry.bind(Chord.new(1u32, 0u32), "scene.next", .OnPress)?
+        registry.bind(Chord.new(2u32, 0u32), "replay.save", .OnRelease)?
+    } catch {
+        HotkeyConflict { .. } => {
+            assert false
+        }
+    }
+    expect_hotkey(registry.key_down(1u32, 1024u32), "scene.next", .Triggered)
+    assert registry.key_down(1u32, 0u32).is_none()
+    assert registry.key_up(1u32).is_none()
+    expect_hotkey(registry.key_down(1u32, 0u32), "scene.next", .Triggered)
+    assert registry.key_down(2u32, 0u32).is_none()
+    expect_hotkey(registry.key_up(2u32), "replay.save", .Triggered)
+    assert registry.key_up(2u32).is_none()
+    assert registry.key_down(3u32, 0u32).is_none()
+}
+
+test "push to talk disengages even when modifiers or bindings change first" {
+    let registry = HotkeyRegistry.new()
+    let chord = Chord.new(49u32, MODIFIER_SUPER)
+    try {
+        registry.bind(chord, "mic.talk", .Hold)?
+        registry.bind(Chord.new(50u32, 0u32), "mic.mute", .Hold)?
+    } catch {
+        HotkeyConflict { .. } => {
+            assert false
+        }
+    }
+    assert registry.key_down(49u32, 0u32).is_none()
+    assert registry.key_up(49u32).is_none()
+    expect_hotkey(registry.key_down(49u32, MODIFIER_SUPER), "mic.talk", .Engaged)
+    assert registry.unbind(chord)
+    expect_hotkey(registry.key_up(49u32), "mic.talk", .Disengaged)
+    expect_hotkey(registry.key_down(50u32, 0u32), "mic.mute", .Engaged)
+    let released = registry.release_all()
+    assert released.len() == 1
+    assert released[0u64].action == "mic.mute"
+    assert released[0u64].phase == HotkeyPhase.Disengaged
+    assert registry.key_up(50u32).is_none()
+}
