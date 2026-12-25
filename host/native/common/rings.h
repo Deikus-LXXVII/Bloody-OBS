@@ -11,14 +11,18 @@
 #define BH_ERROR_BUF_CAP 256u
 
 typedef struct BhSourceMailbox {
-    _Atomic uint64_t seq;
+    _Atomic uint64_t version;
     _Atomic uint32_t occupied;
-    BhSourceFrame slots[2];
-    _Atomic uint32_t active_slot;
+    BhSourceFrame frame;
 } BhSourceMailbox;
 
+typedef struct BhEventSlot {
+    _Atomic uint64_t seq;
+    BhEvent event;
+} BhEventSlot;
+
 typedef struct BhEventRing {
-    BhEvent entries[BH_EVENT_RING_CAP];
+    BhEventSlot entries[BH_EVENT_RING_CAP];
     _Atomic uint64_t head;
     _Atomic uint64_t tail;
 } BhEventRing;

@@ -7,6 +7,30 @@ static _Thread_local size_t g_last_error_len = 0;
 
 static BhSourceMailbox g_mailboxes[BH_MAX_SOURCES];
 static BhEventRing g_event_ring;
+static _Atomic uint32_t g_event_ring_ready = 0u;
+
+static void bh_event_ring_ensure_init(void) {
+    if (atomic_load_explicit(&g_event_ring_ready, memory_order_acquire) != 0u) {
+        return;
+    }
+    uint32_t expected = 0u;
+    if (atomic_compare_exchange_strong_explicit(
+            &g_event_ring_ready,
+            &expected,
+            1u,
+            memory_order_acq_rel,
+            memory_order_acquire)) {
+        for (uint64_t i = 0; i < BH_EVENT_RING_CAP; ++i) {
+            atomic_store_explicit(&g_event_ring.entries[i].seq, i, memory_order_relaxed);
+        }
+        atomic_store_explicit(&g_event_ring.head, 0u, memory_order_relaxed);
+        atomic_store_explicit(&g_event_ring.tail, 0u, memory_order_relaxed);
+        atomic_store_explicit(&g_event_ring_ready, 2u, memory_order_release);
+    } else {
+        while (atomic_load_explicit(&g_event_ring_ready, memory_order_acquire) != 2u) {
+        }
+    }
+}
 
 void bh_common_set_error(const char *message) {
     if (message == NULL) {
@@ -35,12 +59,15 @@ uint64_t bh_common_get_error(uint8_t *msg, size_t cap) {
 void bh_common_reset(void) {
     for (uint32_t i = 0; i < BH_MAX_SOURCES; ++i) {
         atomic_store_explicit(&g_mailboxes[i].occupied, 0u, memory_order_relaxed);
-        atomic_store_explicit(&g_mailboxes[i].seq, 0u, memory_order_relaxed);
-        atomic_store_explicit(&g_mailboxes[i].active_slot, 0u, memory_order_relaxed);
-        memset(g_mailboxes[i].slots, 0, sizeof(g_mailboxes[i].slots));
+        atomic_store_explicit(&g_mailboxes[i].version, 0u, memory_order_relaxed);
+        memset(&g_mailboxes[i].frame, 0, sizeof(g_mailboxes[i].frame));
+    }
+    for (uint64_t i = 0; i < BH_EVENT_RING_CAP; ++i) {
+        atomic_store_explicit(&g_event_ring.entries[i].seq, i, memory_order_relaxed);
     }
     atomic_store_explicit(&g_event_ring.head, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_event_ring.tail, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_event_ring_ready, 2u, memory_order_release);
 }
 
 void bh_common_mailbox_publish(uint32_t slot_index, const BhSourceFrame *frame) {
@@ -48,19 +75,23 @@ void bh_common_mailbox_publish(uint32_t slot_index, const BhSourceFrame *frame) 
         return;
     }
     BhSourceMailbox *box = &g_mailboxes[slot_index];
-    uint32_t current = atomic_load_explicit(&box->active_slot, memory_order_relaxed);
-    uint32_t next_slot = current ^ 1u;
-    box->slots[next_slot] = *frame;
-    atomic_store_explicit(&box->active_slot, next_slot, memory_order_release);
-    atomic_store_explicit(&box->seq, frame->seq, memory_order_release);
-    atomic_store_explicit(&box->occupied, 1u, memory_order_release);
+    uint64_t v = atomic_load_explicit(&box->version, memory_order_relaxed);
+    atomic_store_explicit(&box->version, v + 1u, memory_order_release);
+    atomic_thread_fence(memory_order_release);
+    box->frame = *frame;
+    atomic_store_explicit(&box->occupied, 1u, memory_order_relaxed);
+    atomic_store_explicit(&box->version, v + 2u, memory_order_release);
 }
 
 void bh_common_mailbox_clear(uint32_t slot_index) {
     if (slot_index >= BH_MAX_SOURCES) {
         return;
     }
-    atomic_store_explicit(&g_mailboxes[slot_index].occupied, 0u, memory_order_release);
+    BhSourceMailbox *box = &g_mailboxes[slot_index];
+    uint64_t v = atomic_load_explicit(&box->version, memory_order_relaxed);
+    atomic_store_explicit(&box->version, v + 1u, memory_order_release);
+    atomic_store_explicit(&box->occupied, 0u, memory_order_relaxed);
+    atomic_store_explicit(&box->version, v + 2u, memory_order_release);
 }
 
 uint64_t bh_common_mailbox_latch_all(BhSourceFrame *out_frames, size_t cap) {
@@ -70,12 +101,27 @@ uint64_t bh_common_mailbox_latch_all(BhSourceFrame *out_frames, size_t cap) {
     uint64_t written = 0;
     for (uint32_t i = 0; i < BH_MAX_SOURCES && written < cap; ++i) {
         BhSourceMailbox *box = &g_mailboxes[i];
-        if (atomic_load_explicit(&box->occupied, memory_order_acquire) == 0u) {
-            continue;
+        BhSourceFrame snapshot;
+        uint32_t occupied = 0u;
+        for (uint32_t tries = 0; tries < 64u; ++tries) {
+            uint64_t v1 = atomic_load_explicit(&box->version, memory_order_acquire);
+            if ((v1 & 1u) != 0u) {
+                continue;
+            }
+            occupied = atomic_load_explicit(&box->occupied, memory_order_relaxed);
+            if (occupied != 0u) {
+                snapshot = box->frame;
+            }
+            atomic_thread_fence(memory_order_acquire);
+            uint64_t v2 = atomic_load_explicit(&box->version, memory_order_acquire);
+            if (v1 == v2) {
+                if (occupied != 0u) {
+                    out_frames[written] = snapshot;
+                    written += 1;
+                }
+                break;
+            }
         }
-        uint32_t slot = atomic_load_explicit(&box->active_slot, memory_order_acquire);
-        out_frames[written] = box->slots[slot];
-        written += 1;
     }
     return written;
 }
@@ -84,27 +130,53 @@ void bh_common_event_push(const BhEvent *event) {
     if (event == NULL) {
         return;
     }
-    uint64_t tail = atomic_load_explicit(&g_event_ring.tail, memory_order_relaxed);
-    uint64_t head = atomic_load_explicit(&g_event_ring.head, memory_order_acquire);
-    if (tail - head >= BH_EVENT_RING_CAP) {
-        return;
+    bh_event_ring_ensure_init();
+    uint64_t mask = BH_EVENT_RING_CAP - 1u;
+    uint64_t pos = atomic_load_explicit(&g_event_ring.tail, memory_order_relaxed);
+    for (;;) {
+        BhEventSlot *slot = &g_event_ring.entries[pos & mask];
+        uint64_t seq = atomic_load_explicit(&slot->seq, memory_order_acquire);
+        int64_t diff = (int64_t)(seq - pos);
+        if (diff == 0) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &g_event_ring.tail,
+                    &pos,
+                    pos + 1u,
+                    memory_order_relaxed,
+                    memory_order_relaxed)) {
+                slot->event = *event;
+                atomic_store_explicit(&slot->seq, pos + 1u, memory_order_release);
+                return;
+            }
+        } else if (diff < 0) {
+            return;
+        } else {
+            pos = atomic_load_explicit(&g_event_ring.tail, memory_order_relaxed);
+        }
     }
-    g_event_ring.entries[tail & (BH_EVENT_RING_CAP - 1u)] = *event;
-    atomic_store_explicit(&g_event_ring.tail, tail + 1u, memory_order_release);
 }
 
 uint64_t bh_common_event_poll(BhEvent *out_events, size_t cap) {
     if (out_events == NULL || cap == 0) {
         return 0;
     }
-    uint64_t head = atomic_load_explicit(&g_event_ring.head, memory_order_relaxed);
-    uint64_t tail = atomic_load_explicit(&g_event_ring.tail, memory_order_acquire);
-    uint64_t available = tail - head;
-    uint64_t count = available < cap ? available : cap;
-    for (uint64_t i = 0; i < count; ++i) {
-        out_events[i] = g_event_ring.entries[(head + i) & (BH_EVENT_RING_CAP - 1u)];
+    bh_event_ring_ensure_init();
+    uint64_t mask = BH_EVENT_RING_CAP - 1u;
+    uint64_t pos = atomic_load_explicit(&g_event_ring.head, memory_order_relaxed);
+    uint64_t count = 0;
+    while (count < cap) {
+        BhEventSlot *slot = &g_event_ring.entries[pos & mask];
+        uint64_t seq = atomic_load_explicit(&slot->seq, memory_order_acquire);
+        int64_t diff = (int64_t)(seq - (pos + 1u));
+        if (diff < 0) {
+            break;
+        }
+        out_events[count] = slot->event;
+        atomic_store_explicit(&slot->seq, pos + BH_EVENT_RING_CAP, memory_order_release);
+        pos += 1u;
+        count += 1u;
     }
-    atomic_store_explicit(&g_event_ring.head, head + count, memory_order_release);
+    atomic_store_explicit(&g_event_ring.head, pos, memory_order_relaxed);
     return count;
 }
 
