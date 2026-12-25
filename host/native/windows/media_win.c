@@ -816,9 +816,15 @@ static void bh_media_set_active(void *impl, bool active) {
     bh_worker_wake(&media->worker);
 }
 
-static void bh_media_destroy(void *impl) {
+static void bh_media_stop(void *impl) {
     BhMedia *media = (BhMedia *)impl;
     bh_publisher_retire(&media->publisher);
+    bh_worker_stop(&media->worker);
+}
+
+static void bh_media_destroy(void *impl) {
+    BhMedia *media = (BhMedia *)impl;
+    bh_media_stop(media);
     bh_worker_close(&media->worker);
 }
 
@@ -857,4 +863,4 @@ static void *bh_media_open(const BhSourceDesc *desc, const uint8_t *bytes, size_
     return media;
 }
 
-const BhSourceProvider bh_media_provider = {bh_media_open, bh_media_destroy, bh_media_update, bh_media_set_active, NULL};
+const BhSourceProvider bh_media_provider = {bh_media_open, bh_media_destroy, bh_media_update, bh_media_set_active, NULL, bh_media_stop};

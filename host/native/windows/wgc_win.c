@@ -157,12 +157,14 @@ static HRESULT bh_wgc_winrt_device(ID3D11Device *device, void **winrt_device) {
     return result;
 }
 
-static void bh_wgc_session_option(const BhWgc *capture, const GUID *iid, uint32_t slot, bool enabled) {
+static HRESULT bh_wgc_session_option(const BhWgc *capture, const GUID *iid, uint32_t slot, bool enabled) {
     void *options = NULL;
-    if (SUCCEEDED(bh_wgc_query(capture->session, iid, &options))) {
-        ((BhWgcPutByte)bh_wgc_method(options, slot))(options, enabled ? 1u : 0u);
+    HRESULT result = bh_wgc_query(capture->session, iid, &options);
+    if (SUCCEEDED(result)) {
+        result = ((BhWgcPutByte)bh_wgc_method(options, slot))(options, enabled ? 1u : 0u);
         bh_wgc_release(&options);
     }
+    return result;
 }
 
 HRESULT bh_wgc_start(BhWgc *capture, ID3D11Device *device, bool show_cursor) {
@@ -190,8 +192,11 @@ HRESULT bh_wgc_start(BhWgc *capture, ID3D11Device *device, bool show_cursor) {
             capture->pool, capture->item, &capture->session);
     }
     if (SUCCEEDED(result)) {
-        bh_wgc_session_option(capture, &bh_iid_session2, BH_SLOT_SESSION2_PUT_CURSOR_ENABLED, show_cursor);
-        bh_wgc_session_option(capture, &bh_iid_session3, BH_SLOT_SESSION3_PUT_BORDER_REQUIRED, false);
+        HRESULT cursor = bh_wgc_session_option(capture, &bh_iid_session2, BH_SLOT_SESSION2_PUT_CURSOR_ENABLED, show_cursor);
+        result = show_cursor ? S_OK : cursor;
+    }
+    if (SUCCEEDED(result)) {
+        (void)bh_wgc_session_option(capture, &bh_iid_session3, BH_SLOT_SESSION3_PUT_BORDER_REQUIRED, false);
         result = ((BhWgcCall)bh_wgc_method(capture->session, BH_SLOT_SESSION_START_CAPTURE))(capture->session);
     }
     return result;
@@ -243,6 +248,10 @@ void bh_wgc_stop(BhWgc *capture) {
 bool bh_wgc_resized(const BhWgc *capture, BhSizeInt32 content) {
     return content.width > 0 && content.height > 0 &&
            (content.width != capture->size.width || content.height != capture->size.height);
+}
+
+bool bh_wgc_unsupported(HRESULT result) {
+    return result == HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND) || result == REGDB_E_CLASSNOTREG || result == E_NOINTERFACE;
 }
 
 bool bh_wgc_retry_due(const BhWgcRetry *retry) {

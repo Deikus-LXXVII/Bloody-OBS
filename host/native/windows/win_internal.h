@@ -82,6 +82,7 @@ typedef struct BhWorker {
     HANDLE stop;
     HANDLE wake;
     HANDLE timer;
+    ULONGLONG close_deadline_ms;
     _Atomic long owners;
     void (*run)(void *owner);
     void (*dispose)(void *owner);
@@ -107,6 +108,7 @@ typedef struct BhSourceProvider {
     uint32_t (*update)(void *impl, const uint8_t *config, size_t config_len);
     void (*set_active)(void *impl, bool active);
     void (*poll)(void *impl);
+    void (*stop)(void *impl);
 } BhSourceProvider;
 
 #define BH_CONFIG_ENTRIES 32u
@@ -245,7 +247,9 @@ bool bh_worker_start(BhWorker *worker);
 bool bh_worker_wait(BhWorker *worker, uint64_t timeout_ns);
 bool bh_worker_stopping(const BhWorker *worker);
 void bh_worker_wake(BhWorker *worker);
+void bh_worker_stop(BhWorker *worker);
 void bh_worker_close(BhWorker *worker);
+uint32_t bh_workers_active(void);
 
 bool bh_config_parse(const uint8_t *bytes, size_t len, BhConfig *config);
 void bh_config_free(BhConfig *config);
@@ -260,6 +264,7 @@ HRESULT bh_wgc_item_for_window(HWND window, void **item);
 HRESULT bh_wgc_item_for_monitor(HMONITOR monitor, void **item);
 HRESULT bh_wgc_start(BhWgc *capture, ID3D11Device *device, bool show_cursor);
 bool bh_wgc_resized(const BhWgc *capture, BhSizeInt32 content);
+bool bh_wgc_unsupported(HRESULT result);
 bool bh_wgc_retry_due(const BhWgcRetry *retry);
 bool bh_wgc_settle(BhWgc *capture, BhWgcRetry *retry, HRESULT result);
 void *bh_wgc_latest_frame(BhWgc *capture);
