@@ -451,3 +451,128 @@ test "a raw affine is remembered until a transform command replaces it" {
         assert s.doc.items[at(s.doc, s.item)?].has_raw_xform
     }
 }
+
+priv fn scene_item_indices(d: Document, scene: bobs.base.SceneId) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for index in 0u64..d.items.len() {
+        if d.items[index].scene == scene {
+            found.push(index)
+        }
+    }
+    found
+}
+
+priv fn same_affine(left: bobs.base.Affine, right: bobs.base.Affine) -> bool {
+    left.a == right.a && left.b == right.b && left.c == right.c && left.d == right.d && left.tx == right.tx && left.ty == right.ty
+}
+
+test "duplicating a scene copies every item verbatim, remaps groups and is one undo step" {
+    let s = stage()?
+    let group = add_group(mut s.doc, s.main, "Folder")?
+    set_transform(mut s.doc, group, Transform { pos_x: 100.0f32, pos_y: 50.0f32, scale_x: 0.5f32, scale_y: 0.5f32, rot_deg: 30.0f32 })?
+    join(mut s.doc, s.item, .Some(group))?
+    let _ = s.doc.apply(Cmd.SetItemCrop { item: s.item, crop: Crop { left: 0.1f32, top: 0.0f32, right: 0.2f32, bottom: 0.0f32 } })?
+    let _ = s.doc.apply(Cmd.SetItemBlend { item: s.item, blend: bobs.base.BlendMode.Screen, opacity: 0.25f32 })?
+    let _ = s.doc.apply(Cmd.SetItemScale { item: s.item, scale: bobs.base.ScaleFilter.Lanczos })?
+    let _ = s.doc.apply(Cmd.SetItemVisible { item: s.item, visible: false })?
+    let _ = s.doc.apply(Cmd.SetItemTransitions { item: s.item, show: .Some(TransitionSpec { kind: TransitionKind.Fade, dur_ns: 5u64 }), hide: .Some(TransitionSpec { kind: TransitionKind.Swipe, dur_ns: 7u64 }) })?
+    let _ = s.doc.apply(Cmd.SetItemLocked { item: s.item, locked: true })?
+    let _ = s.doc.apply(Cmd.SetSceneTransitionOverride { scene: s.main, spec: .Some(TransitionSpec { kind: TransitionKind.Slide, dur_ns: 9u64 }) })?
+    let depth = s.doc.undo_stack.len()
+    let _ = s.doc.apply(Cmd.DuplicateScene { scene: s.main, name: "Copy" })?
+    let copy = bobs.base.SceneId { raw: s.doc.last_created }
+    assert s.doc.undo_stack.len() == depth + 1u64
+    assert s.doc.scenes.len() == 2u64 && s.doc.scenes[1u64].id == copy && s.doc.scenes[1u64].name == "Copy"
+    assert s.doc.scenes[1u64].transition_override is .Some(spec) && spec.kind == TransitionKind.Slide && spec.dur_ns == 9u64
+    let originals = scene_item_indices(s.doc, s.main)
+    let copies = scene_item_indices(s.doc, copy)
+    assert originals.len() == 2u64 && copies.len() == 2u64
+    for position in 0u64..2u64 {
+        let from = s.doc.items[originals[position]].clone()
+        let to = s.doc.items[copies[position]].clone()
+        assert to.id != from.id && to.source == from.source
+        assert same_affine(to.xform, from.xform)
+        assert to.transform.pos_x == from.transform.pos_x && to.transform.pos_y == from.transform.pos_y && to.transform.scale_x == from.transform.scale_x && to.transform.scale_y == from.transform.scale_y && to.transform.rot_deg == from.transform.rot_deg && to.transform.crop_l == from.transform.crop_l && to.transform.crop_r == from.transform.crop_r
+        assert to.crop.left == from.crop.left && to.crop.right == from.crop.right && to.opacity == from.opacity && to.blend == from.blend && to.scale == from.scale
+        assert to.visible == from.visible && to.locked == from.locked && to.has_raw_xform == from.has_raw_xform && to.source_w == from.source_w && to.source_h == from.source_h
+        assert to.show_transition == from.show_transition && to.hide_transition == from.hide_transition
+    }
+    let group_copy = s.doc.items[copies[1u64]].id
+    assert s.doc.items[copies[0u64]].parent_group is .Some(parent) && parent == group_copy
+    let _ = s.doc.apply(Cmd.Undo)?
+    assert s.doc.scenes.len() == 1u64 && s.doc.items.len() == 2u64
+}
+
+test "duplicating a large scene costs one history entry and keeps the older ones" {
+    let s = stage()?
+    for _ in 0u64..99u64 {
+        let _ = add_item(mut s.doc, s.main, s.camera)?
+    }
+    let depth = s.doc.undo_stack.len()
+    assert depth < MAX_HISTORY
+    let _ = s.doc.apply(Cmd.DuplicateScene { scene: s.main, name: "Copy" })?
+    assert s.doc.items.len() == 200u64 && s.doc.undo_stack.len() == depth + 1u64
+    let _ = s.doc.apply(Cmd.Undo)?
+    let _ = s.doc.apply(Cmd.Undo)?
+    assert s.doc.items.len() == 99u64 && s.doc.scenes.len() == 1u64
+}
+
+test "duplicating a scene refuses a bad name or an unknown scene without touching the document" {
+    let s = stage()?
+    assert rejects(mut s.doc, Cmd.DuplicateScene { scene: s.main, name: "" })
+    assert rejects(mut s.doc, Cmd.DuplicateScene { scene: s.main, name: "Scene" })
+    assert rejects(mut s.doc, Cmd.DuplicateScene { scene: bobs.base.SceneId { raw: 999u32 }, name: "Copy" })
+}
+
+priv fn without_raw_flag(json: str) -> str {
+    json.replace(",\"has_raw_xform\":true", "").replace(",\"has_raw_xform\":false", "")
+}
+
+priv fn reloaded_without_raw_flag(d: Document, position: u64) -> bool fails { Rejected } {
+    let text = without_raw_flag(d.to_json())
+    assert !text.contains("has_raw_xform")
+    Document.from_json(text)?.items[position].has_raw_xform
+}
+
+test "a collection saved before the raw flag recognises a diverging affine" {
+    let s = stage()?
+    set_transform(mut s.doc, s.item, Transform { pos_x: 40.0f32, scale_x: 2.0f32 })?
+    assert !reloaded_without_raw_flag(s.doc, 0u64)?
+    let _ = s.doc.apply(Cmd.SetItemXform { item: s.item, xform: bobs.base.Affine { a: 1.0f32, b: 0.0f32, c: 0.5f32, d: 1.0f32, tx: 3.0f32, ty: 4.0f32 } })?
+    assert reloaded_without_raw_flag(s.doc, 0u64)?
+    assert Document.from_json(s.doc.to_json())?.items[0u64].has_raw_xform
+    s.doc.items[0u64].has_raw_xform = false
+    assert !Document.from_json(s.doc.to_json())?.items[0u64].has_raw_xform
+}
+
+test "a legacy unmeasured item is compared against the canvas sized layout" {
+    let s = stage()?
+    let centred = Transform { pos_x: 960.0f32, pos_y: 540.0f32, align: ALIGN_CENTER }
+    s.doc.items[0u64].transform = centred
+    s.doc.items[0u64].xform = centred.to_affine(1920.0f32, 1080.0f32)
+    assert !reloaded_without_raw_flag(s.doc, 0u64)?
+    s.doc.items[0u64].xform = centred.to_affine(640.0f32, 480.0f32)
+    assert reloaded_without_raw_flag(s.doc, 0u64)?
+    s.doc.items[0u64].source_w = 640.0f32
+    s.doc.items[0u64].source_h = 480.0f32
+    assert !reloaded_without_raw_flag(s.doc, 0u64)?
+}
+
+test "a legacy grouped item is compared inside its parent frame" {
+    let s = stage()?
+    let group = add_group(mut s.doc, s.main, "Folder")?
+    set_transform(mut s.doc, group, Transform { pos_x: 100.0f32, scale_x: 0.5f32, scale_y: 0.5f32 })?
+    join(mut s.doc, s.item, .Some(group))?
+    set_transform(mut s.doc, s.item, Transform { pos_x: 20.0f32 })?
+    assert !reloaded_without_raw_flag(s.doc, 0u64)?
+}
+
+test "an item saved without a transform is never treated as raw" {
+    let s = stage()?
+    let _ = s.doc.apply(Cmd.SetItemXform { item: s.item, xform: bobs.base.Affine { a: 0.5f32, b: 0.0f32, c: 0.0f32, d: 0.5f32, tx: 7.0f32, ty: 9.0f32 } })?
+    let text = without_raw_flag(s.doc.to_json())
+    let from = text.find(",\"transform\":{")?
+    let to = text.find(",\"locked\":")?
+    let stripped = "${text[0u64..from]}${text[to..text.len()]}"
+    assert !Document.from_json(stripped)?.items[0u64].has_raw_xform
+}
