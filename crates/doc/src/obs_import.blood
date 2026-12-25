@@ -1,0 +1,477 @@
+namespace bobs.doc;
+
+priv const MAX_GROUP_DEPTH: u32 = 8u32
+priv const NANOS_PER_MILLI: u64 = 1000000u64
+priv const OBS_GLOBAL_AUDIO_KEYS: [str; 6] = ["DesktopAudioDevice1", "DesktopAudioDevice2", "AuxAudioDevice1", "AuxAudioDevice2", "AuxAudioDevice3", "AuxAudioDevice4"]
+
+pub struct ImportResult {
+    pub doc: Document
+    pub warnings: Vec<str>
+    pub imported_scenes: u64
+    pub imported_sources: u64
+    pub imported_items: u64
+}
+
+priv struct ObsObject {
+    name: str
+    uuid: str
+    kind: str
+    json: str
+}
+
+priv struct ObsImport {
+    doc: Document
+    warnings: Vec<str>
+    objects: Vec<ObsObject>
+    by_name: Map<str, u64>
+    by_uuid: Map<str, u64>
+    source_ids: Map<u64, u32>
+    scene_ids: Map<u64, u32>
+}
+
+@derive(Copy)
+priv struct SourceExtent {
+    width: f32
+    height: f32
+    stretch_x: f32
+    stretch_y: f32
+    assumed: bool
+}
+
+@derive(Copy)
+priv struct ItemContainer {
+    scene: bobs.base.SceneId
+    group: Option<bobs.base.ItemId>
+    hidden: bool
+    depth: u32
+}
+
+pub fn import_obs_collection(json_text: str) -> ImportResult fails { Rejected } {
+    if !is_json_object(json_text) {
+        fail Rejected { why: "OBS scene collection is not a valid JSON object" }
+    }
+    if member(json_text, "sources") is .None {
+        fail Rejected { why: "OBS scene collection has no source list" }
+    }
+    let import = start_import(json_text)
+    read_objects(mut import, json_text)
+    let order = scene_order(import, json_text)
+    if order.is_empty() {
+        fail Rejected { why: "OBS scene collection has no scene" }
+    }
+    for object_at in order {
+        add_scene_object(mut import, object_at)?
+    }
+    for object_at in 0u64..import.objects.len() {
+        if import.objects[object_at].kind != "scene" {
+            let _ = add_source_object(mut import, object_at)?
+        }
+    }
+    add_global_audio(mut import, json_text)?
+    for object_at in order {
+        let container = ItemContainer { scene: bobs.base.SceneId { raw: import.scene_ids.lookup(object_at) ?? 0u32 }, group: .None, hidden: false, depth: MAX_GROUP_DEPTH }
+        let settings = object_of(import.objects[object_at].json, "settings")
+        add_scene_items(mut import, container, settings)?
+    }
+    select_program(mut import, json_text)
+    import.doc.last_created = 0u32
+    import.doc.rev = content_revision(json_text)
+    let imported_scenes = import.doc.scenes.len()
+    let imported_sources = import.doc.sources.len()
+    let imported_items = import.doc.items.len()
+    ImportResult { doc: import.doc, warnings: import.warnings, imported_scenes, imported_sources, imported_items }
+}
+
+priv fn start_import(json_text: str) -> ObsImport {
+    let resolution = object_of(json_text, "resolution")
+    let width = dimension_of(resolution, "x", 0u32)
+    let height = dimension_of(resolution, "y", 0u32)
+    let warnings: Vec<str> = []
+    if width == 0u32 || height == 0u32 {
+        width = 1920u32
+        height = 1080u32
+        warnings.push("collection stores no canvas resolution; assumed 1920x1080")
+    }
+    let doc = Document.new(width, height, bobs.base.Rational { num: 60u32, den: 1u32 })
+    doc.scenes.clear()
+    doc.next_id = 1u32
+    ObsImport { doc, warnings, objects: [], by_name: Map.new(), by_uuid: Map.new(), source_ids: Map.new(), scene_ids: Map.new() }
+}
+
+priv fn read_object(json: str) -> ObsObject {
+    ObsObject { name: text_of(json, "name", ""), uuid: text_of(json, "uuid", ""), kind: text_of(json, "id", ""), json: json.clone() }
+}
+
+priv fn read_objects(mut import: ObsImport, json_text: str) {
+    let entries = elements_of(json_text, "sources")
+    for group in elements_of(json_text, "groups") {
+        entries.push(group.clone())
+    }
+    for entry in entries {
+        let object = read_object(entry)
+        let object_at = import.objects.len()
+        if !object.name.is_empty() {
+            import.by_name.insert(object.name.clone(), object_at)
+        }
+        if !object.uuid.is_empty() {
+            import.by_uuid.insert(object.uuid.clone(), object_at)
+        }
+        import.objects.push(object)
+    }
+}
+
+priv fn scene_order(import: ObsImport, json_text: str) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let taken: Set<u64> = []
+    for entry in elements_of(json_text, "scene_order") {
+        if import.by_name.lookup(text_of(entry, "name", "")) is .Some(object_at) && import.objects[object_at].kind == "scene" && taken.insert(object_at) {
+            order.push(object_at)
+        }
+    }
+    for object_at in 0u64..import.objects.len() {
+        if import.objects[object_at].kind == "scene" && taken.insert(object_at) {
+            order.push(object_at)
+        }
+    }
+    order
+}
+
+priv fn free_scene_name(d: Document, wanted: str) -> str {
+    let stem = if wanted.is_empty() { "Scene" } else { wanted.clone() }
+    let candidate = stem.clone()
+    loop (suffix: u32 = 2u32) {
+        let used: bool = false
+        for scene in d.scenes {
+            if scene.name == candidate {
+                used = true
+            }
+        }
+        if !used {
+            break
+        }
+        candidate = "${stem} ${suffix}"
+        continue(suffix + 1u32)
+    }
+    candidate
+}
+
+priv fn free_source_name(d: Document, wanted: str) -> str {
+    let stem = if wanted.is_empty() { "Source" } else { wanted.clone() }
+    if !source_name_used(d, stem) {
+        return stem
+    }
+    unique_source_name(d, stem)
+}
+
+priv fn add_scene_object(mut import: ObsImport, object_at: u64) fails { Rejected } {
+    let name = free_scene_name(import.doc, import.objects[object_at].name)
+    let id = bobs.base.SceneId { raw: take_id(mut import.doc)? }
+    if !elements_of(import.objects[object_at].json, "filters").is_empty() {
+        import.warnings.push("scene '${name}' has filters; they apply only where the scene is nested")
+    }
+    import.doc.scenes.push(Scene { id, name: name.clone() })
+    import.scene_ids.insert(object_at, id.raw)
+}
+
+priv fn add_source_object(mut import: ObsImport, object_at: u64) -> bobs.base.SourceId fails { Rejected } {
+    let json = import.objects[object_at].json.clone()
+    let obs_id = import.objects[object_at].kind.clone()
+    let name = free_source_name(import.doc, import.objects[object_at].name)
+    let kind = if source_kind_of(obs_id, object_of(json, "settings")) is .Some(mapped) {
+        mapped.clone()
+    } else {
+        import.warnings.push("source '${name}' uses unsupported type '${obs_id}'; imported as a transparent placeholder")
+        SourceKind.Color { rgba: 0u32 }
+    }
+    let id = bobs.base.SourceId { raw: take_id(mut import.doc)? }
+    if kind.has_audio() {
+        import.doc.audio_strips.push(strip_from_obs(id, json))
+    }
+    import.doc.sources.push(Source { id, name: name.clone(), kind })
+    import.source_ids.insert(object_at, id.raw)
+    add_filters(mut import, id, name, json)?
+    id
+}
+
+priv fn add_filters(mut import: ObsImport, source: bobs.base.SourceId, source_name: str, json: str) fails { Rejected } {
+    for entry in elements_of(json, "filters") {
+        let obs_id = text_of(entry, "id", "")
+        if obs_id.is_empty() {
+            import.warnings.push("source '${source_name}' has a filter without a type; skipped")
+            continue
+        }
+        let effect = effect_of(obs_id)
+        if !effect.known {
+            import.warnings.push("source '${source_name}' uses unsupported filter '${obs_id}'; imported disabled")
+        }
+        let id = bobs.base.FilterId { raw: take_id(mut import.doc)? }
+        import.doc.filters.push(Filter { id, source, effect: effect.name.clone(), enabled: effect.known && flag_of(entry, "enabled", true), params: params_of(object_of(entry, "settings")) })
+    }
+}
+
+priv fn add_global_audio(mut import: ObsImport, json_text: str) fails { Rejected } {
+    for slot in 0u64..OBS_GLOBAL_AUDIO_KEYS.len() {
+        let .Some(json) = member(json_text, OBS_GLOBAL_AUDIO_KEYS[slot]) else {
+            continue
+        }
+        let device = identifier_of(object_of(json, "settings"), "device_id", "default")
+        let object_at = import.objects.len()
+        import.objects.push(read_object(json))
+        let _ = add_source_object(mut import, object_at)?
+        set_global_device(mut import.doc.devices, slot, device)
+    }
+}
+
+priv fn set_global_device(mut devices: GlobalAudioDevices, slot: u64, move device: str) {
+    match slot {
+        0u64 => devices.desktop_1 = .Some(device)
+        1u64 => devices.desktop_2 = .Some(device)
+        2u64 => devices.mic_1 = .Some(device)
+        3u64 => devices.mic_2 = .Some(device)
+        4u64 => devices.mic_3 = .Some(device)
+        _ => devices.mic_4 = .Some(device)
+    }
+}
+
+priv fn find_object(import: ObsImport, item: str) -> Option<u64> {
+    if import.by_uuid.lookup(text_of(item, "source_uuid", "")) is .Some(object_at) {
+        return .Some(object_at)
+    }
+    import.by_name.lookup(text_of(item, "name", ""))
+}
+
+priv fn nested_source_for(mut import: ObsImport, object_at: u64, scene: bobs.base.SceneId) -> bobs.base.SourceId fails { Rejected } {
+    if import.source_ids.lookup(object_at) is .Some(raw) {
+        return bobs.base.SourceId { raw }
+    }
+    let name = free_source_name(import.doc, import.objects[object_at].name)
+    let id = bobs.base.SourceId { raw: take_id(mut import.doc)? }
+    import.doc.sources.push(Source { id, name: name.clone(), kind: SourceKind.Nested { scene } })
+    import.source_ids.insert(object_at, id.raw)
+    add_filters(mut import, id, name, import.objects[object_at].json.clone())?
+    id
+}
+
+priv fn add_scene_items(mut import: ObsImport, container: ItemContainer, settings: str) fails { Rejected } {
+    for entry in elements_of(settings, "items") {
+        add_scene_item(mut import, container, entry)?
+    }
+}
+
+priv fn add_scene_item(mut import: ObsImport, container: ItemContainer, entry: str) fails { Rejected } {
+    let item_name = text_of(entry, "name", "")
+    let .Some(object_at) = find_object(import, entry) else {
+        import.warnings.push("scene item '${item_name}' refers to a missing source; skipped")
+        return
+    }
+    let source = if import.scene_ids.lookup(object_at) is .Some(raw) {
+        let inner = bobs.base.SceneId { raw }
+        if import.doc.scene_reaches(inner, container.scene) {
+            import.warnings.push("scene item '${item_name}' would nest a scene inside itself; skipped")
+            return
+        }
+        nested_source_for(mut import, object_at, inner)?
+    } else {
+        bobs.base.SourceId { raw: import.source_ids.lookup(object_at) ?? 0u32 }
+    }
+    let source_at = require_source(import.doc, source)?
+    let extent = source_extent(import.doc, import.objects[object_at], import.doc.sources[source_at].kind)
+    let transform = transform_from_obs(mut import.warnings, item_name, entry, extent)
+    if extent.assumed && depends_on_source_size(transform) {
+        import.warnings.push("source '${item_name}' has no size in the collection; layout assumes ${extent.width}x${extent.height} until its transform is applied again with the real size")
+    }
+    let frame = parent_frame(import.doc, container.group)
+    let xform = compose_affine(frame, transform.to_affine(extent.width, extent.height))
+    require_xform(xform)?
+    let visible = flag_of(entry, "visible", true)
+    let id = bobs.base.ItemId { raw: take_id(mut import.doc)? }
+    import.doc.items.push(Item {
+        id
+        scene: container.scene
+        source
+        xform
+        crop: transform.to_crop(extent.width, extent.height)
+        opacity: 1.0f32
+        blend: blend_from_obs(text_of(entry, "blend_type", "normal"))
+        scale: scale_from_obs(text_of(entry, "scale_filter", "disable"))
+        visible: visible && !container.hidden
+        transform
+        locked: flag_of(entry, "locked", false)
+        parent_group: container.group
+    })
+    if import.doc.sources[source_at].kind is .Group && container.depth > 0u32 {
+        if !visible {
+            import.warnings.push("group '${item_name}' is hidden; its items were imported hidden")
+        }
+        let inside = ItemContainer { scene: container.scene, group: .Some(id), hidden: container.hidden || !visible, depth: container.depth - 1u32 }
+        let group_settings = object_of(import.objects[object_at].json, "settings")
+        add_scene_items(mut import, inside, group_settings)?
+    }
+}
+
+priv fn known_extent(width: f32, height: f32) -> SourceExtent {
+    SourceExtent { width, height, stretch_x: 1.0f32, stretch_y: 1.0f32, assumed: false }
+}
+
+priv fn source_extent(d: Document, object: ObsObject, kind: SourceKind) -> SourceExtent {
+    let canvas_w = d.canvas_w.to_f32()
+    let canvas_h = d.canvas_h.to_f32()
+    let settings = object_of(object.json, "settings")
+    let assumed = SourceExtent { width: canvas_w, height: canvas_h, stretch_x: 1.0f32, stretch_y: 1.0f32, assumed: true }
+    match kind {
+        .Color { .. } => {
+            if source_kind_of(object.kind, settings).is_none() {
+                return known_extent(canvas_w, canvas_h)
+            }
+            let width = dimension_of(settings, "width", d.canvas_w).to_f32()
+            let height = dimension_of(settings, "height", d.canvas_h).to_f32()
+            SourceExtent { width: canvas_w, height: canvas_h, stretch_x: width / canvas_w, stretch_y: height / canvas_h, assumed: false }
+        }
+        .Browser { w, h, .. } => known_extent(w.to_f32(), h.to_f32())
+        .Camera { w, h, .. } => {
+            let extent = known_extent(w.to_f32(), h.to_f32())
+            extent.assumed = camera_size(settings).is_none()
+            extent
+        }
+        .Nested { .. } => known_extent(canvas_w, canvas_h)
+        .Group => {
+            let width = dimension_of(settings, "cx", 0u32)
+            let height = dimension_of(settings, "cy", 0u32)
+            if width == 0u32 || height == 0u32 {
+                assumed
+            } else {
+                known_extent(width.to_f32(), height.to_f32())
+            }
+        }
+        _ => assumed
+    }
+}
+
+priv fn depends_on_source_size(t: Transform) -> bool {
+    let cropped = t.crop_l > 0.0f32 || t.crop_r > 0.0f32 || t.crop_t > 0.0f32 || t.crop_b > 0.0f32
+    cropped || t.bounds_type != BoundsType.None || t.align != ALIGN_TOP_LEFT
+}
+
+priv fn can_overflow_bounds(bounds_type: BoundsType) -> bool {
+    bounds_type == BoundsType.ScaleOuter || bounds_type == BoundsType.ScaleToWidth || bounds_type == BoundsType.ScaleToHeight
+}
+
+priv fn bounds_from_obs(code: i64) -> BoundsType {
+    match code {
+        1i64 => BoundsType.Stretch
+        2i64 => BoundsType.ScaleInner
+        3i64 => BoundsType.ScaleOuter
+        4i64 => BoundsType.ScaleToWidth
+        5i64 => BoundsType.ScaleToHeight
+        6i64 => BoundsType.MaxOnly
+        _ => BoundsType.None
+    }
+}
+
+priv fn alignment_from_obs(entry: str, key: str, fallback: u32) -> u32 {
+    (integer_of(entry, key, fallback.to_i64()) & 15i64).to_u64().to_u32()
+}
+
+priv fn crop_pixels(entry: str, key: str, stretch: f32) -> f32 {
+    std.num.max(0.0f32, number_of(entry, key, 0.0f32)) / stretch
+}
+
+priv fn transform_from_obs(mut warnings: Vec<str>, item_name: str, entry: str, extent: SourceExtent) -> Transform {
+    let position = object_of(entry, "pos")
+    let scale = object_of(entry, "scale")
+    let bounds = object_of(entry, "bounds")
+    let scale_x = number_of(scale, "x", 1.0f32)
+    let scale_y = number_of(scale, "y", 1.0f32)
+    let bounds_w = number_of(bounds, "x", 0.0f32)
+    let bounds_h = number_of(bounds, "y", 0.0f32)
+    let bounds_type = bounds_from_obs(integer_of(entry, "bounds_type", 0i64))
+    if bounds_type != BoundsType.None && !(bounds_w > 0.0f32 && bounds_h > 0.0f32) {
+        warnings.push("scene item '${item_name}' has an empty bounding box; bounds ignored")
+        bounds_type = BoundsType.None
+    }
+    if flag_of(entry, "bounds_crop", false) && can_overflow_bounds(bounds_type) {
+        warnings.push("scene item '${item_name}' uses crop to bounding box, which is unsupported")
+    }
+    Transform {
+        pos_x: number_of(position, "x", 0.0f32)
+        pos_y: number_of(position, "y", 0.0f32)
+        scale_x: std.f32.abs(scale_x) * extent.stretch_x
+        scale_y: std.f32.abs(scale_y) * extent.stretch_y
+        rot_deg: number_of(entry, "rot", 0.0f32)
+        align: alignment_from_obs(entry, "align", ALIGN_TOP_LEFT)
+        flip_h: scale_x < 0.0f32
+        flip_v: scale_y < 0.0f32
+        bounds_type
+        bounds_align: alignment_from_obs(entry, "bounds_align", ALIGN_CENTER)
+        bounds_w
+        bounds_h
+        crop_l: crop_pixels(entry, "crop_left", extent.stretch_x)
+        crop_r: crop_pixels(entry, "crop_right", extent.stretch_x)
+        crop_t: crop_pixels(entry, "crop_top", extent.stretch_y)
+        crop_b: crop_pixels(entry, "crop_bottom", extent.stretch_y)
+    }
+}
+
+priv fn blend_from_obs(name: str) -> bobs.base.BlendMode {
+    match name {
+        "additive" => .Additive
+        "subtract" => .Subtract
+        "screen" => .Screen
+        "multiply" => .Multiply
+        "lighten" => .Lighten
+        "darken" => .Darken
+        _ => .Normal
+    }
+}
+
+priv fn scale_from_obs(name: str) -> bobs.base.ScaleFilter {
+    match name {
+        "point" => .Point
+        "bicubic" => .Bicubic
+        "lanczos" => .Lanczos
+        "area" => .Area
+        _ => .Bilinear
+    }
+}
+
+priv fn transition_from_obs(name: str, json_text: str) -> TransitionKind {
+    let type_id = if name == "Cut" { "cut_transition" } else if name == "Fade" { "fade_transition" } else { "" }
+    let resolved = type_id.clone()
+    for entry in elements_of(json_text, "transitions") {
+        if text_of(entry, "name", "") == name {
+            resolved = text_of(entry, "id", "")
+        }
+    }
+    match resolved {
+        "cut_transition" => TransitionKind.Cut
+        "swipe_transition" => TransitionKind.Swipe
+        "slide_transition" => TransitionKind.Slide
+        "obs_stinger_transition" => TransitionKind.Stinger
+        "fade_to_color_transition" => TransitionKind.FadeToColor
+        "wipe_transition" => TransitionKind.LumaWipe
+        _ => TransitionKind.Fade
+    }
+}
+
+priv fn scene_named(import: ObsImport, name: str) -> Option<bobs.base.SceneId> {
+    let .Some(object_at) = import.by_name.lookup(name) else {
+        return .None
+    }
+    let .Some(raw) = import.scene_ids.lookup(object_at) else {
+        return .None
+    }
+    .Some(bobs.base.SceneId { raw })
+}
+
+priv fn select_program(mut import: ObsImport, json_text: str) {
+    let current = text_of(json_text, "current_scene", "")
+    let program_name = text_of(json_text, "current_program_scene", current)
+    let program = scene_named(import, program_name) ?? import.doc.scenes[0].id
+    if scene_named(import, current) is .Some(selected) && selected != program {
+        import.doc.preview_scene = .Some(selected)
+    }
+    let kind = transition_from_obs(text_of(json_text, "current_transition", "Fade"), json_text)
+    let millis = std.num.clamp(integer_of(json_text, "transition_duration", 300i64), 0i64, 60000i64)
+    import.doc.program_scene = program
+    import.doc.program_switch = ProgramSwitch { serial: 1u64, from: program, kind, dur_ns: millis.to_u64() * NANOS_PER_MILLI }
+}
