@@ -1,4 +1,5 @@
 #import <AVFoundation/AVFoundation.h>
+#import <ColorSync/ColorSync.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -676,7 +677,17 @@ static uint64_t bh_mac_enum_displays(BhDevice *out, size_t cap) {
             CGDisplayModeRelease(mode);
         }
         bh_mac_copy_text(device->name, sizeof(device->name), [NSString stringWithFormat:@"Display %u", index + 1u]);
-        bh_mac_copy_text(device->uid, sizeof(device->uid), [NSString stringWithFormat:@"display:%u", displays[index]]);
+        CFUUIDRef uuid = CGDisplayCreateUUIDFromDisplayID(displays[index]);
+        NSString *uid = nil;
+        if (uuid != NULL) {
+            CFStringRef uuid_text = CFUUIDCreateString(NULL, uuid);
+            if (uuid_text != NULL) {
+                uid = CFBridgingRelease(uuid_text);
+            }
+            CFRelease(uuid);
+        }
+        bh_mac_copy_text(device->uid, sizeof(device->uid),
+                         uid != nil ? uid : [NSString stringWithFormat:@"display:%u", displays[index]]);
     }
     return count;
 }

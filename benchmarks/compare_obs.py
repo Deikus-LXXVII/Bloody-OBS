@@ -242,15 +242,34 @@ def summarize_idle_runs(samples):
     return result
 
 
+def measure_app_idle(app_bin, seconds):
+    owner_state = Path.home() / ".bloody-obs"
+    stamps = file_stamps(owner_state)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        home = Path(folder)
+        environment = {
+            **os.environ,
+            "HOME": str(home),
+            "CFFIXED_USER_HOME": str(home),
+            "USERPROFILE": str(home),
+            "LOCALAPPDATA": str(home),
+            "APPDATA": str(home),
+        }
+        result = measure_idle([str(app_bin)], seconds, environment)
+    if file_stamps(owner_state) != stamps:
+        result["error"] = "the owner's Bloody-OBS state folder changed during the run"
+    return result
+
+
 def measure_idle_series(app_bin, obs, seconds, count, compare_obs):
     app_samples = []
     obs_samples = []
     for index in range(count):
         if compare_obs and index % 2 == 1:
             obs_samples.append(measure_obs_idle(obs, seconds))
-            app_samples.append(measure_idle([str(app_bin)], seconds))
+            app_samples.append(measure_app_idle(app_bin, seconds))
         else:
-            app_samples.append(measure_idle([str(app_bin)], seconds))
+            app_samples.append(measure_app_idle(app_bin, seconds))
             if compare_obs:
                 obs_samples.append(measure_obs_idle(obs, seconds))
     app_idle = summarize_idle_runs(app_samples)

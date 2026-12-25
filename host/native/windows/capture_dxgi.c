@@ -66,8 +66,12 @@ void bh_capture_enum_displays(BhDevice *out, size_t cap, uint64_t *count) {
                     DISPLAY_DEVICEW monitor = {0};
                     monitor.cb = sizeof(monitor);
                     bool named = EnumDisplayDevicesW(desc.DeviceName, 0, &monitor, 0) != FALSE;
+                    DISPLAY_DEVICEW iface = {0};
+                    iface.cb = sizeof(iface);
+                    bool has_iface = EnumDisplayDevicesW(desc.DeviceName, 0, &iface, EDD_GET_DEVICE_INTERFACE_NAME) != FALSE &&
+                                     iface.DeviceID[0] != L'\0';
                     bh_win_utf8(named ? monitor.DeviceString : desc.DeviceName, device->name, sizeof(device->name));
-                    bh_win_utf8(desc.DeviceName, device->uid, sizeof(device->uid));
+                    bh_win_utf8(has_iface ? iface.DeviceID : desc.DeviceName, device->uid, sizeof(device->uid));
                 }
                 *count += 1u;
             }
