@@ -17,6 +17,7 @@ priv const MIN_RESUME_STEP_NS: i64 = 1_000_000i64
 priv const SEGMENT_NAME_ATTEMPTS: u64 = 1_000u64
 priv const NANOS_PER_SECOND_SIGNED: i64 = 1_000_000_000i64
 priv const HEVC_VPS_NAL: u8 = 32u8
+priv const HEVC_SPS_NAL: u8 = 33u8
 priv const HEVC_PPS_NAL: u8 = 34u8
 priv const AV1_SEQUENCE_HEADER_OBU: u8 = 1u8
 priv const REPLAY_HEADROOM_SECONDS: u64 = 4u64
@@ -96,6 +97,17 @@ priv struct HeldFrame {
     pts_ns: i64
 }
 
+struct ParameterSets {
+    vps: Vec<u8>
+    sps: Vec<u8>
+    pps: Vec<u8>
+    av1_seq: Vec<u8>
+}
+
+fn ParameterSets.new() -> ParameterSets {
+    ParameterSets { vps: [], sps: [], pps: [], av1_seq: [] }
+}
+
 pub struct Muxer {
     video: bobs.mux.VideoConfig
     audio: bobs.mux.AudioConfig
@@ -108,7 +120,7 @@ pub struct Muxer {
     held: Vec<HeldFrame>
     priming_shift_ns: i64
     continuation: bool
-    parameter_sets: Vec<u8>
+    parameter_sets: ParameterSets
 }
 
 pub fn Muxer.supports(format: bobs.doc.RecordFormat) -> bool {
@@ -126,7 +138,7 @@ priv fn priming_shift_ns(audio: bobs.mux.AudioConfig) -> i64 {
 }
 
 pub fn Muxer.open(format: bobs.doc.RecordFormat, video: bobs.mux.VideoConfig, audio: bobs.mux.AudioConfig) -> Muxer {
-    let muxer = Muxer { video, audio, fmp4: [], hybrid: [], mkv: [], split_requested: false, pushed_video: 0u64, held_data: std.bytes.Bytes.new(), held: [], priming_shift_ns: priming_shift_ns(audio), continuation: false, parameter_sets: [] }
+    let muxer = Muxer { video, audio, fmp4: [], hybrid: [], mkv: [], split_requested: false, pushed_video: 0u64, held_data: std.bytes.Bytes.new(), held: [], priming_shift_ns: priming_shift_ns(audio), continuation: false, parameter_sets: ParameterSets.new() }
     match format {
         .FragmentedMp4 => muxer.fmp4.push(bobs.mux.Fmp4Muxer.new(video, Option<bobs.mux.AudioConfig>.Some(audio)))
         .Mkv => muxer.mkv.push(bobs.mux.MkvMuxer.new(video, Option<bobs.mux.AudioConfig>.Some(audio)))
@@ -135,28 +147,38 @@ pub fn Muxer.open(format: bobs.doc.RecordFormat, video: bobs.mux.VideoConfig, au
     muxer
 }
 
-priv fn append_annex_b_parameter_sets(codec: bobs.mux.VideoCodec, data: [u8], mut found: Vec<u8>) {
+priv fn push_annex_b_unit(mut target: Vec<u8>, data: [u8], start: u64, end: u64) {
+    target.push(0u8)
+    target.push(0u8)
+    target.push(0u8)
+    target.push(1u8)
+    for index in start..end {
+        target.push(data[index])
+    }
+}
+
+priv fn extract_annex_b_slots(codec: bobs.mux.VideoCodec, data: [u8], mut found: ParameterSets) {
     for span in bobs.mux.annex_b_units(data) {
         if span.end <= span.start {
             continue
         }
         let header = data[span.start]
-        let wanted = if codec == bobs.mux.VideoCodec.H264 {
+        if codec == bobs.mux.VideoCodec.H264 {
             let kind = header & 0x1fu8
-            kind == bobs.mux.NAL_SPS || kind == bobs.mux.NAL_PPS
+            if kind == bobs.mux.NAL_SPS {
+                push_annex_b_unit(mut found.sps, data, span.start, span.end)
+            } else if kind == bobs.mux.NAL_PPS {
+                push_annex_b_unit(mut found.pps, data, span.start, span.end)
+            }
         } else {
             let kind = (header >> 1u8) & 0x3fu8
-            kind >= HEVC_VPS_NAL && kind <= HEVC_PPS_NAL
-        }
-        if !wanted {
-            continue
-        }
-        found.push(0u8)
-        found.push(0u8)
-        found.push(0u8)
-        found.push(1u8)
-        for index in span.start..span.end {
-            found.push(data[index])
+            if kind == HEVC_VPS_NAL {
+                push_annex_b_unit(mut found.vps, data, span.start, span.end)
+            } else if kind == HEVC_SPS_NAL {
+                push_annex_b_unit(mut found.sps, data, span.start, span.end)
+            } else if kind == HEVC_PPS_NAL {
+                push_annex_b_unit(mut found.pps, data, span.start, span.end)
+            }
         }
     }
 }
@@ -196,28 +218,63 @@ priv fn append_av1_sequence_headers(data: [u8], mut found: Vec<u8>) {
     }
 }
 
-priv fn parameter_sets_of(codec: bobs.mux.VideoCodec, data: [u8]) -> Vec<u8> {
-    let found: Vec<u8> = []
+priv fn extract_parameter_sets(codec: bobs.mux.VideoCodec, data: [u8]) -> ParameterSets {
+    let found = ParameterSets.new()
     match codec {
-        .H264 | .Hevc => append_annex_b_parameter_sets(codec, data, mut found)
-        .Av1 => append_av1_sequence_headers(data, mut found)
+        .H264 | .Hevc => extract_annex_b_slots(codec, data, mut found)
+        .Av1 => append_av1_sequence_headers(data, mut found.av1_seq)
     }
     found
 }
 
-priv fn with_parameter_sets(codec: bobs.mux.VideoCodec, mut remembered: Vec<u8>, data: [u8]) -> Vec<u8> {
-    let carried = parameter_sets_of(codec, data)
+priv fn append_bytes(mut target: Vec<u8>, source: [u8]) {
+    for byte in source {
+        target.push(byte)
+    }
+}
+
+priv fn update_slot(mut cached: Vec<u8>, move carried: Vec<u8>) {
+    if !carried.is_empty() {
+        cached = move carried
+    }
+}
+
+fn with_cached_parameter_sets(codec: bobs.mux.VideoCodec, mut remembered: ParameterSets, data: [u8]) -> Vec<u8> {
+    let carried = extract_parameter_sets(codec, data)
+    let missing_vps = codec == bobs.mux.VideoCodec.Hevc && carried.vps.is_empty() && !remembered.vps.is_empty()
+    let missing_sps = codec != bobs.mux.VideoCodec.Av1 && carried.sps.is_empty() && !remembered.sps.is_empty()
+    let missing_pps = codec != bobs.mux.VideoCodec.Av1 && carried.pps.is_empty() && !remembered.pps.is_empty()
+    let missing_av1 = codec == bobs.mux.VideoCodec.Av1 && carried.av1_seq.is_empty() && !remembered.av1_seq.is_empty()
+    update_slot(mut remembered.vps, move carried.vps)
+    update_slot(mut remembered.sps, move carried.sps)
+    update_slot(mut remembered.pps, move carried.pps)
+    update_slot(mut remembered.av1_seq, move carried.av1_seq)
     let unit: Vec<u8> = []
-    if carried.is_empty() {
-        for byte in remembered {
-            unit.push(byte)
-        }
-    } else {
-        remembered = move carried
+    if missing_vps {
+        append_bytes(mut unit, remembered.vps.view_of())
     }
-    for byte in data {
-        unit.push(byte)
+    if missing_sps {
+        append_bytes(mut unit, remembered.sps.view_of())
     }
+    if missing_pps {
+        append_bytes(mut unit, remembered.pps.view_of())
+    }
+    if missing_av1 {
+        append_bytes(mut unit, remembered.av1_seq.view_of())
+    }
+    append_bytes(mut unit, data)
+    unit
+}
+
+priv fn with_parameter_sets(codec: bobs.mux.VideoCodec, mut remembered: Vec<u8>, data: [u8]) -> Vec<u8> {
+    let cache = extract_parameter_sets(codec, remembered.view_of())
+    let unit = with_cached_parameter_sets(codec, mut cache, data)
+    let merged: Vec<u8> = []
+    append_bytes(mut merged, cache.vps.view_of())
+    append_bytes(mut merged, cache.sps.view_of())
+    append_bytes(mut merged, cache.pps.view_of())
+    append_bytes(mut merged, cache.av1_seq.view_of())
+    remembered = move merged
     unit
 }
 
@@ -266,7 +323,7 @@ pub fn Muxer.push_video(mut muxer: Muxer, data: [u8], dts_ns: i64, pts_ns: i64, 
             finished = .Some([])
         }
         if keyframe {
-            let unit = with_parameter_sets(muxer.video.codec, mut muxer.parameter_sets, data)
+            let unit = with_cached_parameter_sets(muxer.video.codec, mut muxer.parameter_sets, data)
             muxer.fmp4[0u64].push_video(unit.view_of(), dts_ns, pts_ns)?
         } else {
             muxer.fmp4[0u64].push_video(data, dts_ns, pts_ns)?
@@ -453,12 +510,13 @@ priv fn RateMeter.observe(mut meter: RateMeter, now_ns: u64, total_bytes: u64) {
     }
 }
 
-priv linear struct RecordSink {
+linear struct RecordSink {
     muxer: Muxer
     file: Vec<std.os.Fd>
     format: bobs.doc.RecordFormat
     base_path: str
     path: str
+    last_kept_path: str
     segment: u64
     segment_bytes: u64
     staging: std.bytes.Bytes
@@ -479,6 +537,13 @@ priv linear struct RecordSink {
 
 priv linear struct StreamSink {
     publisher: Vec<bobs.net.RtmpPublisher>
+    srt: Vec<bobs.net.SrtSocket>
+    rist: Vec<bobs.net.RistSocket>
+    ts_muxer: Vec<bobs.net.TsMuxer>
+    ts_out: std.bytes.Bytes
+    ts_bytes: u64
+    ts_pending: u64
+    ts_started: bool
     url: str
     key: str
     video: bobs.mux.VideoConfig
@@ -490,7 +555,8 @@ priv linear struct StreamSink {
     awaiting_keyframe: bool
     publish_failed: bool
     package_failure: Option<bobs.mux.MuxErrorKind>
-    parameter_sets: Vec<u8>
+    ts_failure: Option<bobs.net.TsError>
+    parameter_sets: ParameterSets
     live_since_ns: u64
     bytes: u64
     meter: RateMeter
@@ -523,6 +589,10 @@ pub linear struct OutputManager {
     reader: PacketReader
     retiring: Vec<RetiringEncoder>
     retiring_audio: Vec<RetiringEncoder>
+    vcam_handle: u64
+    vcam_w: u32
+    vcam_h: u32
+    retiring_vcam: Vec<RetiringEncoder>
     notices: Vec<str>
     finished_record_path: str
     last_replay_path: str
@@ -540,6 +610,10 @@ pub fn OutputManager.new(os: bobs.base.Os) -> OutputManager {
         reader: PacketReader.new()
         retiring: []
         retiring_audio: []
+        vcam_handle: 0u64
+        vcam_w: 0u32
+        vcam_h: 0u32
+        retiring_vcam: []
         notices: []
         finished_record_path: ""
         last_replay_path: ""
@@ -550,7 +624,12 @@ pub fn OutputManager.new(os: bobs.base.Os) -> OutputManager {
 pub fn OutputManager.progress(manager: OutputManager, now_ns: u64) -> OutputProgress {
     let progress = OutputProgress { record_path: manager.finished_record_path.clone(), last_replay_path: manager.last_replay_path.clone(), replay_saves: manager.replay_saves }
     if !manager.records.is_empty() {
-        progress.record_path = manager.records[0u64].path.clone()
+        let shown_path = if manager.records[0u64].segment_bytes > 0u64 || manager.records[0u64].last_kept_path.is_empty() {
+            manager.records[0u64].path.clone()
+        } else {
+            manager.records[0u64].last_kept_path.clone()
+        }
+        progress.record_path = shown_path
         progress.record_bytes = manager.records[0u64].bytes
         if manager.records[0u64].first_pts_ns is .Some(first) {
             let span = manager.records[0u64].last_pts_ns - first - manager.records[0u64].removed_ns
@@ -587,12 +666,16 @@ pub fn OutputManager.is_replaying(manager: OutputManager) -> bool {
     !manager.replays.is_empty()
 }
 
+pub fn OutputManager.is_virtual_cam_active(manager: OutputManager) -> bool {
+    manager.vcam_handle != 0u64
+}
+
 pub fn OutputManager.is_recording_paused(manager: OutputManager) -> bool {
     !manager.records.is_empty() && manager.records[0u64].paused
 }
 
 pub fn OutputManager.is_active(manager: OutputManager) -> bool {
-    manager.is_recording() || manager.is_streaming() || manager.is_replaying()
+    manager.is_recording() || manager.is_streaming() || manager.is_replaying() || manager.is_virtual_cam_active()
 }
 
 pub fn OutputManager.audio_encoder(manager: OutputManager) -> u64 {
@@ -604,7 +687,37 @@ pub fn OutputManager.encode_targets(manager: OutputManager) -> Vec<bobs.compose.
     for session in manager.videos {
         targets.push(bobs.compose.EncodeTarget { target: session.target.raw, w: session.shape.width, h: session.shape.height })
     }
+    if manager.vcam_handle != 0u64 {
+        targets.push(bobs.compose.EncodeTarget { target: manager.vcam_handle, w: manager.vcam_w, h: manager.vcam_h })
+    }
     targets
+}
+
+pub fn OutputManager.start_virtual_cam(mut manager: OutputManager, profile: bobs.doc.Profile) needs { bobs.port.VirtualCam } fails { OutputError } {
+    if manager.vcam_handle != 0u64 {
+        return
+    }
+    let width = if profile.output_w > 0u32 { profile.output_w } else { profile.base_w }
+    let height = if profile.output_h > 0u32 { profile.output_h } else { profile.base_h }
+    let desc = bobs.hostabi.BhTargetDesc { kind: bobs.hostabi.TARGET_VCAM, format: 0u32, w: width, h: height, color: 0u32, flags: 0u32, owner: 0u64 }
+    let handle = try {
+        bobs.port.VirtualCam.open(desc)?
+    } catch {
+        bobs.port.HostError { code } => fail output_error("Virtual camera could not start (code $code)")
+    }
+    manager.vcam_handle = handle.raw
+    manager.vcam_w = width
+    manager.vcam_h = height
+}
+
+pub fn OutputManager.stop_virtual_cam(mut manager: OutputManager) {
+    if manager.vcam_handle == 0u64 {
+        return
+    }
+    manager.retiring_vcam.push(RetiringEncoder { handle: bobs.port.Handle { raw: manager.vcam_handle }, mark: 0u64, marked: false })
+    manager.vcam_handle = 0u64
+    manager.vcam_w = 0u32
+    manager.vcam_h = 0u32
 }
 
 pub fn OutputManager.take_notices(mut manager: OutputManager) -> Vec<str> {
@@ -751,6 +864,12 @@ pub fn OutputManager.published(mut manager: OutputManager, rev: u64) {
             manager.retiring[index].mark = rev
         }
     }
+    for index in 0u64..manager.retiring_vcam.len() {
+        if !manager.retiring_vcam[index].marked {
+            manager.retiring_vcam[index].marked = true
+            manager.retiring_vcam[index].mark = rev
+        }
+    }
 }
 
 pub fn OutputManager.audio_plan_sent(mut manager: OutputManager, sequence: u64, encoder: u64) {
@@ -774,9 +893,22 @@ priv fn close_acknowledged(mut retiring: Vec<RetiringEncoder>, acknowledged: u64
     retiring = move pending
 }
 
-pub fn OutputManager.reclaim(mut manager: OutputManager, seen_rev: u64, acknowledged_audio_plan: u64) needs { bobs.port.Encoders } {
+priv fn close_acknowledged_vcam(mut retiring: Vec<RetiringEncoder>, acknowledged: u64) needs { bobs.port.VirtualCam } {
+    let pending: Vec<RetiringEncoder> = []
+    for vcam in retiring {
+        if vcam.marked && acknowledged >= vcam.mark {
+            bobs.port.VirtualCam.close(vcam.handle)
+        } else {
+            pending.push(vcam)
+        }
+    }
+    retiring = move pending
+}
+
+pub fn OutputManager.reclaim(mut manager: OutputManager, seen_rev: u64, acknowledged_audio_plan: u64) needs { bobs.port.Encoders, bobs.port.VirtualCam } {
     close_acknowledged(mut manager.retiring, seen_rev)
     close_acknowledged(mut manager.retiring_audio, acknowledged_audio_plan)
+    close_acknowledged_vcam(mut manager.retiring_vcam, seen_rev)
 }
 
 priv fn OutputManager.is_retiring_audio(manager: OutputManager, handle: u64) -> bool {
@@ -830,6 +962,7 @@ pub fn OutputManager.start_recording(mut manager: OutputManager, profile: bobs.d
         format: profile.record.format
         base_path: path.clone()
         path: path.clone()
+        last_kept_path: ""
         segment: 1u64
         segment_bytes: 0u64
         staging: std.bytes.Bytes.new()
@@ -902,6 +1035,9 @@ priv fn RecordSink.append_staged(mut sink: RecordSink) -> Option<std.sys.IoKind>
     if refused.is_none() {
         sink.segment_bytes += sink.staging.len()
         sink.bytes += sink.staging.len()
+        if sink.segment_bytes > 0u64 {
+            sink.last_kept_path = sink.path.clone()
+        }
     } else {
         sink.write_failed = true
     }
@@ -919,14 +1055,26 @@ priv fn RecordSink.close_file(mut sink: RecordSink) needs { std.sys.Fs } fails {
     if sink.file.is_empty() {
         return
     }
-    let synced = sync_stable(sink.file)
+    let empty_segment = sink.segment_bytes == 0u64
+    if empty_segment {
+        remove_if_present(sink.path)
+    }
+    let synced = if empty_segment { Option<std.sys.IoKind>.None } else { sync_stable(sink.file) }
     let fd = try {
         sink.file.pop_linear()?
     } catch {
         std.NotFound { .. } => return
     }
-    std.sys.Fs.close(move fd)?
+    let closed = try std.sys.Fs.close(move fd)
+    if empty_segment {
+        remove_if_present(sink.path)
+    }
+    if closed is .Err(refused) {
+        sink.write_failed = true
+        fail refused
+    }
     if synced is .Some(kind) {
+        sink.write_failed = true
         fail std.sys.IoError { kind, path: sink.path.clone() }
     }
 }
@@ -936,13 +1084,28 @@ priv fn RecordSink.commit_segment(mut sink: RecordSink, patches: Vec<bobs.mux.Fi
     if sink.file.is_empty() {
         return
     }
-    for patch in patches {
-        write_first_at(sink.file, patch.offset, patch.bytes.view_of())?
+    if sink.segment_bytes > 0u64 {
+        sink.last_kept_path = sink.path.clone()
+        for patch in patches {
+            match try write_first_at(sink.file, patch.offset, patch.bytes.view_of()) {
+                .Ok(_) => {}
+                .Err(refused) => {
+                    sink.write_failed = true
+                    fail refused
+                }
+            }
+        }
     }
-    sink.close_file()?
+    match try sink.close_file() {
+        .Ok(_) => {}
+        .Err(refused) => {
+            sink.write_failed = true
+            fail refused
+        }
+    }
 }
 
-priv fn RecordSink.next_segment(mut sink: RecordSink, patches: Vec<bobs.mux.FilePatch>) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn RecordSink.next_segment(mut sink: RecordSink, patches: Vec<bobs.mux.FilePatch>) needs { std.sys.Fs } fails { std.sys.IoError } {
     sink.commit_segment(patches)?
     for _ in 0u64..SEGMENT_NAME_ATTEMPTS {
         sink.segment += 1u64
@@ -967,6 +1130,9 @@ priv fn RecordSink.next_segment(mut sink: RecordSink, patches: Vec<bobs.mux.File
 priv fn RecordSink.discard(move sink: RecordSink) needs { std.sys.Fs } {
     let RecordSink { file, path, segment_bytes, .. } = sink
     let never_written = !file.is_empty() && segment_bytes == 0u64
+    if never_written {
+        remove_if_present(path)
+    }
     file.drain_with(|move fd| { std.sys.Fs.close_quiet(move fd) })
     if never_written {
         remove_if_present(path)
@@ -1026,10 +1192,14 @@ priv fn RecordSink.audio(mut sink: RecordSink, frame: [u8], pts_ns: i64) needs {
 }
 
 priv fn RecordSink.finish(mut sink: RecordSink) needs { std.sys.Fs } fails { OutputError } {
-    let patches = try {
-        sink.muxer.finalize(mut sink.staging)?
-    } catch {
-        bobs.mux.MuxError { kind } => fail output_error("Recording could not be finalized: $kind")
+    let patches = match try sink.muxer.finalize(mut sink.staging) {
+        .Ok(found) => found
+        .Err(refused) => {
+            if !sink.write_failed {
+                let _ = sink.append_staged()
+            }
+            fail output_error("Recording could not be finalized: ${refused.kind}")
+        }
     }
     try {
         sink.commit_segment(patches)?
@@ -1083,7 +1253,7 @@ pub fn OutputManager.add_chapter(mut manager: OutputManager, name: Option<str>) 
     manager.records[0u64].muxer.add_chapter(title, at)
 }
 
-pub fn OutputManager.stop_recording(mut manager: OutputManager) needs { bobs.port.Encoders, bobs.port.Packets, std.sys.Fs } fails { OutputError } {
+pub fn OutputManager.stop_recording(mut manager: OutputManager) needs { bobs.port.Encoders, bobs.port.Packets, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { OutputError } {
     if manager.records.is_empty() {
         return
     }
@@ -1099,8 +1269,8 @@ pub fn OutputManager.stop_recording(mut manager: OutputManager) needs { bobs.por
     }
     manager.release(handle)
     let finished = try sink.finish()
-    let path = sink.path.clone()
-    let kept = sink.bytes > 0u64
+    let path = sink.last_kept_path.clone()
+    let kept = !path.is_empty()
     sink.discard()
     match finished {
         .Ok(_) => {
@@ -1129,29 +1299,92 @@ priv fn OutputManager.abandon_recording(mut manager: OutputManager, why: str) ne
             OutputError { why: unfinished } => manager.notices.push(unfinished)
         }
     }
-    let path = sink.path.clone()
-    let saved = if sink.bytes > 0u64 { ". The part already written is kept at $path" } else { "" }
+    let path = sink.last_kept_path.clone()
+    let saved = if !path.is_empty() { ". The part already written is kept at $path" } else { "" }
     sink.discard()
     manager.notices.push("Recording stopped: $why$saved")
+}
+
+priv fn lower_ascii_byte(byte: u8) -> u8 {
+    if byte >= 'A' && byte <= 'Z' { byte + 32u8 } else { byte }
+}
+
+priv fn ascii_eq_ignore_case(left: str, right: str) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for index in 0u64..left.len() {
+        if lower_ascii_byte(left.byte(index)) != lower_ascii_byte(right.byte(index)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn redact_query_pairs(query: str) -> str {
+    let kept: Vec<str> = []
+    for part in query.split("&") {
+        let eq = try std.text.split_once(part, "=")
+        if eq is .Ok(pair) && (ascii_eq_ignore_case(pair.before, "passphrase") || ascii_eq_ignore_case(pair.before, "password") || ascii_eq_ignore_case(pair.before, "token") || ascii_eq_ignore_case(pair.before, "key")) {
+            kept.push("${pair.before}=<redacted>")
+        } else {
+            kept.push(part.clone())
+        }
+    }
+    std.text.join(kept, "&")
+}
+
+pub fn redact_stream_url(url: str) -> str {
+    let fragment = ""
+    let before_hash = url.clone()
+    let hash_split = try std.text.split_once(url, "#")
+    if hash_split is .Ok(pair) {
+        before_hash = pair.before.clone()
+        fragment = "#${pair.after}"
+    }
+    let query_split = try std.text.split_once(before_hash, "?")
+    match query_split {
+        .Ok(pair) => "${pair.before}?${redact_query_pairs(pair.after)}$fragment"
+        .Err(_) => url.clone()
+    }
+}
+
+priv fn read_key_env(key_ref: str) -> str needs { std.sys.Env } fails { OutputError } {
+    if key_ref.is_empty() {
+        return ""
+    }
+    try {
+        std.os.env(key_ref)?
+    } catch {
+        std.NotFound { .. } => fail output_error("The stream key variable $key_ref is not set")
+    }
 }
 
 pub fn resolve_stream_target(server: str, key_ref: str) -> (str, str) needs { std.sys.Env } fails { OutputError } {
     if server.is_empty() {
         fail output_error("Set the stream URL in Settings first")
     }
+    if server.starts_with("srt://") {
+        match try bobs.net.SrtUrl.parse(server) {
+            .Ok(_) => return (server.clone(), read_key_env(key_ref)?)
+            .Err(refused) => fail output_error("Invalid SRT stream URL (${redact_stream_url(server)}): $refused")
+        }
+    }
+    if server.starts_with("rist://") {
+        match try bobs.net.RistUrl.parse(server) {
+            .Ok(_) => return (server.clone(), read_key_env(key_ref)?)
+            .Err(refused) => fail output_error("Invalid RIST stream URL (${redact_stream_url(server)}): $refused")
+        }
+    }
     let scheme: u64 = if server.starts_with("rtmps://") {
         8u64
     } else if server.starts_with("rtmp://") {
         7u64
     } else {
-        fail output_error("The stream URL must start with rtmp:// or rtmps://")
+        fail output_error("The stream URL must start with rtmp://, rtmps://, srt:// or rist://")
     }
     if !key_ref.is_empty() {
-        let key = try {
-            std.os.env(key_ref)?
-        } catch {
-            std.NotFound { .. } => fail output_error("The stream key variable $key_ref is not set")
-        }
+        let key = read_key_env(key_ref)?
         return (server.clone(), key)
     }
     let suffix = server.len()
@@ -1186,7 +1419,64 @@ priv fn open_publisher(url: str, key: str, video: bobs.mux.VideoConfig, audio: b
     }
 }
 
-pub fn OutputManager.start_streaming(mut manager: OutputManager, profile: bobs.doc.Profile, url: str, key: str, now_ns: u64) needs { bobs.port.Encoders, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } fails { OutputError } {
+priv fn open_ts_muxer(video: bobs.mux.VideoConfig, audio: bobs.mux.AudioConfig) -> bobs.net.TsMuxer fails { OutputError } {
+    if video.codec == bobs.mux.VideoCodec.Av1 {
+        fail output_error("SRT and RIST streaming do not support AV1 video yet")
+    }
+    match try bobs.net.TsMuxer.new(bobs.net.TsStreams { video: .Some(video.codec), audio: .Some(audio) }) {
+        .Ok(muxer) => muxer
+        .Err(refused) => fail output_error("Cannot initialize MPEG-TS muxer: $refused")
+    }
+}
+
+priv fn open_srt_socket(url: str, key: str) -> bobs.net.SrtSocket needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock } fails { OutputError } {
+    let parsed = match try bobs.net.SrtUrl.parse(url) {
+        .Ok(found) => found
+        .Err(refused) => fail output_error("Invalid SRT URL (${redact_stream_url(url)}): $refused")
+    }
+    if !key.is_empty() && parsed.passphrase.is_none() {
+        if key.len() < 10u64 || key.len() > 79u64 {
+            fail output_error("SRT passphrase must be between 10 and 79 bytes")
+        }
+        parsed.passphrase = .Some(key.clone())
+    }
+    match try bobs.net.SrtSocket.open(parsed) {
+        .Ok(socket) => socket
+        .Err(refused) => fail output_error("Cannot connect to SRT server (${redact_stream_url(url)}): $refused")
+    }
+}
+
+priv fn open_rist_socket(url: str) -> bobs.net.RistSocket needs { std.sys.Net, std.sys.Dns, std.sys.Random } fails { OutputError } {
+    let parsed = match try bobs.net.RistUrl.parse(url) {
+        .Ok(found) => found
+        .Err(refused) => fail output_error("Invalid RIST URL (${redact_stream_url(url)}): $refused")
+    }
+    match try bobs.net.RistSocket.open(parsed) {
+        .Ok(socket) => socket
+        .Err(refused) => fail output_error("Cannot connect to RIST server (${redact_stream_url(url)}): $refused")
+    }
+}
+
+priv fn open_stream_transports(url: str, key: str, video: bobs.mux.VideoConfig, audio: bobs.mux.AudioConfig, mut publishers: Vec<bobs.net.RtmpPublisher>, mut srt_sockets: Vec<bobs.net.SrtSocket>, mut rist_sockets: Vec<bobs.net.RistSocket>, mut ts_muxers: Vec<bobs.net.TsMuxer>) needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } fails { OutputError } {
+    if url.starts_with("srt://") {
+        let muxer = open_ts_muxer(video, audio)?
+        let socket = open_srt_socket(url, key)?
+        srt_sockets.push_linear(move socket)
+        ts_muxers.push(muxer)
+        return
+    }
+    if url.starts_with("rist://") {
+        let muxer = open_ts_muxer(video, audio)?
+        let socket = open_rist_socket(url)?
+        rist_sockets.push_linear(move socket)
+        ts_muxers.push(muxer)
+        return
+    }
+    let publisher = open_publisher(url, key, video, audio)?
+    publishers.push_linear(move publisher)
+}
+
+pub fn OutputManager.start_streaming(mut manager: OutputManager, profile: bobs.doc.Profile, url: str, key: str, now_ns: u64) needs { bobs.port.Encoders, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { OutputError } {
     if manager.is_streaming() {
         fail output_error("Streaming is already running")
     }
@@ -1194,19 +1484,31 @@ pub fn OutputManager.start_streaming(mut manager: OutputManager, profile: bobs.d
     let lease = manager.acquire(shape)?
     let video = video_config(shape)
     let audio = audio_config(lease.priming)
-    let publisher = match try open_publisher(url, key, video, audio) {
-        .Ok(publisher) => publisher
+    let publishers = Vec.new_linear<bobs.net.RtmpPublisher>()
+    let srt_sockets = Vec.new_linear<bobs.net.SrtSocket>()
+    let rist_sockets = Vec.new_linear<bobs.net.RistSocket>()
+    let ts_muxers: Vec<bobs.net.TsMuxer> = []
+    match try open_stream_transports(url, key, video, audio, mut publishers, mut srt_sockets, mut rist_sockets, mut ts_muxers) {
+        .Ok(_) => {}
         .Err(refused) => {
+            publishers.drain_with(|move link| { let _ = link.close() })
+            srt_sockets.drain_with(|move link| { let _ = link.close() })
+            rist_sockets.drain_with(|move link| { link.close() })
             manager.release(lease.video)
             fail output_error(refused.why)
         }
     }
-    let publishers = Vec.new_linear<bobs.net.RtmpPublisher>()
-    publishers.push_linear(move publisher)
     let policy = bobs.engine.RetryPolicy { max_attempts: if profile.stream.auto_reconnect { MAX_RECONNECTS } else { 0u32 }, base_delay_ns: RETRY_DELAY_NS }
     let floor = std.num.max(shape.kbps / 3u32, MIN_STREAM_KBPS)
     manager.streams.push_linear(StreamSink {
         publisher: publishers
+        srt: srt_sockets
+        rist: rist_sockets
+        ts_muxer: ts_muxers
+        ts_out: std.bytes.Bytes.new()
+        ts_bytes: 0u64
+        ts_pending: 0u64
+        ts_started: false
         url: url.clone()
         key: key.clone()
         video
@@ -1218,7 +1520,8 @@ pub fn OutputManager.start_streaming(mut manager: OutputManager, profile: bobs.d
         awaiting_keyframe: true
         publish_failed: false
         package_failure: .None
-        parameter_sets: []
+        ts_failure: .None
+        parameter_sets: ParameterSets.new()
         live_since_ns: 0u64
         bytes: 0u64
         meter: RateMeter {}
@@ -1226,21 +1529,74 @@ pub fn OutputManager.start_streaming(mut manager: OutputManager, profile: bobs.d
 }
 
 priv fn StreamSink.hang_up(mut sink: StreamSink) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
-    let publisher = try {
-        sink.publisher.pop_linear()?
-    } catch {
-        std.NotFound { .. } => return
+    if !sink.publisher.is_empty() {
+        let publisher = try {
+            sink.publisher.pop_linear()?
+        } catch {
+            std.NotFound { .. } => return
+        }
+        let _ = publisher.close()
     }
-    let _ = publisher.close()
+    if !sink.srt.is_empty() {
+        let socket = try {
+            sink.srt.pop_linear()?
+        } catch {
+            std.NotFound { .. } => return
+        }
+        let _ = socket.close()
+    }
+    if !sink.rist.is_empty() {
+        let socket = try {
+            sink.rist.pop_linear()?
+        } catch {
+            std.NotFound { .. } => return
+        }
+        socket.close()
+    }
+    sink.ts_muxer.clear()
+    sink.ts_out.clear()
+    sink.ts_started = false
 }
 
 priv fn StreamSink.discard(move sink: StreamSink) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
-    let StreamSink { publisher, .. } = sink
+    let StreamSink { publisher, srt, rist, .. } = sink
     publisher.drain_with(|move link| { let _ = link.close() })
+    srt.drain_with(|move link| { let _ = link.close() })
+    rist.drain_with(|move link| { link.close() })
 }
 
-priv fn StreamSink.video(mut sink: StreamSink, data: [u8], dts_ns: i64, pts_ns: i64, keyframe: bool) {
-    if sink.publisher.is_empty() || !(sink.state is .Live { .. }) {
+priv fn StreamSink.flush_ts(mut sink: StreamSink) needs { std.sys.Net, std.sys.Clock } {
+    if sink.ts_out.is_empty() {
+        return
+    }
+    let size = sink.ts_out.len()
+    let sent = if !sink.srt.is_empty() {
+        match try sink.srt[0u64].publish(sink.ts_out.view_of()) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    } else if !sink.rist.is_empty() {
+        match try sink.rist[0u64].publish(sink.ts_out.view_of()) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    } else {
+        true
+    }
+    sink.ts_out.clear()
+    if sent {
+        sink.ts_bytes += size
+    } else {
+        sink.publish_failed = true
+    }
+}
+
+priv fn StreamSink.has_transport(sink: StreamSink) -> bool {
+    !sink.publisher.is_empty() || !sink.srt.is_empty() || !sink.rist.is_empty()
+}
+
+priv fn StreamSink.video(mut sink: StreamSink, data: [u8], dts_ns: i64, pts_ns: i64, keyframe: bool) needs { std.sys.Net, std.sys.Clock } {
+    if !sink.has_transport() || !(sink.state is .Live { .. }) {
         return
     }
     if sink.awaiting_keyframe {
@@ -1249,9 +1605,27 @@ priv fn StreamSink.video(mut sink: StreamSink, data: [u8], dts_ns: i64, pts_ns: 
         }
         sink.awaiting_keyframe = false
     }
+    if !sink.ts_muxer.is_empty() {
+        let unit = if keyframe { with_cached_parameter_sets(sink.video.codec, mut sink.parameter_sets, data) } else { copy_bytes_slice(data) }
+        sink.ts_out.clear()
+        match try sink.ts_muxer[0u64].push_video(unit.view_of(), dts_ns, pts_ns, mut sink.ts_out) {
+            .Ok(_) => {
+                sink.ts_started = true
+                sink.flush_ts()
+            }
+            .Err(refused) => {
+                if refused == bobs.net.TsError.AwaitingKeyframe || refused == bobs.net.TsError.MissingParameterSets {
+                    sink.awaiting_keyframe = true
+                } else {
+                    sink.ts_failure = .Some(refused)
+                }
+            }
+        }
+        return
+    }
     try {
         if keyframe {
-            let unit = with_parameter_sets(sink.video.codec, mut sink.parameter_sets, data)
+            let unit = with_cached_parameter_sets(sink.video.codec, mut sink.parameter_sets, data)
             let _ = sink.publisher[0u64].publish_video(unit.view_of(), dts_ns, pts_ns)?
         } else {
             let _ = sink.publisher[0u64].publish_video(data, dts_ns, pts_ns)?
@@ -1262,8 +1636,27 @@ priv fn StreamSink.video(mut sink: StreamSink, data: [u8], dts_ns: i64, pts_ns: 
     }
 }
 
-priv fn StreamSink.audio(mut sink: StreamSink, frame: [u8], pts_ns: i64) {
-    if sink.publisher.is_empty() || !(sink.state is .Live { .. }) || sink.awaiting_keyframe {
+priv fn copy_bytes_slice(data: [u8]) -> Vec<u8> {
+    let copied: Vec<u8> = Vec.with_capacity(data.len())
+    for byte in data {
+        copied.push(byte)
+    }
+    copied
+}
+
+priv fn StreamSink.audio(mut sink: StreamSink, frame: [u8], pts_ns: i64) needs { std.sys.Net, std.sys.Clock } {
+    if !sink.has_transport() || !(sink.state is .Live { .. }) || sink.awaiting_keyframe {
+        return
+    }
+    if !sink.ts_muxer.is_empty() {
+        if !sink.ts_started {
+            return
+        }
+        sink.ts_out.clear()
+        match try sink.ts_muxer[0u64].push_audio(frame, pts_ns, mut sink.ts_out) {
+            .Ok(_) => sink.flush_ts()
+            .Err(refused) => sink.ts_failure = .Some(refused)
+        }
         return
     }
     try {
@@ -1283,21 +1676,53 @@ priv fn OutputManager.poll_stream(mut manager: OutputManager, now_ns: u64) needs
         manager.notices.push("Streaming stopped: the encoder output could not be packaged: $kind")
         return
     }
+    if manager.streams[0u64].ts_failure is .Some(kind) {
+        manager.drop_stream()
+        manager.notices.push("Streaming stopped: the MPEG-TS output could not be packaged: $kind")
+        return
+    }
     let handle = manager.streams[0u64].video_handle
+    let become_live = false
+    let lost = manager.streams[0u64].publish_failed
     if !manager.streams[0u64].publisher.is_empty() {
         let phase = manager.streams[0u64].publisher[0u64].poll_once()
         if phase == bobs.net.PublisherPhase.Publishing && !(manager.streams[0u64].state is .Live { .. }) {
-            manager.streams[0u64].state = bobs.engine.OutputState.step(manager.streams[0u64].state, .Connected, now_ns, manager.streams[0u64].policy)
-            manager.streams[0u64].awaiting_keyframe = true
-            if manager.streams[0u64].live_since_ns == 0u64 {
-                manager.streams[0u64].live_since_ns = now_ns
-            }
-            manager.force_keyframe(handle)
-        } else if phase == bobs.net.PublisherPhase.Failed || manager.streams[0u64].publisher[0u64].needs_reconnect() || manager.streams[0u64].publish_failed {
-            manager.streams[0u64].publish_failed = false
-            manager.streams[0u64].hang_up()
-            manager.streams[0u64].state = bobs.engine.OutputState.step(manager.streams[0u64].state, .Lost { code: STREAM_LOST_CODE }, now_ns, manager.streams[0u64].policy)
+            become_live = true
+        } else if phase == bobs.net.PublisherPhase.Failed || manager.streams[0u64].publisher[0u64].needs_reconnect() {
+            lost = true
         }
+    } else if !manager.streams[0u64].srt.is_empty() {
+        match try manager.streams[0u64].srt[0u64].poll_once() {
+            .Ok(phase) => {
+                if phase == bobs.net.SrtPhase.Connected && !(manager.streams[0u64].state is .Live { .. }) {
+                    become_live = true
+                } else if phase == bobs.net.SrtPhase.Failed || phase == bobs.net.SrtPhase.Closed {
+                    lost = true
+                }
+            }
+            .Err(_) => lost = true
+        }
+    } else if !manager.streams[0u64].rist.is_empty() {
+        match try manager.streams[0u64].rist[0u64].poll_once() {
+            .Ok(_) => {
+                if !(manager.streams[0u64].state is .Live { .. }) {
+                    become_live = true
+                }
+            }
+            .Err(_) => lost = true
+        }
+    }
+    if become_live {
+        manager.streams[0u64].state = bobs.engine.OutputState.step(manager.streams[0u64].state, .Connected, now_ns, manager.streams[0u64].policy)
+        manager.streams[0u64].awaiting_keyframe = true
+        if manager.streams[0u64].live_since_ns == 0u64 {
+            manager.streams[0u64].live_since_ns = now_ns
+        }
+        manager.force_keyframe(handle)
+    } else if lost {
+        manager.streams[0u64].publish_failed = false
+        manager.streams[0u64].hang_up()
+        manager.streams[0u64].state = bobs.engine.OutputState.step(manager.streams[0u64].state, .Lost { code: STREAM_LOST_CODE }, now_ns, manager.streams[0u64].policy)
     }
     let due = match manager.streams[0u64].state {
         .Reconnecting { retry_at_ns, connecting, .. } => !connecting && now_ns >= retry_at_ns
@@ -1306,12 +1731,14 @@ priv fn OutputManager.poll_stream(mut manager: OutputManager, now_ns: u64) needs
     if due {
         manager.streams[0u64].state = bobs.engine.OutputState.step(manager.streams[0u64].state, .RetryDue, now_ns, manager.streams[0u64].policy)
         let dialing_since_ns = std.sys.Clock.now()
-        match try open_publisher(manager.streams[0u64].url, manager.streams[0u64].key, manager.streams[0u64].video, manager.streams[0u64].audio) {
-            .Ok(publisher) => manager.streams[0u64].publisher.push_linear(move publisher)
-            .Err(_) => {
-                let failed_at_ns = now_ns + (std.sys.Clock.now() - dialing_since_ns)
-                manager.streams[0u64].state = bobs.engine.OutputState.step(manager.streams[0u64].state, .Lost { code: STREAM_LOST_CODE }, failed_at_ns, manager.streams[0u64].policy)
-            }
+        let url = manager.streams[0u64].url.clone()
+        let key = manager.streams[0u64].key.clone()
+        let video = manager.streams[0u64].video
+        let audio = manager.streams[0u64].audio
+        let reconnected = try open_stream_transports(url, key, video, audio, mut manager.streams[0u64].publisher, mut manager.streams[0u64].srt, mut manager.streams[0u64].rist, mut manager.streams[0u64].ts_muxer)
+        if reconnected is .Err(_) {
+            let failed_at_ns = now_ns + (std.sys.Clock.now() - dialing_since_ns)
+            manager.streams[0u64].state = bobs.engine.OutputState.step(manager.streams[0u64].state, .Lost { code: STREAM_LOST_CODE }, failed_at_ns, manager.streams[0u64].policy)
         }
         manager.drain()
     }
@@ -1324,18 +1751,24 @@ priv fn OutputManager.poll_stream(mut manager: OutputManager, now_ns: u64) needs
 }
 
 priv fn OutputManager.adapt_stream(mut manager: OutputManager, now_ns: u64) needs { bobs.port.Encoders } {
-    if manager.streams.is_empty() || manager.streams[0u64].publisher.is_empty() {
+    if manager.streams.is_empty() || !manager.streams[0u64].has_transport() {
         return
     }
-    let stats = manager.streams[0u64].publisher[0u64].stats()
-    manager.streams[0u64].bytes = stats.bytes_sent
-    manager.streams[0u64].meter.observe(now_ns, stats.bytes_sent)
+    let bytes_sent = manager.streams[0u64].ts_bytes
+    let pending_bytes = manager.streams[0u64].ts_pending
+    if !manager.streams[0u64].publisher.is_empty() {
+        let stats = manager.streams[0u64].publisher[0u64].stats()
+        bytes_sent = stats.bytes_sent
+        pending_bytes = stats.pending_bytes
+    }
+    manager.streams[0u64].bytes = bytes_sent
+    manager.streams[0u64].meter.observe(now_ns, bytes_sent)
     let handle = manager.streams[0u64].video_handle
     if !(manager.streams[0u64].state is .Live { .. }) || manager.shared(handle) {
         return
     }
     let current = std.num.max(manager.streams[0u64].governor.kbps(), 1u32)
-    let queued_ms = (stats.pending_bytes * 8u64 / current.to_u64()).to_u32()
+    let queued_ms = (pending_bytes * 8u64 / current.to_u64()).to_u32()
     if manager.streams[0u64].governor.observe(bobs.mux.NetworkSample { now_ns: now_ns.to_i64(), queued_ms }) is .Some(kbps) {
         if bobs.port.Encoders.control_video(bobs.port.Handle { raw: handle }, ENCODER_BITRATE, kbps.to_u64()) && manager.video_index(handle) is .Some(index) {
             manager.videos[index].live_kbps = kbps
@@ -1482,7 +1915,17 @@ priv fn mux_replay(sink: ReplaySink, format: bobs.doc.RecordFormat) -> std.bytes
     out
 }
 
-pub fn OutputManager.save_replay(mut manager: OutputManager, path: str, format: bobs.doc.RecordFormat) needs { bobs.port.Packets, std.sys.Fs } fails { OutputError } {
+priv fn write_new_output_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = open_new_file(path, OUTPUT_FILE_MODE)?
+    let written = try write_fully_at(fd, 0u64, bytes)
+    std.sys.Fs.close_quiet(move fd)
+    if written is .Err(refused) {
+        remove_if_present(path)
+        fail refused
+    }
+}
+
+pub fn OutputManager.save_replay(mut manager: OutputManager, path: str, format: bobs.doc.RecordFormat) needs { bobs.port.Packets, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { OutputError } {
     if manager.replays.is_empty() {
         fail output_error("Start the replay buffer before saving a replay")
     }
@@ -1498,15 +1941,15 @@ pub fn OutputManager.save_replay(mut manager: OutputManager, path: str, format: 
         std.sys.IoError { .. } => fail output_error("Replay buffer file could not be read")
     }
     try {
-        std.sys.Fs.write_atomic(path, out.view_of())?
+        write_new_output_file(path, out.view_of())?
     } catch {
-        std.sys.IoError { .. } => fail output_error("Replay could not be written")
+        std.sys.IoError { .. } => fail output_error("Replay file already exists or could not be written")
     }
     manager.last_replay_path = path.clone()
     manager.replay_saves += 1u64
 }
 
-priv fn OutputManager.deliver_video(mut manager: OutputManager, handle: u64, data: [u8], dts_ns: i64, pts_ns: i64, keyframe: bool) needs { std.sys.Fs } {
+priv fn OutputManager.deliver_video(mut manager: OutputManager, handle: u64, data: [u8], dts_ns: i64, pts_ns: i64, keyframe: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
     if !manager.records.is_empty() && manager.records[0u64].video_handle == handle {
         let failed_write = false
         try {
@@ -1535,7 +1978,7 @@ priv fn OutputManager.deliver_video(mut manager: OutputManager, handle: u64, dat
     }
 }
 
-priv fn OutputManager.deliver_audio(mut manager: OutputManager, frame: [u8], pts_ns: i64) needs { std.sys.Fs } {
+priv fn OutputManager.deliver_audio(mut manager: OutputManager, frame: [u8], pts_ns: i64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
     if !manager.records.is_empty() {
         let failed_write = false
         try {
@@ -1564,7 +2007,7 @@ priv fn OutputManager.deliver_audio(mut manager: OutputManager, frame: [u8], pts
     }
 }
 
-priv fn OutputManager.drain(mut manager: OutputManager) needs { bobs.port.Packets, std.sys.Fs } {
+priv fn OutputManager.drain(mut manager: OutputManager) needs { bobs.port.Packets, std.sys.Fs, std.sys.Net, std.sys.Clock } {
     for _ in 0u64..PUMP_ROUNDS {
         let count = bobs.port.Packets.read(VIDEO_QUEUE, mut manager.reader.heads, mut manager.reader.bytes)
         if count == 0u64 {
@@ -1622,11 +2065,12 @@ pub fn OutputManager.stop_all(mut manager: OutputManager) needs { bobs.port.Enco
     }
     manager.stop_streaming()
     manager.stop_replay()
+    manager.stop_virtual_cam()
 }
 
-pub fn OutputManager.close(move manager: OutputManager) -> Vec<str> needs { bobs.port.Encoders, bobs.port.Packets, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+pub fn OutputManager.close(move manager: OutputManager) -> Vec<str> needs { bobs.port.Encoders, bobs.port.Packets, bobs.port.VirtualCam, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     manager.stop_all()
-    let OutputManager { videos, audios, records, streams, replays, retiring, retiring_audio, notices, .. } = manager
+    let OutputManager { videos, audios, records, streams, replays, retiring, retiring_audio, retiring_vcam, notices, .. } = manager
     for session in videos {
         bobs.port.Encoders.close(session.handle)
     }
@@ -1638,6 +2082,9 @@ pub fn OutputManager.close(move manager: OutputManager) -> Vec<str> needs { bobs
     }
     for encoder in retiring_audio {
         bobs.port.Encoders.close(encoder.handle)
+    }
+    for vcam in retiring_vcam {
+        bobs.port.VirtualCam.close(vcam.handle)
     }
     records.drain_with(|move sink| { sink.discard() })
     streams.drain_with(|move sink| { sink.discard() })
