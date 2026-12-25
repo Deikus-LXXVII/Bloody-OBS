@@ -86,10 +86,36 @@ pub struct Shot {
     pub rgba: Vec<u8>
 }
 
-pub struct ShotError { pub why: str }
+pub struct ShotError {
+    pub why: str
+    pub too_large: bool = false
+}
 
 priv fn shot_error(why: str) -> ShotError {
     ShotError { why: why.clone() }
+}
+
+@derive(Copy)
+pub struct ShotRequest {
+    pub view: bobs.compose.ProjectorView
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub max_png_bytes: u64 = std.u64.MAX
+}
+
+priv fn ShotRequest.require_fit(request: ShotRequest, natural: ShotSize) fails { ShotError } {
+    let wanted = requested_size(natural, request.width, request.height)
+    if rgba_png_bytes(wanted.width, wanted.height) > request.max_png_bytes {
+        fail ShotError { why: "The screenshot is too large to send. Ask for a smaller imageWidth or imageHeight.", too_large: true }
+    }
+}
+
+fn ShotRequest.require_known_fit(request: ShotRequest, doc: bobs.doc.Document) fails { ShotError } {
+    if request.width != 0u32 && request.height != 0u32 {
+        request.require_fit(ShotSize { width: request.width, height: request.height })?
+    } else if fixed_size(doc, request.view) is .Some(natural) {
+        request.require_fit(natural)?
+    }
 }
 
 pub fn requested_size(natural: ShotSize, width: u32, height: u32) -> ShotSize {
@@ -197,6 +223,11 @@ pub fn png_data_url(png: [u8]) -> str {
     "data:image/png;base64,${std.enc.base64_str(png, .Standard)}"
 }
 
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let status: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if status is .Some(found) { found.kind == std.sys.FileKind.File } else { false }
+}
+
 priv fn holds_png(path: str) -> bool needs { std.sys.Fs } {
     let opened = try std.sys.Fs.open(path, .Read)
     match move opened {
@@ -214,6 +245,9 @@ priv fn holds_png(path: str) -> bool needs { std.sys.Fs } {
 pub fn write_png(path: str, png: [u8]) needs { std.sys.Fs } fails { ShotError } {
     if is_directory(path) {
         fail shot_error("The screenshot path is a folder")
+    }
+    if path_exists(path) && !is_regular_file(path) {
+        fail shot_error("The screenshot path is not a regular file")
     }
     if path_exists(path) && !holds_png(path) {
         fail shot_error("The screenshot path holds a file that is not a PNG image")
@@ -257,16 +291,26 @@ priv fn shown_scene(doc: bobs.doc.Document, source: bobs.base.SourceId) -> Optio
     .None
 }
 
-priv fn Stage.natural_size(stage: Stage, doc: bobs.doc.Document, view: bobs.compose.ProjectorView, desk: Shared<CaptureDesk>, control_loop: bobs.engine.LoopControl) -> ShotSize needs { bobs.port.Clock, std.sys.Clock } fails { ShotError } {
+priv fn fixed_size(doc: bobs.doc.Document, view: bobs.compose.ProjectorView) -> Option<ShotSize> {
     let canvas = ShotSize { width: doc.canvas_w, height: doc.canvas_h }
     let .Source { source } = view else {
-        return canvas
+        return .Some(canvas)
     }
-    let .Some(index) = doc.source_index(source) else {
+    if doc.source_index(source) is .Some(index) && (doc.sources[index].kind is .Color { .. } || doc.sources[index].kind is .Nested { .. }) {
+        return .Some(canvas)
+    }
+    .None
+}
+
+priv fn Stage.natural_size(stage: Stage, doc: bobs.doc.Document, view: bobs.compose.ProjectorView, desk: Shared<CaptureDesk>, control_loop: bobs.engine.LoopControl) -> ShotSize needs { bobs.port.Clock, std.sys.Clock } fails { ShotError } {
+    if fixed_size(doc, view) is .Some(size) {
+        return size
+    }
+    let .Source { source } = view else {
+        fail shot_error("The view has no size")
+    }
+    if doc.source_index(source).is_none() {
         fail shot_error("The source does not exist")
-    }
-    if doc.sources[index].kind is .Color { .. } {
-        return canvas
     }
     let handle = stage.handle_of(source)
     if handle == 0u64 {
@@ -321,13 +365,14 @@ priv fn read_target(target: u64, size: ShotSize) -> Vec<u8> needs { bobs.port.Sn
     rgba
 }
 
-pub fn Stage.capture(mut stage: Stage, mut state: bobs.shell.ShellState, wanted: bobs.compose.ProjectorView, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, desk: Shared<CaptureDesk>, os: bobs.base.Os, servo_installed: bool) -> Shot needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx, bobs.port.Snapshots, std.sys.Clock } fails { ShotError } {
-    let view = wanted
-    if wanted is .Source { source } && shown_scene(state.doc, source) is .Some(scene) {
+pub fn Stage.capture(mut stage: Stage, mut state: bobs.shell.ShellState, request: ShotRequest, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, desk: Shared<CaptureDesk>, os: bobs.base.Os, servo_installed: bool) -> Shot needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx, bobs.port.Snapshots, std.sys.Clock } fails { ShotError } {
+    let view = request.view
+    if request.view is .Source { source } && shown_scene(state.doc, source) is .Some(scene) {
         view = bobs.compose.ProjectorView.Scene { scene }
     }
     stage.publish_now(mut state, link, control_loop, os, servo_installed)?
     let size = stage.natural_size(state.doc, view, desk, control_loop)?
+    request.require_fit(size)?
     let target = create_canvas(size.width, size.height) catch {
         bobs.port.HostError { .. } => fail shot_error("The GPU could not create the screenshot target")
     }
@@ -349,9 +394,9 @@ pub fn Stage.capture(mut stage: Stage, mut state: bobs.shell.ShellState, wanted:
     }
 }
 
-fn Stage.shoot(mut stage: Stage, mut state: bobs.shell.ShellState, wanted: bobs.compose.ProjectorView, width: u32, height: u32, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, desk: Shared<CaptureDesk>, os: bobs.base.Os, servo_installed: bool) -> Vec<u8> needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx, bobs.port.Snapshots, std.sys.Clock } fails { ShotError } {
-    let shot = stage.capture(mut state, wanted, link, control_loop, desk, os, servo_installed)?
-    finish_shot(move shot, width, height)
+fn Stage.shoot(mut stage: Stage, mut state: bobs.shell.ShellState, request: ShotRequest, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, desk: Shared<CaptureDesk>, os: bobs.base.Os, servo_installed: bool) -> Vec<u8> needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx, bobs.port.Snapshots, std.sys.Clock } fails { ShotError } {
+    let shot = stage.capture(mut state, request, link, control_loop, desk, os, servo_installed)?
+    finish_shot(move shot, request.width, request.height)
 }
 
 priv const FIRST_FRAMES_WAIT_NS: u64 = 3_000_000_000u64
@@ -374,11 +419,11 @@ priv fn Stage.await_first_frames(stage: Stage, doc: bobs.doc.Document, control_l
     silent
 }
 
-priv fn capture_settled(mut stage: Stage, mut state: bobs.shell.ShellState, wanted: bobs.compose.ProjectorView, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, desk: Shared<CaptureDesk>, os: bobs.base.Os, servo_installed: bool, width: u32, height: u32) -> SceneShot needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx, bobs.port.Snapshots, std.sys.Clock } fails { ShotError } {
+priv fn capture_settled(mut stage: Stage, mut state: bobs.shell.ShellState, request: ShotRequest, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, desk: Shared<CaptureDesk>, os: bobs.base.Os, servo_installed: bool) -> SceneShot needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx, bobs.port.Snapshots, std.sys.Clock } fails { ShotError } {
     stage.publish_now(mut state, link, control_loop, os, servo_installed)?
     let silent_sources = stage.await_first_frames(state.doc, control_loop, desk)
-    let shot = stage.capture(mut state, wanted, link, control_loop, desk, os, servo_installed)?
-    SceneShot { png: finish_shot(move shot, width, height), silent_sources }
+    let png = stage.shoot(mut state, request, link, control_loop, desk, os, servo_installed)?
+    SceneShot { png, silent_sources }
 }
 
 pub fn render_scene_shot(mut state: bobs.shell.ShellState, wanted: bobs.compose.ProjectorView, os: bobs.base.Os, servo_installed: bool, width: u32, height: u32) -> SceneShot needs { bobs.port.Devices, bobs.host.Sys, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx, bobs.port.Snapshots, std.tasks.Tasks, std.sys.Clock } fails { ShotError } {
@@ -395,7 +440,7 @@ pub fn render_scene_shot(mut state: bobs.shell.ShellState, wanted: bobs.compose.
     defer Shared.release(move desk)
     let captured = scope {
         let render = fork { render_thread(link, control_loop, desk) }
-        let taken = try capture_settled(mut stage, mut state, wanted, link, control_loop, desk, os, servo_installed, width, height)
+        let taken = try capture_settled(mut stage, mut state, ShotRequest { view: wanted, width, height }, link, control_loop, desk, os, servo_installed)
         control_loop.request_stop()
         let _ = render.join_ok()
         taken

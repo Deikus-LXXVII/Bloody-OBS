@@ -12,7 +12,7 @@ fn talk(mut control: ControlRuntime, mut desktop: Desktop, mut store: SettingsSt
             1u64,
             "",
             { mut _, _ => Result<OutputDone, OutputError>.Err(output_error("No outputs in this test")) },
-            { mut shown, view, width, height => try stage.shoot(mut shown.shell, view, width, height, link, control_loop, desk, rules.os, false) }
+            { mut shown, request => try stage.shoot(mut shown.shell, request, link, control_loop, desk, rules.os, false) }
         )
         let _ = try std.sys.Net.recv_upto(socket, mut client.inbound, 1_048_576u64)
         if marker == "\r\n\r\n" {
@@ -38,6 +38,8 @@ test "a websocket client gets real GPU pictures of a scene it built" {
         let folder = std.r#test.TempDir.with_prefix("bobs-live-ws-")?
         defer folder.close_quiet()
         let saved = folder.join("shot.png")?
+        let still = folder.join("still.png")?
+        write_png(still, encode_rgba_png(1u32, 1u32, [255u8, 0u8, 0u8, 255u8]))?
         provide { bobs.host.Live } {
             let desktop = Desktop.new(bobs.shell.ShellState.with_document(bobs.doc.Document.new(320u32, 180u32, bobs.base.Rational { num: 60u32, den: 1u32 })))
             let store = SettingsStore.open("", false)
@@ -65,6 +67,9 @@ test "a websocket client gets real GPU pictures of a scene it built" {
                         ("GetSourceScreenshot", "{\"sourceName\":\"Second\",\"imageFormat\":\"png\"}")
                         ("SaveSourceScreenshot", "{\"sourceName\":\"Glass\",\"imageFormat\":\"png\",\"imageWidth\":64,\"imageFilePath\":${std.json.encode(saved)}}")
                         ("GetSourceScreenshot", "{\"sourceName\":\"Nobody\",\"imageFormat\":\"png\"}")
+                        ("CreateInput", "{\"sceneName\":\"Second\",\"inputName\":\"Still\",\"inputKind\":\"image_source\",\"inputSettings\":{\"file\":${std.json.encode(still)}}}")
+                        ("GetSourceScreenshot", "{\"sourceName\":\"Still\",\"imageFormat\":\"png\",\"imageWidth\":4096}")
+                        ("GetSourceScreenshot", "{\"sourceName\":\"Still\",\"imageFormat\":\"png\",\"imageWidth\":16}")
                     ]
                     replies = scope {
                         let render = fork { render_thread(link, control_loop, desk) }
@@ -84,13 +89,16 @@ test "a websocket client gets real GPU pictures of a scene it built" {
             }
             control.close()
             stage.release_all()
-            assert listening.is_ok() && replies.len() == 10u64
+            assert listening.is_ok() && replies.len() == 13u64
             for index in 2u64..9u64 {
                 if !replies[index].contains("\"code\":100") {
                     assert replies[index] == ""
                 }
             }
             assert replies[9u64].contains("\"code\":600")
+            assert replies[10u64].contains("\"code\":100")
+            assert replies[11u64].contains("\"code\":603")
+            assert replies[12u64].contains("\"code\":100")
             assert scene_named(desktop.shell.doc, "Second") == Option<bobs.base.SceneId>.Some(desktop.shell.doc.program_scene)
             let url = json_text_field(replies[7u64], "imageData")
             assert url.starts_with("data:image/png;base64,")
@@ -103,5 +111,53 @@ test "a websocket client gets real GPU pictures of a scene it built" {
             assert close_to(kept.at(10u32, 10u32), [200u8, 67u8, 90u8, 255u8])
             assert bobs.port.Gfx.stats().readback_bytes == 0u64
         }
+    }
+}
+
+test "default server options deliver a full HD screenshot reply" {
+    provide { std.sys.Host } {
+        let pixels = std.bytes.Bytes.new()
+        for _ in 0u64..1080u64 {
+            pixels.push_bytes([0u8; 7_680])
+        }
+        let picture = png_data_url(encode_rgba_png(1920u32, 1080u32, pixels.view_of()))
+        let mirror = control_state(bobs.doc.Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 }))
+        let server = bobs.net.WsServer.listen(0u16, .None, bobs.net.WsServerOptions {})?
+        let received = ""
+        let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port()), Option<std.os.Timespec>.Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))
+        match move dialed {
+            .Ok(socket) => {
+                let _ = try std.sys.Net.set_nonblocking(socket, true)
+                let client = SocketClient { inbound: std.bytes.Bytes.new(), requests: [] }
+                let opening = std.bytes.of_str("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: obswebsocket.json\r\n\r\n")
+                let sent: Option<()> = try std.sys.Net.send(socket, opening)
+                let deadline_ns = std.sys.Clock.now() + 10_000_000_000u64
+                let upgraded = false
+                while sent.is_some() && received.is_empty() && std.sys.Clock.now() < deadline_ns {
+                    let _ = server.poll_with(mut mirror, { mut _, _ => Result<bobs.ctl.Performed, bobs.ctl.Rejection>.Ok(bobs.ctl.Performed { data: .Some("{\"imageData\":\"$picture\"}"), mirrored: true }) })
+                    let _ = try std.sys.Net.recv_upto(socket, mut client.inbound, 1_048_576u64)
+                    if !upgraded {
+                        if head_length(client.inbound.view_of()) is .Some(length) {
+                            client.inbound.consume(length)
+                            upgraded = true
+                            send_text(socket, "{\"op\":1,\"d\":{\"rpcVersion\":1}}")
+                            send_text(socket, "{\"op\":6,\"d\":{\"requestType\":\"GetSourceScreenshot\",\"requestId\":\"shot\",\"requestData\":{\"sourceName\":\"Scene\",\"imageFormat\":\"png\"}}}")
+                        }
+                        continue
+                    }
+                    while take_frame(mut client) is .Some(reply) {
+                        if reply.contains("\"requestId\":\"shot\"") {
+                            received = reply
+                        }
+                    }
+                }
+                std.sys.Net.close_quiet(move socket)
+            }
+            .Err(_) => {}
+        }
+        let clients = server.client_count()
+        server.close()
+        assert clients == 1u64
+        assert received.contains("\"code\":100") && received.contains(picture)
     }
 }

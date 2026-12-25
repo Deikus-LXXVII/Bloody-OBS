@@ -78,7 +78,7 @@ priv fn embeds_key(server: str) -> bool {
 }
 
 priv fn shown_server(stream: bobs.doc.StreamSettings) -> str {
-    if !stream.server.is_empty() && stream.key_ref.is_empty() && embeds_key(stream.server) { redact_stream_url(stream.server) } else { stream.server.clone() }
+    if !stream.server.is_empty() && embeds_key(stream.server) { redact_stream_url(stream.server) } else { stream.server.clone() }
 }
 
 priv fn listed_stream_service(stream: bobs.doc.StreamSettings) -> bobs.ctl.StreamService {
@@ -313,12 +313,46 @@ priv fn supported_draft(kind: str, settings: str) -> ObsFilterDraft fails { bobs
     move draft
 }
 
+priv fn lists_param(params: Vec<bobs.doc.FilterParam>, name: str) -> bool {
+    for param in params {
+        if param.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn holds_param(params: Vec<bobs.doc.FilterParam>, wanted: bobs.doc.FilterParam) -> bool {
+    for param in params {
+        if param.name == wanted.name {
+            return param.value == wanted.value
+        }
+    }
+    false
+}
+
 priv fn store_filter_settings(mut shell: bobs.shell.ShellState, filter: bobs.base.FilterId, name: str, params: Vec<bobs.doc.FilterParam>) fails { bobs.ctl.Rejection } {
-    let _ = change_document(mut shell, .SetFilterParam { filter, name: FILTER_NAME_PARAM.clone(), value: name.clone() })?
-    if filter_position(shell.doc, filter) is .Some(index) {
-        let stored = params.clone()
-        stored.push(bobs.doc.FilterParam { name: FILTER_NAME_PARAM.clone(), value: name.clone() })
-        shell.doc.filters[index].params = stored
+    let .Some(index) = filter_position(shell.doc, filter) else {
+        fail refusal(.ResourceNotFound, "The filter does not exist.")
+    }
+    let wanted: Vec<bobs.doc.FilterParam> = [bobs.doc.FilterParam { name: FILTER_NAME_PARAM.clone(), value: name.clone() }]
+    for param in params {
+        wanted.push(param.clone())
+    }
+    let drops = false
+    for param in shell.doc.filters[index].params {
+        if !lists_param(wanted, param.name) {
+            drops = true
+        }
+    }
+    if drops {
+        let _ = change_document(mut shell, .SetFilterParam { filter, name: FILTER_NAME_PARAM.clone(), value: name.clone() })?
+        shell.doc.filters[index].params.retain { param => lists_param(wanted, param.name) }
+    }
+    for param in wanted {
+        if !holds_param(shell.doc.filters[index].params, param) {
+            let _ = change_document(mut shell, .SetFilterParam { filter, name: param.name.clone(), value: param.value.clone() })?
+        }
     }
 }
 
@@ -442,7 +476,7 @@ priv fn set_stream_service(mut shell: bobs.shell.ShellState, rules: HostRules, k
     let .Ok(wanted) = parsed else {
         fail refusal(.InvalidRequestField, "The stream service settings are not valid JSON.")
     }
-    if !(text_setting(wanted, "key") ?? "").is_empty() {
+    if wanted.get_view("key").is_some() && text_setting(wanted, "key") != Option<str>.Some("") {
         fail refusal(.InvalidRequestField, "Stream keys are read from an environment variable. Send its name as `key_ref` instead of `key`.")
     }
     for flag in ["use_auth", "bwtest"] {
@@ -663,11 +697,16 @@ priv fn projector_view(doc: bobs.doc.Document, name: str) -> bobs.compose.Projec
     fail refusal(.ResourceNotFound, "No source was found by the name of $name.")
 }
 
-priv fn shoot(mut desktop: Desktop, source: str, width: u32, height: u32, take_shot: (mut Desktop, bobs.compose.ProjectorView, u32, u32) -> Result<Vec<u8>, ShotError>) -> Vec<u8> fails { bobs.ctl.Rejection } {
+priv fn shoot(mut desktop: Desktop, source: str, width: u32, height: u32, max_png_bytes: u64, take_shot: (mut Desktop, ShotRequest) -> Result<Vec<u8>, ShotError>) -> Vec<u8> fails { bobs.ctl.Rejection } {
     let view = projector_view(desktop.shell.doc, source)?
-    match move take_shot(mut desktop, view, width, height) {
+    let request = ShotRequest { view, width, height, max_png_bytes }
+    let taken = try {
+        request.require_known_fit(desktop.shell.doc)?
+        take_shot(mut desktop, request)?
+    }
+    match move taken {
         .Ok(png) => move png
-        .Err(refused) => fail refusal(.ResourceActionFailed, refused.why)
+        .Err(refused) => fail refusal(if refused.too_large { .NotEnoughResources } else { .ResourceActionFailed }, refused.why)
     }
 }
 
@@ -683,7 +722,7 @@ priv fn require_no_problem(shell: bobs.shell.ShellState, done: bool) fails { bob
     }
 }
 
-fn perform_action(mut mirror: bobs.ctl.State, mut desktop: Desktop, mut store: SettingsStore, rules: HostRules, action: bobs.ctl.Action, run_output: (mut Desktop, OutputRequest) -> Result<OutputDone, OutputError>, take_shot: (mut Desktop, bobs.compose.ProjectorView, u32, u32) -> Result<Vec<u8>, ShotError>) -> bobs.ctl.Performed needs { std.sys.Fs } fails { bobs.ctl.Rejection } {
+fn perform_action(mut mirror: bobs.ctl.State, mut desktop: Desktop, mut store: SettingsStore, rules: HostRules, action: bobs.ctl.Action, run_output: (mut Desktop, OutputRequest) -> Result<OutputDone, OutputError>, take_shot: (mut Desktop, ShotRequest) -> Result<Vec<u8>, ShotError>) -> bobs.ctl.Performed needs { std.sys.Fs } fails { bobs.ctl.Rejection } {
     let performed = bobs.ctl.Performed { mirrored: true }
     match action {
         .SetProgramScene { scene } => {
@@ -722,6 +761,9 @@ fn perform_action(mut mirror: bobs.ctl.State, mut desktop: Desktop, mut store: S
             }
             let done = run_request(mut desktop, request, run_output)?
             desktop.edits += 1u64
+            if action is .StartRecord && !done.path.is_empty() {
+                mirror.record_path = done.path.clone()
+            }
             let data: Option<str> = if action is .StopRecord && !done.path.is_empty() { .Some("{\"outputPath\":${std.json.encode(done.path)}}") } else { .None }
             return bobs.ctl.Performed { data }
         }
@@ -734,17 +776,14 @@ fn perform_action(mut mirror: bobs.ctl.State, mut desktop: Desktop, mut store: S
             if !std.text.ascii_lower_str(file_path).ends_with(".png") {
                 fail refusal(.InvalidRequestField, "The field `imageFilePath` must end with .png.")
             }
-            let png = shoot(mut desktop, source, width, height, take_shot)?
+            let png = shoot(mut desktop, source, width, height, std.u64.MAX, take_shot)?
             if (try write_png(file_path, png.view_of())) is .Err(refused) {
                 fail refusal(.ResourceActionFailed, refused.why)
             }
             return move performed
         }
         .GetSourceScreenshot { source, width, height, .. } => {
-            let png = shoot(mut desktop, source, width, height, take_shot)?
-            if png.len() > MAX_REPLY_PNG_BYTES {
-                fail refusal(.NotEnoughResources, "The screenshot is too large to send. Ask for a smaller imageWidth or imageHeight.")
-            }
+            let png = shoot(mut desktop, source, width, height, MAX_REPLY_PNG_BYTES, take_shot)?
             return bobs.ctl.Performed { data: .Some("{\"imageData\":\"${png_data_url(png.view_of())}\"}"), mirrored: true }
         }
         .SetProfile { name } => change_library(mirror, mut desktop, mut store, .SwitchProfile, name)?
