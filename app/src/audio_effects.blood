@@ -1,0 +1,186 @@
+namespace bobs.app;
+
+priv const MAX_STRIP_FILTERS: u64 = 8u64
+priv const MAX_PLUGIN_PARAMETER: u64 = 4_294_967_295u64
+
+@derive(Copy)
+pub struct PluginSetting {
+    pub index: u32
+    pub value: f32
+}
+
+pub struct PluginRequest {
+    pub filter: bobs.base.FilterId
+    pub path: str
+    pub settings: Vec<PluginSetting>
+}
+
+pub struct StripEffects {
+    pub builtin: Vec<bobs.mix.FilterKind> = []
+    pub plugins: Vec<PluginRequest> = []
+    pub signature: str = ""
+}
+
+priv fn text_param(filter: bobs.doc.Filter, name: str) -> Option<str> {
+    for param in filter.params {
+        if param.name == name {
+            return .Some(param.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn finite_number(text: str) -> Option<f32> {
+    let parsed: Option<f32> = try std.num.parse_f32(text)
+    if parsed is .Some(value) && std.f32.is_finite(value) {
+        return .Some(value)
+    }
+    .None
+}
+
+priv fn number_param(filter: bobs.doc.Filter, name: str, fallback: f32) -> f32 {
+    let .Some(text) = text_param(filter, name) else {
+        return fallback
+    }
+    finite_number(text) ?? fallback
+}
+
+priv fn gate_kind(filter: bobs.doc.Filter) -> bobs.mix.FilterKind {
+    let base = bobs.mix.GateParams {}
+    .NoiseGate { params: bobs.mix.GateParams { open_db: number_param(filter, "open_threshold", base.open_db), close_db: number_param(filter, "close_threshold", base.close_db), attack_ms: number_param(filter, "attack_time", base.attack_ms), hold_ms: number_param(filter, "hold_time", base.hold_ms), release_ms: number_param(filter, "release_time", base.release_ms) } }
+}
+
+priv fn compressor_kind(filter: bobs.doc.Filter, sidechain: Option<u64>) -> bobs.mix.FilterKind {
+    let base = bobs.mix.CompressorParams {}
+    .Compressor { params: bobs.mix.CompressorParams { threshold_db: number_param(filter, "threshold", base.threshold_db), ratio: number_param(filter, "ratio", base.ratio), attack_ms: number_param(filter, "attack_time", base.attack_ms), release_ms: number_param(filter, "release_time", base.release_ms), makeup_db: number_param(filter, "output_gain", base.makeup_db), sidechain } }
+}
+
+priv fn limiter_kind(filter: bobs.doc.Filter) -> bobs.mix.FilterKind {
+    let base = bobs.mix.LimiterParams {}
+    .Limiter { params: bobs.mix.LimiterParams { ceiling_db: number_param(filter, "threshold", base.ceiling_db), release_ms: number_param(filter, "release_time", base.release_ms) } }
+}
+
+priv fn expander_kind(filter: bobs.doc.Filter) -> bobs.mix.FilterKind {
+    let preset = if text_param(filter, "presets") == .Some("gate") { bobs.mix.ExpanderPreset.Gate } else { bobs.mix.ExpanderPreset.Expander }
+    let base = bobs.mix.ExpanderParams.for_preset(preset)
+    let detector = if std.text.eq_ignore_ascii_case(text_param(filter, "detector") ?? "", "peak") { bobs.mix.LevelDetector.Peak } else { base.detector }
+    .Expander { params: bobs.mix.ExpanderParams { threshold_db: number_param(filter, "threshold", base.threshold_db), ratio: number_param(filter, "ratio", base.ratio), attack_ms: number_param(filter, "attack_time", base.attack_ms), release_ms: number_param(filter, "release_time", base.release_ms), output_gain_db: number_param(filter, "output_gain", base.output_gain_db), preset, detector } }
+}
+
+priv fn upward_ratio(obs_ratio: f32) -> f32 {
+    if obs_ratio >= 1.0f32 {
+        return obs_ratio
+    }
+    1.0f32 / std.f32.max(obs_ratio, 0.05f32)
+}
+
+priv fn upward_kind(filter: bobs.doc.Filter) -> bobs.mix.FilterKind {
+    let base = bobs.mix.UpwardCompressorParams {}
+    let ratio = match text_param(filter, "ratio") {
+        .Some(text) => if finite_number(text) is .Some(value) { upward_ratio(value) } else { base.ratio }
+        .None => base.ratio
+    }
+    .UpwardCompressor { params: bobs.mix.UpwardCompressorParams { threshold_db: number_param(filter, "threshold", base.threshold_db), ratio, attack_ms: number_param(filter, "attack_time", base.attack_ms), release_ms: number_param(filter, "release_time", base.release_ms), output_gain_db: number_param(filter, "output_gain", base.output_gain_db) } }
+}
+
+priv fn equalizer_kind(filter: bobs.doc.Filter) -> bobs.mix.FilterKind {
+    .ThreeBandEq { params: bobs.mix.ThreeBandEqParams { low_db: number_param(filter, "low", 0.0f32), mid_db: number_param(filter, "mid", 0.0f32), high_db: number_param(filter, "high", 0.0f32) } }
+}
+
+priv fn suppression_kind(filter: bobs.doc.Filter) -> bobs.mix.FilterKind {
+    let base = bobs.mix.NoiseSuppressParams {}
+    let method = if text_param(filter, "method") == .Some("speex") { bobs.mix.NoiseSuppressMethod.SpectralFast } else { base.method }
+    .NoiseSuppression { params: bobs.mix.NoiseSuppressParams { method, suppress_db: number_param(filter, "suppress_level", base.suppress_db) } }
+}
+
+priv fn builtin_filter(filter: bobs.doc.Filter, sidechain: Option<u64>) -> Option<bobs.mix.FilterKind> {
+    match filter.effect {
+        "gain" => .Some(bobs.mix.FilterKind.Gain { db: number_param(filter, "db", 0.0f32) })
+        "invert_polarity" => .Some(bobs.mix.FilterKind.InvertPolarity)
+        "noise_gate" => .Some(gate_kind(filter))
+        "compressor" => .Some(compressor_kind(filter, sidechain))
+        "limiter" => .Some(limiter_kind(filter))
+        "expander" => .Some(expander_kind(filter))
+        "upward_compressor" => .Some(upward_kind(filter))
+        "three_band_eq" | "eq_3band" => .Some(equalizer_kind(filter))
+        "noise_suppression" | "noise_suppress" => .Some(suppression_kind(filter))
+        _ => .None
+    }
+}
+
+priv fn is_plugin_effect(effect: str) -> bool {
+    effect == "audio_plugin" || effect == "plugin" || effect == "vst"
+}
+
+priv fn plugin_parameter_index(name: str) -> Option<u32> {
+    let digits = name.strip_prefix("param_") ?? name.strip_prefix("param") ?? name
+    let parsed: Option<u64> = try std.num.parse_u64(digits)
+    if parsed is .Some(index) && index <= MAX_PLUGIN_PARAMETER {
+        return .Some(index.to_u32())
+    }
+    .None
+}
+
+priv fn plugin_request(filter: bobs.doc.Filter) -> Option<PluginRequest> {
+    let path = text_param(filter, "path") ?? text_param(filter, "plugin_path") ?? ""
+    if path.is_empty() {
+        return .None
+    }
+    let settings: Vec<PluginSetting> = []
+    for param in filter.params {
+        if plugin_parameter_index(param.name) is .Some(index) && finite_number(param.value) is .Some(value) {
+            settings.push(PluginSetting { index, value })
+        }
+    }
+    .Some(PluginRequest { filter: filter.id, path, settings })
+}
+
+priv fn sidechain_strip(doc: bobs.doc.Document, strip_sources: Vec<bobs.base.SourceId>, own: u64, filter: bobs.doc.Filter) -> Option<u64> {
+    let .Some(name) = text_param(filter, "sidechain_source") else {
+        return .None
+    }
+    for source in doc.sources {
+        if source.name != name {
+            continue
+        }
+        for index in 0u64..strip_sources.len() {
+            if index != own && strip_sources[index] == source.id {
+                return .Some(index)
+            }
+        }
+    }
+    .None
+}
+
+priv fn filter_signature(filter: bobs.doc.Filter, sidechain: Option<u64>) -> str {
+    let text = "${filter.effect}#${sidechain ?? 0u64}:${sidechain.is_some()}"
+    for param in filter.params {
+        text = "$text;${param.name}=${param.value}"
+    }
+    text
+}
+
+pub fn strip_effects(doc: bobs.doc.Document, strip_sources: Vec<bobs.base.SourceId>, own: u64) -> StripEffects {
+    let effects = StripEffects {}
+    let source = strip_sources[own]
+    for filter in doc.filters {
+        if filter.source != source || !filter.enabled {
+            continue
+        }
+        if is_plugin_effect(filter.effect) {
+            if plugin_request(filter) is .Some(request) {
+                effects.plugins.push(move request)
+            }
+            continue
+        }
+        if effects.builtin.len() >= MAX_STRIP_FILTERS {
+            continue
+        }
+        let sidechain = sidechain_strip(doc, strip_sources, own, filter)
+        if builtin_filter(filter, sidechain) is .Some(kind) {
+            effects.builtin.push(kind)
+            effects.signature = "${effects.signature}|${filter_signature(filter, sidechain)}"
+        }
+    }
+    effects
+}

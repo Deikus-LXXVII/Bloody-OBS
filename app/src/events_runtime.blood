@@ -1,0 +1,127 @@
+namespace bobs.app;
+
+priv const EVENT_BATCH: u64 = 64u64
+priv const EVENT_ROUNDS: u64 = 16u64
+
+@derive(Copy, Eq)
+pub struct PassiveAudio {
+    pub source: bobs.base.SourceId
+    pub port: u64
+}
+
+@derive(Copy)
+priv struct AnnouncedPort {
+    owner: u64
+    port: u64
+}
+
+pub struct HostEvents {
+    pub hotkeys: HotkeyDesk
+    pub web: WebDesk
+    priv ports: Vec<AnnouncedPort>
+    priv batch: Vec<bobs.hostabi.BhEvent>
+    priv os: bobs.base.Os
+}
+
+pub fn HostEvents.new(os: bobs.base.Os, servo_installed: bool) -> HostEvents {
+    let empty = bobs.hostabi.BhEvent { kind: 0u32, code: 0u32, subject: 0u64, a: 0u64, b: 0u64, t_ns: 0u64 }
+    HostEvents { hotkeys: HotkeyDesk.new(), web: WebDesk.new(os, servo_installed), ports: [], batch: Vec.filled(EVENT_BATCH, empty), os }
+}
+
+pub fn HostEvents.needs_polling(events: HostEvents, set: SourceSet) -> bool {
+    if events.hotkeys.len() > 0u64 || events.web.is_busy() {
+        return true
+    }
+    for live in set.open {
+        if live.kind_tag == bobs.hostabi.SRC_MEDIA.to_u8() && live.handle.raw != 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn HostEvents.announce(mut events: HostEvents, owner: u64, port: u64) {
+    for index in 0u64..events.ports.len() {
+        if events.ports[index].owner == owner {
+            events.ports[index].port = port
+            return
+        }
+    }
+    events.ports.push(AnnouncedPort { owner, port })
+}
+
+priv fn HostEvents.publish_ports(mut events: HostEvents, set: SourceSet, mut desktop: Desktop) {
+    let kept: Vec<AnnouncedPort> = []
+    let dock_handles = events.web.dock_handles()
+    let passive: Vec<PassiveAudio> = []
+    for announced in events.ports {
+        let owner_alive = dock_handles.contains(announced.owner)
+        for live in set.open {
+            if live.handle.raw == announced.owner {
+                owner_alive = true
+                let audible = live.kind_tag == bobs.hostabi.SRC_WEB.to_u8() || live.kind_tag == bobs.hostabi.SRC_MEDIA.to_u8()
+                if audible && announced.port != 0u64 {
+                    passive.push(PassiveAudio { source: live.source, port: announced.port })
+                }
+            }
+        }
+        if owner_alive {
+            kept.push(announced)
+        }
+    }
+    events.ports = move kept
+    if passive != desktop.passive_audio {
+        desktop.passive_audio = move passive
+        desktop.edits += 1u64
+    }
+}
+
+pub fn HostEvents.tick(mut events: HostEvents, mut desktop: Desktop, mut stage: Stage, flags: OutputFlags, now_ns: u64) -> bool needs { bobs.port.Events, bobs.port.Hotkeys, bobs.port.Web, bobs.port.Sources } {
+    let redraw = false
+    if events.hotkeys.sync(desktop.shell.profile.hotkeys, events.os) {
+        desktop.held = []
+        desktop.edits += 1u64
+        if events.hotkeys.refused > 0u64 {
+            desktop.shell.status_notice = "Some hotkeys could not be registered"
+            redraw = true
+        }
+    }
+    let actions: Vec<bobs.engine.WatchdogAction> = []
+    events.web.sync_sources(desktop.shell.doc, stage.sources, now_ns, mut actions)
+    if events.web.sync_docks(mut desktop.shell, now_ns, mut actions) {
+        redraw = true
+    }
+    let pressed_flags = OutputFlags { recording: flags.recording, paused: flags.paused, streaming: flags.streaming, replaying: flags.replaying, virtual_cam: flags.virtual_cam, splittable: flags.splittable, chaptered: flags.chaptered }
+    for _ in 0u64..EVENT_ROUNDS {
+        let count = bobs.port.Events.poll(mut events.batch)
+        if count == 0u64 {
+            break
+        }
+        for index in 0u64..std.num.min(count, EVENT_BATCH) {
+            let event = events.batch[index]
+            if event.kind == bobs.hostabi.EV_HOTKEY {
+                if events.hotkeys.handle_event(event, mut desktop, mut pressed_flags) {
+                    redraw = true
+                }
+            } else if event.kind == bobs.hostabi.EV_WEB_STATE {
+                if events.web.on_state(event, mut desktop.shell, now_ns, mut actions) {
+                    redraw = true
+                }
+            } else if event.kind == bobs.hostabi.EV_WEB_AUDIO_PORT {
+                events.announce(event.subject, event.a)
+            }
+        }
+    }
+    events.web.tick(now_ns, mut actions)
+    if events.web.apply(mut actions, mut desktop.shell, mut stage.sources, now_ns) {
+        stage.rebind_due = true
+        redraw = true
+    }
+    events.publish_ports(stage.sources, mut desktop)
+    redraw
+}
+
+pub fn HostEvents.close(mut events: HostEvents) needs { bobs.port.Hotkeys, bobs.port.Sources } {
+    events.hotkeys.unregister_all()
+    events.web.close()
+}

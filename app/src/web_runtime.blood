@@ -1,0 +1,399 @@
+namespace bobs.app;
+
+priv const DOCK_WATCH_BASE: u32 = 0xfffe_0000u32
+priv const DOCK_FAILURE_KEY_BASE: u64 = 0xffff_ffff_0000_0000u64
+priv const DOCK_VIEW_WIDTH: u32 = 400u32
+priv const DOCK_VIEW_HEIGHT: u32 = 600u32
+priv const DOCK_VIEW_FPS: u32 = 30u32
+
+@derive(Copy)
+priv struct WatchedSource {
+    source: bobs.base.SourceId
+    handle: u64
+}
+
+priv struct DockView {
+    watch: bobs.base.SourceId
+    handle: bobs.port.Handle
+    key: u64
+    url: str
+    reload_serial: u64
+}
+
+pub struct WebDesk {
+    priv watchdog: bobs.engine.WebWatchdog
+    priv watched: Vec<WatchedSource>
+    priv docks: Vec<DockView>
+    priv opened: u32
+    priv os: bobs.base.Os
+    priv servo_installed: bool
+    pub gave_up: u64
+}
+
+pub fn WebDesk.new(os: bobs.base.Os, servo_installed: bool) -> WebDesk {
+    WebDesk { watchdog: bobs.engine.WebWatchdog.new(bobs.engine.WebPolicy {}, os, servo_installed), watched: [], docks: [], opened: 0u32, os, servo_installed, gave_up: 0u64 }
+}
+
+pub fn WebDesk.is_busy(desk: WebDesk) -> bool {
+    !desk.docks.is_empty() || !desk.watched.is_empty()
+}
+
+pub fn WebDesk.dock_handles(desk: WebDesk) -> Vec<u64> {
+    let handles: Vec<u64> = []
+    for view in desk.docks {
+        if view.handle.raw != 0u64 {
+            handles.push(view.handle.raw)
+        }
+    }
+    handles
+}
+
+priv fn web_source_spec(doc: bobs.doc.Document, source: bobs.base.SourceId, handle: u64) -> Option<bobs.engine.WebSourceSpec> {
+    let .Some(index) = doc.source_index(source) else {
+        return .None
+    }
+    let .Browser { url, engine, stop_when_hidden, .. } = doc.sources[index].kind else {
+        return .None
+    }
+    .Some(bobs.engine.WebSourceSpec { source, host_handle: bobs.port.Handle { raw: handle }, url: url.clone(), engine_choice: engine, stop_when_hidden, visible: source_is_active(doc, source) })
+}
+
+priv fn push_action(mut actions: Vec<bobs.engine.WatchdogAction>, action: Option<bobs.engine.WatchdogAction>) {
+    if action is .Some(found) {
+        actions.push(found)
+    }
+}
+
+priv fn WebDesk.watch_spec(mut desk: WebDesk, spec: bobs.engine.WebSourceSpec, now_ns: u64, mut actions: Vec<bobs.engine.WatchdogAction>) {
+    let source = spec.source
+    let missing = spec.host_handle.raw == 0u64
+    let _ = desk.watchdog.unwatch(source)
+    try {
+        push_action(mut actions, desk.watchdog.watch(spec, now_ns)?)
+    } catch {
+        bobs.engine.WatchdogError.Full => return
+        bobs.engine.WatchdogError.AlreadyWatched => return
+    }
+    if missing {
+        push_action(mut actions, desk.watchdog.open_failed(source, now_ns))
+    }
+}
+
+priv fn WebDesk.watched_index(desk: WebDesk, source: bobs.base.SourceId) -> Option<u64> {
+    for index in 0u64..desk.watched.len() {
+        if desk.watched[index].source == source {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+pub fn WebDesk.sync_sources(mut desk: WebDesk, doc: bobs.doc.Document, set: SourceSet, now_ns: u64, mut actions: Vec<bobs.engine.WatchdogAction>) {
+    let present: Vec<WatchedSource> = []
+    for live in set.open {
+        if live.kind_tag != bobs.hostabi.SRC_WEB.to_u8() {
+            continue
+        }
+        match desk.watched_index(live.source) {
+            .Some(index) => if desk.watched[index].handle == live.handle.raw || live.handle.raw == 0u64 {
+                push_action(mut actions, desk.watchdog.set_visible(live.source, source_is_active(doc, live.source), now_ns))
+                present.push(desk.watched[index])
+                continue
+            }
+            .None => {}
+        }
+        if web_source_spec(doc, live.source, live.handle.raw) is .Some(spec) {
+            desk.watch_spec(spec, now_ns, mut actions)
+            present.push(WatchedSource { source: live.source, handle: live.handle.raw })
+        }
+    }
+    for old in desk.watched {
+        let kept = false
+        for current in present {
+            if current.source == old.source {
+                kept = true
+            }
+        }
+        if !kept {
+            let _ = desk.watchdog.unwatch(old.source)
+        }
+    }
+    desk.watched = move present
+}
+
+priv fn open_dock_view(url: str, os: bobs.base.Os, servo_installed: bool) -> bobs.port.Handle needs { bobs.port.Web } {
+    let engine = engine_code(bobs.base.EngineChoice.resolve(.Auto, os, servo_installed))
+    try {
+        bobs.port.Web.open(bobs.hostabi.BhWebDesc { engine, w: DOCK_VIEW_WIDTH, h: DOCK_VIEW_HEIGHT, fps: DOCK_VIEW_FPS, flags: 0u32, reserved: 0u32 }, std.bytes.of_str(url))?
+    } catch {
+        bobs.port.HostError { .. } => bobs.port.Handle { raw: 0u64 }
+    }
+}
+
+priv fn dock_key(handle: bobs.port.Handle, watch: bobs.base.SourceId) -> u64 {
+    if handle.raw != 0u64 { handle.raw } else { DOCK_FAILURE_KEY_BASE + watch.raw.to_u64() }
+}
+
+priv fn open_status(handle: bobs.port.Handle) -> bobs.shell.CustomDockStatus {
+    if handle.raw != 0u64 { bobs.shell.CustomDockStatus.Loading } else { bobs.shell.CustomDockStatus.Failed { message: "The page could not be opened" } }
+}
+
+priv fn WebDesk.dock_view(desk: WebDesk, key: Option<u64>) -> Option<u64> {
+    let .Some(wanted) = key else {
+        return .None
+    }
+    for index in 0u64..desk.docks.len() {
+        if desk.docks[index].key == wanted {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn WebDesk.open_view(mut desk: WebDesk, url: str, reload_serial: u64, now_ns: u64, mut actions: Vec<bobs.engine.WatchdogAction>) -> u64 needs { bobs.port.Web } {
+    desk.opened += 1u32
+    let watch = bobs.base.SourceId { raw: DOCK_WATCH_BASE + desk.opened }
+    let handle = open_dock_view(url, desk.os, desk.servo_installed)
+    let key = dock_key(handle, watch)
+    let spec = bobs.engine.WebSourceSpec { source: watch, host_handle: handle, url: url.clone(), engine_choice: .Auto, stop_when_hidden: false, visible: true }
+    desk.watch_spec(spec, now_ns, mut actions)
+    desk.docks.push(DockView { watch, handle, key, url: url.clone(), reload_serial })
+    key
+}
+
+priv fn WebDesk.close_view(mut desk: WebDesk, index: u64) needs { bobs.port.Sources } {
+    let kept: Vec<DockView> = []
+    for at in 0u64..desk.docks.len() {
+        if at == index {
+            let _ = desk.watchdog.unwatch(desk.docks[at].watch)
+            if desk.docks[at].handle.raw != 0u64 {
+                bobs.port.Sources.close(desk.docks[at].handle)
+            }
+        } else {
+            kept.push(DockView { watch: desk.docks[at].watch, handle: desk.docks[at].handle, key: desk.docks[at].key, url: desk.docks[at].url.clone(), reload_serial: desk.docks[at].reload_serial })
+        }
+    }
+    desk.docks = move kept
+}
+
+pub fn WebDesk.sync_docks(mut desk: WebDesk, mut shell: bobs.shell.ShellState, now_ns: u64, mut actions: Vec<bobs.engine.WatchdogAction>) -> bool needs { bobs.port.Web, bobs.port.Sources } {
+    let changed = false
+    for index in 0u64..shell.docks.custom_docks.len() {
+        let view = desk.dock_view(shell.docks.custom_docks[index].source_id)
+        if !shell.docks.custom_docks[index].visible {
+            if view is .Some(at) {
+                desk.close_view(at)
+            }
+            if shell.docks.custom_docks[index].source_id.is_some() {
+                shell.docks.custom_docks[index].source_id = .None
+                shell.docks.custom_docks[index].status = .Disconnected
+                shell.docks.custom_docks[index].frame_count = 0u64
+                changed = true
+            }
+            continue
+        }
+        let url = shell.docks.custom_docks[index].url.clone()
+        let serial = shell.docks.custom_docks[index].reload_serial
+        let reopen = match view {
+            .Some(at) => if desk.docks[at].url != url || (desk.docks[at].handle.raw == 0u64 && desk.docks[at].reload_serial != serial) {
+                desk.close_view(at)
+                true
+            } else {
+                if desk.docks[at].reload_serial != serial {
+                    desk.docks[at].reload_serial = serial
+                    let nothing: Vec<u8> = []
+                    let _ = bobs.port.Web.command(desk.docks[at].handle, bobs.hostabi.WEB_CMD_RELOAD, nothing)
+                }
+                false
+            }
+            .None => true
+        }
+        if reopen {
+            let key = desk.open_view(url, serial, now_ns, mut actions)
+            let handle = bobs.port.Handle { raw: if key >= DOCK_FAILURE_KEY_BASE { 0u64 } else { key } }
+            shell.docks.custom_docks[index].source_id = .Some(key)
+            shell.docks.custom_docks[index].status = open_status(handle)
+            shell.docks.custom_docks[index].frame_count = 0u64
+            changed = true
+        }
+    }
+    let at: u64 = 0u64
+    while at < desk.docks.len() {
+        let key = desk.docks[at].key
+        let referenced = false
+        for dock in shell.docks.custom_docks {
+            if dock.visible && dock.source_id == .Some(key) {
+                referenced = true
+            }
+        }
+        if referenced {
+            at += 1u64
+        } else {
+            desk.close_view(at)
+        }
+    }
+    changed
+}
+
+priv fn set_dock_status(mut shell: bobs.shell.ShellState, key: u64, status: bobs.shell.CustomDockStatus, frame: bool) -> bool {
+    for index in 0u64..shell.docks.custom_docks.len() {
+        if shell.docks.custom_docks[index].source_id == .Some(key) {
+            shell.docks.custom_docks[index].status = status.clone()
+            if frame {
+                shell.docks.custom_docks[index].frame_count += 1u64
+            }
+            return true
+        }
+    }
+    false
+}
+
+pub fn WebDesk.on_state(mut desk: WebDesk, event: bobs.hostabi.BhEvent, mut shell: bobs.shell.ShellState, now_ns: u64, mut actions: Vec<bobs.engine.WatchdogAction>) -> bool {
+    push_action(mut actions, desk.watchdog.on_event(event, now_ns))
+    for index in 0u64..desk.docks.len() {
+        if desk.docks[index].handle.raw != event.subject || event.subject == 0u64 {
+            continue
+        }
+        let key = desk.docks[index].key
+        let state = event.code
+        if state == bobs.hostabi.WEB_STATE_LOADING {
+            return set_dock_status(mut shell, key, .Loading, false)
+        }
+        if state == bobs.hostabi.WEB_STATE_READY || state == bobs.hostabi.WEB_STATE_ALPHA {
+            return set_dock_status(mut shell, key, .Ready, true)
+        }
+        if state == bobs.hostabi.WEB_STATE_FAILED {
+            return set_dock_status(mut shell, key, .Failed { message: "The page failed to load" }, false)
+        }
+        if state == bobs.hostabi.WEB_STATE_CRASHED {
+            return set_dock_status(mut shell, key, .Failed { message: "The page process crashed" }, false)
+        }
+    }
+    false
+}
+
+priv fn WebDesk.handle_of(desk: WebDesk, watch: bobs.base.SourceId, set: SourceSet) -> bobs.port.Handle {
+    for view in desk.docks {
+        if view.watch == watch {
+            return view.handle
+        }
+    }
+    for live in set.open {
+        if live.source == watch {
+            return live.handle
+        }
+    }
+    bobs.port.Handle { raw: 0u64 }
+}
+
+priv fn WebDesk.reopen_dock(mut desk: WebDesk, index: u64, mut shell: bobs.shell.ShellState, now_ns: u64, mut actions: Vec<bobs.engine.WatchdogAction>) needs { bobs.port.Web, bobs.port.Sources } {
+    let watch = desk.docks[index].watch
+    let old_key = desk.docks[index].key
+    if desk.docks[index].handle.raw != 0u64 {
+        bobs.port.Sources.close(desk.docks[index].handle)
+    }
+    let url = desk.docks[index].url.clone()
+    let handle = open_dock_view(url, desk.os, desk.servo_installed)
+    let key = dock_key(handle, watch)
+    desk.docks[index].handle = handle
+    desk.docks[index].key = key
+    for dock_at in 0u64..shell.docks.custom_docks.len() {
+        if shell.docks.custom_docks[dock_at].source_id == .Some(old_key) {
+            shell.docks.custom_docks[dock_at].source_id = .Some(key)
+            shell.docks.custom_docks[dock_at].status = open_status(handle)
+        }
+    }
+    if handle.raw == 0u64 {
+        push_action(mut actions, desk.watchdog.open_failed(watch, now_ns))
+    } else {
+        push_action(mut actions, desk.watchdog.rebind(watch, handle))
+    }
+}
+
+priv fn WebDesk.reopen_source(mut desk: WebDesk, source: bobs.base.SourceId, engine: bobs.base.Engine, doc: bobs.doc.Document, mut set: SourceSet, now_ns: u64, mut actions: Vec<bobs.engine.WatchdogAction>) -> bool needs { bobs.port.Web, bobs.port.Sources } {
+    let .Some(index) = doc.source_index(source) else {
+        return false
+    }
+    let .Some(request) = capture_request(doc, doc.sources[index].kind, desk.os, desk.servo_installed) else {
+        return false
+    }
+    let .Browser { url, width, height, fps, css, .. } = request else {
+        return false
+    }
+    for at in 0u64..set.open.len() {
+        if set.open[at].source != source {
+            continue
+        }
+        if set.open[at].handle.raw != 0u64 {
+            bobs.port.Sources.close(set.open[at].handle)
+        }
+        let handle = open_capture(CaptureRequest.Browser { url: url.clone(), width, height, fps, engine: engine_code(engine), css: css.clone() })
+        set.open[at].handle = handle
+        set.open[at].active = true
+        if desk.watched_index(source) is .Some(watched_at) {
+            desk.watched[watched_at].handle = handle.raw
+        }
+        if handle.raw == 0u64 {
+            push_action(mut actions, desk.watchdog.open_failed(source, now_ns))
+        } else {
+            push_action(mut actions, desk.watchdog.rebind(source, handle))
+        }
+        return true
+    }
+    false
+}
+
+pub fn WebDesk.tick(mut desk: WebDesk, now_ns: u64, mut actions: Vec<bobs.engine.WatchdogAction>) {
+    for action in desk.watchdog.tick(now_ns) {
+        actions.push(action)
+    }
+}
+
+pub fn WebDesk.apply(mut desk: WebDesk, mut actions: Vec<bobs.engine.WatchdogAction>, mut shell: bobs.shell.ShellState, mut set: SourceSet, now_ns: u64) -> bool needs { bobs.port.Web, bobs.port.Sources } {
+    let rebind = false
+    let at: u64 = 0u64
+    while at < actions.len() {
+        let action = actions[at]
+        at += 1u64
+        let nothing: Vec<u8> = []
+        match action {
+            .Reload { source } => {
+                let _ = bobs.port.Web.command(desk.handle_of(source, set), bobs.hostabi.WEB_CMD_RELOAD, nothing)
+            }
+            .Reopen { source, engine } => {
+                let dock = Option<u64>.None
+                for index in 0u64..desk.docks.len() {
+                    if desk.docks[index].watch == source {
+                        dock = .Some(index)
+                    }
+                }
+                match dock {
+                    .Some(index) => desk.reopen_dock(index, mut shell, now_ns, mut actions)
+                    .None => {
+                        if desk.reopen_source(source, engine, shell.doc, mut set, now_ns, mut actions) {
+                            rebind = true
+                        }
+                    }
+                }
+            }
+            .Suspend { source } => {
+                let _ = bobs.port.Web.command(desk.handle_of(source, set), bobs.hostabi.WEB_CMD_SET_SUSPENDED, std.bytes.of_str("1"))
+            }
+            .Resume { source } => {
+                let _ = bobs.port.Web.command(desk.handle_of(source, set), bobs.hostabi.WEB_CMD_SET_SUSPENDED, std.bytes.of_str("0"))
+            }
+            .NotifyGaveUp { .. } => {
+                desk.gave_up += 1u64
+                shell.status_notice = "A browser page keeps failing, so it was not restarted again"
+            }
+        }
+    }
+    actions.clear()
+    rebind
+}
+
+pub fn WebDesk.close(mut desk: WebDesk) needs { bobs.port.Sources } {
+    while !desk.docks.is_empty() {
+        desk.close_view(0u64)
+    }
+}

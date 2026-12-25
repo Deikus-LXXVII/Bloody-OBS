@@ -388,12 +388,12 @@ priv fn peak_of(meters: Vec<bobs.shell.StripMeter>) -> f32 {
 }
 
 test "audio strips reconcile onto ports, mix, meter and follow mixer edits" {
-    provide { bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.Encoders.Scripted(0u64, false) } {
+    provide { bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.AudioPlugins.Sim, bobs.port.Encoders.Scripted(0u64, false) } {
         let shell = bobs.shell.ShellState.new()
         let cmds = ui.Cmds.new<bobs.shell.ShellMsg>()
         bobs.shell.update_shell(mut shell, .AddAudioInputSource, mut cmds)
         let runtime = AudioRuntime.new()?
-        runtime.reconcile(audio_plan(shell.doc, shell.profile, 2u64))?
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 2u64, [], []))?
         assert runtime.refused == 0u64
         for quantum in 0u64..20u64 {
             runtime.tick(quantum * 10_000_000u64)?
@@ -403,17 +403,17 @@ test "audio strips reconcile onto ports, mix, meter and follow mixer edits" {
         let loud = peak_of(shell.meters)
         assert loud > -9.0f32 && loud < -3.0f32
         let _ = shell.doc.apply(bobs.doc.Cmd.SetStrip { source, gain_db: -20.0f32, muted: false, tracks: 1u8, sync_ns: 0i64 })?
-        runtime.reconcile(audio_plan(shell.doc, shell.profile, 2u64))?
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 2u64, [], []))?
         for quantum in 20u64..400u64 {
             runtime.tick(quantum * 10_000_000u64)?
         }
         assert peak_of(readings_of(runtime)) < loud - 10.0f32
         bobs.shell.update_shell(mut shell, .AddAppAudioSource, mut cmds)
-        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64))?
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [], []))?
         assert runtime.refused == 1u64
         assert readings_of(runtime).len() == 2u64
         let _ = shell.doc.apply(bobs.doc.Cmd.SetStrip { source, gain_db: 0.0f32, muted: false, tracks: 1u8, sync_ns: 20_000_000_000i64 })?
-        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64))?
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [], []))?
         runtime.tick(4_000_000_000u64)?
         assert runtime.sync_capacity == 960_000u64
         assert readings_of(runtime).len() == 2u64
@@ -1051,7 +1051,7 @@ test "a python script loads through obspython, ticks and closes cleanly" {
     }
 }
 
-test "nested scene sources stay active, virtual cam is available, and scripts stay synced after failed starts" {
+test "nested scene sources stay active, virtual cam follows the installed driver, and scripts stay synced after failed starts" {
     provide { std.sys.Host } {
         let shell = bobs.shell.ShellState.new()
         let main_scene = shell.doc.program_scene
@@ -1068,7 +1068,16 @@ test "nested scene sources stay active, virtual cam is available, and scripts st
         let _ = shell.doc.apply(bobs.doc.Cmd.SetItemVisible { item: nested_item, visible: false })?
         assert !source_is_active(shell.doc, clip)
         let state = control_state(shell.doc)
-        assert state.virtual_cam_available
+        assert !state.virtual_cam_available
+        assert !virtual_cam_driver_present(.MacOs)
+        let driven = ControlRuntime.new(shell.doc, bobs.studio.SafeModePolicy.normal())
+        let _ = driven.poll(mut shell, OutputFlags {}, 16u64)
+        let without_driver = driven.mirror.virtual_cam_available
+        driven.set_virtual_cam_driver(true)
+        let _ = driven.poll(mut shell, OutputFlags { recording: true }, 16u64)
+        let with_driver = driven.mirror.virtual_cam_available
+        driven.close()
+        assert !without_driver && with_driver
         let folder = std.r#test.TempDir.with_prefix("bobs-stale-")?
         defer folder.close_quiet()
         let lua_path = folder.join("rec.lua")?
@@ -1082,5 +1091,897 @@ test "nested scene sources stay active, virtual cam is available, and scripts st
         let _ = control.poll(mut shell, OutputFlags {}, 16u64)
         assert !control.engine_stale
         control.close()
+    }
+}
+
+priv fn open_rist_listener(mut listeners: Vec<bobs.net.RistSocket>, first_port: u16) -> u16 needs { std.sys.Net, std.sys.Dns, std.sys.Random } {
+    for offset in 0u16..32u16 {
+        let candidate = first_port + offset * 2u16
+        let parsed = try bobs.net.RistUrl.parse("rist://127.0.0.1:$candidate")
+        if parsed is .Ok(url) {
+            let opened = try bobs.net.RistSocket.listen(url, .Bitmask)
+            match move opened {
+                .Ok(sock) => {
+                    listeners.push_linear(move sock)
+                    return candidate
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    0u16
+}
+
+priv fn record_take_audio_packets(recording: str, replay: str, ring: str, share_audio: bool) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { OutputError, std.sys.IoError } {
+    provide { bobs.port.Encoders.Scripted(30u64, true), bobs.port.VirtualCam.Sim } {
+        let manager = OutputManager.new(.MacOs)
+        let shell = bobs.shell.ShellState.new()
+        shell.profile.record.format = .Mkv
+        shell.profile.replay_seconds = 5u32
+        let started = try manager.start_recording(shell.profile, recording)
+        let replaying = try {
+            if share_audio {
+                manager.start_replay(shell.profile, ring)?
+            }
+            true
+        } catch {
+            OutputError { .. } => false
+        }
+        feed_frames(mut manager, 30u64)
+        let stopped = try manager.stop_recording()
+        let saved = try {
+            if share_audio {
+                manager.save_replay(replay, .Mkv)?
+            }
+            true
+        } catch {
+            OutputError { .. } => false
+        }
+        assert close_manager(move manager).is_empty()
+        if started is .Err(refused) {
+            fail OutputError { why: refused.why.clone() }
+        }
+        if stopped is .Err(refused) {
+            fail OutputError { why: refused.why.clone() }
+        }
+        if !replaying || !saved {
+            fail OutputError { why: "the replay buffer did not run" }
+        }
+        let data = std.sys.Fs.read(if share_audio { replay } else { recording })?
+        match move bobs.mux.remux_to_mp4(data.view_of(), .Mkv) {
+            .Ok(remuxed) => remuxed.report.audio_packets
+            .Err(_) => 0u64
+        }
+    }
+}
+
+test "stopping a recording flushes the AAC tail only while no other output shares the audio encoder" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-tail-")?
+        defer folder.close_quiet()
+        let fed_frames = 30u64 * 800u64
+        let flushed_frames = 4_096u64
+        let solo = record_take_audio_packets(folder.join("solo.mkv")?, "", "", false)?
+        assert solo == (fed_frames + flushed_frames) / bobs.mux.AAC_FRAME_SAMPLES
+        let shared = record_take_audio_packets(folder.join("shared.mkv")?, folder.join("replay.mkv")?, folder.join("replay.ring")?, true)?
+        assert shared == fed_frames / bobs.mux.AAC_FRAME_SAMPLES
+    }
+}
+
+test "datagram stream bitrate steps down on fresh loss and recovers once the loss stops" {
+    provide { std.sys.Host, bobs.port.Encoders.Scripted(0u64, false), bobs.port.VirtualCam.Sim } {
+        let listeners = Vec.new_linear<bobs.net.RistSocket>()
+        let port = open_rist_listener(mut listeners, 19500u16)
+        let manager = OutputManager.new(.MacOs)
+        let shell = bobs.shell.ShellState.new()
+        let target = shell.profile.stream.bitrate_kbps
+        let second = 1_000_000_000u64
+        let started = try manager.start_streaming(shell.profile, "rist://127.0.0.1:$port", "", second)
+        let opened_at_target = manager.streams[0u64].governor.kbps() == target
+        manager.observe_datagram_loss(second, DatagramCounters {})
+        for tick in 2u64..5u64 {
+            manager.observe_datagram_loss(tick * second, DatagramCounters { rist_retransmitted: (tick - 1u64) * 100u64 })
+        }
+        let after_rist_loss = manager.streams[0u64].governor.kbps()
+        for tick in 5u64..120u64 {
+            manager.observe_datagram_loss(tick * second, DatagramCounters { rist_retransmitted: 300u64 })
+        }
+        let after_rist_quiet = manager.streams[0u64].governor.kbps()
+        for tick in 120u64..124u64 {
+            manager.observe_datagram_loss(tick * second, DatagramCounters { srt_retransmitted: (tick - 119u64) * 60u64, srt_lost: (tick - 119u64) * 60u64 })
+        }
+        let after_srt_loss = manager.streams[0u64].governor.kbps()
+        for tick in 124u64..240u64 {
+            manager.observe_datagram_loss(tick * second, DatagramCounters { srt_retransmitted: 240u64, srt_lost: 240u64 })
+        }
+        let after_srt_quiet = manager.streams[0u64].governor.kbps()
+        manager.stop_streaming()
+        assert close_manager(move manager).is_empty()
+        listeners.drain_with(|move sock| { sock.close() })
+        assert port != 0u16
+        assert started.is_ok() && opened_at_target
+        assert after_rist_loss < target
+        assert after_rist_quiet == target
+        assert after_srt_loss < target
+        assert after_srt_quiet == target
+    }
+}
+
+test "stream URL redaction survives slashes and at signs inside passwords and keys" {
+    assert redact_stream_url("rtmp://user:pa/ss@live.example.com/app/key") == "rtmp://live.example.com"
+    assert redact_stream_url("rtmps://user:p/a/ss@live.example.com:443/app/key") == "rtmps://live.example.com:443"
+    assert redact_stream_url("rtmp://live.example.com/app/key@secret") == "rtmp://live.example.com"
+    assert redact_stream_url("rtmp://live.example.com/app/secret@other.example.net") == "<redacted-url>"
+    assert redact_stream_url("rtmp://user:pa?ss@live.example.com/app/key") == "<redacted-url>"
+    assert redact_stream_url("srt://127.0.0.1:9000?streamid=a@b") == "srt://127.0.0.1:9000"
+    assert redact_stream_url("rtmp://live.example.com/app/key") == "rtmp://live.example.com"
+}
+
+@derive(Copy)
+priv struct ContainerCounts {
+    video: u64 = 0u64
+    audio: u64 = 0u64
+}
+
+priv fn container_counts(data: [u8], format: bobs.mux.RemuxSourceFormat) -> ContainerCounts {
+    match move bobs.mux.remux_to_mp4(data, format) {
+        .Ok(remuxed) => ContainerCounts { video: remuxed.report.video_packets, audio: remuxed.report.audio_packets }
+        .Err(_) => ContainerCounts {}
+    }
+}
+
+test "FLV recordings mux every packet and split into standalone files at a keyframe" {
+    provide { std.sys.Host, bobs.port.Encoders.Scripted(60u64, true), bobs.port.VirtualCam.Sim } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-flv-")?
+        defer folder.close_quiet()
+        let first = folder.join("take.flv")?
+        let second = folder.join("take (2).flv")?
+        let manager = OutputManager.new(.MacOs)
+        let shell = bobs.shell.ShellState.new()
+        shell.profile.record.format = .Flv
+        let started = try manager.start_recording(shell.profile, first)
+        feed_frames(mut manager, 10u64)
+        let split = manager.split_recording()
+        let chaptered = manager.add_chapter(Option<str>.None)
+        feed_frames(mut manager, 100u64)
+        let stopped = try manager.stop_recording()
+        assert close_manager(move manager).is_empty()
+        assert started.is_ok() && stopped.is_ok()
+        assert split && !chaptered
+        let head = std.sys.Fs.read(first)?
+        let tail = std.sys.Fs.read(second)?
+        assert starts_with_bytes(head.view_of(), std.bytes.of_str("FLV"))
+        assert starts_with_bytes(tail.view_of(), std.bytes.of_str("FLV"))
+        let head_counts = container_counts(head.view_of(), .Flv)
+        let tail_counts = container_counts(tail.view_of(), .Flv)
+        assert head_counts.video == 30u64 && tail_counts.video == 30u64
+        assert head_counts.audio > 0u64 && tail_counts.audio > 0u64
+    }
+}
+
+test "HLS recordings publish an initialization segment, keyframe aligned segments and an ended playlist" {
+    provide { std.sys.Host, bobs.port.Encoders.Scripted(90u64, true), bobs.port.VirtualCam.Sim } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-hls-")?
+        defer folder.close_quiet()
+        let requested = folder.join("take.mp4")?
+        let playlist_path = folder.join("take.m3u8")?
+        let manager = OutputManager.new(.MacOs)
+        let shell = bobs.shell.ShellState.new()
+        shell.profile.record.hls = true
+        let started = try manager.start_recording(shell.profile, requested)
+        feed_frames(mut manager, 190u64)
+        let split = manager.split_recording()
+        let shown = manager.progress(1u64).record_path.clone()
+        let stopped = try manager.stop_recording()
+        let finished = manager.finished_record_path.clone()
+        assert close_manager(move manager).is_empty()
+        assert started.is_ok() && stopped.is_ok()
+        assert !split
+        assert shown == playlist_path && finished == playlist_path
+        let playlist = std.text.from_utf8_lossy(std.sys.Fs.read(playlist_path)?.view_of())
+        assert playlist.contains("#EXT-X-MAP:URI=\"take_init.mp4\"")
+        assert playlist.contains("take_00001.m4s") && playlist.contains("take_00002.m4s") && playlist.contains("take_00003.m4s")
+        assert playlist.contains("#EXT-X-ENDLIST")
+        assert !std.sys.Fs.exists(folder.join("take.mp4")?)?
+        let joined: Vec<u8> = std.sys.Fs.read(folder.join("take_init.mp4")?)?
+        for name in ["take_00001.m4s", "take_00002.m4s", "take_00003.m4s"] {
+            for byte in std.sys.Fs.read(folder.join(name)?)? {
+                joined.push(byte)
+            }
+        }
+        let counts = container_counts(joined.view_of(), .Fmp4)
+        assert counts.video == 90u64
+        assert counts.audio > 0u64
+    }
+}
+
+priv fn stream_bytes_over_time(delayed: bool, first_port: u16) -> (u64, u64) needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    provide { bobs.port.Encoders.Scripted(120u64, true), bobs.port.VirtualCam.Sim } {
+        let listeners = Vec.new_linear<bobs.net.RistSocket>()
+        let port = open_rist_listener(mut listeners, first_port)
+        let manager = OutputManager.new(.MacOs)
+        let shell = bobs.shell.ShellState.new()
+        shell.profile.stream_delay_enabled = delayed
+        shell.profile.stream_delay_seconds = 2u32
+        let second = 1_000_000_000u64
+        let early: u64 = 0u64
+        let late: u64 = 0u64
+        let started = try manager.start_streaming(shell.profile, "rist://127.0.0.1:$port", "", second)
+        if started is .Ok(_) {
+            manager.streams[0u64].state = bobs.engine.OutputState.step(manager.streams[0u64].state, .Connected, second, manager.streams[0u64].policy)
+            for frame in 0u64..30u64 {
+                manager.pump(second + frame * 16_000_000u64)
+            }
+            early = manager.progress(second).stream_bytes
+            manager.pump(4u64 * second)
+            late = manager.progress(4u64 * second).stream_bytes
+            manager.stop_streaming()
+        }
+        let _ = close_manager(move manager)
+        listeners.drain_with(|move sock| { sock.close() })
+        (early, late)
+    }
+}
+
+test "stream delay holds packets back until the configured seconds have passed" {
+    provide { std.sys.Host } {
+        let immediate = stream_bytes_over_time(false, 19600u16)
+        let delayed = stream_bytes_over_time(true, 19700u16)
+        assert immediate.0 > 0u64
+        assert delayed.0 == 0u64
+        assert delayed.1 >= immediate.0
+    }
+}
+
+test "a named service with no server resolves its primary ingest from an OBS service list" {
+    provide { std.sys.Host, bobs.port.Encoders.Scripted(0u64, false), bobs.port.VirtualCam.Sim } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-services-")?
+        defer folder.close_quiet()
+        let catalog = folder.join("services.json")?
+        let absent = folder.join("absent.json")?
+        let listeners = Vec.new_linear<bobs.net.RistSocket>()
+        let port = open_rist_listener(mut listeners, 19800u16)
+        let json = "{\"format_version\":5,\"services\":[{\"name\":\"Local Ingest\",\"alt_names\":[\"Old Local Ingest\"],\"servers\":[{\"name\":\"Backup\",\"url\":\"rist://127.0.0.1:9\"},{\"name\":\"Primary server\",\"url\":\"rist://127.0.0.1:$port\"}]}]}"
+        let written = try std.sys.Fs.write_atomic(catalog, std.bytes.of_str(json))
+        let paths = service_catalog_paths(.MacOs, folder.path())
+        let expected = "rist://127.0.0.1:$port"
+        let resolved = try resolve_service_server("Local Ingest", "", "HOME", [absent, catalog.clone()])
+        let renamed = try resolve_service_server("Old Local Ingest", "", "HOME", [catalog.clone()])
+        let explicit = try resolve_service_server("Local Ingest", "rtmp://example.test/app", "HOME", [catalog.clone()])
+        let keyless = try resolve_service_server("Local Ingest", "", "", [catalog.clone()])
+        let unknown = try resolve_service_server("Nowhere", "", "HOME", [catalog.clone()])
+        let manager = OutputManager.new(.MacOs)
+        let shell = bobs.shell.ShellState.new()
+        shell.profile.stream.service = "Local Ingest"
+        shell.profile.stream.server = ""
+        shell.profile.stream.key_ref = "HOME"
+        let places = OutputPlaces { record_dir: folder.path(), temp_dir: folder.path(), state_dir: folder.path() }
+        let _ = perform_requests(mut manager, mut shell, [OutputRequest.StartStream], places, 1_000_000_000u64)
+        let streaming = manager.is_streaming()
+        manager.stop_streaming()
+        assert close_manager(move manager).is_empty()
+        listeners.drain_with(|move sock| { sock.close() })
+        assert written.is_ok()
+        assert paths[0u64] == "${folder.path()}/services.json"
+        match resolved {
+            .Ok(url) => assert url == expected
+            .Err(_) => assert false
+        }
+        match renamed {
+            .Ok(url) => assert url == expected
+            .Err(_) => assert false
+        }
+        match explicit {
+            .Ok(url) => assert url == "rtmp://example.test/app"
+            .Err(_) => assert false
+        }
+        assert keyless.is_err() && unknown.is_err()
+        assert streaming
+        let whip = try resolve_stream_target("https://example.test/whip", "")
+        match whip {
+            .Err(refused) => assert refused.why.contains("WHIP")
+            .Ok(_) => assert false
+        }
+    }
+}
+
+priv shareable service EventFeed {
+    fn send(kind: u32, code: u32, subject: u64, a: u64);
+}
+
+priv layer bobs.port.Events.Slot: bobs.port.Events, EventFeed {
+    let pending_kind: Atomic<u64> = Atomic.new(0u64)
+    let pending_code: Atomic<u64> = Atomic.new(0u64)
+    let pending_subject: Atomic<u64> = Atomic.new(0u64)
+    let pending_a: Atomic<u64> = Atomic.new(0u64)
+
+    fn send(kind: u32, code: u32, subject: u64, a: u64) {
+        pending_code.store(code.to_u64(), .Relaxed)
+        pending_subject.store(subject, .Relaxed)
+        pending_a.store(a, .Relaxed)
+        pending_kind.store(kind.to_u64(), .Release)
+    }
+
+    fn poll(mut out: [bobs.hostabi.BhEvent]) -> u64 {
+        let kind = pending_kind.load(.Acquire)
+        if kind == 0u64 || out.is_empty() {
+            return 0u64
+        }
+        pending_kind.store(0u64, .Release)
+        out[0u64] = bobs.hostabi.BhEvent { kind: kind.to_u32(), code: pending_code.load(.Relaxed).to_u32(), subject: pending_subject.load(.Relaxed), a: pending_a.load(.Relaxed), b: 0u64, t_ns: 0u64 }
+        1u64
+    }
+}
+
+priv shareable service WebJournal {
+    fn opens() -> u64;
+    fn reloads() -> u64;
+    fn styles() -> u64;
+}
+
+priv layer bobs.port.Web.Journal: bobs.port.Web, WebJournal {
+    let opened: Atomic<u64> = Atomic.new(0u64)
+    let reloaded: Atomic<u64> = Atomic.new(0u64)
+    let styled: Atomic<u64> = Atomic.new(0u64)
+
+    fn load_engine(engine: u32, library_path: [u8]) -> bool {
+        let _ = engine
+        let _ = library_path
+        true
+    }
+
+    fn open(desc: bobs.hostabi.BhWebDesc, url: [u8]) -> bobs.port.Handle fails { bobs.port.HostError } {
+        let _ = desc
+        let _ = url
+        bobs.port.Handle { raw: 3_000u64 + opened.fetch_add(1u64, .Relaxed) }
+    }
+
+    fn command(source: bobs.port.Handle, op: u32, arg: [u8]) -> bool {
+        let _ = arg
+        if op == bobs.hostabi.WEB_CMD_RELOAD {
+            let _ = reloaded.fetch_add(1u64, .Relaxed)
+        }
+        if op == bobs.hostabi.WEB_CMD_SET_CSS {
+            let _ = styled.fetch_add(1u64, .Relaxed)
+        }
+        source.raw != 0u64
+    }
+
+    fn input(source: bobs.port.Handle, event: bobs.hostabi.BhInput) -> bool {
+        let _ = event
+        source.raw != 0u64
+    }
+
+    fn opens() -> u64 {
+        opened.load(.Relaxed)
+    }
+
+    fn reloads() -> u64 {
+        reloaded.load(.Relaxed)
+    }
+
+    fn styles() -> u64 {
+        styled.load(.Relaxed)
+    }
+}
+
+priv fn add_source(mut shell: bobs.shell.ShellState, name: str, kind: bobs.doc.SourceKind) -> bobs.base.SourceId {
+    let _added = try shell.doc.apply(bobs.doc.Cmd.AddSource { name: name.clone(), kind: kind.clone() })
+    let source = bobs.base.SourceId { raw: shell.doc.last_created }
+    let _placed = try shell.doc.apply(bobs.doc.Cmd.AddItem { scene: shell.doc.program_scene, source })
+    source
+}
+
+priv fn live_handle(stage: Stage, source: bobs.base.SourceId) -> u64 {
+    for live in stage.sources.open {
+        if live.source == source {
+            return live.handle.raw
+        }
+    }
+    0u64
+}
+
+priv fn request_names(requests: Vec<OutputRequest>) -> str {
+    let names = std.bytes.Bytes.new()
+    for request in requests {
+        match request {
+            .StartRecord => names.push_str("start-record;")
+            .StopRecord => names.push_str("stop-record;")
+            .StartStream => names.push_str("start-stream;")
+            _ => names.push_str("other;")
+        }
+    }
+    std.text.from_utf8_lossy(names.view_of())
+}
+
+priv fn press(mut events: HostEvents, mut desktop: Desktop, mut stage: Stage, handle: u64, pressed: bool, now_ns: u64) needs { EventFeed, bobs.port.Events, bobs.port.Hotkeys, bobs.port.Web, bobs.port.Sources } {
+    EventFeed.send(bobs.hostabi.EV_HOTKEY, if pressed { 1u32 } else { 0u32 }, handle, 0u64)
+    let _ = events.tick(mut desktop, mut stage, OutputFlags {}, now_ns)
+}
+
+test "hotkey strings map to the native key codes of each platform" {
+    let mac = parse_hotkey("Ctrl+Shift+F9", .MacOs)
+    let windows = parse_hotkey("ctrl+shift+f9", .Windows)
+    assert mac == .Some(KeyStroke { keycode: 0x65u32, native_modifiers: 0x1200u32, chord_modifiers: bobs.ctl.MODIFIER_CONTROL | bobs.ctl.MODIFIER_SHIFT })
+    assert windows == .Some(KeyStroke { keycode: 0x78u32, native_modifiers: 6u32, chord_modifiers: bobs.ctl.MODIFIER_CONTROL | bobs.ctl.MODIFIER_SHIFT })
+    assert parse_hotkey("cmd+alt+r", .MacOs) == .Some(KeyStroke { keycode: 0x0fu32, native_modifiers: 0x0900u32, chord_modifiers: bobs.ctl.MODIFIER_SUPER | bobs.ctl.MODIFIER_ALT })
+    assert parse_hotkey("OBS_KEY_0", .Windows) == .Some(KeyStroke { keycode: 0x30u32, native_modifiers: 0u32, chord_modifiers: 0u32 })
+    assert parse_hotkey("F13", .Windows).is_none() && parse_hotkey("Ctrl+", .MacOs).is_none() && parse_hotkey("A+B", .MacOs).is_none()
+}
+
+test "polled host events drive hotkeys, push to talk, browser recovery, passive audio and custom docks" {
+    provide { bobs.port.Events.Slot, bobs.port.Hotkeys.Sim, bobs.port.Web.Journal, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+        let shell = bobs.shell.ShellState.new()
+        let _second_added = try shell.doc.apply(bobs.doc.Cmd.AddScene { name: "Second" })
+        let second = bobs.base.SceneId { raw: shell.doc.last_created }
+        let page = add_source(mut shell, "Page", bobs.doc.SourceKind.Browser { url: "https://example.test/page", w: 640u32, h: 360u32, fps: 30u32, css: "body { margin: 0 }", engine: .Auto, stop_when_hidden: false })
+        let clip = add_source(mut shell, "Clip", bobs.doc.SourceKind.Media { path: "/clip.mp4", looping: true })
+        let mic = add_source(mut shell, "Mic", bobs.doc.SourceKind.AudioInput { device: "mic" })
+        let _strip = try shell.doc.apply(bobs.doc.Cmd.SetAudioPushToTalk { source: mic, enabled: true })
+        shell.profile.hotkeys = [bobs.doc.HotkeyEntry { action: "record.toggle", key: "F9" }, bobs.doc.HotkeyEntry { action: "ptt:Mic", key: "F10" }, bobs.doc.HotkeyEntry { action: "scene:Second", key: "Ctrl+Shift+2" }, bobs.doc.HotkeyEntry { action: "stream.toggle", key: "F9" }]
+        shell.docks.custom_docks.push(bobs.shell.CustomBrowserDock { title: "Chat", url: "https://example.test/chat", visible: true, floating: false })
+        let desktop = Desktop.new(move shell)
+        let events = HostEvents.new(.MacOs, false)
+        match try Stage.open(desktop.shell.doc) {
+            .Ok(opened) => {
+                let stage = opened
+                let bindings: Vec<bobs.compose.SourceBinding> = []
+                let _ = stage.sources.reconcile(desktop.shell.doc, .MacOs, false, mut bindings)
+                let styled_on_open = WebJournal.styles()
+                let _ = events.tick(mut desktop, mut stage, OutputFlags {}, 1_000_000_000u64)
+                let registered = events.hotkeys.len()
+                let dock_key = desktop.shell.docks.custom_docks[0u64].source_id
+                let dock_loading = desktop.shell.docks.custom_docks[0u64].status == bobs.shell.CustomDockStatus.Loading
+
+                press(mut events, mut desktop, mut stage, 5_000u64, true, 1_000_000_000u64)
+                press(mut events, mut desktop, mut stage, 5_000u64, true, 1_000_000_000u64)
+                press(mut events, mut desktop, mut stage, 5_000u64, false, 1_000_000_000u64)
+                let record_requests = request_names(desktop.requests)
+                press(mut events, mut desktop, mut stage, 5_001u64, true, 1_000_000_000u64)
+                let held_while_pressed = desktop.held.len() == 1u64 && desktop.held[0u64] == mic
+                press(mut events, mut desktop, mut stage, 5_001u64, false, 1_000_000_000u64)
+                let released = desktop.held.is_empty()
+                press(mut events, mut desktop, mut stage, 5_002u64, true, 1_000_000_000u64)
+                let switched = desktop.shell.doc.program_scene == second
+
+                let page_handle = live_handle(stage, page)
+                let clip_handle = live_handle(stage, clip)
+                EventFeed.send(bobs.hostabi.EV_WEB_AUDIO_PORT, 0u32, page_handle, 77u64)
+                let _ = events.tick(mut desktop, mut stage, OutputFlags {}, 1_000_000_000u64)
+                EventFeed.send(bobs.hostabi.EV_WEB_AUDIO_PORT, 0u32, clip_handle, 88u64)
+                let _ = events.tick(mut desktop, mut stage, OutputFlags {}, 1_000_000_000u64)
+                let ports = desktop.passive_audio.len() == 2u64 && desktop.passive_audio[0u64] == PassiveAudio { source: page, port: 77u64 } && desktop.passive_audio[1u64] == PassiveAudio { source: clip, port: 88u64 }
+
+                let opens_before_crash = WebJournal.opens()
+                EventFeed.send(bobs.hostabi.EV_WEB_STATE, bobs.hostabi.WEB_STATE_CRASHED, page_handle, 0u64)
+                let _ = events.tick(mut desktop, mut stage, OutputFlags {}, 2_000_000_000u64)
+                let _ = events.tick(mut desktop, mut stage, OutputFlags {}, 3_000_000_000u64)
+                let reopened = WebJournal.opens() == opens_before_crash + 1u64 && live_handle(stage, page) != page_handle && stage.rebind_due
+                let restyled = WebJournal.styles() == styled_on_open + 1u64
+                let stale_port_dropped = desktop.passive_audio.len() == 1u64
+
+                EventFeed.send(bobs.hostabi.EV_WEB_STATE, bobs.hostabi.WEB_STATE_FAILED, live_handle(stage, page), 0u64)
+                let _ = events.tick(mut desktop, mut stage, OutputFlags {}, 4_000_000_000u64)
+                let _ = events.tick(mut desktop, mut stage, OutputFlags {}, 9_000_000_000u64)
+                let reloaded_failed_page = WebJournal.reloads() == 1u64
+
+                let dock_handle = dock_key ?? 0u64
+                EventFeed.send(bobs.hostabi.EV_WEB_STATE, bobs.hostabi.WEB_STATE_READY, dock_handle, 0u64)
+                let _ = events.tick(mut desktop, mut stage, OutputFlags {}, 10_000_000_000u64)
+                let dock_ready = desktop.shell.docks.custom_docks[0u64].status == bobs.shell.CustomDockStatus.Ready && desktop.shell.docks.custom_docks[0u64].frame_count == 1u64
+                desktop.shell.docks.custom_docks[0u64].reload_serial += 1u64
+                let _ = events.tick(mut desktop, mut stage, OutputFlags {}, 11_000_000_000u64)
+                let dock_reloaded = WebJournal.reloads() == 2u64
+                desktop.shell.docks.custom_docks[0u64].visible = false
+                let _ = events.tick(mut desktop, mut stage, OutputFlags {}, 12_000_000_000u64)
+                let dock_closed = desktop.shell.docks.custom_docks[0u64].source_id.is_none() && desktop.shell.docks.custom_docks[0u64].status == bobs.shell.CustomDockStatus.Disconnected && events.web.docks.len() == 0u64
+
+                events.close()
+                stage.sources.close_all()
+                assert styled_on_open == 1u64
+                assert registered == 3u64
+                assert dock_key.is_some() && dock_loading
+                assert record_requests == "start-record;start-stream;"
+                assert held_while_pressed && released
+                assert switched
+                assert ports
+                assert reopened && restyled && stale_port_dropped
+                assert reloaded_failed_page
+                assert dock_ready && dock_reloaded && dock_closed
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+priv layer bobs.port.AudioIo.Tone: bobs.port.AudioIo needs { bobs.port.AudioIo } {
+    fn read(port: bobs.port.Handle, mut pcm: [f32], mut stamp: bobs.hostabi.BhAudioStamp) -> u64 {
+        let _ = port
+        stamp.rate = 48_000u32
+        for index in 0u64..SAMPLES_PER_TICK {
+            pcm[index] = if (index / 2u64 / 24u64) % 2u64 == 0u64 { 0.5f32 } else { -0.5f32 }
+        }
+        SAMPLES_PER_TICK
+    }
+    ..
+}
+
+priv shareable service AudioTape {
+    fn opened() -> u64;
+    fn closed_passive() -> u64;
+}
+
+priv const PASSIVE_TEST_PORT: u64 = 77u64
+
+priv layer bobs.port.AudioIo.Taped: bobs.port.AudioIo, AudioTape {
+    let opens: Atomic<u64> = Atomic.new(0u64)
+    let passive_closes: Atomic<u64> = Atomic.new(0u64)
+
+    fn open(desc: bobs.hostabi.BhAudioDesc, device_uid: [u8]) -> bobs.port.Handle fails { bobs.port.HostError } {
+        let _ = desc
+        let _ = device_uid
+        bobs.port.Handle { raw: 100u64 + opens.fetch_add(1u64, .Relaxed) }
+    }
+
+    fn read(port: bobs.port.Handle, mut pcm: [f32], mut stamp: bobs.hostabi.BhAudioStamp) -> u64 {
+        stamp.rate = 48_000u32
+        let level = if port.raw == PASSIVE_TEST_PORT { 0.25f32 } else { 0.5f32 }
+        for index in 0u64..SAMPLES_PER_TICK {
+            pcm[index] = level
+        }
+        SAMPLES_PER_TICK
+    }
+
+    fn write(port: bobs.port.Handle, pcm: [f32], pts_ns: u64) -> u64 {
+        let _ = port
+        let _ = pts_ns
+        pcm.len()
+    }
+
+    fn wait(deadline_ns: u64) -> bool {
+        let _ = deadline_ns
+        true
+    }
+
+    fn close(port: bobs.port.Handle) {
+        if port.raw == PASSIVE_TEST_PORT {
+            let _ = passive_closes.fetch_add(1u64, .Relaxed)
+        }
+    }
+
+    fn opened() -> u64 {
+        opens.load(.Relaxed)
+    }
+
+    fn closed_passive() -> u64 {
+        passive_closes.load(.Relaxed)
+    }
+}
+
+priv shareable service PluginTape {
+    fn plugin_opens() -> u64;
+    fn plugin_closes() -> u64;
+    fn parameters() -> u64;
+}
+
+priv layer bobs.port.AudioPlugins.Halving: bobs.port.AudioPlugins, PluginTape {
+    let loaded: Atomic<u64> = Atomic.new(0u64)
+    let unloaded: Atomic<u64> = Atomic.new(0u64)
+    let configured: Atomic<u64> = Atomic.new(0u64)
+
+    fn open(path: [u8], rate: u32, channels: u32) -> bobs.port.AudioPlugin fails { bobs.port.HostError } {
+        let _ = rate
+        if !same_bytes(path, std.bytes.of_str("/plugins/half.component")) {
+            fail bobs.port.HostError { code: 11u32 }
+        }
+        bobs.port.AudioPlugin { raw: 500u64 + loaded.fetch_add(1u64, .Relaxed), channels }
+    }
+
+    fn set_param(plugin: bobs.port.AudioPlugin, parameter: u32, value: f32) -> bool {
+        if (parameter == 0u32 && value == 0.5f32) || (parameter == 3u32 && value == 2.0f32) {
+            let _ = configured.fetch_add(1u64, .Relaxed)
+        }
+        plugin.raw != 0u64
+    }
+
+    fn process(plugin: bobs.port.AudioPlugin, mut pcm: [f32], frames: u64) -> bool {
+        for index in 0u64..frames * plugin.channels.to_u64() {
+            pcm[index] = pcm[index] * 0.5f32
+        }
+        true
+    }
+
+    fn save_state(plugin: bobs.port.AudioPlugin, mut out: [u8]) -> u64 {
+        let _ = plugin
+        let _ = out
+        0u64
+    }
+
+    fn restore_state(plugin: bobs.port.AudioPlugin, state: [u8]) -> bool {
+        let _ = state
+        plugin.raw != 0u64
+    }
+
+    fn close(plugin: bobs.port.AudioPlugin) {
+        let _ = plugin
+        let _ = unloaded.fetch_add(1u64, .Relaxed)
+    }
+
+    fn plugin_opens() -> u64 {
+        loaded.load(.Relaxed)
+    }
+
+    fn plugin_closes() -> u64 {
+        unloaded.load(.Relaxed)
+    }
+
+    fn parameters() -> u64 {
+        configured.load(.Relaxed)
+    }
+}
+
+priv shareable service PushTape {
+    fn pushed(sample_peak: u64);
+    fn pushes() -> u64;
+    fn loudest_per_mille() -> u64;
+}
+
+priv layer PushTape.Counted: PushTape {
+    let count: Atomic<u64> = Atomic.new(0u64)
+    let loudest: Atomic<u64> = Atomic.new(0u64)
+
+    fn pushed(sample_peak: u64) {
+        let _ = count.fetch_add(1u64, .Relaxed)
+        if sample_peak > loudest.load(.Relaxed) {
+            loudest.store(sample_peak, .Relaxed)
+        }
+    }
+
+    fn pushes() -> u64 {
+        count.load(.Relaxed)
+    }
+
+    fn loudest_per_mille() -> u64 {
+        loudest.load(.Relaxed)
+    }
+}
+
+priv layer bobs.port.Encoders.Tapped: bobs.port.Encoders needs { bobs.port.Encoders, PushTape } {
+    fn push_audio(encoder: bobs.port.Handle, pcm: [f32], pts_ns: u64) -> bool {
+        let _ = pts_ns
+        let widest = 0.0f32
+        for sample in pcm {
+            widest = std.f32.max(widest, std.f32.abs(sample))
+        }
+        PushTape.pushed((widest * 1000.0f32).to_u64())
+        encoder.raw != 0u64
+    }
+    ..
+}
+
+priv fn run_quanta(mut runtime: AudioRuntime, quanta: u64) needs { bobs.port.AudioIo, bobs.port.AudioPlugins, bobs.port.Encoders } fails { bobs.mix.MixError, bobs.engine.AudioGraphError } {
+    for quantum in 0u64..quanta {
+        runtime.tick(quantum * 10_000_000u64)?
+    }
+}
+
+priv fn program_peak(runtime: AudioRuntime) -> f32 {
+    let widest = 0.0f32
+    for sample in runtime.mixer[0u64].track_output(0u64) {
+        widest = std.f32.max(widest, std.f32.abs(sample))
+    }
+    widest
+}
+
+priv fn near(actual: f32, expected: f32) -> bool {
+    std.f32.abs(actual - expected) < 0.01f32
+}
+
+priv fn add_filter_to(mut shell: bobs.shell.ShellState, source: bobs.base.SourceId, effect: str, params: Vec<bobs.doc.FilterParam>) -> bobs.base.FilterId {
+    let _added = try shell.doc.apply(bobs.doc.Cmd.AddFilter { source, effect: effect.clone() })
+    let filter = shell.doc.filters[shell.doc.filters.len() - 1u64].id
+    for param in params {
+        let _written = try shell.doc.apply(bobs.doc.Cmd.SetFilterParam { filter, name: param.name.clone(), value: param.value.clone() })
+    }
+    filter
+}
+
+priv fn filter_param(name: str, value: str) -> bobs.doc.FilterParam {
+    bobs.doc.FilterParam { name: name.clone(), value: value.clone() }
+}
+
+test "imported audio filter settings become the matching mixer filters" {
+    let shell = bobs.shell.ShellState.new()
+    let mic = add_source(mut shell, "Mic", bobs.doc.SourceKind.AudioInput { device: "mic" })
+    let music = add_source(mut shell, "Music", bobs.doc.SourceKind.AudioInput { device: "music" })
+    let _ = add_filter_to(mut shell, mic, "gain", [filter_param("db", "-6")])
+    let _ = add_filter_to(mut shell, mic, "compressor", [filter_param("ratio", "4"), filter_param("threshold", "-24"), filter_param("sidechain_source", "Music")])
+    let _ = add_filter_to(mut shell, mic, "upward_compressor", [filter_param("ratio", "0.5")])
+    let _ = add_filter_to(mut shell, mic, "expander", [filter_param("presets", "gate"), filter_param("detector", "peak")])
+    let _ = add_filter_to(mut shell, mic, "noise_suppress", [filter_param("method", "speex"), filter_param("suppress_level", "-45")])
+    let _ = add_filter_to(mut shell, mic, "eq_3band", [filter_param("low", "3"), filter_param("high", "-4")])
+    let _ = add_filter_to(mut shell, mic, "limiter", [filter_param("threshold", "-3")])
+    let _ = add_filter_to(mut shell, mic, "noise_gate", [filter_param("open_threshold", "-40")])
+    let _ = add_filter_to(mut shell, mic, "invert_polarity", [])
+    let _ = add_filter_to(mut shell, mic, "color_correction", [])
+    let effects = strip_effects(shell.doc, [mic, music], 0u64)
+    assert effects.builtin.len() == 8u64
+    assert effects.plugins.is_empty()
+    assert match effects.builtin[0u64] {
+        .Gain { db } => db == -6.0f32
+        _ => false
+    }
+    assert match effects.builtin[1u64] {
+        .Compressor { params } => params.ratio == 4.0f32 && params.threshold_db == -24.0f32 && params.sidechain == .Some(1u64)
+        _ => false
+    }
+    assert match effects.builtin[2u64] {
+        .UpwardCompressor { params } => params.ratio == 2.0f32
+        _ => false
+    }
+    assert match effects.builtin[3u64] {
+        .Expander { params } => params.ratio == 10.0f32 && params.release_ms == 125.0f32 && params.detector == bobs.mix.LevelDetector.Peak
+        _ => false
+    }
+    assert match effects.builtin[4u64] {
+        .NoiseSuppression { params } => params.method == bobs.mix.NoiseSuppressMethod.SpectralFast && params.suppress_db == -45.0f32
+        _ => false
+    }
+    assert match effects.builtin[5u64] {
+        .ThreeBandEq { params } => params.low_db == 3.0f32 && params.high_db == -4.0f32
+        _ => false
+    }
+    assert match effects.builtin[6u64] {
+        .Limiter { params } => params.ceiling_db == -3.0f32
+        _ => false
+    }
+    assert match effects.builtin[7u64] {
+        .NoiseGate { params } => params.open_db == -40.0f32 && params.close_db == -32.0f32
+        _ => false
+    }
+}
+
+test "document audio filters change the mixed signal and follow enable and removal" {
+    provide { bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.AudioPlugins.Sim, bobs.port.Encoders.Scripted(0u64, false) } {
+        let shell = bobs.shell.ShellState.new()
+        let mic = add_source(mut shell, "Mic", bobs.doc.SourceKind.AudioInput { device: "mic" })
+        let gain = add_filter_to(mut shell, mic, "gain", [filter_param("db", "-20")])
+        let runtime = AudioRuntime.new()?
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [], []))?
+        run_quanta(mut runtime, 40u64)?
+        assert near(program_peak(runtime), 0.05f32)
+        let _ = shell.doc.apply(bobs.doc.Cmd.SetFilterEnabled { filter: gain, enabled: false })?
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [], []))?
+        run_quanta(mut runtime, 40u64)?
+        assert near(program_peak(runtime), 0.5f32)
+        let _ = add_filter_to(mut shell, mic, "noise_gate", [filter_param("open_threshold", "0"), filter_param("close_threshold", "-1")])
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [], []))?
+        run_quanta(mut runtime, 80u64)?
+        assert program_peak(runtime) < 0.001f32
+        runtime.close()
+    }
+}
+
+test "native audio plugin filters process the captured signal and are released" {
+    provide { bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.AudioPlugins.Halving, bobs.port.Encoders.Scripted(0u64, false) } {
+        let shell = bobs.shell.ShellState.new()
+        let mic = add_source(mut shell, "Mic", bobs.doc.SourceKind.AudioInput { device: "mic" })
+        let half = add_filter_to(mut shell, mic, "audio_plugin", [filter_param("path", "/plugins/half.component"), filter_param("0", "0.5"), filter_param("param_3", "2")])
+        let runtime = AudioRuntime.new()?
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [], []))?
+        run_quanta(mut runtime, 40u64)?
+        let processed = program_peak(runtime)
+        assert near(processed, 0.25f32)
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [], []))?
+        assert bobs.app.PluginTape.plugin_opens() == 1u64 && bobs.app.PluginTape.parameters() == 4u64
+        let _ = add_filter_to(mut shell, mic, "vst", [filter_param("plugin_path", "/plugins/missing.vst")])
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [], []))?
+        assert runtime.plugins_refused == 1u64
+        let _ = shell.doc.apply(bobs.doc.Cmd.RemoveFilter { filter: half })?
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [], []))?
+        run_quanta(mut runtime, 40u64)?
+        assert bobs.app.PluginTape.plugin_closes() == 1u64
+        assert near(program_peak(runtime), 0.5f32)
+        let _ = add_filter_to(mut shell, mic, "plugin", [filter_param("path", "/plugins/half.component")])
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [], []))?
+        runtime.close()
+        assert bobs.app.PluginTape.plugin_closes() == 2u64
+    }
+}
+
+test "push to talk, push to mute and their release delay gate the mixed signal" {
+    provide { bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.AudioPlugins.Sim, bobs.port.Encoders.Scripted(0u64, false) } {
+        let shell = bobs.shell.ShellState.new()
+        let mic = add_source(mut shell, "Mic", bobs.doc.SourceKind.AudioInput { device: "mic" })
+        let _ = shell.doc.apply(bobs.doc.Cmd.SetAudioPushToTalk { source: mic, enabled: true })?
+        let _ = shell.doc.apply(bobs.doc.Cmd.SetAudioPttDelay { source: mic, delay_ms: 200u32 })?
+        let runtime = AudioRuntime.new()?
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [], []))?
+        run_quanta(mut runtime, 40u64)?
+        assert program_peak(runtime) < 0.001f32
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [mic], []))?
+        run_quanta(mut runtime, 40u64)?
+        assert near(program_peak(runtime), 0.5f32)
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [], []))?
+        run_quanta(mut runtime, 5u64)?
+        assert near(program_peak(runtime), 0.5f32)
+        run_quanta(mut runtime, 40u64)?
+        assert program_peak(runtime) < 0.001f32
+        let _ = shell.doc.apply(bobs.doc.Cmd.SetAudioPushToTalk { source: mic, enabled: false })?
+        let _ = shell.doc.apply(bobs.doc.Cmd.SetAudioPushToMute { source: mic, enabled: true })?
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [mic], []))?
+        run_quanta(mut runtime, 40u64)?
+        assert program_peak(runtime) < 0.001f32
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [], []))?
+        run_quanta(mut runtime, 60u64)?
+        assert near(program_peak(runtime), 0.5f32)
+        runtime.close()
+    }
+}
+
+test "loudness metering is published only for strips that ask for it" {
+    provide { bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.AudioIo.Tone, bobs.port.AudioPlugins.Sim, bobs.port.Encoders.Scripted(0u64, false) } {
+        let shell = bobs.shell.ShellState.new()
+        let mic = add_source(mut shell, "Mic", bobs.doc.SourceKind.AudioInput { device: "mic" })
+        let _ = shell.doc.apply(bobs.doc.Cmd.SetAudioLoudness { source: mic, enabled: true })?
+        let runtime = AudioRuntime.new()?
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [], []))?
+        run_quanta(mut runtime, 120u64)?
+        let measured = readings_of(runtime)
+        assert measured.len() == 1u64
+        assert (measured[0u64].momentary_lufs ?? -100.0f32) > -30.0f32
+        assert (measured[0u64].integrated_lufs ?? -100.0f32) > -30.0f32
+        assert (measured[0u64].true_peak_db ?? -100.0f32) > -12.0f32
+        assert runtime.meters.track(0u64).loudness.is_some()
+        let _ = shell.doc.apply(bobs.doc.Cmd.SetAudioLoudness { source: mic, enabled: false })?
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [], []))?
+        run_quanta(mut runtime, 5u64)?
+        let silent = readings_of(runtime)
+        assert silent[0u64].momentary_lufs.is_none() && silent[0u64].true_peak_db.is_none()
+        assert runtime.meters.track(0u64).loudness.is_none()
+        runtime.close()
+    }
+}
+
+test "passive media audio is mixed without opening or closing the host port" {
+    provide { bobs.port.AudioIo.Taped, bobs.port.AudioPlugins.Sim, bobs.port.Encoders.Scripted(0u64, false) } {
+        let shell = bobs.shell.ShellState.new()
+        let clip = add_source(mut shell, "Clip", bobs.doc.SourceKind.Media { path: "/clip.mp4", looping: true })
+        let runtime = AudioRuntime.new()?
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [], [PassiveAudio { source: clip, port: PASSIVE_TEST_PORT }]))?
+        run_quanta(mut runtime, 40u64)?
+        assert near(program_peak(runtime), 0.25f32)
+        assert runtime.refused == 0u64 && bobs.app.AudioTape.opened() == 0u64
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [], []))?
+        run_quanta(mut runtime, 40u64)?
+        assert program_peak(runtime) < 0.001f32
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64, [], [PassiveAudio { source: clip, port: PASSIVE_TEST_PORT }]))?
+        runtime.close()
+        assert bobs.app.AudioTape.closed_passive() == 0u64
+    }
+}
+
+test "surround layouts feed the encoder through a surround bus folded back to stereo" {
+    provide { bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.AudioPlugins.Sim, bobs.port.Encoders.Scripted(0u64, false), PushTape.Counted, bobs.port.Encoders.Tapped } {
+        let shell = bobs.shell.ShellState.new()
+        let _ = add_source(mut shell, "Mic", bobs.doc.SourceKind.AudioInput { device: "mic" })
+        shell.profile.channel_layout = .FivePointOne
+        shell.profile.audio_channels = 6u32
+        let runtime = AudioRuntime.new()?
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 2u64, [], []))?
+        run_quanta(mut runtime, 40u64)?
+        assert runtime.surround.len() == 1u64
+        assert runtime.surround[0u64].bus.layout() == bobs.mix.SpeakerLayout.Layout51
+        assert runtime.surround[0u64].bus.level(0u64)?.peak_db > -7.0f32
+        assert runtime.surround[0u64].bus.level(2u64)?.peak_db < -60.0f32
+        assert PushTape.pushes() == 40u64
+        assert PushTape.loudest_per_mille() >= 490u64 && PushTape.loudest_per_mille() <= 510u64
+        shell.profile.channel_layout = .Stereo
+        shell.profile.audio_channels = 2u32
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 2u64, [], []))?
+        run_quanta(mut runtime, 10u64)?
+        assert runtime.surround.is_empty()
+        assert PushTape.pushes() == 50u64
+        runtime.close()
     }
 }
