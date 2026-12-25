@@ -1,0 +1,646 @@
+namespace bobs.mux;
+
+priv const WIDTH_MACROBLOCKS: u64 = 4u64
+priv const HEIGHT_MACROBLOCKS: u64 = 3u64
+priv const FRAME_NS: i64 = 33_333_333i64
+priv const AUDIO_FRAME_NS: i64 = 21_333_333i64
+
+struct BitWriter {
+    bytes: Vec<u8> = []
+    current: u8 = 0u8
+    filled: u64 = 0u64
+}
+
+priv fn write_bits(mut writer: BitWriter, value: u64, count: u64) {
+    for index in 0u64..count {
+        let bit = ((value >> (count - 1u64 - index)) & 1u64).to_u8()
+        writer.current = (writer.current << 1u8) | bit
+        writer.filled += 1u64
+        if writer.filled == 8u64 {
+            writer.bytes.push(writer.current)
+            writer.current = 0u8
+            writer.filled = 0u64
+        }
+    }
+}
+
+priv fn write_ue(mut writer: BitWriter, value: u64) {
+    let coded = value + 1u64
+    let width: u64 = 0u64
+    while (coded >> width) > 1u64 {
+        width += 1u64
+    }
+    write_bits(mut writer, 0u64, width)
+    write_bits(mut writer, coded, width + 1u64)
+}
+
+priv fn align_with_zeros(mut writer: BitWriter) {
+    while writer.filled != 0u64 {
+        write_bits(mut writer, 0u64, 1u64)
+    }
+}
+
+priv fn finish_payload(mut writer: BitWriter) {
+    write_bits(mut writer, 1u64, 1u64)
+    align_with_zeros(mut writer)
+}
+
+priv fn nal_unit(header: u8, payload: [u8]) -> Vec<u8> {
+    let unit: Vec<u8> = []
+    unit.push(header)
+    let zeros: u64 = 0u64
+    for byte in payload {
+        if zeros >= 2u64 && byte <= 3u8 {
+            unit.push(3u8)
+            zeros = 0u64
+        }
+        zeros = if byte == 0u8 { zeros + 1u64 } else { 0u64 }
+        unit.push(byte)
+    }
+    unit
+}
+
+priv fn sequence_set(profile: u8, luma_extra: u64) -> Vec<u8> {
+    let writer = BitWriter {}
+    write_bits(mut writer, profile.to_u64(), 8u64)
+    write_bits(mut writer, if profile == 66u8 { 0xc0u64 } else { 0u64 }, 8u64)
+    write_bits(mut writer, 30u64, 8u64)
+    write_ue(mut writer, 0u64)
+    if profile != 66u8 {
+        write_ue(mut writer, 1u64)
+        write_ue(mut writer, luma_extra)
+        write_ue(mut writer, luma_extra)
+        write_bits(mut writer, 0u64, 2u64)
+    }
+    write_ue(mut writer, 0u64)
+    write_ue(mut writer, 2u64)
+    write_ue(mut writer, 1u64)
+    write_bits(mut writer, 0u64, 1u64)
+    write_ue(mut writer, WIDTH_MACROBLOCKS - 1u64)
+    write_ue(mut writer, HEIGHT_MACROBLOCKS - 1u64)
+    write_bits(mut writer, 1u64, 1u64)
+    write_bits(mut writer, 1u64, 1u64)
+    write_bits(mut writer, 0u64, 2u64)
+    finish_payload(mut writer)
+    nal_unit(0x67u8, writer.bytes.view_of())
+}
+
+priv fn picture_set() -> Vec<u8> {
+    let writer = BitWriter {}
+    write_ue(mut writer, 0u64)
+    write_ue(mut writer, 0u64)
+    write_bits(mut writer, 0u64, 2u64)
+    write_ue(mut writer, 0u64)
+    write_ue(mut writer, 0u64)
+    write_ue(mut writer, 0u64)
+    write_bits(mut writer, 0u64, 3u64)
+    write_ue(mut writer, 0u64)
+    write_ue(mut writer, 0u64)
+    write_ue(mut writer, 0u64)
+    write_bits(mut writer, 0u64, 3u64)
+    finish_payload(mut writer)
+    nal_unit(0x68u8, writer.bytes.view_of())
+}
+
+priv fn keyframe_slice() -> Vec<u8> {
+    let writer = BitWriter {}
+    write_ue(mut writer, 0u64)
+    write_ue(mut writer, 7u64)
+    write_ue(mut writer, 0u64)
+    write_bits(mut writer, 0u64, 4u64)
+    write_ue(mut writer, 0u64)
+    write_bits(mut writer, 0u64, 2u64)
+    write_ue(mut writer, 0u64)
+    for block in 0u64..WIDTH_MACROBLOCKS * HEIGHT_MACROBLOCKS {
+        write_ue(mut writer, 25u64)
+        align_with_zeros(mut writer)
+        for sample in 0u64..256u64 {
+            write_bits(mut writer, 16u64 + (block * 17u64 + sample % 16u64 * 5u64) % 200u64, 8u64)
+        }
+        for _ in 0u64..128u64 {
+            write_bits(mut writer, 128u64, 8u64)
+        }
+    }
+    finish_payload(mut writer)
+    nal_unit(0x65u8, writer.bytes.view_of())
+}
+
+priv fn skipped_slice(frame_number: u64) -> Vec<u8> {
+    let writer = BitWriter {}
+    write_ue(mut writer, 0u64)
+    write_ue(mut writer, 5u64)
+    write_ue(mut writer, 0u64)
+    write_bits(mut writer, frame_number % 16u64, 4u64)
+    write_bits(mut writer, 0u64, 3u64)
+    write_ue(mut writer, 0u64)
+    write_ue(mut writer, WIDTH_MACROBLOCKS * HEIGHT_MACROBLOCKS)
+    finish_payload(mut writer)
+    nal_unit(0x41u8, writer.bytes.view_of())
+}
+
+priv fn append_unit(mut stream: std.bytes.Bytes, unit: [u8]) {
+    stream.push_u32_be(1u32)
+    stream.push_bytes(unit)
+}
+
+priv fn access_unit(index: u64, group_length: u64) -> std.bytes.Bytes {
+    let stream = std.bytes.Bytes.new()
+    if index % group_length == 0u64 {
+        let sequence = sequence_set(66u8, 0u64)
+        let picture = picture_set()
+        let slice = keyframe_slice()
+        append_unit(mut stream, sequence.view_of())
+        append_unit(mut stream, picture.view_of())
+        append_unit(mut stream, slice.view_of())
+    } else {
+        let delimiter: [u8; 2] = [0x09u8, 0xf0u8]
+        let slice = skipped_slice(index % group_length)
+        append_unit(mut stream, delimiter)
+        append_unit(mut stream, slice.view_of())
+    }
+    stream
+}
+
+priv fn silent_aac_frame() -> [u8; 9] {
+    [0x21u8, 0x00u8, 0x49u8, 0x90u8, 0x02u8, 0x19u8, 0x00u8, 0x23u8, 0x80u8]
+}
+
+priv fn test_video() -> VideoConfig {
+    VideoConfig {
+        width: (WIDTH_MACROBLOCKS * 16u64).to_u32(),
+        height: (HEIGHT_MACROBLOCKS * 16u64).to_u32(),
+        frame_rate: bobs.base.Rational { num: 30u32, den: 1u32 }
+    }
+}
+
+priv fn synthetic_mp4() -> std.bytes.Bytes fails { MuxError } {
+    let muxer = Fmp4Muxer.new(test_video(), Option<AudioConfig>.Some(AudioConfig {}))
+    let out = std.bytes.Bytes.new()
+    let audio = silent_aac_frame()
+    let audio_index: u64 = 0u64
+    for index in 0u64..60u64 {
+        let dts = index.to_i64() * FRAME_NS
+        let unit = access_unit(index, 30u64)
+        muxer.push_video(unit.view_of(), dts, dts)?
+        while audio_index.to_i64() * AUDIO_FRAME_NS < dts + FRAME_NS {
+            muxer.push_audio(audio, audio_index.to_i64() * AUDIO_FRAME_NS)?
+            audio_index += 1u64
+        }
+        if index % 15u64 == 14u64 {
+            muxer.flush_fragment(mut out)?
+        }
+    }
+    muxer.finish(mut out)?
+    out
+}
+
+priv fn synthetic_flv() -> std.bytes.Bytes fails { MuxError } {
+    let muxer = FlvMuxer.new(test_video(), Option<AudioConfig>.Some(AudioConfig {}))
+    let out = std.bytes.Bytes.new()
+    let audio = silent_aac_frame()
+    let audio_index: u64 = 0u64
+    for index in 0u64..60u64 {
+        let dts = index.to_i64() * FRAME_NS
+        let unit = access_unit(index, 30u64)
+        muxer.push_video(unit.view_of(), dts, dts, mut out)?
+        while audio_index.to_i64() * AUDIO_FRAME_NS < dts + FRAME_NS {
+            muxer.push_audio(audio, audio_index.to_i64() * AUDIO_FRAME_NS, mut out)?
+            audio_index += 1u64
+        }
+    }
+    out
+}
+
+priv fn read_u32(data: [u8], at: u64) -> u64 {
+    big_endian(data, at, 4u64).to_u64()
+}
+
+priv fn box_is(data: [u8], at: u64, kind: str) -> bool {
+    let name: [u8] = data[at + 4u64..at + 8u64]
+    for index in 0u64..4u64 {
+        if name[index] != kind.byte(index) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn child_box(data: [u8], from: u64, to: u64, kind: str, skip: u64) -> u64 {
+    let at = from
+    let seen = 0u64
+    while at + 8u64 <= to {
+        let size = read_u32(data, at)
+        assert size >= 8u64 && at + size <= to
+        if box_is(data, at, kind) {
+            if seen == skip {
+                return at
+            }
+            seen += 1u64
+        }
+        at += size
+    }
+    to
+}
+
+priv fn descend(data: [u8], from: u64, to: u64, path: [str]) -> u64 {
+    let at = child_box(data, from, to, path[0u64], 0u64)
+    assert at < to
+    if path.len() == 1u64 {
+        return at
+    }
+    descend(data, at + 8u64, at + read_u32(data, at), path[1u64..path.len()])
+}
+
+priv fn expected_sample(index: u64) -> std.bytes.Bytes {
+    let expected = std.bytes.Bytes.new()
+    let stream = access_unit(index, 30u64)
+    for span in annex_b_units(stream.view_of()) {
+        let unit = stream.view_of()[span.start..span.end]
+        let kind = unit[0u64] & 0x1fu8
+        if kind == NAL_IDR || kind == NAL_SLICE {
+            expected.push_u32_be(unit.len().to_u32())
+            expected.push_bytes(unit)
+        }
+    }
+    expected
+}
+
+test "annex b splitting handles both start code lengths and trailing zeros" {
+    let stream: [u8; 12] = [0u8, 0u8, 0u8, 1u8, 0x67u8, 0x42u8, 0u8, 0u8, 1u8, 0x68u8, 0u8, 0u8]
+    let units = annex_b_units(stream)
+    assert units.len() == 2u64
+    assert units[0u64].start == 4u64 && units[0u64].end == 6u64
+    assert units[1u64].start == 9u64 && units[1u64].end == 10u64
+}
+
+test "sequence sets report profile and bit depth" {
+    let baseline = sequence_set(66u8, 0u64)
+    let info = parse_sequence_info(baseline.view_of())?
+    assert info.profile == 66u8 && info.level == 30u8
+    assert info.chroma_format == 1u8 && info.bit_depth_luma == 8u8
+    let ten_bit = sequence_set(110u8, 2u64)
+    let deep = parse_sequence_info(ten_bit.view_of())?
+    assert deep.bit_depth_luma == 10u8 && deep.bit_depth_chroma == 10u8
+    let truncated = try parse_sequence_info(ten_bit.view_of()[0u64..3u64])
+    assert truncated.is_err()
+}
+
+test "the fragmented mp4 carries every sample where its run tables point" {
+    let file = synthetic_mp4()?
+    let data = file.view_of()
+    let total = data.len()
+    assert box_is(data, 0u64, "ftyp")
+    let moov = descend(data, 0u64, total, ["moov"])
+    let moov_end = moov + read_u32(data, moov)
+    assert child_box(data, moov + 8u64, moov_end, "trak", 1u64) < moov_end
+    let _ = descend(data, moov + 8u64, moov_end, ["mvex", "trex"])
+    let stsd = descend(data, moov + 8u64, moov_end, ["trak", "mdia", "minf", "stbl", "stsd"])
+    assert box_is(data, stsd + 16u64, "avc1")
+    let avcc = stsd + 16u64 + 86u64
+    assert box_is(data, avcc, "avcC")
+    assert data[avcc + 8u64] == 1u8 && data[avcc + 9u64] == 66u8 && data[avcc + 11u64] == 30u8
+    let audio_track = child_box(data, moov + 8u64, moov_end, "trak", 1u64)
+    let audio_stsd = descend(data, audio_track + 8u64, audio_track + read_u32(data, audio_track), ["mdia", "minf", "stbl", "stsd"])
+    assert box_is(data, audio_stsd + 16u64, "mp4a")
+    assert box_is(data, audio_stsd + 16u64 + 36u64, "esds")
+
+    let video_index = 0u64
+    let video_decode_time = 0u64
+    let audio_samples = 0u64
+    let fragments = 0u64
+    let at = moov_end
+    while at < total {
+        assert box_is(data, at, "moof")
+        let moof_end = at + read_u32(data, at)
+        assert box_is(data, moof_end, "mdat")
+        let video_fragment = child_box(data, at + 8u64, moof_end, "traf", 0u64)
+        let video_fragment_end = video_fragment + read_u32(data, video_fragment)
+        let decode_box = descend(data, video_fragment + 8u64, video_fragment_end, ["tfdt"])
+        assert read_u32(data, decode_box + 12u64) == 0u64
+        assert read_u32(data, decode_box + 16u64) == video_decode_time
+        let run = descend(data, video_fragment + 8u64, video_fragment_end, ["trun"])
+        let count = read_u32(data, run + 12u64)
+        let sample_at = at + read_u32(data, run + 16u64)
+        for entry in 0u64..count {
+            let row = run + 20u64 + entry * 16u64
+            let size = read_u32(data, row + 4u64)
+            assert read_u32(data, row) == 3_000u64
+            assert read_u32(data, row + 8u64) == (if video_index % 30u64 == 0u64 { 0x0200_0000u64 } else { 0x0101_0000u64 })
+            let expected = expected_sample(video_index)
+            assert same_bytes(data[sample_at..sample_at + size], expected.view_of())
+            sample_at += size
+            video_decode_time += 3_000u64
+            video_index += 1u64
+        }
+        let audio_fragment = child_box(data, at + 8u64, moof_end, "traf", 1u64)
+        let audio_count = 0u64
+        if audio_fragment < moof_end {
+            let audio_run = descend(data, audio_fragment + 8u64, audio_fragment + read_u32(data, audio_fragment), ["trun"])
+            audio_count = read_u32(data, audio_run + 12u64)
+            assert at + read_u32(data, audio_run + 16u64) == sample_at
+            let frame = silent_aac_frame()
+            for entry in 0u64..audio_count {
+                assert read_u32(data, audio_run + 20u64 + entry * 8u64) == 1_024u64
+                assert same_bytes(data[sample_at..sample_at + 9u64], frame)
+                sample_at += 9u64
+            }
+        }
+        audio_samples += audio_count
+        assert sample_at == moof_end + read_u32(data, moof_end)
+        at = sample_at
+        fragments += 1u64
+    }
+    assert video_index == 60u64
+    assert audio_samples == 94u64
+    assert fragments == 5u64
+}
+
+test "the muxer refuses bad input and stays consistent afterwards" {
+    let muxer = Fmp4Muxer.new(test_video(), Option<AudioConfig>.None)
+    let out = std.bytes.Bytes.new()
+    let delta = access_unit(1u64, 30u64)
+    let early = try muxer.push_video(delta.view_of(), 0i64, 0i64)
+    assert early.is_err()
+    let silent = try muxer.push_audio(silent_aac_frame(), 0i64)
+    assert silent.is_err()
+
+    let key = access_unit(0u64, 30u64)
+    muxer.push_video(key.view_of(), 0i64, 0i64)?
+    let backwards = try muxer.push_video(delta.view_of(), 0i64, 0i64)
+    assert backwards.is_err()
+    muxer.push_video(delta.view_of(), FRAME_NS, FRAME_NS)?
+    muxer.flush_fragment(mut out)?
+
+    let changed = std.bytes.Bytes.new()
+    let other_sequence = sequence_set(110u8, 2u64)
+    let slice = skipped_slice(2u64)
+    append_unit(mut changed, slice.view_of())
+    append_unit(mut changed, other_sequence.view_of())
+    let reconfigured = try muxer.push_video(changed.view_of(), 2i64 * FRAME_NS, 2i64 * FRAME_NS)
+    assert reconfigured.is_err()
+
+    let next = access_unit(2u64, 30u64)
+    muxer.push_video(next.view_of(), 2i64 * FRAME_NS, 2i64 * FRAME_NS)?
+    muxer.finish(mut out)?
+    let data = out.view_of()
+    let tail = expected_sample(2u64)
+    let previous = expected_sample(1u64)
+    let both = previous.len() + tail.len()
+    assert same_bytes(data[data.len() - both..data.len() - tail.len()], previous.view_of())
+    assert same_bytes(data[data.len() - tail.len()..data.len()], tail.view_of())
+}
+
+test "the flv stream frames metadata, sequence headers and timed tags" {
+    let file = synthetic_flv()?
+    let data = file.view_of()
+    assert data[0u64] == 'F' && data[1u64] == 'L' && data[2u64] == 'V'
+    assert data[4u64] == 5u8
+    let at = 13u64
+    let tags = 0u64
+    let video_frames = 0u64
+    let audio_frames = 0u64
+    let keyframes = 0u64
+    let last_video_ms = 0u64
+    while at < data.len() {
+        let kind = data[at]
+        let size = big_endian(data, at + 1u64, 3u64).to_u64()
+        let timestamp = big_endian(data, at + 4u64, 3u64).to_u64()
+        let body = at + 11u64
+        if tags == 0u64 {
+            assert kind == FLV_TAG_SCRIPT && data[body] == 2u8
+        } else if tags == 1u64 {
+            assert kind == FLV_TAG_VIDEO && data[body] == 0x17u8 && data[body + 1u64] == 0u8 && data[body + 5u64] == 1u8
+        } else if tags == 2u64 {
+            assert kind == FLV_TAG_AUDIO && data[body] == 0xafu8 && data[body + 1u64] == 0u8
+            assert data[body + 2u64] == 0x11u8 && data[body + 3u64] == 0x90u8
+        } else if kind == FLV_TAG_VIDEO {
+            assert data[body + 1u64] == 1u8
+            if data[body] == 0x17u8 {
+                keyframes += 1u64
+            }
+            assert video_frames == 0u64 || timestamp > last_video_ms
+            last_video_ms = timestamp
+            video_frames += 1u64
+        } else {
+            assert kind == FLV_TAG_AUDIO && data[body + 1u64] == 1u8
+            audio_frames += 1u64
+        }
+        assert read_u32(data, body + size) == size + 11u64
+        at = body + size + 4u64
+        tags += 1u64
+    }
+    assert at == data.len()
+    assert video_frames == 60u64 && keyframes == 2u64 && audio_frames == 94u64
+    assert last_video_ms == 1_967u64
+}
+
+priv fn drain_messages(mut reader: ChunkReader, data: [u8]) -> Vec<RtmpMessage> fails { MuxError } {
+    reader.feed(data)
+    let messages: Vec<RtmpMessage> = []
+    loop (more: bool = true) {
+        if !more {
+            break
+        }
+        match move reader.next_message()? {
+            .Some(message) => {
+                messages.push(move message)
+                continue(true)
+            }
+            .None => continue(false)
+        }
+    }
+    messages
+}
+
+priv fn command_name(message: RtmpMessage) -> str fails { MuxError } {
+    parse_server_command(message.payload.view_of())?.name
+}
+
+priv fn server_command(mut wire: std.bytes.Bytes, name: str, transaction: f64, number: f64, level: str, code: str) fails { MuxError } {
+    let payload = std.bytes.Bytes.new()
+    push_amf_string(mut payload, name)
+    push_amf_number(mut payload, transaction)
+    payload.push_byte(5u8)
+    if code.is_empty() {
+        push_amf_number(mut payload, number)
+    } else {
+        payload.push_byte(3u8)
+        push_amf_string_property(mut payload, "level", level)
+        push_amf_string_property(mut payload, "code", code)
+        push_amf_object_end(mut payload)
+    }
+    push_rtmp_message(mut wire, 3u32, RTMP_COMMAND_AMF0, 0u32, 0u32, payload.view_of(), 128u64)?
+}
+
+priv fn server_handshake() -> std.bytes.Bytes {
+    let wire = std.bytes.Bytes.new()
+    wire.push_byte(3u8)
+    for index in 0u64..2u64 * RTMP_HANDSHAKE_BYTES {
+        wire.push_byte((index % 251u64).to_u8())
+    }
+    wire
+}
+
+priv fn test_session() -> RtmpSession {
+    RtmpSession.new(RtmpEndpoint { app: "live", server_url: "rtmp://127.0.0.1/live", stream_key: "key" })
+}
+
+test "chunked messages survive byte by byte delivery and extended timestamps" {
+    let payload: Vec<u8> = []
+    for index in 0u64..1_000u64 {
+        payload.push((index % 253u64).to_u8())
+    }
+    let wire = std.bytes.Bytes.new()
+    push_rtmp_message(mut wire, 6u32, RTMP_VIDEO, 1u32, 0x0123_4567u32, payload.view_of(), 128u64)?
+    push_rtmp_message(mut wire, 4u32, RTMP_AUDIO, 1u32, 40u32, payload.view_of()[0u64..7u64], 128u64)?
+    let reader = ChunkReader.new()
+    let messages: Vec<RtmpMessage> = []
+    for index in 0u64..wire.len() {
+        for message in move drain_messages(mut reader, wire.view_of()[index..index + 1u64])? {
+            messages.push(move message)
+        }
+    }
+    assert messages.len() == 2u64
+    assert messages[0u64].timestamp_ms == 0x0123_4567u32 && messages[0u64].message_type == RTMP_VIDEO
+    assert same_bytes(messages[0u64].payload.view_of(), payload.view_of())
+    assert messages[1u64].timestamp_ms == 40u32 && messages[1u64].payload.len() == 7u64
+}
+
+test "the session handshakes, connects, creates a stream and publishes media" {
+    let session = test_session()
+    let server = ChunkReader.new()
+    let sent = std.bytes.Bytes.new()
+    session.start(5u32, 42u64, mut sent)
+    assert sent.len() == 1u64 + RTMP_HANDSHAKE_BYTES && sent.byte(0u64) == 3u8
+
+    let greeting = server_handshake()
+    sent.clear()
+    session.receive(greeting.view_of()[0u64..1_537u64], mut sent)?
+    assert sent.len() == RTMP_HANDSHAKE_BYTES
+    assert same_bytes(sent.view_of(), greeting.view_of()[1u64..1_537u64])
+    sent.clear()
+    session.receive(greeting.view_of()[1_537u64..greeting.len()], mut sent)?
+    let opening = drain_messages(mut server, sent.view_of())?
+    assert opening.len() == 2u64
+    assert opening[0u64].message_type == RTMP_SET_CHUNK_SIZE
+    assert command_name(opening[1u64])? == "connect"
+
+    let reply = std.bytes.Bytes.new()
+    let window = std.bytes.Bytes.new()
+    window.push_u32_be(2_500_000u32)
+    push_rtmp_message(mut reply, 2u32, RTMP_WINDOW_ACK_SIZE, 0u32, 0u32, window.view_of(), 128u64)?
+    push_rtmp_message(mut reply, 2u32, RTMP_SET_PEER_BANDWIDTH, 0u32, 0u32, window.view_of(), 128u64)?
+    server_command(mut reply, "_result", 1.0, 0.0, "status", "NetConnection.Connect.Success")?
+    sent.clear()
+    session.receive(reply.view_of(), mut sent)?
+    let setup = drain_messages(mut server, sent.view_of())?
+    assert setup.len() == 4u64
+    assert setup[0u64].message_type == RTMP_WINDOW_ACK_SIZE
+    assert command_name(setup[1u64])? == "releaseStream"
+    assert command_name(setup[2u64])? == "FCPublish"
+    assert command_name(setup[3u64])? == "createStream"
+
+    reply.clear()
+    server_command(mut reply, "_result", 4.0, 1.0, "", "")?
+    sent.clear()
+    session.receive(reply.view_of(), mut sent)?
+    let publish = drain_messages(mut server, sent.view_of())?
+    assert publish.len() == 1u64 && publish[0u64].stream_id == 1u32
+    assert command_name(publish[0u64])? == "publish"
+    assert session.state() == RtmpState.AwaitingPublish
+
+    let packager = FlvPackager.new(test_video(), Option<AudioConfig>.Some(AudioConfig {}))
+    let key = access_unit(0u64, 30u64)
+    let premature = try session.publish_video(mut packager, key.view_of(), 0i64, 0i64, mut sent)
+    assert premature.is_err()
+
+    reply.clear()
+    let bare_name = std.bytes.Bytes.new()
+    push_amf_string(mut bare_name, "onFCPublish")
+    push_rtmp_message(mut reply, 3u32, RTMP_COMMAND_AMF0, 0u32, 0u32, bare_name.view_of(), 128u64)?
+    server_command(mut reply, "onStatus", 0.0, 0.0, "status", "NetStream.Publish.Start")?
+    let ping: [u8; 6] = [0u8, 6u8, 1u8, 2u8, 3u8, 4u8]
+    push_rtmp_message(mut reply, 2u32, RTMP_USER_CONTROL, 0u32, 0u32, ping, 128u64)?
+    sent.clear()
+    session.receive(reply.view_of(), mut sent)?
+    assert session.state() == RtmpState.Publishing
+    let pong = drain_messages(mut server, sent.view_of())?
+    assert pong.len() == 1u64 && pong[0u64].message_type == RTMP_USER_CONTROL
+    assert pong[0u64].payload.byte(1u64) == 7u8 && pong[0u64].payload.byte(5u64) == 4u8
+
+    sent.clear()
+    session.publish_video(mut packager, key.view_of(), 0i64, 0i64, mut sent)?
+    session.publish_audio(packager, silent_aac_frame(), AUDIO_FRAME_NS, mut sent)?
+    let media = drain_messages(mut server, sent.view_of())?
+    assert media.len() == 5u64
+    assert media[0u64].message_type == RTMP_DATA_AMF0
+    assert media[1u64].message_type == RTMP_VIDEO && media[1u64].payload.byte(1u64) == 0u8
+    assert media[2u64].message_type == RTMP_AUDIO && media[2u64].payload.byte(1u64) == 0u8
+    assert media[3u64].message_type == RTMP_VIDEO && media[3u64].payload.byte(1u64) == 1u8
+    assert media[3u64].payload.len() > RTMP_PUBLISH_CHUNK_SIZE
+    assert media[4u64].message_type == RTMP_AUDIO && media[4u64].timestamp_ms == 21u32
+    for message in media {
+        assert message.stream_id == 1u32
+    }
+
+    sent.clear()
+    session.unpublish(mut sent)?
+    let farewell = drain_messages(mut server, sent.view_of())?
+    assert farewell.len() == 2u64
+    assert command_name(farewell[0u64])? == "FCUnpublish"
+    assert command_name(farewell[1u64])? == "deleteStream"
+    assert session.state() == RtmpState.Idle
+}
+
+test "a rejected publish and hostile server bytes fail without trapping" {
+    let session = test_session()
+    let sent = std.bytes.Bytes.new()
+    session.start(0u32, 1u64, mut sent)
+    let greeting = server_handshake()
+    session.receive(greeting.view_of(), mut sent)?
+    let reply = std.bytes.Bytes.new()
+    server_command(mut reply, "_error", 1.0, 0.0, "error", "NetConnection.Connect.Rejected")?
+    let rejected = try session.receive(reply.view_of(), mut sent)
+    assert rejected.is_err()
+    assert session.state() == RtmpState.Failed
+
+    let wrong_version = test_session()
+    wrong_version.start(0u32, 1u64, mut sent)
+    let junk: [u8; 4] = [9u8, 0u8, 0u8, 0u8]
+    let refused = try wrong_version.receive(junk, mut sent)
+    assert refused.is_err()
+
+    let truncated: [u8; 8] = [2u8, 0u8, 200u8, 'a', 'b', 'c', 0u8, 0u8]
+    let cut = try parse_server_command(truncated)
+    assert cut.is_err()
+
+    let oversized: [u8; 12] = [0x03u8, 0u8, 0u8, 0u8, 0xffu8, 0xffu8, 0xffu8, 20u8, 0u8, 0u8, 0u8, 0u8]
+    let reader = ChunkReader.new()
+    reader.feed(oversized)
+    let huge = try reader.next_message()
+    assert huge.is_err()
+}
+
+test "reordered frames keep composition offsets and audio before the first frame is dropped" {
+    let muxer = Fmp4Muxer.new(test_video(), Option<AudioConfig>.Some(AudioConfig {}))
+    let out = std.bytes.Bytes.new()
+    muxer.push_audio(silent_aac_frame(), 0i64)?
+    let key = access_unit(0u64, 30u64)
+    let delta = access_unit(1u64, 30u64)
+    muxer.push_video(key.view_of(), FRAME_NS, 2i64 * FRAME_NS)?
+    muxer.push_video(delta.view_of(), 2i64 * FRAME_NS, 4i64 * FRAME_NS)?
+    muxer.push_audio(silent_aac_frame(), 3i64 * FRAME_NS)?
+    muxer.finish(mut out)?
+    let data = out.view_of()
+    let moof = descend(data, 0u64, data.len(), ["moof"])
+    let moof_end = moof + read_u32(data, moof)
+    let video_run = descend(data, moof + 8u64, moof_end, ["traf", "trun"])
+    assert read_u32(data, video_run + 20u64 + 12u64) == 3_000u64
+    assert read_u32(data, video_run + 36u64 + 12u64) == 6_000u64
+    let audio_fragment = child_box(data, moof + 8u64, moof_end, "traf", 1u64)
+    let audio_fragment_end = audio_fragment + read_u32(data, audio_fragment)
+    let audio_run = descend(data, audio_fragment + 8u64, audio_fragment_end, ["trun"])
+    assert read_u32(data, audio_run + 12u64) == 1u64
+    let decode_box = descend(data, audio_fragment + 8u64, audio_fragment_end, ["tfdt"])
+    assert read_u32(data, decode_box + 16u64) == 3_200u64
+}

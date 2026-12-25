@@ -1,0 +1,1576 @@
+namespace bobs.mux;
+
+pub const NAL_SLICE: u8 = 1u8
+pub const NAL_IDR: u8 = 5u8
+pub const NAL_SEI: u8 = 6u8
+pub const NAL_SPS: u8 = 7u8
+pub const NAL_PPS: u8 = 8u8
+pub const NAL_ACCESS_UNIT_DELIMITER: u8 = 9u8
+
+pub const VIDEO_TIMESCALE: u32 = 90_000u32
+pub const AAC_FRAME_SAMPLES: u64 = 1_024u64
+
+pub const FLV_TAG_AUDIO: u8 = 8u8
+pub const FLV_TAG_VIDEO: u8 = 9u8
+pub const FLV_TAG_SCRIPT: u8 = 18u8
+
+pub const RTMP_SET_CHUNK_SIZE: u8 = 1u8
+pub const RTMP_ACKNOWLEDGEMENT: u8 = 3u8
+pub const RTMP_USER_CONTROL: u8 = 4u8
+pub const RTMP_WINDOW_ACK_SIZE: u8 = 5u8
+pub const RTMP_SET_PEER_BANDWIDTH: u8 = 6u8
+pub const RTMP_AUDIO: u8 = 8u8
+pub const RTMP_VIDEO: u8 = 9u8
+pub const RTMP_DATA_AMF0: u8 = 18u8
+pub const RTMP_COMMAND_AMF0: u8 = 20u8
+pub const RTMP_DEFAULT_CHUNK_SIZE: u64 = 128u64
+pub const RTMP_PUBLISH_CHUNK_SIZE: u64 = 4_096u64
+pub const RTMP_HANDSHAKE_BYTES: u64 = 1_536u64
+
+priv const RTMP_VERSION: u8 = 3u8
+priv const RTMP_CONTROL_STREAM: u32 = 2u32
+priv const RTMP_COMMAND_STREAM: u32 = 3u32
+priv const RTMP_AUDIO_STREAM: u32 = 4u32
+priv const RTMP_VIDEO_STREAM: u32 = 6u32
+priv const RTMP_EXTENDED_TIMESTAMP: u32 = 0xff_ffffu32
+priv const RTMP_MAX_MESSAGE_BYTES: u64 = 4_194_304u64
+priv const RTMP_MAX_CHUNK_STREAMS: u64 = 32u64
+priv const AMF_NUMBER: u8 = 0u8
+priv const AMF_BOOLEAN: u8 = 1u8
+priv const AMF_STRING: u8 = 2u8
+priv const AMF_OBJECT: u8 = 3u8
+priv const AMF_NULL: u8 = 5u8
+priv const AMF_UNDEFINED: u8 = 6u8
+priv const AMF_ECMA_ARRAY: u8 = 8u8
+priv const AMF_OBJECT_END: u8 = 9u8
+priv const AMF_STRICT_ARRAY: u8 = 10u8
+priv const AMF_DATE: u8 = 11u8
+priv const AMF_MAX_DEPTH: u64 = 8u64
+priv const NANOS_PER_SECOND: i64 = 1_000_000_000i64
+priv const VIDEO_TRACK_ID: u32 = 1u32
+priv const AUDIO_TRACK_ID: u32 = 2u32
+priv const SAMPLE_FLAGS_KEYFRAME: u32 = 0x0200_0000u32
+priv const SAMPLE_FLAGS_DEPENDENT: u32 = 0x0101_0000u32
+
+@derive(Copy, Eq, Show)
+pub enum MuxErrorKind {
+    MissingParameterSets
+    MalformedParameterSets
+    ParameterSetsChanged
+    EmptyAccessUnit
+    AwaitingKeyframe
+    NonMonotonicTimestamp
+    UnsupportedAudioConfig
+    MissingAudioTrack
+    OversizedMessage
+    MalformedServerData
+    ServerRejected
+    NotPublishing
+}
+
+@derive(Copy, Eq, Show)
+pub struct MuxError { pub kind: MuxErrorKind }
+
+priv fn refusal(kind: MuxErrorKind) -> MuxError {
+    MuxError { kind }
+}
+
+@derive(Copy)
+pub struct VideoConfig {
+    pub width: u32
+    pub height: u32
+    pub frame_rate: bobs.base.Rational
+    pub bitrate_kbps: u32 = 6_000u32
+}
+
+@derive(Copy)
+pub struct AudioConfig {
+    pub sample_rate: u32 = 48_000u32
+    pub channels: u32 = 2u32
+    pub bitrate_kbps: u32 = 160u32
+}
+
+@derive(Copy)
+pub struct SequenceInfo {
+    pub profile: u8
+    pub compatibility: u8
+    pub level: u8
+    pub chroma_format: u8
+    pub bit_depth_luma: u8
+    pub bit_depth_chroma: u8
+}
+
+struct ParameterSets {
+    sequence: Vec<u8> = []
+    picture: Vec<u8> = []
+}
+
+@derive(Copy)
+pub struct NalSpan {
+    pub start: u64
+    pub end: u64
+}
+
+priv fn start_code_at(data: [u8], from: u64) -> u64 {
+    let at = from
+    while at + 2u64 < data.len() {
+        if data[at] == 0u8 && data[at + 1u64] == 0u8 && data[at + 2u64] == 1u8 {
+            return at
+        }
+        at += 1u64
+    }
+    data.len()
+}
+
+pub fn annex_b_units(data: [u8]) -> Vec<NalSpan> {
+    let units: Vec<NalSpan> = []
+    let code = start_code_at(data, 0u64)
+    while code < data.len() {
+        let start = code + 3u64
+        let next = start_code_at(data, start)
+        let end = next
+        while end > start && data[end - 1u64] == 0u8 {
+            end -= 1u64
+        }
+        if end > start {
+            units.push(NalSpan { start, end })
+        }
+        code = next
+    }
+    units
+}
+
+struct BitReader {
+    data: Vec<u8>
+    position: u64 = 0u64
+}
+
+priv fn unescaped_payload(unit: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(unit.len())
+    let zeros: u64 = 0u64
+    for index in 1u64..unit.len() {
+        let byte = unit[index]
+        if zeros >= 2u64 && byte == 3u8 {
+            zeros = 0u64
+        } else {
+            zeros = if byte == 0u8 { zeros + 1u64 } else { 0u64 }
+            out.push(byte)
+        }
+    }
+    out
+}
+
+priv fn read_bits(mut reader: BitReader, count: u64) -> u32 fails { MuxError } {
+    let value: u64 = 0u64
+    for _ in 0u64..count {
+        let byte = reader.position / 8u64
+        if byte >= reader.data.len() {
+            fail refusal(MuxErrorKind.MalformedParameterSets)
+        }
+        let bit = (reader.data[byte].to_u64() >> (7u64 - reader.position % 8u64)) & 1u64
+        value = (value << 1u64) | bit
+        reader.position += 1u64
+    }
+    value.to_u32()
+}
+
+priv fn read_exp_golomb(mut reader: BitReader) -> u32 fails { MuxError } {
+    let zeros: u64 = 0u64
+    while read_bits(mut reader, 1u64)? == 0u32 {
+        zeros += 1u64
+        if zeros > 31u64 {
+            fail refusal(MuxErrorKind.MalformedParameterSets)
+        }
+    }
+    let suffix = read_bits(mut reader, zeros)?.to_u64()
+    ((1u64 << zeros) - 1u64 + suffix).to_u32()
+}
+
+priv fn profile_has_format_fields(profile: u8) -> bool {
+    profile == 100u8 || profile == 110u8 || profile == 122u8 || profile == 144u8
+}
+
+pub fn parse_sequence_info(unit: [u8]) -> SequenceInfo fails { MuxError } {
+    if unit.len() < 4u64 {
+        fail refusal(MuxErrorKind.MalformedParameterSets)
+    }
+    let info = SequenceInfo {
+        profile: unit[1u64],
+        compatibility: unit[2u64],
+        level: unit[3u64],
+        chroma_format: 1u8,
+        bit_depth_luma: 8u8,
+        bit_depth_chroma: 8u8
+    }
+    if !profile_has_format_fields(info.profile) {
+        return info
+    }
+    let reader = BitReader { data: unescaped_payload(unit), position: 24u64 }
+    let _ = read_exp_golomb(mut reader)?
+    let chroma_format = read_exp_golomb(mut reader)?
+    if chroma_format == 3u32 {
+        let _ = read_bits(mut reader, 1u64)?
+    }
+    let luma_extra = read_exp_golomb(mut reader)?
+    let chroma_extra = read_exp_golomb(mut reader)?
+    if chroma_format > 3u32 || luma_extra > 6u32 || chroma_extra > 6u32 {
+        fail refusal(MuxErrorKind.MalformedParameterSets)
+    }
+    info.chroma_format = chroma_format.to_u8()
+    info.bit_depth_luma = luma_extra.to_u8() + 8u8
+    info.bit_depth_chroma = chroma_extra.to_u8() + 8u8
+    info
+}
+
+priv fn push_avc_configuration(mut out: std.bytes.Bytes, sets: ParameterSets) fails { MuxError } {
+    if sets.sequence.is_empty() || sets.picture.is_empty() {
+        fail refusal(MuxErrorKind.MissingParameterSets)
+    }
+    let info = parse_sequence_info(sets.sequence.view_of())?
+    out.push_byte(1u8)
+    out.push_byte(info.profile)
+    out.push_byte(info.compatibility)
+    out.push_byte(info.level)
+    out.push_byte(0xffu8)
+    out.push_byte(0xe1u8)
+    out.push_u16_be(sets.sequence.len().to_u16())
+    out.push_bytes(sets.sequence.view_of())
+    out.push_byte(1u8)
+    out.push_u16_be(sets.picture.len().to_u16())
+    out.push_bytes(sets.picture.view_of())
+    if profile_has_format_fields(info.profile) {
+        out.push_byte(0xfcu8 | info.chroma_format)
+        out.push_byte(0xf8u8 | (info.bit_depth_luma - 8u8))
+        out.push_byte(0xf8u8 | (info.bit_depth_chroma - 8u8))
+        out.push_byte(0u8)
+    }
+}
+
+priv fn copied(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for byte in data {
+        out.push(byte)
+    }
+    out
+}
+
+priv fn same_bytes(left: [u8], right: [u8]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for index in 0u64..left.len() {
+        if left[index] != right[index] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn adopt_parameter_set(mut stored: Vec<u8>, unit: [u8], frozen: bool) fails { MuxError } {
+    if unit.len() > 65_535u64 {
+        fail refusal(MuxErrorKind.MalformedParameterSets)
+    }
+    if same_bytes(stored.view_of(), unit) {
+        return
+    }
+    if frozen {
+        fail refusal(MuxErrorKind.ParameterSetsChanged)
+    }
+    stored = copied(unit)
+}
+
+priv fn append_access_unit(mut sets: ParameterSets, mut out: std.bytes.Bytes, data: [u8], frozen: bool) -> bool fails { MuxError } {
+    let start = out.len()
+    let keyframe = false
+    for span in annex_b_units(data) {
+        let unit = data[span.start..span.end]
+        let kind = unit[0u64] & 0x1fu8
+        if kind == NAL_SPS {
+            adopt_parameter_set(mut sets.sequence, unit, frozen)?
+        } else if kind == NAL_PPS {
+            adopt_parameter_set(mut sets.picture, unit, frozen)?
+        } else if kind != NAL_ACCESS_UNIT_DELIMITER {
+            if kind == NAL_IDR {
+                keyframe = true
+            }
+            out.push_u32_be(unit.len().to_u32())
+            out.push_bytes(unit)
+        }
+    }
+    if out.len() == start {
+        fail refusal(MuxErrorKind.EmptyAccessUnit)
+    }
+    keyframe
+}
+
+priv fn audio_frequency_index(sample_rate: u32) -> u8 fails { MuxError } {
+    if sample_rate == 96_000u32 { return 0u8 }
+    if sample_rate == 88_200u32 { return 1u8 }
+    if sample_rate == 64_000u32 { return 2u8 }
+    if sample_rate == 48_000u32 { return 3u8 }
+    if sample_rate == 44_100u32 { return 4u8 }
+    if sample_rate == 32_000u32 { return 5u8 }
+    fail refusal(MuxErrorKind.UnsupportedAudioConfig)
+}
+
+pub fn audio_specific_config(audio: AudioConfig) -> [u8; 2] fails { MuxError } {
+    if audio.channels == 0u32 || audio.channels > 2u32 {
+        fail refusal(MuxErrorKind.UnsupportedAudioConfig)
+    }
+    let index = audio_frequency_index(audio.sample_rate)?
+    let first = (2u8 << 3u8) | (index >> 1u8)
+    let second = ((index & 1u8) << 7u8) | (audio.channels.to_u8() << 3u8)
+    [first, second]
+}
+
+priv fn scaled_ticks(nanos: i64, timescale: u32) -> i64 {
+    let rate = timescale.to_u64().to_i64()
+    let negative = nanos < 0i64
+    let magnitude = if negative { -nanos } else { nanos }
+    let ticks = magnitude / NANOS_PER_SECOND * rate + (magnitude % NANOS_PER_SECOND * rate + NANOS_PER_SECOND / 2i64) / NANOS_PER_SECOND
+    if negative { -ticks } else { ticks }
+}
+
+priv fn open_box(mut out: std.bytes.Bytes, kind: str) -> u64 {
+    let at = out.len()
+    out.push_u32_be(0u32)
+    out.push_str(kind)
+    at
+}
+
+priv fn open_full_box(mut out: std.bytes.Bytes, kind: str, version: u8, flags: u32) -> u64 {
+    let at = open_box(mut out, kind)
+    out.push_byte(version)
+    out.push_u24_be(flags)
+    at
+}
+
+priv fn close_box(mut out: std.bytes.Bytes, at: u64) {
+    out.put_u32_be(at, (out.len() - at).to_u32())
+}
+
+priv fn push_zeros(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0u64..count {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn push_identity_matrix(mut out: std.bytes.Bytes) {
+    out.push_u32_be(0x0001_0000u32)
+    push_zeros(mut out, 12u64)
+    out.push_u32_be(0x0001_0000u32)
+    push_zeros(mut out, 12u64)
+    out.push_u32_be(0x4000_0000u32)
+}
+
+priv fn push_file_type(mut out: std.bytes.Bytes) {
+    let ftyp = open_box(mut out, "ftyp")
+    out.push_str("iso6")
+    out.push_u32_be(0u32)
+    out.push_str("iso6isomavc1mp41")
+    close_box(mut out, ftyp)
+}
+
+priv fn push_movie_header(mut out: std.bytes.Bytes, next_track: u32) {
+    let mvhd = open_full_box(mut out, "mvhd", 0u8, 0u32)
+    push_zeros(mut out, 8u64)
+    out.push_u32_be(1_000u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0x0001_0000u32)
+    out.push_u16_be(0x0100u16)
+    push_zeros(mut out, 10u64)
+    push_identity_matrix(mut out)
+    push_zeros(mut out, 24u64)
+    out.push_u32_be(next_track)
+    close_box(mut out, mvhd)
+}
+
+priv fn push_track_header(mut out: std.bytes.Bytes, track: u32, volume: u16, width: u32, height: u32) {
+    let tkhd = open_full_box(mut out, "tkhd", 0u8, 3u32)
+    push_zeros(mut out, 8u64)
+    out.push_u32_be(track)
+    push_zeros(mut out, 16u64)
+    push_zeros(mut out, 4u64)
+    out.push_u16_be(volume)
+    push_zeros(mut out, 2u64)
+    push_identity_matrix(mut out)
+    out.push_u32_be(width << 16u32)
+    out.push_u32_be(height << 16u32)
+    close_box(mut out, tkhd)
+}
+
+priv fn push_media_header(mut out: std.bytes.Bytes, timescale: u32, handler: str, name: str) {
+    let mdhd = open_full_box(mut out, "mdhd", 0u8, 0u32)
+    push_zeros(mut out, 8u64)
+    out.push_u32_be(timescale)
+    out.push_u32_be(0u32)
+    out.push_u16_be(0x55c4u16)
+    out.push_u16_be(0u16)
+    close_box(mut out, mdhd)
+    let hdlr = open_full_box(mut out, "hdlr", 0u8, 0u32)
+    out.push_u32_be(0u32)
+    out.push_str(handler)
+    push_zeros(mut out, 12u64)
+    out.push_str(name)
+    out.push_byte(0u8)
+    close_box(mut out, hdlr)
+}
+
+priv fn push_data_information(mut out: std.bytes.Bytes) {
+    let dinf = open_box(mut out, "dinf")
+    let dref = open_full_box(mut out, "dref", 0u8, 0u32)
+    out.push_u32_be(1u32)
+    let url = open_full_box(mut out, "url ", 0u8, 1u32)
+    close_box(mut out, url)
+    close_box(mut out, dref)
+    close_box(mut out, dinf)
+}
+
+priv fn push_empty_sample_tables(mut out: std.bytes.Bytes) {
+    let stts = open_full_box(mut out, "stts", 0u8, 0u32)
+    out.push_u32_be(0u32)
+    close_box(mut out, stts)
+    let stsc = open_full_box(mut out, "stsc", 0u8, 0u32)
+    out.push_u32_be(0u32)
+    close_box(mut out, stsc)
+    let stsz = open_full_box(mut out, "stsz", 0u8, 0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(0u32)
+    close_box(mut out, stsz)
+    let stco = open_full_box(mut out, "stco", 0u8, 0u32)
+    out.push_u32_be(0u32)
+    close_box(mut out, stco)
+}
+
+priv fn push_video_track(mut out: std.bytes.Bytes, video: VideoConfig, sets: ParameterSets) fails { MuxError } {
+    let trak = open_box(mut out, "trak")
+    push_track_header(mut out, VIDEO_TRACK_ID, 0u16, video.width, video.height)
+    let mdia = open_box(mut out, "mdia")
+    push_media_header(mut out, VIDEO_TIMESCALE, "vide", "VideoHandler")
+    let minf = open_box(mut out, "minf")
+    let vmhd = open_full_box(mut out, "vmhd", 0u8, 1u32)
+    push_zeros(mut out, 8u64)
+    close_box(mut out, vmhd)
+    push_data_information(mut out)
+    let stbl = open_box(mut out, "stbl")
+    let stsd = open_full_box(mut out, "stsd", 0u8, 0u32)
+    out.push_u32_be(1u32)
+    let avc1 = open_box(mut out, "avc1")
+    push_zeros(mut out, 6u64)
+    out.push_u16_be(1u16)
+    push_zeros(mut out, 16u64)
+    out.push_u16_be(video.width.to_u16())
+    out.push_u16_be(video.height.to_u16())
+    out.push_u32_be(0x0048_0000u32)
+    out.push_u32_be(0x0048_0000u32)
+    out.push_u32_be(0u32)
+    out.push_u16_be(1u16)
+    push_zeros(mut out, 32u64)
+    out.push_u16_be(0x0018u16)
+    out.push_u16_be(0xffffu16)
+    let avcc = open_box(mut out, "avcC")
+    push_avc_configuration(mut out, sets)?
+    close_box(mut out, avcc)
+    close_box(mut out, avc1)
+    close_box(mut out, stsd)
+    push_empty_sample_tables(mut out)
+    close_box(mut out, stbl)
+    close_box(mut out, minf)
+    close_box(mut out, mdia)
+    close_box(mut out, trak)
+}
+
+priv fn push_elementary_stream_descriptor(mut out: std.bytes.Bytes, audio: AudioConfig) fails { MuxError } {
+    let config = audio_specific_config(audio)?
+    let esds = open_full_box(mut out, "esds", 0u8, 0u32)
+    out.push_byte(0x03u8)
+    out.push_byte(25u8)
+    out.push_u16_be(AUDIO_TRACK_ID.to_u16())
+    out.push_byte(0u8)
+    out.push_byte(0x04u8)
+    out.push_byte(17u8)
+    out.push_byte(0x40u8)
+    out.push_byte(0x15u8)
+    out.push_u24_be(0u32)
+    out.push_u32_be(audio.bitrate_kbps * 1_000u32)
+    out.push_u32_be(audio.bitrate_kbps * 1_000u32)
+    out.push_byte(0x05u8)
+    out.push_byte(2u8)
+    out.push_byte(config[0])
+    out.push_byte(config[1])
+    out.push_byte(0x06u8)
+    out.push_byte(1u8)
+    out.push_byte(0x02u8)
+    close_box(mut out, esds)
+}
+
+priv fn push_audio_track(mut out: std.bytes.Bytes, audio: AudioConfig) fails { MuxError } {
+    let trak = open_box(mut out, "trak")
+    push_track_header(mut out, AUDIO_TRACK_ID, 0x0100u16, 0u32, 0u32)
+    let mdia = open_box(mut out, "mdia")
+    push_media_header(mut out, audio.sample_rate, "soun", "SoundHandler")
+    let minf = open_box(mut out, "minf")
+    let smhd = open_full_box(mut out, "smhd", 0u8, 0u32)
+    push_zeros(mut out, 4u64)
+    close_box(mut out, smhd)
+    push_data_information(mut out)
+    let stbl = open_box(mut out, "stbl")
+    let stsd = open_full_box(mut out, "stsd", 0u8, 0u32)
+    out.push_u32_be(1u32)
+    let mp4a = open_box(mut out, "mp4a")
+    push_zeros(mut out, 6u64)
+    out.push_u16_be(1u16)
+    push_zeros(mut out, 8u64)
+    out.push_u16_be(audio.channels.to_u16())
+    out.push_u16_be(16u16)
+    push_zeros(mut out, 4u64)
+    out.push_u32_be(audio.sample_rate << 16u32)
+    push_elementary_stream_descriptor(mut out, audio)?
+    close_box(mut out, mp4a)
+    close_box(mut out, stsd)
+    push_empty_sample_tables(mut out)
+    close_box(mut out, stbl)
+    close_box(mut out, minf)
+    close_box(mut out, mdia)
+    close_box(mut out, trak)
+}
+
+priv fn push_track_extends(mut out: std.bytes.Bytes, track: u32) {
+    let trex = open_full_box(mut out, "trex", 0u8, 0u32)
+    out.push_u32_be(track)
+    out.push_u32_be(1u32)
+    push_zeros(mut out, 12u64)
+    close_box(mut out, trex)
+}
+
+@derive(Copy)
+priv struct VideoSample {
+    priv offset: u64
+    priv size: u64
+    priv dts_ns: i64
+    priv pts_ns: i64
+    priv keyframe: bool
+}
+
+@derive(Copy)
+priv struct AudioSample {
+    priv offset: u64
+    priv size: u64
+    priv pts_ns: i64
+}
+
+pub struct Fmp4Muxer {
+    priv video: VideoConfig
+    priv audio: Option<AudioConfig>
+    priv sets: ParameterSets
+    priv video_data: std.bytes.Bytes
+    priv video_samples: Vec<VideoSample>
+    priv spare_video_data: std.bytes.Bytes
+    priv audio_data: std.bytes.Bytes
+    priv audio_samples: Vec<AudioSample>
+    priv origin_ns: Option<i64> = Option<i64>.None
+    priv last_dts_ns: i64 = 0i64
+    priv last_duration_ticks: u32 = 0u32
+    priv fragments: u32 = 0u32
+    priv header_written: bool = false
+}
+
+pub fn Fmp4Muxer.new(video: VideoConfig, audio: Option<AudioConfig>) -> Fmp4Muxer {
+    Fmp4Muxer {
+        video,
+        audio,
+        sets: ParameterSets {},
+        video_data: std.bytes.Bytes.new(),
+        video_samples: [],
+        spare_video_data: std.bytes.Bytes.new(),
+        audio_data: std.bytes.Bytes.new(),
+        audio_samples: []
+    }
+}
+
+pub fn Fmp4Muxer.push_video(mut muxer: Fmp4Muxer, data: [u8], dts_ns: i64, pts_ns: i64) fails { MuxError } {
+    if muxer.origin_ns.is_some() && dts_ns <= muxer.last_dts_ns {
+        fail refusal(MuxErrorKind.NonMonotonicTimestamp)
+    }
+    let offset = muxer.video_data.len()
+    let appended = try append_access_unit(mut muxer.sets, mut muxer.video_data, data, muxer.header_written)
+    let keyframe = match appended {
+        .Ok(found) => found
+        .Err(refused) => {
+            muxer.video_data.truncate(offset)
+            fail refusal(refused.kind)
+        }
+    }
+    if muxer.origin_ns.is_none() {
+        if !keyframe {
+            muxer.video_data.truncate(offset)
+            fail refusal(MuxErrorKind.AwaitingKeyframe)
+        }
+        if muxer.sets.sequence.is_empty() || muxer.sets.picture.is_empty() {
+            muxer.video_data.truncate(offset)
+            fail refusal(MuxErrorKind.MissingParameterSets)
+        }
+        muxer.origin_ns = Option<i64>.Some(dts_ns)
+    }
+    muxer.last_dts_ns = dts_ns
+    muxer.video_samples.push(VideoSample { offset, size: muxer.video_data.len() - offset, dts_ns, pts_ns, keyframe })
+}
+
+pub fn Fmp4Muxer.push_audio(mut muxer: Fmp4Muxer, frame: [u8], pts_ns: i64) fails { MuxError } {
+    if muxer.audio.is_none() {
+        fail refusal(MuxErrorKind.MissingAudioTrack)
+    }
+    if frame.is_empty() {
+        fail refusal(MuxErrorKind.EmptyAccessUnit)
+    }
+    let offset = muxer.audio_data.len()
+    muxer.audio_data.push_bytes(frame)
+    muxer.audio_samples.push(AudioSample { offset, size: frame.len(), pts_ns })
+}
+
+priv fn push_initialization(mut out: std.bytes.Bytes, muxer: Fmp4Muxer) fails { MuxError } {
+    push_file_type(mut out)
+    let moov = open_box(mut out, "moov")
+    push_movie_header(mut out, if muxer.audio.is_some() { AUDIO_TRACK_ID + 1u32 } else { VIDEO_TRACK_ID + 1u32 })
+    push_video_track(mut out, muxer.video, muxer.sets)?
+    if muxer.audio is .Some(audio) {
+        push_audio_track(mut out, audio)?
+    }
+    let mvex = open_box(mut out, "mvex")
+    push_track_extends(mut out, VIDEO_TRACK_ID)
+    if muxer.audio.is_some() {
+        push_track_extends(mut out, AUDIO_TRACK_ID)
+    }
+    close_box(mut out, mvex)
+    close_box(mut out, moov)
+}
+
+priv fn open_track_fragment(mut out: std.bytes.Bytes, track: u32, decode_time: i64) -> u64 {
+    let traf = open_box(mut out, "traf")
+    let tfhd = open_full_box(mut out, "tfhd", 0u8, 0x02_0000u32)
+    out.push_u32_be(track)
+    close_box(mut out, tfhd)
+    let tfdt = open_full_box(mut out, "tfdt", 1u8, 0u32)
+    out.push_u64_be(decode_time.to_u64())
+    close_box(mut out, tfdt)
+    traf
+}
+
+priv fn nominal_frame_ticks(rate: bobs.base.Rational) -> u32 {
+    if rate.num == 0u32 {
+        return VIDEO_TIMESCALE / 30u32
+    }
+    (VIDEO_TIMESCALE.to_u64() * rate.den.to_u64() / rate.num.to_u64()).to_u32()
+}
+
+priv fn push_video_fragment(mut out: std.bytes.Bytes, mut muxer: Fmp4Muxer, count: u64, origin: i64) -> u64 {
+    let first_ticks = scaled_ticks(muxer.video_samples[0u64].dts_ns - origin, VIDEO_TIMESCALE)
+    let traf = open_track_fragment(mut out, VIDEO_TRACK_ID, first_ticks)
+    let trun = open_full_box(mut out, "trun", 1u8, 0x000f01u32)
+    out.push_u32_be(count.to_u32())
+    let data_offset_at = out.len()
+    out.push_u32_be(0u32)
+    for index in 0u64..count {
+        let sample = muxer.video_samples[index]
+        let decode_ticks = scaled_ticks(sample.dts_ns - origin, VIDEO_TIMESCALE)
+        let duration: u32 = if index + 1u64 < muxer.video_samples.len() {
+            (scaled_ticks(muxer.video_samples[index + 1u64].dts_ns - origin, VIDEO_TIMESCALE) - decode_ticks).to_u64().to_u32()
+        } else if muxer.last_duration_ticks > 0u32 {
+            muxer.last_duration_ticks
+        } else {
+            nominal_frame_ticks(muxer.video.frame_rate)
+        }
+        muxer.last_duration_ticks = duration
+        let composition = scaled_ticks(sample.pts_ns - origin, VIDEO_TIMESCALE) - decode_ticks
+        out.push_u32_be(duration)
+        out.push_u32_be(sample.size.to_u32())
+        out.push_u32_be(if sample.keyframe { SAMPLE_FLAGS_KEYFRAME } else { SAMPLE_FLAGS_DEPENDENT })
+        out.push_u32_be(composition.to_i32().to_u32())
+    }
+    close_box(mut out, trun)
+    close_box(mut out, traf)
+    data_offset_at
+}
+
+priv fn audio_duration_ticks(samples: Vec<AudioSample>, index: u64, origin: i64, sample_rate: u32) -> u32 {
+    if index + 1u64 >= samples.len() {
+        return AAC_FRAME_SAMPLES.to_u32()
+    }
+    let here = scaled_ticks(samples[index].pts_ns - origin, sample_rate)
+    let next = scaled_ticks(samples[index + 1u64].pts_ns - origin, sample_rate)
+    let nominal = AAC_FRAME_SAMPLES.to_i64()
+    let gap = next - here
+    if gap >= nominal - 2i64 && gap <= nominal + 2i64 || gap <= 0i64 {
+        return AAC_FRAME_SAMPLES.to_u32()
+    }
+    gap.to_u64().to_u32()
+}
+
+priv fn push_audio_fragment(mut out: std.bytes.Bytes, muxer: Fmp4Muxer, first: u64, origin: i64, sample_rate: u32) -> u64 {
+    let traf = open_track_fragment(mut out, AUDIO_TRACK_ID, scaled_ticks(muxer.audio_samples[first].pts_ns - origin, sample_rate))
+    let trun = open_full_box(mut out, "trun", 0u8, 0x000301u32)
+    out.push_u32_be((muxer.audio_samples.len() - first).to_u32())
+    let data_offset_at = out.len()
+    out.push_u32_be(0u32)
+    for index in first..muxer.audio_samples.len() {
+        out.push_u32_be(audio_duration_ticks(muxer.audio_samples, index, origin, sample_rate))
+        out.push_u32_be(muxer.audio_samples[index].size.to_u32())
+    }
+    close_box(mut out, trun)
+    close_box(mut out, traf)
+    data_offset_at
+}
+
+priv fn first_audio_from(samples: Vec<AudioSample>, origin: i64) -> u64 {
+    for index in 0u64..samples.len() {
+        if samples[index].pts_ns >= origin {
+            return index
+        }
+    }
+    samples.len()
+}
+
+priv fn retain_video_from(mut muxer: Fmp4Muxer, count: u64) {
+    if count >= muxer.video_samples.len() {
+        muxer.video_samples.clear()
+        muxer.video_data.clear()
+        return
+    }
+    let cut = muxer.video_samples[count].offset
+    muxer.spare_video_data.clear()
+    muxer.spare_video_data.push_bytes(muxer.video_data.view_of()[cut..muxer.video_data.len()])
+    std.mem.swap(mut muxer.video_data, mut muxer.spare_video_data)
+    let kept: Vec<VideoSample> = []
+    for index in count..muxer.video_samples.len() {
+        let sample = muxer.video_samples[index]
+        sample.offset -= cut
+        kept.push(sample)
+    }
+    muxer.video_samples = move kept
+}
+
+priv fn write_fragment(mut muxer: Fmp4Muxer, mut out: std.bytes.Bytes, count: u64) fails { MuxError } {
+    let .Some(origin) = muxer.origin_ns else { return }
+    let audio_first = first_audio_from(muxer.audio_samples, origin)
+    let has_audio = audio_first < muxer.audio_samples.len()
+    if count == 0u64 && !has_audio {
+        return
+    }
+    if !muxer.header_written {
+        push_initialization(mut out, muxer)?
+        muxer.header_written = true
+    }
+    muxer.fragments += 1u32
+    let video_bytes: u64 = if count == 0u64 { 0u64 } else { muxer.video_samples[count - 1u64].offset + muxer.video_samples[count - 1u64].size }
+    let audio_start: u64 = if has_audio { muxer.audio_samples[audio_first].offset } else { muxer.audio_data.len() }
+
+    let moof = open_box(mut out, "moof")
+    let mfhd = open_full_box(mut out, "mfhd", 0u8, 0u32)
+    out.push_u32_be(muxer.fragments)
+    close_box(mut out, mfhd)
+    let video_offset_at: u64 = if count > 0u64 { push_video_fragment(mut out, mut muxer, count, origin) } else { 0u64 }
+    let audio_offset_at: u64 = if has_audio {
+        let sample_rate = (muxer.audio ?? AudioConfig {}).sample_rate
+        push_audio_fragment(mut out, muxer, audio_first, origin, sample_rate)
+    } else {
+        0u64
+    }
+    close_box(mut out, moof)
+
+    let video_data_offset = out.len() - moof + 8u64
+    if count > 0u64 {
+        out.put_u32_be(video_offset_at, video_data_offset.to_u32())
+    }
+    if has_audio {
+        out.put_u32_be(audio_offset_at, (video_data_offset + video_bytes).to_u32())
+    }
+    let mdat = open_box(mut out, "mdat")
+    out.push_bytes(muxer.video_data.view_of()[0u64..video_bytes])
+    out.push_bytes(muxer.audio_data.view_of()[audio_start..muxer.audio_data.len()])
+    close_box(mut out, mdat)
+
+    retain_video_from(mut muxer, count)
+    muxer.audio_samples.clear()
+    muxer.audio_data.clear()
+}
+
+pub fn Fmp4Muxer.flush_fragment(mut muxer: Fmp4Muxer, mut out: std.bytes.Bytes) fails { MuxError } {
+    if muxer.video_samples.len() < 2u64 {
+        return
+    }
+    let count = muxer.video_samples.len() - 1u64
+    write_fragment(mut muxer, mut out, count)?
+}
+
+pub fn Fmp4Muxer.finish(mut muxer: Fmp4Muxer, mut out: std.bytes.Bytes) fails { MuxError } {
+    let count = muxer.video_samples.len()
+    write_fragment(mut muxer, mut out, count)?
+}
+
+priv fn push_amf_name(mut out: std.bytes.Bytes, name: str) {
+    out.push_u16_be(name.len().to_u16())
+    out.push_str(name)
+}
+
+priv fn push_amf_string(mut out: std.bytes.Bytes, value: str) {
+    out.push_byte(AMF_STRING)
+    push_amf_name(mut out, value)
+}
+
+priv fn push_amf_number(mut out: std.bytes.Bytes, value: f64) {
+    out.push_byte(AMF_NUMBER)
+    out.push_u64_be(value.to_bits())
+}
+
+priv fn push_amf_number_property(mut out: std.bytes.Bytes, name: str, value: f64) {
+    push_amf_name(mut out, name)
+    push_amf_number(mut out, value)
+}
+
+priv fn push_amf_string_property(mut out: std.bytes.Bytes, name: str, value: str) {
+    push_amf_name(mut out, name)
+    push_amf_string(mut out, value)
+}
+
+priv fn push_amf_object_end(mut out: std.bytes.Bytes) {
+    out.push_u16_be(0u16)
+    out.push_byte(AMF_OBJECT_END)
+}
+
+pub fn push_metadata(mut out: std.bytes.Bytes, video: VideoConfig, audio: Option<AudioConfig>) {
+    push_amf_string(mut out, "onMetaData")
+    out.push_byte(AMF_ECMA_ARRAY)
+    out.push_u32_be(if audio.is_some() { 10u32 } else { 5u32 })
+    push_amf_number_property(mut out, "width", video.width.to_u64().to_f64())
+    push_amf_number_property(mut out, "height", video.height.to_u64().to_f64())
+    let frame_rate: f64 = if video.frame_rate.den == 0u32 { 0.0 } else { video.frame_rate.num.to_u64().to_f64() / video.frame_rate.den.to_u64().to_f64() }
+    push_amf_number_property(mut out, "framerate", frame_rate)
+    push_amf_number_property(mut out, "videocodecid", 7.0)
+    push_amf_number_property(mut out, "videodatarate", video.bitrate_kbps.to_u64().to_f64())
+    if audio is .Some(track) {
+        push_amf_number_property(mut out, "audiocodecid", 10.0)
+        push_amf_number_property(mut out, "audiodatarate", track.bitrate_kbps.to_u64().to_f64())
+        push_amf_number_property(mut out, "audiosamplerate", track.sample_rate.to_u64().to_f64())
+        push_amf_number_property(mut out, "audiosamplesize", 16.0)
+        push_amf_name(mut out, "stereo")
+        out.push_byte(AMF_BOOLEAN)
+        out.push_byte(if track.channels == 2u32 { 1u8 } else { 0u8 })
+    }
+    push_amf_object_end(mut out)
+}
+
+pub struct FlvPackager {
+    priv video: VideoConfig
+    priv audio: Option<AudioConfig>
+    priv sets: ParameterSets
+    priv access_unit: std.bytes.Bytes
+    priv origin_ns: Option<i64> = Option<i64>.None
+    priv last_dts_ns: i64 = 0i64
+}
+
+@derive(Copy)
+pub struct VideoPacket {
+    pub timestamp_ms: u32
+    pub keyframe: bool
+    pub opens_stream: bool
+}
+
+pub fn FlvPackager.new(video: VideoConfig, audio: Option<AudioConfig>) -> FlvPackager {
+    FlvPackager { video, audio, sets: ParameterSets {}, access_unit: std.bytes.Bytes.new() }
+}
+
+priv fn elapsed_ms(nanos: i64) -> u32 {
+    if nanos <= 0i64 {
+        return 0u32
+    }
+    (scaled_ticks(nanos, 1_000u32).to_u64() & 0xffff_ffffu64).to_u32()
+}
+
+pub fn FlvPackager.video_body(mut packager: FlvPackager, data: [u8], dts_ns: i64, pts_ns: i64, mut body: std.bytes.Bytes) -> VideoPacket fails { MuxError } {
+    if packager.origin_ns.is_some() && dts_ns <= packager.last_dts_ns {
+        fail refusal(MuxErrorKind.NonMonotonicTimestamp)
+    }
+    let opens_stream = packager.origin_ns.is_none()
+    packager.access_unit.clear()
+    let keyframe = append_access_unit(mut packager.sets, mut packager.access_unit, data, !opens_stream)?
+    if opens_stream {
+        if !keyframe {
+            fail refusal(MuxErrorKind.AwaitingKeyframe)
+        }
+        if packager.sets.sequence.is_empty() || packager.sets.picture.is_empty() {
+            fail refusal(MuxErrorKind.MissingParameterSets)
+        }
+        packager.origin_ns = Option<i64>.Some(dts_ns)
+    }
+    packager.last_dts_ns = dts_ns
+    let origin = packager.origin_ns ?? dts_ns
+    let timestamp_ms = elapsed_ms(dts_ns - origin)
+    let composition_ms = scaled_ticks(pts_ns - origin, 1_000u32) - timestamp_ms.to_u64().to_i64()
+    body.clear()
+    body.push_byte(if keyframe { 0x17u8 } else { 0x27u8 })
+    body.push_byte(1u8)
+    body.push_u24_be(composition_ms.to_i32().to_u32() & 0xff_ffffu32)
+    body.push_bytes(packager.access_unit.view_of())
+    VideoPacket { timestamp_ms, keyframe, opens_stream }
+}
+
+pub fn FlvPackager.video_sequence_header(packager: FlvPackager, mut body: std.bytes.Bytes) fails { MuxError } {
+    body.clear()
+    body.push_byte(0x17u8)
+    body.push_byte(0u8)
+    body.push_u24_be(0u32)
+    push_avc_configuration(mut body, packager.sets)?
+}
+
+pub fn FlvPackager.audio_sequence_header(packager: FlvPackager, mut body: std.bytes.Bytes) fails { MuxError } {
+    let .Some(audio) = packager.audio else { fail refusal(MuxErrorKind.MissingAudioTrack) }
+    let config = audio_specific_config(audio)?
+    body.clear()
+    body.push_byte(0xafu8)
+    body.push_byte(0u8)
+    body.push_byte(config[0])
+    body.push_byte(config[1])
+}
+
+pub fn FlvPackager.audio_body(packager: FlvPackager, frame: [u8], pts_ns: i64, mut body: std.bytes.Bytes) -> Option<u32> fails { MuxError } {
+    if packager.audio.is_none() {
+        fail refusal(MuxErrorKind.MissingAudioTrack)
+    }
+    let .Some(origin) = packager.origin_ns else { return Option<u32>.None }
+    if pts_ns < origin {
+        return Option<u32>.None
+    }
+    body.clear()
+    body.push_byte(0xafu8)
+    body.push_byte(1u8)
+    body.push_bytes(frame)
+    Option<u32>.Some(elapsed_ms(pts_ns - origin))
+}
+
+priv fn push_flv_tag(mut out: std.bytes.Bytes, tag_type: u8, timestamp_ms: u32, body: [u8]) fails { MuxError } {
+    if body.len() > 0xff_ffffu64 {
+        fail refusal(MuxErrorKind.OversizedMessage)
+    }
+    out.push_byte(tag_type)
+    out.push_u24_be(body.len().to_u32())
+    out.push_u24_be(timestamp_ms & 0xff_ffffu32)
+    out.push_byte((timestamp_ms >> 24u32).to_u8())
+    out.push_u24_be(0u32)
+    out.push_bytes(body)
+    out.push_u32_be(body.len().to_u32() + 11u32)
+}
+
+pub struct FlvMuxer {
+    priv packager: FlvPackager
+    priv body: std.bytes.Bytes
+    priv frame: std.bytes.Bytes
+}
+
+pub fn FlvMuxer.new(video: VideoConfig, audio: Option<AudioConfig>) -> FlvMuxer {
+    FlvMuxer { packager: FlvPackager.new(video, audio), body: std.bytes.Bytes.new(), frame: std.bytes.Bytes.new() }
+}
+
+priv fn push_flv_preamble(mut muxer: FlvMuxer, mut out: std.bytes.Bytes) fails { MuxError } {
+    out.push_str("FLV")
+    out.push_byte(1u8)
+    out.push_byte(if muxer.packager.audio.is_some() { 5u8 } else { 1u8 })
+    out.push_u32_be(9u32)
+    out.push_u32_be(0u32)
+    muxer.body.clear()
+    push_metadata(mut muxer.body, muxer.packager.video, muxer.packager.audio)
+    push_flv_tag(mut out, FLV_TAG_SCRIPT, 0u32, muxer.body.view_of())?
+    muxer.packager.video_sequence_header(mut muxer.body)?
+    push_flv_tag(mut out, FLV_TAG_VIDEO, 0u32, muxer.body.view_of())?
+    if muxer.packager.audio.is_some() {
+        muxer.packager.audio_sequence_header(mut muxer.body)?
+        push_flv_tag(mut out, FLV_TAG_AUDIO, 0u32, muxer.body.view_of())?
+    }
+}
+
+pub fn FlvMuxer.push_video(mut muxer: FlvMuxer, data: [u8], dts_ns: i64, pts_ns: i64, mut out: std.bytes.Bytes) fails { MuxError } {
+    let packet = muxer.packager.video_body(data, dts_ns, pts_ns, mut muxer.frame)?
+    if packet.opens_stream {
+        push_flv_preamble(mut muxer, mut out)?
+    }
+    push_flv_tag(mut out, FLV_TAG_VIDEO, packet.timestamp_ms, muxer.frame.view_of())?
+}
+
+pub fn FlvMuxer.push_audio(mut muxer: FlvMuxer, frame: [u8], pts_ns: i64, mut out: std.bytes.Bytes) fails { MuxError } {
+    if muxer.packager.audio_body(frame, pts_ns, mut muxer.body)? is .Some(timestamp_ms) {
+        push_flv_tag(mut out, FLV_TAG_AUDIO, timestamp_ms, muxer.body.view_of())?
+    }
+}
+
+priv fn push_chunk_basic_header(mut out: std.bytes.Bytes, format: u8, chunk_stream: u32) {
+    out.push_byte((format << 6u8) | (chunk_stream & 0x3fu32).to_u8())
+}
+
+pub fn push_rtmp_message(mut out: std.bytes.Bytes, chunk_stream: u32, message_type: u8, stream_id: u32, timestamp_ms: u32, payload: [u8], chunk_size: u64) fails { MuxError } {
+    if payload.len() > 0xff_ffffu64 || chunk_size == 0u64 || chunk_stream < 2u32 || chunk_stream > 63u32 {
+        fail refusal(MuxErrorKind.OversizedMessage)
+    }
+    let extended = timestamp_ms >= RTMP_EXTENDED_TIMESTAMP
+    push_chunk_basic_header(mut out, 0u8, chunk_stream)
+    out.push_u24_be(if extended { RTMP_EXTENDED_TIMESTAMP } else { timestamp_ms })
+    out.push_u24_be(payload.len().to_u32())
+    out.push_byte(message_type)
+    out.push_u32_le(stream_id)
+    if extended {
+        out.push_u32_be(timestamp_ms)
+    }
+    let sent: u64 = 0u64
+    while sent < payload.len() {
+        if sent > 0u64 {
+            push_chunk_basic_header(mut out, 3u8, chunk_stream)
+            if extended {
+                out.push_u32_be(timestamp_ms)
+            }
+        }
+        let take = std.num.min(chunk_size, payload.len() - sent)
+        out.push_bytes(payload[sent..sent + take])
+        sent += take
+    }
+}
+
+struct ChunkStream {
+    id: u32
+    timestamp_ms: u32 = 0u32
+    delta_ms: u32 = 0u32
+    length: u64 = 0u64
+    message_type: u8 = 0u8
+    stream_id: u32 = 0u32
+    extended: bool = false
+    payload: std.bytes.Bytes
+}
+
+pub struct RtmpMessage {
+    pub message_type: u8
+    pub stream_id: u32
+    pub timestamp_ms: u32
+    pub payload: std.bytes.Bytes
+}
+
+pub struct ChunkReader {
+    priv pending: std.bytes.Bytes
+    priv streams: Vec<ChunkStream>
+    priv chunk_size: u64 = 128u64
+}
+
+pub fn ChunkReader.new() -> ChunkReader {
+    ChunkReader { pending: std.bytes.Bytes.new(), streams: [] }
+}
+
+pub fn ChunkReader.feed(mut reader: ChunkReader, data: [u8]) {
+    reader.pending.push_bytes(data)
+}
+
+priv fn big_endian(data: [u8], at: u64, width: u64) -> u32 {
+    let value: u32 = 0u32
+    for index in 0u64..width {
+        value = (value << 8u32) | data[at + index].to_u32()
+    }
+    value
+}
+
+priv fn chunk_stream_index(mut streams: Vec<ChunkStream>, id: u32, format: u8) -> u64 fails { MuxError } {
+    for index in 0u64..streams.len() {
+        if streams[index].id == id {
+            return index
+        }
+    }
+    if format != 0u8 || streams.len() >= RTMP_MAX_CHUNK_STREAMS {
+        fail refusal(MuxErrorKind.MalformedServerData)
+    }
+    streams.push(ChunkStream { id, payload: std.bytes.Bytes.new() })
+    streams.len() - 1u64
+}
+
+@derive(Copy)
+priv struct ChunkStep {
+    priv consumed: u64 = 0u64
+    priv completed: Option<u64> = Option<u64>.None
+}
+
+priv fn read_chunk(mut streams: Vec<ChunkStream>, data: [u8], chunk_size: u64) -> ChunkStep fails { MuxError } {
+    if data.is_empty() {
+        return ChunkStep {}
+    }
+    let format = data[0u64] >> 6u8
+    let id = (data[0u64] & 0x3fu8).to_u32()
+    let at: u64 = 1u64
+    if id == 0u32 {
+        if data.len() < 2u64 {
+            return ChunkStep {}
+        }
+        id = data[1u64].to_u32() + 64u32
+        at = 2u64
+    } else if id == 1u32 {
+        if data.len() < 3u64 {
+            return ChunkStep {}
+        }
+        id = data[2u64].to_u32() * 256u32 + data[1u64].to_u32() + 64u32
+        at = 3u64
+    }
+    let header_bytes: u64 = if format == 0u8 { 11u64 } else if format == 1u8 { 7u64 } else if format == 2u8 { 3u64 } else { 0u64 }
+    if data.len() < at + header_bytes {
+        return ChunkStep {}
+    }
+    let index = chunk_stream_index(mut streams, id, format)?
+    let starts_message = streams[index].payload.is_empty()
+    let field: u32 = if format <= 2u8 { big_endian(data, at, 3u64) } else { 0u32 }
+    let extended: bool = if format <= 2u8 { field == RTMP_EXTENDED_TIMESTAMP } else { streams[index].extended }
+    let length = streams[index].length
+    let message_type = streams[index].message_type
+    let stream_id = streams[index].stream_id
+    if format <= 1u8 {
+        length = big_endian(data, at + 3u64, 3u64).to_u64()
+        message_type = data[at + 6u64]
+    }
+    if format == 0u8 {
+        stream_id = data[at + 7u64].to_u32() | (data[at + 8u64].to_u32() << 8u32) | (data[at + 9u64].to_u32() << 16u32) | (data[at + 10u64].to_u32() << 24u32)
+    }
+    if length > RTMP_MAX_MESSAGE_BYTES || (!starts_message && format != 3u8) {
+        fail refusal(MuxErrorKind.MalformedServerData)
+    }
+    at += header_bytes
+    let value = field
+    if extended {
+        if data.len() < at + 4u64 {
+            return ChunkStep {}
+        }
+        value = big_endian(data, at, 4u64)
+        at += 4u64
+    }
+    let have = streams[index].payload.len()
+    if have > length {
+        fail refusal(MuxErrorKind.MalformedServerData)
+    }
+    let take = std.num.min(chunk_size, length - have)
+    if data.len() < at + take {
+        return ChunkStep {}
+    }
+    streams[index].length = length
+    streams[index].message_type = message_type
+    streams[index].stream_id = stream_id
+    streams[index].extended = extended
+    if starts_message {
+        if format == 0u8 {
+            streams[index].timestamp_ms = value
+            streams[index].delta_ms = 0u32
+        } else {
+            let delta = if format == 3u8 { streams[index].delta_ms } else { value }
+            streams[index].delta_ms = delta
+            streams[index].timestamp_ms = ((streams[index].timestamp_ms.to_u64() + delta.to_u64()) & 0xffff_ffffu64).to_u32()
+        }
+    }
+    streams[index].payload.push_bytes(data[at..at + take])
+    let completed: Option<u64> = if streams[index].payload.len() == length { Option<u64>.Some(index) } else { Option<u64>.None }
+    ChunkStep { consumed: at + take, completed }
+}
+
+pub fn ChunkReader.next_message(mut reader: ChunkReader) -> Option<RtmpMessage> fails { MuxError } {
+    loop (at: u64 = 0u64) {
+        let step = read_chunk(mut reader.streams, reader.pending.view_of()[at..reader.pending.len()], reader.chunk_size)?
+        if step.consumed == 0u64 {
+            reader.pending.consume(at)
+            break Option<RtmpMessage>.None
+        }
+        if step.completed is .Some(index) {
+            reader.pending.consume(at + step.consumed)
+            let payload = std.bytes.Bytes.new()
+            payload.push_bytes(reader.streams[index].payload.view_of())
+            reader.streams[index].payload.clear()
+            let message = RtmpMessage {
+                message_type: reader.streams[index].message_type,
+                stream_id: reader.streams[index].stream_id,
+                timestamp_ms: reader.streams[index].timestamp_ms,
+                payload
+            }
+            if message.message_type == RTMP_SET_CHUNK_SIZE {
+                apply_chunk_size(mut reader, message.payload.view_of())?
+            }
+            break Option<RtmpMessage>.Some(move message)
+        }
+        continue(at + step.consumed)
+    }
+}
+
+priv fn apply_chunk_size(mut reader: ChunkReader, payload: [u8]) fails { MuxError } {
+    if payload.len() < 4u64 {
+        fail refusal(MuxErrorKind.MalformedServerData)
+    }
+    let size = (big_endian(payload, 0u64, 4u64) & 0x7fff_ffffu32).to_u64()
+    if size == 0u64 || size > RTMP_MAX_MESSAGE_BYTES {
+        fail refusal(MuxErrorKind.MalformedServerData)
+    }
+    reader.chunk_size = size
+}
+
+@derive(Copy)
+struct AmfCursor {
+    at: u64 = 0u64
+}
+
+priv fn need_bytes(data: [u8], cursor: AmfCursor, count: u64) fails { MuxError } {
+    if count > data.len() || cursor.at > data.len() - count {
+        fail refusal(MuxErrorKind.MalformedServerData)
+    }
+}
+
+priv fn take_byte(data: [u8], mut cursor: AmfCursor) -> u8 fails { MuxError } {
+    need_bytes(data, cursor, 1u64)?
+    cursor.at += 1u64
+    data[cursor.at - 1u64]
+}
+
+priv fn take_name(data: [u8], mut cursor: AmfCursor) -> str fails { MuxError } {
+    need_bytes(data, cursor, 2u64)?
+    let length = big_endian(data, cursor.at, 2u64).to_u64()
+    cursor.at += 2u64
+    need_bytes(data, cursor, length)?
+    let text = std.bytes.Bytes.new()
+    text.push_bytes(data[cursor.at..cursor.at + length])
+    cursor.at += length
+    text.to_str() ?? ""
+}
+
+priv fn take_number(data: [u8], mut cursor: AmfCursor) -> f64 fails { MuxError } {
+    need_bytes(data, cursor, 8u64)?
+    let high = big_endian(data, cursor.at, 4u64).to_u64()
+    let low = big_endian(data, cursor.at + 4u64, 4u64).to_u64()
+    cursor.at += 8u64
+    std.f64.from_bits((high << 32u64) | low)
+}
+
+priv fn read_amf_value(data: [u8], mut cursor: AmfCursor, mut command: ServerCommand, name: str, depth: u64) fails { MuxError } {
+    if depth > AMF_MAX_DEPTH {
+        fail refusal(MuxErrorKind.MalformedServerData)
+    }
+    let marker = take_byte(data, mut cursor)?
+    if marker == AMF_NUMBER {
+        let value = take_number(data, mut cursor)?
+        if depth == 0u64 {
+            command.number = value
+        }
+    } else if marker == AMF_BOOLEAN {
+        let _ = take_byte(data, mut cursor)?
+    } else if marker == AMF_STRING {
+        let value = take_name(data, mut cursor)?
+        if name == "code" {
+            command.code = move value
+        } else if name == "level" {
+            command.level = move value
+        }
+    } else if marker == AMF_OBJECT || marker == AMF_ECMA_ARRAY {
+        if marker == AMF_ECMA_ARRAY {
+            need_bytes(data, cursor, 4u64)?
+            cursor.at += 4u64
+        }
+        loop (more: bool = true) {
+            if !more {
+                break
+            }
+            let property = take_name(data, mut cursor)?
+            if property.is_empty() {
+                if take_byte(data, mut cursor)? != AMF_OBJECT_END {
+                    fail refusal(MuxErrorKind.MalformedServerData)
+                }
+                continue(false)
+            }
+            read_amf_value(data, mut cursor, mut command, property, depth + 1u64)?
+            continue(true)
+        }
+    } else if marker == AMF_STRICT_ARRAY {
+        need_bytes(data, cursor, 4u64)?
+        let count = big_endian(data, cursor.at, 4u64).to_u64()
+        cursor.at += 4u64
+        for _ in 0u64..count {
+            read_amf_value(data, mut cursor, mut command, "", depth + 1u64)?
+        }
+    } else if marker == AMF_DATE {
+        need_bytes(data, cursor, 10u64)?
+        cursor.at += 10u64
+    } else if marker != AMF_NULL && marker != AMF_UNDEFINED {
+        fail refusal(MuxErrorKind.MalformedServerData)
+    }
+}
+
+pub struct ServerCommand {
+    pub name: str = ""
+    pub transaction: f64 = 0.0
+    pub number: f64 = 0.0
+    pub code: str = ""
+    pub level: str = ""
+}
+
+pub fn parse_server_command(payload: [u8]) -> ServerCommand fails { MuxError } {
+    let cursor = AmfCursor {}
+    let command = ServerCommand {}
+    if take_byte(payload, mut cursor)? != AMF_STRING {
+        fail refusal(MuxErrorKind.MalformedServerData)
+    }
+    command.name = take_name(payload, mut cursor)?
+    if cursor.at < payload.len() && payload[cursor.at] == AMF_NUMBER {
+        cursor.at += 1u64
+        command.transaction = take_number(payload, mut cursor)?
+    }
+    while cursor.at < payload.len() {
+        read_amf_value(payload, mut cursor, mut command, "", 0u64)?
+    }
+    command
+}
+
+pub struct RtmpEndpoint {
+    pub app: str
+    pub server_url: str
+    pub stream_key: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum RtmpState {
+    Idle
+    Handshaking
+    Connecting
+    CreatingStream
+    Publishing
+    AwaitingPublish
+    Failed
+}
+
+pub struct RtmpSession {
+    priv endpoint: RtmpEndpoint
+    priv reader: ChunkReader
+    priv handshake: std.bytes.Bytes
+    priv scratch: std.bytes.Bytes
+    priv frame: std.bytes.Bytes
+    priv echo_sent: bool = false
+    priv state: RtmpState = RtmpState.Idle
+    priv stream_id: u32 = 0u32
+    priv chunk_size: u64 = 128u64
+    priv acknowledgement_window: u64 = 0u64
+    priv received_bytes: u64 = 0u64
+    priv acknowledged_bytes: u64 = 0u64
+}
+
+pub fn RtmpSession.new(move endpoint: RtmpEndpoint) -> RtmpSession {
+    RtmpSession {
+        endpoint,
+        reader: ChunkReader.new(),
+        handshake: std.bytes.Bytes.new(),
+        scratch: std.bytes.Bytes.new(),
+        frame: std.bytes.Bytes.new()
+    }
+}
+
+pub fn RtmpSession.state(session: RtmpSession) -> RtmpState {
+    session.state
+}
+
+pub fn RtmpSession.stream_id(session: RtmpSession) -> u32 {
+    session.stream_id
+}
+
+pub fn RtmpSession.start(mut session: RtmpSession, time_ms: u32, seed: u64, mut out: std.bytes.Bytes) {
+    out.push_byte(RTMP_VERSION)
+    out.push_u32_be(time_ms)
+    out.push_u32_be(0u32)
+    let state = seed | 1u64
+    for _ in 8u64..RTMP_HANDSHAKE_BYTES {
+        state = state ^ (state << 13u64)
+        state = state ^ (state >> 7u64)
+        state = state ^ (state << 17u64)
+        out.push_byte((state >> 24u64 & 0xffu64).to_u8())
+    }
+    session.state = RtmpState.Handshaking
+}
+
+priv fn send_control(session: RtmpSession, mut out: std.bytes.Bytes, message_type: u8, value: u32) fails { MuxError } {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u32_be(value)
+    push_rtmp_message(mut out, RTMP_CONTROL_STREAM, message_type, 0u32, 0u32, payload.view_of(), session.chunk_size)?
+}
+
+priv fn begin_command(mut payload: std.bytes.Bytes, name: str, transaction: f64) {
+    push_amf_string(mut payload, name)
+    push_amf_number(mut payload, transaction)
+}
+
+priv fn send_command(session: RtmpSession, mut out: std.bytes.Bytes, stream_id: u32, payload: std.bytes.Bytes) fails { MuxError } {
+    push_rtmp_message(mut out, RTMP_COMMAND_STREAM, RTMP_COMMAND_AMF0, stream_id, 0u32, payload.view_of(), session.chunk_size)?
+}
+
+priv fn send_connect(mut session: RtmpSession, mut out: std.bytes.Bytes) fails { MuxError } {
+    send_control(session, mut out, RTMP_SET_CHUNK_SIZE, RTMP_PUBLISH_CHUNK_SIZE.to_u32())?
+    session.chunk_size = RTMP_PUBLISH_CHUNK_SIZE
+    let payload = std.bytes.Bytes.new()
+    begin_command(mut payload, "connect", 1.0)
+    payload.push_byte(AMF_OBJECT)
+    push_amf_string_property(mut payload, "app", session.endpoint.app)
+    push_amf_string_property(mut payload, "type", "nonprivate")
+    push_amf_string_property(mut payload, "flashVer", "FMLE/3.0 (compatible; BloodyOBS)")
+    push_amf_string_property(mut payload, "tcUrl", session.endpoint.server_url)
+    push_amf_object_end(mut payload)
+    send_command(session, mut out, 0u32, payload)?
+    session.state = RtmpState.Connecting
+}
+
+priv fn send_stream_creation(mut session: RtmpSession, mut out: std.bytes.Bytes) fails { MuxError } {
+    let release = std.bytes.Bytes.new()
+    begin_command(mut release, "releaseStream", 2.0)
+    release.push_byte(AMF_NULL)
+    push_amf_string(mut release, session.endpoint.stream_key)
+    send_command(session, mut out, 0u32, release)?
+    let prepare = std.bytes.Bytes.new()
+    begin_command(mut prepare, "FCPublish", 3.0)
+    prepare.push_byte(AMF_NULL)
+    push_amf_string(mut prepare, session.endpoint.stream_key)
+    send_command(session, mut out, 0u32, prepare)?
+    let create = std.bytes.Bytes.new()
+    begin_command(mut create, "createStream", 4.0)
+    create.push_byte(AMF_NULL)
+    send_command(session, mut out, 0u32, create)?
+    session.state = RtmpState.CreatingStream
+}
+
+priv fn send_publish(mut session: RtmpSession, mut out: std.bytes.Bytes) fails { MuxError } {
+    let payload = std.bytes.Bytes.new()
+    begin_command(mut payload, "publish", 5.0)
+    payload.push_byte(AMF_NULL)
+    push_amf_string(mut payload, session.endpoint.stream_key)
+    push_amf_string(mut payload, "live")
+    send_command(session, mut out, session.stream_id, payload)?
+    session.state = RtmpState.AwaitingPublish
+}
+
+priv fn reject(mut session: RtmpSession) fails { MuxError } {
+    session.state = RtmpState.Failed
+    fail refusal(MuxErrorKind.ServerRejected)
+}
+
+priv fn handle_command(mut session: RtmpSession, command: ServerCommand, mut out: std.bytes.Bytes) fails { MuxError } {
+    if command.name == "_error" && command.transaction != 2.0 && command.transaction != 3.0 {
+        reject(mut session)?
+    }
+    if command.name == "onStatus" && command.level == "error" {
+        reject(mut session)?
+    }
+    if command.name == "_result" && command.transaction == 1.0 && session.state == RtmpState.Connecting {
+        send_stream_creation(mut session, mut out)?
+    } else if command.name == "_result" && command.transaction == 4.0 && session.state == RtmpState.CreatingStream {
+        if !(command.number >= 1.0 && command.number <= 1_000_000.0) {
+            fail refusal(MuxErrorKind.MalformedServerData)
+        }
+        session.stream_id = command.number.to_u64().to_u32()
+        send_publish(mut session, mut out)?
+    } else if command.name == "onStatus" && command.code == "NetStream.Publish.Start" && session.state == RtmpState.AwaitingPublish {
+        session.state = RtmpState.Publishing
+    }
+}
+
+priv fn handle_message(mut session: RtmpSession, message: RtmpMessage, mut out: std.bytes.Bytes) fails { MuxError } {
+    let payload = message.payload.view_of()
+    if message.message_type == RTMP_COMMAND_AMF0 {
+        handle_command(mut session, parse_server_command(payload)?, mut out)?
+    } else if message.message_type == RTMP_WINDOW_ACK_SIZE && payload.len() >= 4u64 {
+        session.acknowledgement_window = big_endian(payload, 0u64, 4u64).to_u64()
+    } else if message.message_type == RTMP_SET_PEER_BANDWIDTH && payload.len() >= 4u64 {
+        send_control(session, mut out, RTMP_WINDOW_ACK_SIZE, big_endian(payload, 0u64, 4u64))?
+    } else if message.message_type == RTMP_USER_CONTROL && payload.len() >= 6u64 && big_endian(payload, 0u64, 2u64) == 6u32 {
+        let pong = std.bytes.Bytes.new()
+        pong.push_u16_be(7u16)
+        pong.push_bytes(payload[2u64..6u64])
+        push_rtmp_message(mut out, RTMP_CONTROL_STREAM, RTMP_USER_CONTROL, 0u32, 0u32, pong.view_of(), session.chunk_size)?
+    }
+}
+
+pub fn RtmpSession.receive(mut session: RtmpSession, data: [u8], mut out: std.bytes.Bytes) fails { MuxError } {
+    if session.state == RtmpState.Idle || session.state == RtmpState.Failed {
+        fail refusal(MuxErrorKind.NotPublishing)
+    }
+    session.received_bytes += data.len()
+    if session.state == RtmpState.Handshaking {
+        session.handshake.push_bytes(data)
+        if session.handshake.len() > 0u64 && session.handshake.byte(0u64) != RTMP_VERSION {
+            fail refusal(MuxErrorKind.MalformedServerData)
+        }
+        if !session.echo_sent && session.handshake.len() >= 1u64 + RTMP_HANDSHAKE_BYTES {
+            out.push_bytes(session.handshake.view_of()[1u64..1u64 + RTMP_HANDSHAKE_BYTES])
+            session.echo_sent = true
+        }
+        let expected = 1u64 + 2u64 * RTMP_HANDSHAKE_BYTES
+        if session.handshake.len() < expected {
+            return
+        }
+        session.reader.feed(session.handshake.view_of()[expected..session.handshake.len()])
+        session.handshake.clear()
+        send_connect(mut session, mut out)?
+    } else {
+        session.reader.feed(data)
+    }
+    loop (more: bool = true) {
+        if !more {
+            break
+        }
+        match move session.reader.next_message()? {
+            .Some(message) => {
+                handle_message(mut session, message, mut out)?
+                continue(true)
+            }
+            .None => continue(false)
+        }
+    }
+    if session.acknowledgement_window > 0u64 && session.received_bytes - session.acknowledged_bytes >= session.acknowledgement_window {
+        session.acknowledged_bytes = session.received_bytes
+        send_control(session, mut out, RTMP_ACKNOWLEDGEMENT, (session.received_bytes & 0xffff_ffffu64).to_u32())?
+    }
+}
+
+pub fn RtmpSession.unpublish(mut session: RtmpSession, mut out: std.bytes.Bytes) fails { MuxError } {
+    require_publishing(session)?
+    let finish = std.bytes.Bytes.new()
+    begin_command(mut finish, "FCUnpublish", 6.0)
+    finish.push_byte(AMF_NULL)
+    push_amf_string(mut finish, session.endpoint.stream_key)
+    send_command(session, mut out, 0u32, finish)?
+    let delete = std.bytes.Bytes.new()
+    begin_command(mut delete, "deleteStream", 7.0)
+    delete.push_byte(AMF_NULL)
+    push_amf_number(mut delete, session.stream_id.to_u64().to_f64())
+    send_command(session, mut out, 0u32, delete)?
+    session.state = RtmpState.Idle
+}
+
+priv fn send_media(session: RtmpSession, mut out: std.bytes.Bytes, chunk_stream: u32, message_type: u8, timestamp_ms: u32, payload: [u8]) fails { MuxError } {
+    push_rtmp_message(mut out, chunk_stream, message_type, session.stream_id, timestamp_ms, payload, session.chunk_size)?
+}
+
+priv fn require_publishing(session: RtmpSession) fails { MuxError } {
+    if session.state != RtmpState.Publishing {
+        fail refusal(MuxErrorKind.NotPublishing)
+    }
+}
+
+pub fn RtmpSession.publish_video(mut session: RtmpSession, mut packager: FlvPackager, data: [u8], dts_ns: i64, pts_ns: i64, mut out: std.bytes.Bytes) fails { MuxError } {
+    require_publishing(session)?
+    let packet = packager.video_body(data, dts_ns, pts_ns, mut session.frame)?
+    if packet.opens_stream {
+        session.scratch.clear()
+        push_amf_string(mut session.scratch, "@setDataFrame")
+        push_metadata(mut session.scratch, packager.video, packager.audio)
+        send_media(session, mut out, RTMP_COMMAND_STREAM, RTMP_DATA_AMF0, 0u32, session.scratch.view_of())?
+        packager.video_sequence_header(mut session.scratch)?
+        send_media(session, mut out, RTMP_VIDEO_STREAM, RTMP_VIDEO, 0u32, session.scratch.view_of())?
+        if packager.audio.is_some() {
+            packager.audio_sequence_header(mut session.scratch)?
+            send_media(session, mut out, RTMP_AUDIO_STREAM, RTMP_AUDIO, 0u32, session.scratch.view_of())?
+        }
+    }
+    send_media(session, mut out, RTMP_VIDEO_STREAM, RTMP_VIDEO, packet.timestamp_ms, session.frame.view_of())?
+}
+
+pub fn RtmpSession.publish_audio(mut session: RtmpSession, packager: FlvPackager, frame: [u8], pts_ns: i64, mut out: std.bytes.Bytes) fails { MuxError } {
+    require_publishing(session)?
+    if packager.audio_body(frame, pts_ns, mut session.scratch)? is .Some(timestamp_ms) {
+        send_media(session, mut out, RTMP_AUDIO_STREAM, RTMP_AUDIO, timestamp_ms, session.scratch.view_of())?
+    }
+}

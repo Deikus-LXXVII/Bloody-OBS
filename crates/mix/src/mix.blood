@@ -1,0 +1,703 @@
+namespace bobs.mix;
+
+pub const SAMPLE_RATE_HZ: u32 = 48_000u32
+pub const QUANTUM_FRAMES: u64 = 480u64
+pub const CHANNEL_COUNT: u64 = 2u64
+pub const QUANTUM_SAMPLES: u64 = 960u64
+pub const TRACK_COUNT: u64 = 6u64
+pub const ALL_TRACKS_MASK: u8 = 63u8
+pub const MAX_FILTERS_PER_STRIP: u64 = 8u64
+pub const RING_CAPACITY_FRAMES: u64 = 48_000u64
+pub const SILENCE_DB: f32 = -120.0
+
+priv const RING_GUARD_FRAMES: u64 = 4u64
+priv const FADE_FRAMES: u64 = 96u64
+priv const UNDERRUN_TARGET_STEP_FRAMES: u64 = 240u64
+priv const STABLE_QUANTA_BEFORE_DECAY: u64 = 200u64
+priv const TARGET_DECAY_STEP_FRAMES: u64 = 48u64
+priv const LARGEST_PUSH_ALLOWANCE_FRAMES: u64 = 2_048u64
+priv const DEPTH_SMOOTHING: f32 = 0.02
+priv const INPUT_SAMPLE_LIMIT: f32 = 64.0
+
+@derive(Copy, Eq, Show)
+pub enum MixErrorKind {
+    UnknownStrip
+    TooManyFilters
+    InvalidSidechain
+    InvalidPolicy
+    SyncOffsetTooLarge
+}
+
+@derive(Copy, Eq, Show)
+pub struct MixError { pub kind: MixErrorKind }
+
+@derive(Copy)
+pub struct JitterPolicy {
+    pub min_target_frames: u64 = 960u64
+    pub max_target_frames: u64 = 1_440u64
+    pub deadband_frames: u64 = 240u64
+    pub resync_excess_frames: u64 = 960u64
+    pub max_rate_correction: f64 = 0.005
+}
+
+@derive(Copy)
+pub struct JitterStats {
+    pub underruns: u64 = 0u64
+    pub resyncs: u64 = 0u64
+    pub dropped_frames: u64 = 0u64
+}
+
+@derive(Copy)
+pub struct StripControls {
+    pub gain_db: f32 = 0.0
+    pub muted: bool = false
+    pub mono_downmix: bool = false
+    pub balance: f32 = 0.0
+    pub sync_offset_frames: u64 = 0u64
+    pub track_mask: u8 = 1u8
+}
+
+@derive(Copy)
+pub struct GateParams {
+    pub open_db: f32 = -26.0
+    pub close_db: f32 = -32.0
+    pub attack_ms: f32 = 25.0
+    pub hold_ms: f32 = 200.0
+    pub release_ms: f32 = 150.0
+}
+
+@derive(Copy)
+pub struct CompressorParams {
+    pub threshold_db: f32 = -18.0
+    pub ratio: f32 = 10.0
+    pub attack_ms: f32 = 6.0
+    pub release_ms: f32 = 60.0
+    pub makeup_db: f32 = 0.0
+    pub sidechain: Option<u64> = Option<u64>.None
+}
+
+@derive(Copy)
+pub struct LimiterParams {
+    pub ceiling_db: f32 = -6.0
+    pub release_ms: f32 = 60.0
+}
+
+@derive(Copy)
+pub enum FilterKind {
+    Gain { db: f32 }
+    InvertPolarity
+    NoiseGate { params: GateParams }
+    Compressor { params: CompressorParams }
+    Limiter { params: LimiterParams }
+}
+
+@derive(Copy)
+struct FilterState {
+    envelope: f32 = 0.0
+    gain: f32 = 1.0
+    attenuation: f32 = 0.0
+    held_frames: u64 = 0u64
+    open: bool = false
+}
+
+struct Filter {
+    kind: FilterKind
+    state: FilterState
+}
+
+struct JitterBuffer {
+    ring: Vec<f32>
+    written_frames: u64 = 0u64
+    read_frame: u64 = 0u64
+    read_fraction: f64 = 0.0
+    target_frames: u64
+    smoothed_depth: f32 = 0.0
+    largest_push_frames: u64 = 0u64
+    stable_quanta: u64 = 0u64
+    fade_in_frames: u64 = 0u64
+    primed: bool = false
+    stats: JitterStats = JitterStats {}
+}
+
+struct DelayLine {
+    ring: Vec<f32>
+    capacity_frames: u64
+    write_frame: u64 = 0u64
+}
+
+struct Strip {
+    controls: StripControls = StripControls {}
+    jitter: JitterBuffer
+    delay: DelayLine
+    filters: Vec<Filter>
+    applied_left: f32 = 1.0
+    applied_right: f32 = 1.0
+}
+
+pub struct Mixer {
+    priv policy: JitterPolicy
+    priv max_sync_frames: u64
+    priv strips: Vec<Strip>
+    priv blocks: Vec<f32>
+    priv tracks: Vec<f32>
+    priv key_levels: Vec<f32>
+}
+
+pub struct MeterBank {
+    priv strip_peak: Vec<Atomic<u32>>
+    priv strip_rms: Vec<Atomic<u32>>
+    priv track_peak: Vec<Atomic<u32>>
+    priv track_rms: Vec<Atomic<u32>>
+}
+
+@derive(Copy)
+pub struct MeterReading {
+    pub peak_db: f32
+    pub rms_db: f32
+}
+
+pub fn db_to_linear(db: f32) -> f32 {
+    if db <= SILENCE_DB {
+        return 0.0
+    }
+    std.f32.pow(10.0, db / 20.0)
+}
+
+pub fn linear_to_db(level: f32) -> f32 {
+    if level <= 0.000001 {
+        return SILENCE_DB
+    }
+    20.0 * std.f32.log10(level)
+}
+
+pub fn encode_meter_db(db: f32) -> u32 {
+    if !(db > SILENCE_DB) {
+        return 0u32
+    }
+    let shifted: f32 = std.f32.min(db - SILENCE_DB, 1_000.0)
+    std.f32.round(shifted * 1_000.0).to_u64().to_u32()
+}
+
+pub fn decode_meter_db(slot: u32) -> f32 {
+    slot.to_u64().to_f32() / 1_000.0 + SILENCE_DB
+}
+
+priv fn time_coefficient(milliseconds: f32) -> f32 {
+    if milliseconds <= 0.0 {
+        return 0.0
+    }
+    std.f32.exp(-1.0 / (milliseconds * 48.0))
+}
+
+priv fn ramp_step(milliseconds: f32) -> f32 {
+    if milliseconds <= 0.0 {
+        return 1.0
+    }
+    std.f32.min(1.0 / (milliseconds * 48.0), 1.0)
+}
+
+priv fn frames_of_ms(milliseconds: f32) -> u64 {
+    if !(milliseconds > 0.0) {
+        return 0u64
+    }
+    (std.f32.min(milliseconds, 60_000.0) * 48.0).to_u64()
+}
+
+priv fn read_meter_slot(slot: Atomic<u32>) -> f32 {
+    decode_meter_db(slot.load(.Relaxed))
+}
+
+pub fn MeterBank.new(strip_count: u64) -> MeterBank {
+    MeterBank {
+        strip_peak: std.Vec.zeroed_atomic_u32(strip_count),
+        strip_rms: std.Vec.zeroed_atomic_u32(strip_count),
+        track_peak: std.Vec.zeroed_atomic_u32(TRACK_COUNT),
+        track_rms: std.Vec.zeroed_atomic_u32(TRACK_COUNT)
+    }
+}
+
+pub fn MeterBank.strip(bank: MeterBank, strip: u64) -> MeterReading {
+    MeterReading {
+        peak_db: read_meter_slot(bank.strip_peak[strip]),
+        rms_db: read_meter_slot(bank.strip_rms[strip])
+    }
+}
+
+pub fn MeterBank.track(bank: MeterBank, track: u64) -> MeterReading {
+    MeterReading {
+        peak_db: read_meter_slot(bank.track_peak[track]),
+        rms_db: read_meter_slot(bank.track_rms[track])
+    }
+}
+
+priv fn zeroed_samples(count: u64) -> Vec<f32> {
+    let samples: Vec<f32> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        samples.push(0.0f32)
+    }
+    samples
+}
+
+priv fn policy_is_valid(policy: JitterPolicy) -> bool {
+    policy.min_target_frames >= QUANTUM_FRAMES
+        && policy.max_target_frames >= policy.min_target_frames
+        && policy.max_target_frames + policy.resync_excess_frames + LARGEST_PUSH_ALLOWANCE_FRAMES < RING_CAPACITY_FRAMES
+        && policy.max_rate_correction >= 0.0
+        && policy.max_rate_correction <= 0.05
+}
+
+pub fn Mixer.new(strip_count: u64, max_sync_frames: u64, policy: JitterPolicy) -> Mixer fails { MixError } {
+    if !policy_is_valid(policy) {
+        fail MixError { kind: MixErrorKind.InvalidPolicy }
+    }
+    if max_sync_frames > 960_000u64 {
+        fail MixError { kind: MixErrorKind.SyncOffsetTooLarge }
+    }
+    let strips: Vec<Strip> = Vec.with_capacity(strip_count)
+    for _ in 0u64..strip_count {
+        let delay_frames = max_sync_frames + QUANTUM_FRAMES
+        strips.push(Strip {
+            jitter: JitterBuffer { ring: zeroed_samples(RING_CAPACITY_FRAMES * CHANNEL_COUNT), target_frames: policy.min_target_frames },
+            delay: DelayLine { ring: zeroed_samples(delay_frames * CHANNEL_COUNT), capacity_frames: delay_frames },
+            filters: Vec.with_capacity(MAX_FILTERS_PER_STRIP)
+        })
+    }
+    Mixer {
+        policy,
+        max_sync_frames,
+        strips,
+        blocks: zeroed_samples(strip_count * QUANTUM_SAMPLES),
+        tracks: zeroed_samples(TRACK_COUNT * QUANTUM_SAMPLES),
+        key_levels: zeroed_samples(QUANTUM_FRAMES)
+    }
+}
+
+priv fn require_strip(mixer: Mixer, strip: u64) fails { MixError } {
+    if strip >= mixer.strips.len() {
+        fail MixError { kind: MixErrorKind.UnknownStrip }
+    }
+}
+
+pub fn Mixer.strip_count(mixer: Mixer) -> u64 {
+    mixer.strips.len()
+}
+
+pub fn Mixer.set_controls(mut mixer: Mixer, strip: u64, controls: StripControls) fails { MixError } {
+    require_strip(mixer, strip)?
+    if controls.sync_offset_frames > mixer.max_sync_frames {
+        fail MixError { kind: MixErrorKind.SyncOffsetTooLarge }
+    }
+    mixer.strips[strip].controls = controls
+}
+
+pub fn Mixer.add_filter(mut mixer: Mixer, strip: u64, kind: FilterKind) fails { MixError } {
+    require_strip(mixer, strip)?
+    if mixer.strips[strip].filters.len() >= MAX_FILTERS_PER_STRIP {
+        fail MixError { kind: MixErrorKind.TooManyFilters }
+    }
+    if kind is .Compressor { params } {
+        if params.sidechain is .Some(key) {
+            if key == strip || key >= mixer.strips.len() {
+                fail MixError { kind: MixErrorKind.InvalidSidechain }
+            }
+        }
+    }
+    mixer.strips[strip].filters.push(Filter { kind, state: FilterState {} })
+}
+
+pub fn Mixer.clear_filters(mut mixer: Mixer, strip: u64) fails { MixError } {
+    require_strip(mixer, strip)?
+    mixer.strips[strip].filters.clear()
+}
+
+pub fn Mixer.latency_frames(mixer: Mixer, strip: u64) -> u64 fails { MixError } {
+    require_strip(mixer, strip)?
+    let jitter_depth = mixer.strips[strip].jitter.written_frames - mixer.strips[strip].jitter.read_frame
+    jitter_depth + mixer.strips[strip].controls.sync_offset_frames
+}
+
+pub fn Mixer.jitter_stats(mixer: Mixer, strip: u64) -> JitterStats fails { MixError } {
+    require_strip(mixer, strip)?
+    mixer.strips[strip].jitter.stats
+}
+
+pub fn Mixer.track_output(mixer: Mixer, track: u64) -> [f32] from { mixer } {
+    let start = track * QUANTUM_SAMPLES
+    mixer.tracks[start..start + QUANTUM_SAMPLES]
+}
+
+priv fn sanitized(sample: f32) -> f32 {
+    if sample >= -INPUT_SAMPLE_LIMIT && sample <= INPUT_SAMPLE_LIMIT { sample } else { 0.0 }
+}
+
+priv fn push_frames(mut jitter: JitterBuffer, pcm: [f32]) {
+    let frames = pcm.len() / CHANNEL_COUNT
+    if frames == 0u64 {
+        return
+    }
+    let skipped: u64 = if frames > RING_CAPACITY_FRAMES - RING_GUARD_FRAMES { frames - (RING_CAPACITY_FRAMES - RING_GUARD_FRAMES) } else { 0u64 }
+    let kept = frames - skipped
+    let depth = jitter.written_frames - jitter.read_frame
+    let limit = RING_CAPACITY_FRAMES - RING_GUARD_FRAMES
+    if depth + kept > limit {
+        let excess = depth + kept - limit
+        let droppable = if excess < depth { excess } else { depth }
+        jitter.read_frame += droppable
+        jitter.stats.dropped_frames += droppable
+    }
+    jitter.stats.dropped_frames += skipped
+    for frame in 0u64..kept {
+        let slot = ((jitter.written_frames + frame) % RING_CAPACITY_FRAMES) * CHANNEL_COUNT
+        let source = (skipped + frame) * CHANNEL_COUNT
+        jitter.ring[slot] = sanitized(pcm[source])
+        jitter.ring[slot + 1u64] = sanitized(pcm[source + 1u64])
+    }
+    jitter.written_frames += kept
+    if frames > jitter.largest_push_frames {
+        jitter.largest_push_frames = frames
+    }
+}
+
+pub fn Mixer.push(mut mixer: Mixer, strip: u64, pcm: [f32]) fails { MixError } {
+    require_strip(mixer, strip)?
+    push_frames(mut mixer.strips[strip].jitter, pcm)
+}
+
+priv fn hermite(before: f32, at: f32, next: f32, after: f32, t: f32) -> f32 {
+    let c1 = 0.5 * (next - before)
+    let c2 = before - 2.5 * at + 2.0 * next - 0.5 * after
+    let c3 = 0.5 * (after - before) + 1.5 * (at - next)
+    ((c3 * t + c2) * t + c1) * t + at
+}
+
+priv fn ring_sample(jitter: JitterBuffer, frame: u64, channel: u64) -> f32 {
+    jitter.ring[(frame % RING_CAPACITY_FRAMES) * CHANNEL_COUNT + channel]
+}
+
+priv fn trim_backlog(mut jitter: JitterBuffer, policy: JitterPolicy) {
+    let depth = jitter.written_frames - jitter.read_frame
+    let push_allowance = std.num.min(jitter.largest_push_frames, LARGEST_PUSH_ALLOWANCE_FRAMES)
+    let allowance = std.num.max(policy.resync_excess_frames, push_allowance)
+    if depth <= jitter.target_frames + allowance {
+        return
+    }
+    jitter.stats.resyncs += 1u64
+    jitter.stats.dropped_frames += depth - jitter.target_frames
+    jitter.read_frame = jitter.written_frames - jitter.target_frames
+    jitter.read_fraction = 0.0
+    jitter.smoothed_depth = jitter.target_frames.to_f32()
+    jitter.fade_in_frames = FADE_FRAMES
+}
+
+priv fn rate_ratio(jitter: JitterBuffer, policy: JitterPolicy) -> f64 {
+    let error = jitter.smoothed_depth - jitter.target_frames.to_f32()
+    let deadband = policy.deadband_frames.to_f32()
+    if error > deadband {
+        return 1.0f64 + policy.max_rate_correction
+    }
+    if error < -deadband {
+        return 1.0f64 - policy.max_rate_correction
+    }
+    1.0f64
+}
+
+priv fn pull_quantum(mut jitter: JitterBuffer, policy: JitterPolicy, mut block: [f32]) {
+    for index in 0u64..QUANTUM_SAMPLES {
+        block[index] = 0.0
+    }
+    if !jitter.primed {
+        if jitter.written_frames - jitter.read_frame < jitter.target_frames {
+            return
+        }
+        jitter.primed = true
+        jitter.fade_in_frames = FADE_FRAMES
+        trim_backlog(mut jitter, policy)
+        jitter.smoothed_depth = (jitter.written_frames - jitter.read_frame).to_f32()
+    } else {
+        trim_backlog(mut jitter, policy)
+    }
+    let depth = jitter.written_frames - jitter.read_frame
+    jitter.smoothed_depth += (depth.to_f32() - jitter.smoothed_depth) * DEPTH_SMOOTHING
+    let ratio = rate_ratio(jitter, policy)
+    let starved = for frame in 0u64..QUANTUM_FRAMES {
+        let position = jitter.read_fraction + frame.to_f64() * ratio
+        let offset = position.to_u64()
+        if offset >= depth {
+            break true
+        }
+        let t = (position - offset.to_f64()).to_f32()
+        let here = jitter.read_frame + offset
+        let last = jitter.written_frames - 1u64
+        let before = if here > 0u64 { here - 1u64 } else { here }
+        let next = std.num.min(here + 1u64, last)
+        let after = std.num.min(here + 2u64, last)
+        let fade: f32 = if jitter.fade_in_frames > 0u64 {
+            jitter.fade_in_frames -= 1u64
+            (FADE_FRAMES - jitter.fade_in_frames).to_f32() / FADE_FRAMES.to_f32()
+        } else {
+            1.0f32
+        }
+        for channel in 0u64..CHANNEL_COUNT {
+            let value = hermite(
+                ring_sample(jitter, before, channel),
+                ring_sample(jitter, here, channel),
+                ring_sample(jitter, next, channel),
+                ring_sample(jitter, after, channel),
+                t
+            )
+            block[frame * CHANNEL_COUNT + channel] = value * fade
+        }
+    } else {
+        false
+    }
+    if starved {
+        jitter.read_frame = jitter.written_frames
+        jitter.read_fraction = 0.0
+        jitter.primed = false
+        jitter.stable_quanta = 0u64
+        jitter.stats.underruns += 1u64
+        jitter.target_frames = std.num.min(jitter.target_frames + UNDERRUN_TARGET_STEP_FRAMES, policy.max_target_frames)
+        return
+    }
+    let advance = jitter.read_fraction + QUANTUM_FRAMES.to_f64() * ratio
+    let whole = advance.to_u64()
+    jitter.read_frame = std.num.min(jitter.read_frame + whole, jitter.written_frames)
+    jitter.read_fraction = advance - whole.to_f64()
+    jitter.stable_quanta += 1u64
+    if jitter.stable_quanta >= STABLE_QUANTA_BEFORE_DECAY {
+        jitter.stable_quanta = 0u64
+        if jitter.target_frames >= policy.min_target_frames + TARGET_DECAY_STEP_FRAMES {
+            jitter.target_frames -= TARGET_DECAY_STEP_FRAMES
+        } else {
+            jitter.target_frames = policy.min_target_frames
+        }
+    }
+}
+
+priv fn delay_block(mut delay: DelayLine, offset_frames: u64, mut block: [f32]) {
+    let capacity = delay.capacity_frames
+    for frame in 0u64..QUANTUM_FRAMES {
+        let slot = ((delay.write_frame + frame) % capacity) * CHANNEL_COUNT
+        delay.ring[slot] = block[frame * CHANNEL_COUNT]
+        delay.ring[slot + 1u64] = block[frame * CHANNEL_COUNT + 1u64]
+    }
+    for frame in 0u64..QUANTUM_FRAMES {
+        let slot = ((delay.write_frame + frame + capacity - offset_frames) % capacity) * CHANNEL_COUNT
+        block[frame * CHANNEL_COUNT] = delay.ring[slot]
+        block[frame * CHANNEL_COUNT + 1u64] = delay.ring[slot + 1u64]
+    }
+    delay.write_frame = (delay.write_frame + QUANTUM_FRAMES) % capacity
+}
+
+priv fn downmix_to_mono(mut block: [f32]) {
+    for frame in 0u64..QUANTUM_FRAMES {
+        let mono = (block[frame * CHANNEL_COUNT] + block[frame * CHANNEL_COUNT + 1u64]) * 0.5
+        block[frame * CHANNEL_COUNT] = mono
+        block[frame * CHANNEL_COUNT + 1u64] = mono
+    }
+}
+
+priv fn frame_peak(block: [f32], frame: u64) -> f32 {
+    std.f32.max(std.f32.abs(block[frame * CHANNEL_COUNT]), std.f32.abs(block[frame * CHANNEL_COUNT + 1u64]))
+}
+
+priv fn scale_frame(mut block: [f32], frame: u64, gain: f32) {
+    block[frame * CHANNEL_COUNT] *= gain
+    block[frame * CHANNEL_COUNT + 1u64] *= gain
+}
+
+priv fn run_gate(params: GateParams, mut state: FilterState, mut block: [f32]) {
+    let open_level = db_to_linear(params.open_db)
+    let close_level = db_to_linear(std.f32.min(params.close_db, params.open_db))
+    let attack = ramp_step(params.attack_ms)
+    let release = ramp_step(params.release_ms)
+    let hold = frames_of_ms(params.hold_ms)
+    let decay = time_coefficient(10.0)
+    for frame in 0u64..QUANTUM_FRAMES {
+        let level = frame_peak(block, frame)
+        state.envelope = std.f32.max(level, state.envelope * decay)
+        if state.envelope >= open_level {
+            state.open = true
+            state.held_frames = 0u64
+        } else if state.envelope < close_level && state.open {
+            state.open = false
+            state.held_frames = 0u64
+        }
+        if state.open {
+            state.attenuation = std.f32.min(state.attenuation + attack, 1.0)
+        } else if state.held_frames < hold {
+            state.held_frames += 1u64
+        } else {
+            state.attenuation = std.f32.max(state.attenuation - release, 0.0)
+        }
+        scale_frame(mut block, frame, state.attenuation)
+    }
+}
+
+priv fn run_compressor(params: CompressorParams, mut state: FilterState, mut block: [f32], key_levels: [f32]) {
+    let attack = time_coefficient(params.attack_ms)
+    let release = time_coefficient(params.release_ms)
+    let slope = 1.0 - 1.0 / std.f32.max(params.ratio, 1.0)
+    let makeup = db_to_linear(params.makeup_db)
+    let keyed = params.sidechain.is_some()
+    for frame in 0u64..QUANTUM_FRAMES {
+        let level = if keyed { key_levels[frame] } else { frame_peak(block, frame) }
+        let coefficient = if level > state.envelope { attack } else { release }
+        state.envelope = level + coefficient * (state.envelope - level)
+        let over_db = linear_to_db(state.envelope) - params.threshold_db
+        let gain = if over_db > 0.0 { db_to_linear(-slope * over_db) } else { 1.0 }
+        scale_frame(mut block, frame, gain * makeup)
+    }
+}
+
+priv fn run_limiter(params: LimiterParams, mut state: FilterState, mut block: [f32]) {
+    let ceiling = db_to_linear(params.ceiling_db)
+    let release = time_coefficient(params.release_ms)
+    for frame in 0u64..QUANTUM_FRAMES {
+        let level = frame_peak(block, frame)
+        let allowed = if level > ceiling { ceiling / level } else { 1.0 }
+        let recovered = 1.0 + release * (state.gain - 1.0)
+        state.gain = std.f32.min(allowed, recovered)
+        scale_frame(mut block, frame, state.gain)
+    }
+}
+
+priv fn run_filter(mut filter: Filter, mut block: [f32], key_levels: [f32]) {
+    match filter.kind {
+        .Gain { db } => {
+            let gain = db_to_linear(db)
+            for frame in 0u64..QUANTUM_FRAMES {
+                scale_frame(mut block, frame, gain)
+            }
+        }
+        .InvertPolarity => {
+            for frame in 0u64..QUANTUM_FRAMES {
+                scale_frame(mut block, frame, -1.0)
+            }
+        }
+        .NoiseGate { params } => run_gate(params, mut filter.state, mut block)
+        .Compressor { params } => run_compressor(params, mut filter.state, mut block, key_levels)
+        .Limiter { params } => run_limiter(params, mut filter.state, mut block)
+    }
+}
+
+priv fn sidechain_of(kind: FilterKind) -> Option<u64> {
+    match kind {
+        .Compressor { params } => params.sidechain
+        _ => Option<u64>.None
+    }
+}
+
+priv fn uses_sidechain(strip: Strip) -> bool {
+    for filter in strip.filters {
+        if sidechain_of(filter.kind).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fill_key_levels(mut levels: [f32], block: [f32]) {
+    for frame in 0u64..QUANTUM_FRAMES {
+        levels[frame] = frame_peak(block, frame)
+    }
+}
+
+priv fn run_filters(mut mixer: Mixer, strip: u64) {
+    let start = strip * QUANTUM_SAMPLES
+    let count = mixer.strips[strip].filters.len()
+    for slot in 0u64..count {
+        if sidechain_of(mixer.strips[strip].filters[slot].kind) is .Some(key) {
+            let key_start = key * QUANTUM_SAMPLES
+            fill_key_levels(mut mixer.key_levels.items.slice_mut(0u64, QUANTUM_FRAMES), mixer.blocks.view_of()[key_start..key_start + QUANTUM_SAMPLES])
+        }
+        run_filter(mut mixer.strips[strip].filters[slot], mut mixer.blocks.items.slice_mut(start, start + QUANTUM_SAMPLES), mixer.key_levels.view_of())
+    }
+}
+
+priv fn fader_targets(controls: StripControls) -> (f32, f32) {
+    if controls.muted {
+        return (0.0f32, 0.0f32)
+    }
+    let gain = db_to_linear(controls.gain_db)
+    let balance = std.f32.clamp(controls.balance, -1.0, 1.0)
+    let left = if balance > 0.0 { gain * std.f32.cos(balance * std.f32.HALF_PI) } else { gain }
+    let right = if balance < 0.0 { gain * std.f32.cos(-balance * std.f32.HALF_PI) } else { gain }
+    let silent_left = if balance >= 1.0 { 0.0f32 } else { left }
+    let silent_right = if balance <= -1.0 { 0.0f32 } else { right }
+    (silent_left, silent_right)
+}
+
+priv fn apply_fader(mut strip: Strip, mut block: [f32]) {
+    let (left, right) = fader_targets(strip.controls)
+    let from_left = strip.applied_left
+    let from_right = strip.applied_right
+    for frame in 0u64..QUANTUM_FRAMES {
+        let progress = (frame + 1u64).to_f32() / QUANTUM_FRAMES.to_f32()
+        block[frame * CHANNEL_COUNT] *= from_left + (left - from_left) * progress
+        block[frame * CHANNEL_COUNT + 1u64] *= from_right + (right - from_right) * progress
+    }
+    strip.applied_left = left
+    strip.applied_right = right
+}
+
+priv fn write_meter(peak_slot: Atomic<u32>, rms_slot: Atomic<u32>, block: [f32]) {
+    let peak = 0.0f32
+    let sum_of_squares = 0.0f64
+    for index in 0u64..QUANTUM_SAMPLES {
+        let sample = block[index]
+        peak = std.f32.max(peak, std.f32.abs(sample))
+        sum_of_squares += sample.to_f64() * sample.to_f64()
+    }
+    let rms = std.f32.sqrt((sum_of_squares / QUANTUM_SAMPLES.to_f64()).to_f32())
+    peak_slot.store(encode_meter_db(linear_to_db(peak)), .Relaxed)
+    rms_slot.store(encode_meter_db(linear_to_db(rms)), .Relaxed)
+}
+
+priv fn route_to_tracks(mut tracks: Vec<f32>, block: [f32], track_mask: u8) {
+    for track in 0u64..TRACK_COUNT {
+        if ((track_mask.to_u64() >> track) & 1u64) == 1u64 {
+            let start = track * QUANTUM_SAMPLES
+            for index in 0u64..QUANTUM_SAMPLES {
+                tracks[start + index] += block[index]
+            }
+        }
+    }
+}
+
+pub fn Mixer.mix_quantum(mut mixer: Mixer, meters: MeterBank) {
+    let strip_count = mixer.strips.len()
+    for strip in 0u64..strip_count {
+        let start = strip * QUANTUM_SAMPLES
+        pull_quantum(mut mixer.strips[strip].jitter, mixer.policy, mut mixer.blocks.items.slice_mut(start, start + QUANTUM_SAMPLES))
+        delay_block(mut mixer.strips[strip].delay, mixer.strips[strip].controls.sync_offset_frames, mut mixer.blocks.items.slice_mut(start, start + QUANTUM_SAMPLES))
+        if mixer.strips[strip].controls.mono_downmix {
+            downmix_to_mono(mut mixer.blocks.items.slice_mut(start, start + QUANTUM_SAMPLES))
+        }
+    }
+    for strip in 0u64..strip_count {
+        if !uses_sidechain(mixer.strips[strip]) {
+            run_filters(mut mixer, strip)
+        }
+    }
+    for strip in 0u64..strip_count {
+        if uses_sidechain(mixer.strips[strip]) {
+            run_filters(mut mixer, strip)
+        }
+    }
+    for index in 0u64..TRACK_COUNT * QUANTUM_SAMPLES {
+        mixer.tracks[index] = 0.0
+    }
+    for strip in 0u64..strip_count {
+        let start = strip * QUANTUM_SAMPLES
+        apply_fader(mut mixer.strips[strip], mut mixer.blocks.items.slice_mut(start, start + QUANTUM_SAMPLES))
+        if strip < meters.strip_peak.len() {
+            write_meter(meters.strip_peak[strip], meters.strip_rms[strip], mixer.blocks.view_of()[start..start + QUANTUM_SAMPLES])
+        }
+        route_to_tracks(mut mixer.tracks, mixer.blocks.view_of()[start..start + QUANTUM_SAMPLES], mixer.strips[strip].controls.track_mask)
+    }
+    for track in 0u64..TRACK_COUNT {
+        let start = track * QUANTUM_SAMPLES
+        write_meter(meters.track_peak[track], meters.track_rms[track], mixer.tracks.view_of()[start..start + QUANTUM_SAMPLES])
+    }
+}
