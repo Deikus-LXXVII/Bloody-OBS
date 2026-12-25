@@ -16,6 +16,10 @@ priv fn scalar_value(value: f32) -> [f32; 4] {
     [value, 0.0f32, 0.0f32, 0.0f32]
 }
 
+priv fn no_probe() -> [f32; 4] {
+    [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
 priv fn correct(brightness: f32, contrast: f32, saturation: f32, gamma: f32, opacity: f32, input: [f32; 4]) -> [u8; 4] fails { FxError } {
     let compiled = compile_effect(EffectKind.ColorCorrection)?
     let values: [[f32; 4]; 5] = [scalar_value(brightness), scalar_value(contrast), scalar_value(saturation), scalar_value(gamma), scalar_value(opacity)]
@@ -67,10 +71,11 @@ priv fn resample_pixel(mode: f32, scale: f32, taps: [f32; 6], phase: f32) -> [u8
     values[0u64] = scalar_value(mode)
     values[1u64] = scalar_value(scale)
     let inputs: Vec<[f32; 4]> = []
-    for tap in 0u64..6u64 {
-        inputs.push(gray(taps[tap]))
+    for tap in 0u64..16u64 {
+        inputs.push(gray(taps[if tap < 5u64 { 0u64 } else if tap > 10u64 { 5u64 } else { tap - 5u64 }]))
     }
     inputs.push(scalar_value(phase))
+    inputs.push(no_probe())
     compiled.pixel(values.view_of(), inputs.view_of())?
 }
 
@@ -81,8 +86,8 @@ priv fn tone_map(mode: f32, white: f32, peak: f32, pq: f32, input: [f32; 4]) -> 
 
 priv fn deinterlaced_column(mode: f32, top_first: f32, parity: f32) -> Vec<u8> fails { FxError } {
     let compiled = compile_effect(EffectKind.Deinterlace)?
-    let values: [[f32; 4]; 4] = [scalar_value(mode), scalar_value(top_first), scalar_value(parity), scalar_value(0.25)]
-    let inputs: [[f32; 4]; 3] = [gray(1.0), gray(0.0), gray(0.5)]
+    let values: [[f32; 4]; 6] = [scalar_value(mode), scalar_value(top_first), scalar_value(parity), scalar_value(0.25), scalar_value(1.0), scalar_value(1.0)]
+    let inputs: [[f32; 4]; 4] = [gray(1.0), gray(0.0), gray(0.5), no_probe()]
     let column = compiled.render(values, inputs, 1u64, 4u64)?
     let reds: Vec<u8> = []
     for row in 0u64..4u64 {
@@ -221,11 +226,11 @@ test "crop and pad map output pixels back to the source" {
 
 test "sharpen boosts local contrast and leaves flat areas alone" {
     let compiled = compile_effect(EffectKind.Sharpen)?
-    let values: [[f32; 4]; 1] = [scalar_value(0.5)]
+    let values: [[f32; 4]; 3] = [scalar_value(0.5), scalar_value(1.0), scalar_value(1.0)]
     let around: [f32; 4] = [0.5f32, 0.5f32, 0.5f32, 1.0f32]
-    let flat: [[f32; 4]; 5] = [around, around, around, around, around]
+    let flat: [[f32; 4]; 6] = [around, around, around, around, around, no_probe()]
     assert near_pixel(compiled.pixel(values, flat)?, 128u8, 128u8, 128u8, 255u8)
-    let peak: [[f32; 4]; 5] = [[0.6f32, 0.6f32, 0.6f32, 1.0f32], around, around, around, around]
+    let peak: [[f32; 4]; 6] = [[0.6f32, 0.6f32, 0.6f32, 1.0f32], around, around, around, around, no_probe()]
     assert near_pixel(compiled.pixel(values, peak)?, 204u8, 204u8, 204u8, 255u8)
 }
 
@@ -494,4 +499,167 @@ test "ten chained point effects stay in one pass" {
     let short: [[f32; 4]; 1] = [scalar_value(0.0)]
     let refused = try fused.pack_uniforms(short)
     assert refused is .Err(problem) && problem.kind == FxErrorKind.ValueCount
+}
+
+priv fn occurrences(text: str, needle: str) -> u64 {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    while at + needle.len() <= text.len() {
+        if text[at..at + needle.len()].starts_with(needle) {
+            count += 1u64
+        }
+        at += 1u64
+    }
+    count
+}
+
+test "nested single argument vector splats keep their parentheses balanced in hlsl" {
+    let translated = hlsl_kernel("fn effect(color: vec4f) -> vec3f {\n  return vec3f(vec3f(vec3f(0.0)));\n}\n")?
+    assert translated.contains("return ((float3)(((float3)(((float3)(0.0))))));")
+    assert occurrences(translated, "(") == occurrences(translated, ")")
+}
+
+test "a cube lut with an empty or inverted domain is refused" {
+    let rows = "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
+    let domains: [str; 4] = ["DOMAIN_MIN 1 0 0\nDOMAIN_MAX 1 1 1\n", "DOMAIN_MIN 0 1 0\nDOMAIN_MAX 1 1 1\n", "DOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 0\n", "DOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 -1 1\n"]
+    for domain in domains {
+        let source: str = "LUT_3D_SIZE 2\n"
+        source.push(domain)
+        source.push(rows)
+        let refused = try parse_lut(source)
+        assert refused is .Err(problem) && problem.kind == FxErrorKind.MalformedLut
+    }
+}
+
+priv fn bounded_kinds() -> [EffectKind; 3] {
+    [EffectKind.Sharpen, EffectKind.Deinterlace, EffectKind.ScalingAspect]
+}
+
+priv fn probed_taps(kind: EffectKind, bound_x: f32, bound_y: f32) -> Vec<u8> fails { FxError } {
+    let compiled = compile_effect(kind)?
+    let values = kind.defaults()
+    values[values.len() - 2u64] = scalar_value(bound_x)
+    values[values.len() - 1u64] = scalar_value(bound_y)
+    let inputs: Vec<[f32; 4]> = []
+    for _ in 1u64..input_fields(kind.sampling()).len() {
+        inputs.push(no_probe())
+    }
+    inputs.push([1.0f32, 0.0f32, 0.125f32, 0.125f32])
+    compiled.render(values.view_of(), inputs.view_of(), 8u64, 8u64)?
+}
+
+priv fn channel_range(pixels: Vec<u8>, channel: u64) -> [u8; 2] {
+    let low = 255u8
+    let high = 0u8
+    for pixel in 0u64..pixels.len() / 4u64 {
+        let value = pixels[pixel * 4u64 + channel]
+        low = std.num.min(low, value)
+        high = std.num.max(high, value)
+    }
+    [low, high]
+}
+
+test "neighborhood, field and resample taps stay inside the active region of the texture" {
+    for kind in bounded_kinds() {
+        let bounded = probed_taps(kind, 0.5, 0.75)?
+        let across = channel_range(bounded, 0u64)
+        let down = channel_range(bounded, 1u64)
+        assert near_byte(across[0], 16u8) && near_byte(across[1], 112u8)
+        assert near_byte(down[0], 16u8) && near_byte(down[1], 175u8)
+        let unset = probed_taps(kind, 0.0, 0.0)?
+        let whole = channel_range(unset, 0u64)
+        assert near_byte(whole[0], 16u8) && near_byte(whole[1], 239u8)
+    }
+}
+
+test "every texture tap of a bounded effect goes through the active region clamp" {
+    for kind in bounded_kinds() {
+        let compiled = compile_effect(kind)?
+        let wgsl = textured_wgsl(kind)
+        let hlsl = compiled.to_hlsl()?
+        let metal = compiled.to_metal()?
+        assert occurrences(wgsl, "source_sampler, tap_uv(") == occurrences(wgsl, "(source_texture, source_sampler, ")
+        assert occurrences(hlsl, "(source_sampler, tap_uv(") == occurrences(hlsl, "(source_sampler, ")
+        let metal_fragment = metal[metal.find("fragment float4 effect_fs(")?..metal.len()].clone()
+        let metal_taps = occurrences(metal_fragment, "source.sample(linear_clamp, _sf_")
+        assert metal_taps > 0u64 && metal_taps == occurrences(metal_fragment, "source.sample(")
+        let offsets = kind.uniform_offsets()
+        let specs = kind.parameters()
+        let .Some(bounds) = kind.active_bounds_offset() else {
+            assert false
+            continue
+        }
+        let first = specs.len() - 2u64
+        assert specs[first].name == "uv_max_x" && specs[first + 1u64].name == "uv_max_y"
+        assert offsets[first] == bounds && offsets[first + 1u64] == bounds + 4u64
+    }
+    for kind in EffectKind.all() {
+        assert kind.active_bounds_offset().is_some() == (kind == EffectKind.Sharpen || kind == EffectKind.Deinterlace || kind == EffectKind.ScalingAspect)
+    }
+}
+
+test "metal resampling samples an explicit mip level inside its dynamic loops" {
+    let metal = compile_effect(EffectKind.ScalingAspect)?.to_metal()?
+    assert metal.contains("texel, _p), level(0.0f)) * weight;")
+}
+
+priv fn zero_is_finite(kind: EffectKind, values: [[f32; 4]]) -> [u8; 4] fails { FxError } {
+    let effect = effect_module(kind)
+    let source = params_struct(effect, true)
+    source.push(effect.kernel)
+    source.push("fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  let out: vec4f = effect(params.input_color);\n  var finite: f32 = 0.0;\n  if (out.x >= 0.0 && out.x <= 1.0 && out.y >= 0.0 && out.y <= 1.0 && out.z >= 0.0 && out.z <= 1.0 && out.w >= 0.0 && out.w <= 1.0) { finite = 1.0; }\n  return vec4f(finite, out.x + out.y + out.z, out.w, 1.0);\n}\n")
+    let program = loaded_shader("zero_probe", source)?
+    let inputs: [[f32; 4]; 1] = [[0.0f32, 0.0f32, 0.0f32, 1.0f32]]
+    let pixels = render_reference(program, effect.specs.view_of(), values, inputs, 1u64, 1u64)?
+    [pixels[0u64], pixels[1u64], pixels[2u64], pixels[3u64]]
+}
+
+test "exact zero input stays finite through every power curve" {
+    let lifted: [[f32; 4]; 5] = [scalar_value(0.0), scalar_value(0.0), scalar_value(0.0), scalar_value(3.0), scalar_value(1.0)]
+    let crushed: [[f32; 4]; 5] = [scalar_value(0.0), scalar_value(0.0), scalar_value(0.0), scalar_value(-3.0), scalar_value(1.0)]
+    for values in [lifted, crushed] {
+        let black = zero_is_finite(EffectKind.ColorCorrection, values)?
+        assert black[0] == 255u8 && black[1] == 0u8
+    }
+    let keyed = EffectKind.ChromaKey.defaults()
+    keyed[0u64] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let removed = zero_is_finite(EffectKind.ChromaKey, keyed.view_of())?
+    assert removed[0] == 255u8 && removed[2] == 0u8
+    for pq in 0u64..2u64 {
+        for mode in 0u64..3u64 {
+            let values: [[f32; 4]; 4] = [scalar_value(mode.to_f32()), scalar_value(300.0), scalar_value(1_000.0), scalar_value(pq.to_f32())]
+            let black = zero_is_finite(EffectKind.HdrToneMap, values)?
+            assert black[0] == 255u8 && black[1] == 0u8 && black[2] == 255u8
+        }
+    }
+}
+
+test "every power base in the gpu shaders is kept above zero" {
+    for kind in EffectKind.all() {
+        let wgsl = textured_wgsl(kind)
+        let hlsl = compile_effect(kind)?.to_hlsl()?
+        assert occurrences(wgsl, "pow(") == occurrences(wgsl, "pow(max(")
+        assert occurrences(hlsl, "pow(") == occurrences(hlsl, "pow(max(")
+    }
+}
+
+test "area downscaling below one fifth integrates the same taps as the gpu window" {
+    let compiled = compile_effect(EffectKind.ScalingAspect)?
+    let values = EffectKind.ScalingAspect.defaults()
+    values[0u64] = scalar_value(3.0)
+    values[1u64] = scalar_value(0.1)
+    let inputs: Vec<[f32; 4]> = []
+    for tap in 0u64..16u64 {
+        inputs.push(gray(if tap == 3u64 || tap == 12u64 { 1.0f32 } else if tap > 3u64 && tap < 12u64 { 0.0f32 } else { 0.5f32 }))
+    }
+    inputs.push(scalar_value(0.5))
+    inputs.push(no_probe())
+    assert near_byte(compiled.pixel(values.view_of(), inputs.view_of())?[0], 51u8)
+    let ramp: Vec<[f32; 4]> = []
+    for tap in 0u64..16u64 {
+        ramp.push(gray(tap.to_f32() / 20.0f32))
+    }
+    ramp.push(scalar_value(0.0))
+    ramp.push(no_probe())
+    assert near_byte(compiled.pixel(values.view_of(), ramp.view_of())?[0], 89u8)
 }

@@ -588,7 +588,6 @@ priv struct Viewport {
     target_w: u32
     target_h: u32
     scissor: [u32; 4]
-    splittable: bool
 }
 
 @derive(Copy)
@@ -660,7 +659,7 @@ priv fn view_fingerprint(targets: RenderTargets) -> u64 {
 }
 
 pub fn plan_frame(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], tick: bobs.hostabi.BhTick, mut state: PlannerState, mut plan: FramePlan) -> PlanOutcome {
-    if snap.rev == 0u64 || snap.targets.canvas == 0u64 {
+    if snap.rev == 0u64 || snap.targets.canvas == 0u64 || snap.canvas_w == 0u32 || snap.canvas_h == 0u32 {
         return PlanOutcome.SkipUnchanged
     }
     state.program.advance(snap, tick.target_ns)
@@ -735,7 +734,9 @@ priv fn finish_pass(mut plan: FramePlan, pass: OpenPass) {
 
 priv fn interrupt_pass(mut plan: FramePlan, mut pass: OpenPass) {
     if plan.items.len().to_u32() > pass.first_item {
-        close_pass(mut plan, pass)
+        let chunk = pass
+        chunk.flags = 0u32
+        close_pass(mut plan, chunk)
         pass.load = LOAD_KEEP
     }
 }
@@ -771,7 +772,7 @@ priv fn textured_quad(texture: u64, xform: bobs.base.Affine, uv: [f32; 4], sciss
 }
 
 priv fn canvas_viewport(snap: SceneSnapshot) -> Viewport {
-    Viewport { place: bobs.base.Affine.identity(), target_w: snap.canvas_w, target_h: snap.canvas_h, scissor: [0u32, 0u32, snap.canvas_w, snap.canvas_h], splittable: true }
+    Viewport { place: bobs.base.Affine.identity(), target_w: snap.canvas_w, target_h: snap.canvas_h, scissor: [0u32, 0u32, snap.canvas_w, snap.canvas_h] }
 }
 
 priv fn plan_scene_pass(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], scene: bobs.base.SceneId, target: u64, pts_ns: u64, mut plan: FramePlan) {
@@ -837,6 +838,9 @@ priv fn append_item_draw(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFram
     draw.opacity = item.opacity
     let size = SourceSize { w: snap.canvas_w, h: snap.canvas_h }
     if item.solid {
+        if view.target_w == 0u32 || view.target_h == 0u32 {
+            return
+        }
         draw.effect = bobs.hostabi.EFFECT_SOLID
         let canvas_in_target = affine_scale(snap.canvas_w.to_f32() / view.target_w.to_f32(), snap.canvas_h.to_f32() / view.target_h.to_f32())
         draw.xform = xform_lanes(affine_compose(affine_compose(view.place, item.xform), canvas_in_target))
@@ -866,7 +870,7 @@ priv fn append_item_draw(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFram
         plan.items.push(draw)
         return
     }
-    let scratch_ready = view.splittable && snap.targets.filter_scratch_a != 0u64 && (scratch_writes < 2u32 || snap.targets.filter_scratch_b != 0u64)
+    let scratch_ready = snap.targets.filter_scratch_a != 0u64 && (scratch_writes < 2u32 || snap.targets.filter_scratch_b != 0u64)
     if !scratch_ready {
         if !item.solid {
             apply_filter(mut draw, snap.filters[chain.first_at])
@@ -880,6 +884,7 @@ priv fn append_item_draw(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFram
     let occupied_u = size.w.to_f32() * fit / canvas_w
     let occupied_v = size.h.to_f32() * fit / canvas_h
     let occupied_uv: [f32; 4] = [0.0f32, 0.0f32, occupied_u, occupied_v]
+    let sampled_bound: [f32; 2] = [covered_texels(size.w.to_f32() * fit) / canvas_w, covered_texels(size.h.to_f32() * fit) / canvas_h]
     let whole_canvas: [u32; 4] = [0u32, 0u32, snap.canvas_w, snap.canvas_h]
     interrupt_pass(mut plan, mut pass)
     let input = draw.texture
@@ -909,6 +914,9 @@ priv fn append_item_draw(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFram
             stage.sampler = draw.sampler
         }
         apply_filter(mut stage, filter)
+        if written > 0u32 {
+            bound_scratch_sampling(mut stage, sampled_bound, mut plan)
+        }
         input = append_scratch_pass(snap, stage, written, pass.pts_ns, mut plan)
         written += 1u32
         filters_left -= 1u32
@@ -920,11 +928,50 @@ priv fn append_item_draw(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFram
     draw.uniform_len = 0u32
     if last_in_composite {
         apply_filter(mut draw, last)
+        bound_scratch_sampling(mut draw, sampled_bound, mut plan)
     }
     draw.uv = [item.crop_uv[0] * occupied_u, item.crop_uv[1] * occupied_v, item.crop_uv[2] * occupied_u, item.crop_uv[3] * occupied_v]
     draw.xform = xform_lanes(affine_compose(affine_compose(view.place, item.xform), affine_scale(1.0f32 / fit, 1.0f32 / fit)))
     pass.first_item = plan.items.len().to_u32()
     plan.items.push(draw)
+}
+
+priv fn covered_texels(extent: f32) -> f32 {
+    std.f32.ceil(extent - 0.5f32)
+}
+
+priv fn active_bounds_offset(effect: u32) -> Option<u64> {
+    if !is_video_effect(effect) {
+        return .None
+    }
+    let kinds = bobs.fx.EffectKind.all()
+    kinds[(effect - bobs.hostabi.EFFECT_FX_BASE).to_u64()].active_bounds_offset()
+}
+
+priv fn bound_scratch_sampling(mut draw: bobs.hostabi.BhDrawItem, bound: [f32; 2], mut plan: FramePlan) {
+    if bound[0] >= 1.0f32 && bound[1] >= 1.0f32 {
+        return
+    }
+    let .Some(offset) = active_bounds_offset(draw.effect) else {
+        return
+    }
+    align_uniforms(mut plan)
+    let block = plan.uniforms.len()
+    let source = draw.uniform_off.to_u64()
+    let copied = draw.uniform_len.to_u64()
+    let length = std.num.max(copied, offset + 8u64)
+    for at in 0u64..length {
+        let byte: u8 = if at < copied { plan.uniforms[source + at] } else { 0u8 }
+        plan.uniforms.push(byte)
+    }
+    for lane in 0u64..2u64 {
+        let bits = bound[lane].to_bits()
+        for part in 0u64..4u64 {
+            plan.uniforms[block + offset + lane * 4u64 + part] = ((bits >> (part.to_u32() * 8u32)) & 0xffu32).to_u8()
+        }
+    }
+    draw.uniform_off = block.to_u32()
+    draw.uniform_len = length.to_u32()
 }
 
 priv fn append_scratch_pass(snap: SceneSnapshot, draw: bobs.hostabi.BhDrawItem, written: u32, pts_ns: u64, mut plan: FramePlan) -> u64 {
@@ -1009,10 +1056,14 @@ priv fn append_fade_layers(snap: SceneSnapshot, progress: f32, mut plan: FramePl
     append_whole_layer(snap, snap.targets.transition_to, progress, mut plan)
 }
 
-priv fn append_uniform_block(mut plan: FramePlan, lanes: [f32; 4]) -> u32 {
+priv fn align_uniforms(mut plan: FramePlan) {
     while plan.uniforms.len() % UNIFORM_BLOCK_ALIGNMENT != 0u64 {
         plan.uniforms.push(0u8)
     }
+}
+
+priv fn append_uniform_block(mut plan: FramePlan, lanes: [f32; 4]) -> u32 {
+    align_uniforms(mut plan)
     let offset = plan.uniforms.len().to_u32()
     for lane in 0u64..4u64 {
         plan.uniforms.push_u32_le(lanes[lane].to_bits())
@@ -1098,7 +1149,6 @@ priv fn append_scene_view(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFra
         target_w: output.w
         target_h: output.h
         scissor: [area.x.to_u32_sat(), area.y.to_u32_sat(), area.w.to_u32_sat(), area.h.to_u32_sat()]
-        splittable: false
     }
     append_scene_draws(snap, frames, scene, view, mut pass, mut plan)
 }
@@ -1144,7 +1194,6 @@ priv fn append_source_view(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFr
         target_w: output.w
         target_h: output.h
         scissor: [0u32, 0u32, output.w, output.h]
-        splittable: false
     }
     append_item_draw(snap, frames, shown, view, mut pass, mut plan)
 }
