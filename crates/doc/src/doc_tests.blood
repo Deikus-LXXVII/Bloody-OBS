@@ -364,3 +364,120 @@ test "transition settings round trip through JSON and older collections load wit
     assert load_fails(d.to_json().replace("\"dur_ns\":900", "\"dur_ns\":18446744073709551615"))
     assert load_fails(d.to_json().replace("\"dur_ns\":250", "\"dur_ns\":18446744073709551615"))
 }
+
+priv fn app_capture_of(d: Document, source: bobs.base.SourceId) -> (str, bool) {
+    if d.source_index(source) is .Some(index) {
+        if d.sources[index].kind is .AppCapture { app, cursor } {
+            return (app.clone(), cursor)
+        }
+    }
+    ("<not an app capture>", false)
+}
+
+test "application capture round-trips through JSON and has no audio strip" {
+    let d = fresh()
+    let shown = add_source(mut d, "Editor", SourceKind.AppCapture { app: "com.apple.dt.Xcode" })?
+    let hidden = add_source(mut d, "Game", SourceKind.AppCapture { app: "4242", cursor: false })?
+    let _ = add_item(mut d, d.scenes[0].id, shown)?
+    assert d.audio_strips.is_empty()
+    let text = d.to_json()
+    let loaded = Document.from_json(text)?
+    assert loaded.to_json() == text
+    let (shown_app, shown_cursor) = app_capture_of(loaded, shown)
+    let (hidden_app, hidden_cursor) = app_capture_of(loaded, hidden)
+    assert shown_app == "com.apple.dt.Xcode" && shown_cursor
+    assert hidden_app == "4242" && !hidden_cursor
+}
+
+test "application capture saved without a cursor field shows the cursor" {
+    let text = "{\"version\":1,\"canvas_w\":1920,\"canvas_h\":1080,\"rate_num\":60,\"rate_den\":1,\"next_id\":3,\"program_scene\":1,\"preview_scene\":null,\"transition\":\"Cut\",\"transition_ns\":0,\"scenes\":[{\"id\":1,\"name\":\"Scene\"}],\"sources\":[{\"id\":2,\"name\":\"A\",\"kind\":{\"AppCapture\":{\"app\":\"x\"}}}],\"items\":[],\"filters\":[],\"audio_strips\":[],\"outputs\":[]}"
+    let loaded = Document.from_json(text)?
+    let (app, cursor) = app_capture_of(loaded, bobs.base.SourceId { raw: 2u32 })
+    assert app == "x" && cursor
+}
+
+test "application capture settings change with undo and redo, but not the source type" {
+    let d = fresh()
+    let source = add_source(mut d, "App", SourceKind.AppCapture { app: "first" })?
+    let _ = d.apply(Cmd.SetSourceKind { source, kind: SourceKind.AppCapture { app: "second", cursor: false } })?
+    let (changed_app, changed_cursor) = app_capture_of(d, source)
+    assert changed_app == "second" && !changed_cursor
+    let _ = d.apply(Cmd.Undo)?
+    let (undone_app, undone_cursor) = app_capture_of(d, source)
+    assert undone_app == "first" && undone_cursor
+    let _ = d.apply(Cmd.Redo)?
+    let (redone_app, _) = app_capture_of(d, source)
+    assert redone_app == "second"
+    assert rejects(mut d, Cmd.SetSourceKind { source, kind: SourceKind.Window { window: "second", cursor: true } })
+}
+
+test "renames, blend, crop, filter and transition override edits all undo and redo" {
+    let d = fresh()
+    let main = d.scenes[0].id
+    let source = add_source(mut d, "Paint", SourceKind.Color { rgba: 1u32 })?
+    let item = add_item(mut d, main, source)?
+    let _ = d.apply(Cmd.AddFilter { source, effect: "color_correction" })?
+    let filter = bobs.base.FilterId { raw: d.last_created }
+    let edits: Vec<Cmd> = [
+        Cmd.RenameSource { source, name: "Backdrop" },
+        Cmd.RenameScene { scene: main, name: "Main" },
+        Cmd.SetSourceKind { source, kind: SourceKind.Color { rgba: 2u32 } },
+        Cmd.SetItemBlend { item, blend: bobs.base.BlendMode.Multiply, opacity: 0.5f32 },
+        Cmd.SetItemCrop { item, crop: Crop { left: 0.25f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 } },
+        Cmd.SetFilterParam { filter, name: "gamma", value: "0.5" },
+        Cmd.SetFilterEnabled { filter, enabled: false },
+        Cmd.SetSceneTransitionOverride { scene: main, spec: .Some(TransitionSpec { kind: TransitionKind.Slide, dur_ns: 5u64 }) },
+        Cmd.RemoveFilter { filter },
+        Cmd.AddFilter { source, effect: "scroll" },
+    ]
+    let states: Vec<str> = []
+    states.push(content_of(mut d))
+    for edit in edits {
+        let _ = d.apply(edit.clone())?
+        let now = content_of(mut d)
+        assert now != states[states.len() - 1u64]
+        states.push(now)
+    }
+    let steps = states.len() - 1u64
+    for step in 0u64..steps {
+        let _ = d.apply(Cmd.Undo)?
+        assert content_of(mut d) == states[steps - 1u64 - step]
+    }
+    for step in 0u64..steps {
+        let _ = d.apply(Cmd.Redo)?
+        assert content_of(mut d) == states[step + 1u64]
+    }
+}
+
+priv fn content_of(mut d: Document) -> str {
+    let held = d.next_id
+    d.next_id = 0u32
+    let content = d.to_json()
+    d.next_id = held
+    content
+}
+
+test "renaming to an empty or taken name is refused" {
+    let d = fresh()
+    let main = d.scenes[0].id
+    let _ = add_scene(mut d, "Other")?
+    let source = add_source(mut d, "One", SourceKind.Color { rgba: 1u32 })?
+    let _ = add_source(mut d, "Two", SourceKind.Color { rgba: 1u32 })?
+    assert rejects(mut d, Cmd.RenameSource { source, name: "" })
+    assert rejects(mut d, Cmd.RenameSource { source, name: "Two" })
+    assert rejects(mut d, Cmd.RenameScene { scene: main, name: "" })
+    assert rejects(mut d, Cmd.RenameScene { scene: main, name: "Other" })
+}
+
+test "camera and browser sizes are bounded" {
+    let d = fresh()
+    let rate = bobs.base.Rational { num: 30u32, den: 1u32 }
+    let _ = add_source(mut d, "Edge camera", SourceKind.Camera { device: "c", w: MAX_SOURCE_DIMENSION, h: MAX_SOURCE_DIMENSION, rate })?
+    let _ = add_source(mut d, "Edge page", SourceKind.Browser { url: "u", w: MAX_SOURCE_DIMENSION, h: MAX_SOURCE_DIMENSION, fps: MAX_BROWSER_FPS, css: "", engine: bobs.base.EngineChoice.Auto, stop_when_hidden: false })?
+    let too_big = MAX_SOURCE_DIMENSION + 1u32
+    assert rejects(mut d, Cmd.AddSource { name: "A", kind: SourceKind.Camera { device: "c", w: too_big, h: 1u32, rate } })
+    assert rejects(mut d, Cmd.AddSource { name: "B", kind: SourceKind.Camera { device: "c", w: 1u32, h: too_big, rate } })
+    assert rejects(mut d, Cmd.AddSource { name: "C", kind: SourceKind.Browser { url: "u", w: too_big, h: 1u32, fps: 30u32, css: "", engine: bobs.base.EngineChoice.Auto, stop_when_hidden: false } })
+    assert rejects(mut d, Cmd.AddSource { name: "D", kind: SourceKind.Browser { url: "u", w: 1u32, h: too_big, fps: 30u32, css: "", engine: bobs.base.EngineChoice.Auto, stop_when_hidden: false } })
+    assert rejects(mut d, Cmd.AddSource { name: "E", kind: SourceKind.Browser { url: "u", w: 1u32, h: 1u32, fps: MAX_BROWSER_FPS + 1u32, css: "", engine: bobs.base.EngineChoice.Auto, stop_when_hidden: false } })
+}
