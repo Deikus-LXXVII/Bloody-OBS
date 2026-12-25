@@ -1,0 +1,67 @@
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+pub const PATH_OVERRIDE_VARIABLE: &str = "BOBS_CHROME_PATH";
+
+#[cfg(not(target_os = "windows"))]
+const INSTALL_LOCATIONS: &[(&str, &str)] = &[
+    (
+        "/Applications",
+        "Google Chrome.app/Contents/MacOS/Google Chrome",
+    ),
+    ("/Applications", "Chromium.app/Contents/MacOS/Chromium"),
+    (
+        "/Applications",
+        "Brave Browser.app/Contents/MacOS/Brave Browser",
+    ),
+    (
+        "/Applications",
+        "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ),
+];
+
+#[cfg(target_os = "windows")]
+const INSTALL_LOCATIONS: &[(&str, &str)] = &[
+    ("ProgramFiles", r"Google\Chrome\Application\chrome.exe"),
+    ("ProgramFiles(x86)", r"Google\Chrome\Application\chrome.exe"),
+    ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
+    ("ProgramFiles", r"Chromium\Application\chrome.exe"),
+    ("LOCALAPPDATA", r"Chromium\Application\chrome.exe"),
+    (
+        "ProgramFiles",
+        r"BraveSoftware\Brave-Browser\Application\brave.exe",
+    ),
+    (
+        "LOCALAPPDATA",
+        r"BraveSoftware\Brave-Browser\Application\brave.exe",
+    ),
+    (
+        "ProgramFiles(x86)",
+        r"Microsoft\Edge\Application\msedge.exe",
+    ),
+    ("ProgramFiles", r"Microsoft\Edge\Application\msedge.exe"),
+];
+
+fn resolve_root(root: &str, environment: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if cfg!(target_os = "windows") {
+        environment(root).map(PathBuf::from)
+    } else {
+        Some(PathBuf::from(root))
+    }
+}
+
+pub fn candidates(environment: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let requested = environment(PATH_OVERRIDE_VARIABLE)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    let installed = INSTALL_LOCATIONS
+        .iter()
+        .filter_map(|(root, relative)| Some(resolve_root(root, &environment)?.join(relative)));
+    requested.into_iter().chain(installed).collect()
+}
+
+pub fn find_browser() -> Option<PathBuf> {
+    candidates(|name| std::env::var_os(name))
+        .into_iter()
+        .find(|path| path.is_file())
+}

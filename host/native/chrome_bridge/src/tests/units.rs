@@ -1,0 +1,219 @@
+use crate::abi::*;
+use crate::image::{alpha_counts, compose_bgra, decode_base64, decode_png, AlphaEncoding};
+use crate::input::{translate, HeldButtons, InputKind};
+use crate::view::Request;
+use crate::websocket::{client_frame, Endpoint, Incoming, MessageReader};
+use serde_json::json;
+
+fn event(kind: u32, mods: u32, key: u32, text: u32) -> BhInput {
+    BhInput {
+        kind,
+        mods,
+        x: 12.0,
+        y: f32::NAN,
+        dx: 0.0,
+        dy: 120.0,
+        key,
+        text_utf32: text,
+    }
+}
+
+#[test]
+fn devtools_endpoint_is_parsed_only_for_loopback_announcements() {
+    assert_eq!(
+        Endpoint::parse("DevTools listening on ws://127.0.0.1:5123/devtools/browser/ab-cd\r"),
+        Some(Endpoint {
+            port: 5123,
+            path: "/devtools/browser/ab-cd".to_owned()
+        })
+    );
+    assert_eq!(
+        Endpoint::parse("DevTools listening on ws://10.0.0.1:1/x"),
+        None
+    );
+    assert_eq!(Endpoint::parse("[0101] ERROR something else"), None);
+}
+
+#[test]
+fn server_frames_are_reassembled_around_interleaved_pings() {
+    let long = vec![b'z'; 300];
+    let mut stream = vec![0x01, 3, b'a', b'b', b'c', 0x89, 1, b'!', 0x80, 126, 1, 44];
+    stream.extend(&long);
+    stream.extend([0x88, 0]);
+    let mut reader = MessageReader::new(stream.as_slice());
+    assert_eq!(
+        reader.next_message().expect("ping"),
+        Incoming::Ping(b"!".to_vec())
+    );
+    let mut expected = b"abc".to_vec();
+    expected.extend(long);
+    assert_eq!(
+        reader.next_message().expect("text"),
+        Incoming::Text(expected)
+    );
+    assert_eq!(reader.next_message().expect("close"), Incoming::Closed);
+    assert!(reader.next_message().is_err());
+    assert!(MessageReader::new([0x81, 0x81, 0, 0, 0, 0, 1].as_slice())
+        .next_message()
+        .is_err());
+    assert!(MessageReader::new([0x81, 5, b'a'].as_slice())
+        .next_message()
+        .is_err());
+}
+
+#[test]
+fn client_frames_are_masked_with_the_right_length_encoding() {
+    let mask = [1, 2, 3, 4];
+    for length in [0usize, 125, 126, 65_535, 65_536] {
+        let payload: Vec<u8> = (0..length).map(|index| index as u8).collect();
+        let frame = client_frame(1, &payload, mask);
+        assert_eq!(frame[0], 0x81);
+        assert_eq!(frame[1] & 0x80, 0x80);
+        let header = match length {
+            0..=125 => 2,
+            126..=65_535 => 4,
+            _ => 10,
+        };
+        assert_eq!(frame.len(), header + 4 + length);
+        let unmasked: Vec<u8> = frame[header + 4..]
+            .iter()
+            .zip(mask.iter().cycle())
+            .map(|(byte, key)| byte ^ key)
+            .collect();
+        assert_eq!(unmasked, payload);
+    }
+}
+
+#[test]
+fn base64_decodes_every_padding_length() {
+    for (encoded, decoded) in [
+        ("", ""),
+        ("Zg==", "f"),
+        ("Zm8=", "fo"),
+        ("Zm9v", "foo"),
+        ("Zm9vYg==", "foob"),
+        ("Zm9vYmE=", "fooba"),
+        ("Zm9vYmFy", "foobar"),
+    ] {
+        assert_eq!(decode_base64(encoded).as_deref(), Some(decoded.as_bytes()));
+    }
+    assert_eq!(decode_base64("Z"), None);
+    assert_eq!(decode_base64("Zm9v!A=="), None);
+}
+
+fn encoded_png(width: u32, color: png::ColorType, pixels: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, width, 1);
+    encoder.set_color(color);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()
+        .and_then(|mut writer| writer.write_image_data(pixels))
+        .expect("png");
+    bytes
+}
+
+#[test]
+fn png_pixels_become_premultiplied_bgra_for_both_source_encodings() {
+    let bytes = encoded_png(2, png::ColorType::Rgba, &[200, 100, 50, 64, 9, 9, 9, 0]);
+    let image = decode_png(&bytes).expect("decode");
+    let mut composed = Vec::new();
+    compose_bgra(&image, AlphaEncoding::Straight, 2, 1, &mut composed);
+    assert_eq!(composed, [13, 25, 50, 64, 0, 0, 0, 0]);
+    compose_bgra(&image, AlphaEncoding::Premultiplied, 2, 1, &mut composed);
+    assert_eq!(composed, [50, 64, 64, 64, 0, 0, 0, 0]);
+    let opaque = decode_png(&encoded_png(1, png::ColorType::Rgb, &[1, 2, 3])).expect("rgb");
+    compose_bgra(&opaque, AlphaEncoding::Premultiplied, 2, 2, &mut composed);
+    assert_eq!(composed, [3, 2, 1, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(decode_png(b"not a png").is_none());
+}
+
+#[test]
+fn alpha_counts_separate_transparent_from_translucent() {
+    let counts = alpha_counts(&[0, 0, 0, 0, 1, 1, 1, 128, 2, 2, 2, 255, 0, 0, 0, 0]);
+    assert_eq!(counts, [2u64.to_ne_bytes(), 1u64.to_ne_bytes()].concat());
+}
+
+#[test]
+fn commands_reject_malformed_arguments() {
+    for (op, argument) in [
+        (99, &b""[..]),
+        (WEB_CMD_NAVIGATE, b""),
+        (WEB_CMD_SET_CSS, &[0xff]),
+        (WEB_CMD_SET_MUTED, &[2]),
+        (WEB_CMD_SET_SUSPENDED, b"yes"),
+    ] {
+        assert!(Request::parse(op, argument).is_none(), "op {op}");
+    }
+    assert!(matches!(
+        Request::parse(WEB_CMD_SET_CSS, b""),
+        Some(Request::SetCss(css)) if css.is_empty()
+    ));
+    assert!(matches!(
+        Request::parse(WEB_CMD_SET_SUSPENDED, &[1]),
+        Some(Request::SetSuspended(true))
+    ));
+}
+
+#[test]
+fn input_maps_host_modifiers_buttons_and_keys_to_devtools() {
+    let mut held = HeldButtons::default();
+    let mut send = |kind, mods, key, text| {
+        let event = event(kind, mods, key, text);
+        translate(InputKind::parse(&event).expect("kind"), &event, &mut held)
+    };
+    let (method, down) = send(WEB_INPUT_DOWN, 1 | 8, 2, 0).expect("down");
+    assert_eq!(method, "Input.dispatchMouseEvent");
+    assert_eq!(
+        down,
+        json!({"type": "mousePressed", "x": 12.0, "y": 0.0, "modifiers": 12, "button": "right", "buttons": 2, "clickCount": 1})
+    );
+    let (_, drag) = send(WEB_INPUT_MOVE, 0, 0, 0).expect("drag");
+    assert_eq!(
+        (&drag["button"], &drag["buttons"]),
+        (&json!("right"), &json!(2))
+    );
+    send(WEB_INPUT_UP, 0, 2, 0).expect("up");
+    let (_, hover) = send(WEB_INPUT_MOVE, 0, 0, 0).expect("hover");
+    assert_eq!(
+        (&hover["button"], &hover["buttons"]),
+        (&json!("none"), &json!(0))
+    );
+    assert!(send(WEB_INPUT_DOWN, 0, 9, 0).is_none());
+    let (_, wheel) = send(WEB_INPUT_WHEEL, 0, 0, 0).expect("wheel");
+    assert_eq!(wheel["deltaY"], json!(120.0));
+    let (_, letter) = send(WEB_INPUT_KEY_DOWN, 2 | 4, 65, 0).expect("letter");
+    assert_eq!(
+        (&letter["type"], &letter["key"], &letter["modifiers"]),
+        (&json!("rawKeyDown"), &json!("a"), &json!(3))
+    );
+    let (_, enter) = send(WEB_INPUT_KEY_DOWN, 0, 13, 0).expect("enter");
+    assert_eq!(
+        (&enter["type"], &enter["text"]),
+        (&json!("keyDown"), &json!("\r"))
+    );
+    let (_, typed) = send(WEB_INPUT_CHAR, 0, 0, u32::from('я')).expect("char");
+    assert_eq!(typed["text"], json!("я"));
+    assert!(send(WEB_INPUT_CHAR, 0, 0, 8).is_none());
+    assert!(InputKind::parse(&event(0, 0, 0, 0)).is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn discovery_prefers_the_override_then_the_listed_browsers() {
+    use std::path::PathBuf;
+
+    let overridden = crate::discovery::candidates(|name| {
+        (name == "BOBS_CHROME_PATH").then(|| "/opt/browser".into())
+    });
+    let expected = [
+        "/opt/browser",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ]
+    .map(PathBuf::from);
+    assert_eq!(overridden, expected);
+    assert_eq!(crate::discovery::candidates(|_| None), expected[1..]);
+}
