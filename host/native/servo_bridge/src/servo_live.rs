@@ -2,6 +2,9 @@ use crate::abi::{self, BhInput};
 use crate::backend::{
     Backend, BrowserView, Command, Emission, FramePacer, InputKind, SurfaceRing, ViewSpec,
 };
+use crate::page_state::{
+    advance_pages, contain, lock, quarantine, HostedPage, Mailbox, PageEvents, SpinGuard,
+};
 use crate::surface::SharedSurface;
 use dpi::PhysicalSize;
 use servo::{
@@ -11,15 +14,14 @@ use servo::{
     Servo, ServoBuilder, SoftwareRenderingContext, UserContentManager, UserScript, WebView,
     WebViewBuilder, WebViewDelegate, WheelDelta, WheelEvent, WheelMode,
 };
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use url::Url;
 
 #[cfg(target_os = "windows")]
@@ -30,7 +32,6 @@ const VIEW_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const RESET_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_SPIN_INTERVAL: Duration = Duration::from_millis(100);
 const REQUESTS_PER_TURN: usize = 64;
-const MAILBOX_STATE_CAPACITY: usize = 64;
 const PAGE_THREAD_PREFIXES: [&str; 3] = ["Script#", "WW:", "SWW:"];
 
 const MODIFIER_SHIFT: u32 = 1;
@@ -154,42 +155,6 @@ impl Drop for ServoBackend {
     }
 }
 
-#[derive(Default)]
-struct Mailbox {
-    states: Vec<(u32, Vec<u8>)>,
-    frame: Option<(Arc<SharedSurface>, u64)>,
-    crashed: bool,
-}
-
-fn is_terminal_state(code: u32) -> bool {
-    matches!(code, abi::WEB_STATE_CRASHED | abi::WEB_STATE_FAILED)
-}
-
-impl Mailbox {
-    fn push_state(&mut self, code: u32, detail: Vec<u8>) {
-        if self.states.len() >= MAILBOX_STATE_CAPACITY {
-            let disposable = self
-                .states
-                .iter()
-                .position(|(queued, _)| !is_terminal_state(*queued));
-            match disposable {
-                Some(index) => {
-                    self.states.remove(index);
-                }
-                None if is_terminal_state(code) => {
-                    self.states.remove(0);
-                }
-                None => return,
-            }
-        }
-        self.states.push((code, detail));
-    }
-}
-
-fn lock(mailbox: &Mutex<Mailbox>) -> MutexGuard<'_, Mailbox> {
-    mailbox.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 enum PageCommand {
     Reload,
     Navigate(Url),
@@ -231,6 +196,19 @@ enum Request {
         reply: SyncSender<()>,
     },
     Wake,
+}
+
+impl Request {
+    fn page(&self) -> Option<u64> {
+        match self {
+            Self::Open { page, .. }
+            | Self::Command { page, .. }
+            | Self::Input { page, .. }
+            | Self::Tick { page, .. }
+            | Self::Close { page } => Some(*page),
+            Self::Reset { .. } | Self::Wake => None,
+        }
+    }
 }
 
 struct ServoView {
@@ -565,6 +543,7 @@ struct Embedder {
     pages: HashMap<u64, Page>,
     servo: Servo,
     wake_pending: Arc<AtomicBool>,
+    spin_guard: SpinGuard,
 }
 
 impl Embedder {
@@ -579,6 +558,7 @@ impl Embedder {
             pages: HashMap::new(),
             servo,
             wake_pending,
+            spin_guard: SpinGuard::default(),
         }
     }
 
@@ -597,14 +577,23 @@ impl Embedder {
             .chain(inbox.try_iter())
             .take(REQUESTS_PER_TURN)
         {
-            self.handle(request);
+            let target = request.page();
+            if !contain(|| self.handle(request)) {
+                if let Some(page) = target.and_then(|page| self.pages.get(&page)) {
+                    quarantine(page);
+                }
+            }
         }
-        self.servo.spin_event_loop();
-        for page in self.pages.values_mut() {
-            page.finish_load();
-            page.produce_frame();
-        }
+        self.spin();
+        advance_pages(&mut self.pages);
         ControlFlow::Continue(())
+    }
+
+    fn spin(&mut self) {
+        let servo = &self.servo;
+        self.spin_guard.spin(Instant::now(), &self.pages, || {
+            servo.spin_event_loop();
+        });
     }
 
     fn handle(&mut self, request: Request) {
@@ -654,7 +643,7 @@ impl Embedder {
             }
             Request::Reset { generation, reply } => {
                 self.pages.retain(|_, page| page.generation > generation);
-                self.servo.spin_event_loop();
+                self.spin();
                 let _ = reply.send(());
             }
             Request::Wake => self.wake_pending.store(false, Ordering::Release),
@@ -662,16 +651,9 @@ impl Embedder {
     }
 }
 
-fn survive_panics(mut turn: impl FnMut() -> ControlFlow<()>) {
-    while !matches!(
-        catch_unwind(AssertUnwindSafe(&mut turn)),
-        Ok(ControlFlow::Break(()))
-    ) {}
-}
-
 fn run_embedder(requests: Sender<Request>, inbox: &Receiver<Request>) {
     let mut embedder = Embedder::start(requests);
-    survive_panics(|| embedder.turn(inbox));
+    while embedder.turn(inbox).is_continue() {}
 }
 
 #[derive(Default)]
@@ -690,87 +672,6 @@ impl HostRefreshDriver {
 impl RefreshDriver for HostRefreshDriver {
     fn observe_next_frame(&self, start_frame_callback: Box<dyn Fn() + Send + 'static>) {
         self.frame_starts.borrow_mut().push(start_frame_callback);
-    }
-}
-
-struct PageEvents {
-    mailbox: Arc<Mutex<Mailbox>>,
-    address: RefCell<String>,
-    frame_ready: Cell<bool>,
-    loading: Cell<bool>,
-    just_loaded: Cell<bool>,
-    crashed: Cell<bool>,
-    suspended: Cell<bool>,
-}
-
-impl PageEvents {
-    fn new(mailbox: Arc<Mutex<Mailbox>>, address: String) -> Self {
-        Self {
-            mailbox,
-            address: RefCell::new(address),
-            frame_ready: Cell::new(false),
-            loading: Cell::new(false),
-            just_loaded: Cell::new(false),
-            crashed: Cell::new(false),
-            suspended: Cell::new(false),
-        }
-    }
-
-    fn detail(&self) -> Vec<u8> {
-        self.address.borrow().clone().into_bytes()
-    }
-
-    fn report(&self, code: u32) {
-        let detail = self.detail();
-        lock(&self.mailbox).push_state(code, detail);
-    }
-
-    fn begin_load(&self) {
-        self.crashed.set(false);
-        self.loading.set(true);
-        self.just_loaded.set(false);
-        self.report(abi::WEB_STATE_LOADING);
-    }
-
-    fn complete_load(&self) {
-        if !self.loading.replace(false) {
-            return;
-        }
-        self.just_loaded.set(true);
-        if !self.suspended.get() {
-            self.report(abi::WEB_STATE_READY);
-        }
-    }
-
-    fn suspend(&self) {
-        self.suspended.set(true);
-        let detail = self.detail();
-        let mut mailbox = lock(&self.mailbox);
-        mailbox.frame = None;
-        mailbox.push_state(abi::WEB_STATE_SUSPENDED, detail);
-    }
-
-    fn resume(&self) {
-        self.suspended.set(false);
-        self.frame_ready.set(true);
-        self.report(if self.loading.get() {
-            abi::WEB_STATE_LOADING
-        } else {
-            abi::WEB_STATE_READY
-        });
-    }
-
-    fn record_crash(&self) {
-        if self.crashed.replace(true) {
-            return;
-        }
-        self.loading.set(false);
-        self.just_loaded.set(false);
-        let detail = self.detail();
-        let mut mailbox = lock(&self.mailbox);
-        mailbox.crashed = true;
-        mailbox.frame = None;
-        mailbox.push_state(abi::WEB_STATE_CRASHED, detail);
     }
 }
 
@@ -1070,6 +971,17 @@ impl Page {
             }
             None => self.events.frame_ready.set(true),
         }
+    }
+}
+
+impl HostedPage for Page {
+    fn advance(&mut self) {
+        self.finish_load();
+        self.produce_frame();
+    }
+
+    fn quarantine(&self) {
+        self.events.record_crash();
     }
 }
 
