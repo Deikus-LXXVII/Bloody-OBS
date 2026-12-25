@@ -1,0 +1,982 @@
+#include <d3dcompiler.h>
+#include <stdlib.h>
+#include <string.h>
+#include "win_internal.h"
+
+#define BH_QUERY_SLOTS 8u
+#define BH_TIMING_SAMPLES 256u
+#define BH_OUTPUT_VIEWS 24u
+#define BH_SHARED_SLOTS 64u
+#define BH_BLEND_MODES 7u
+#define BH_MAX_PRESENTS 8u
+#define BH_SHADER_OPAQUE 1u
+#define BH_SHADER_PREMULTIPLIED 2u
+
+typedef struct BhOutputView {
+    ID3D11Texture2D *texture;
+    uint32_t slice;
+    ID3D11VideoProcessorOutputView *view;
+} BhOutputView;
+
+struct BhConverter {
+    ID3D11VideoProcessorEnumerator *enumerator;
+    ID3D11VideoProcessor *processor;
+    ID3D11VideoProcessorInputView *input;
+    BhOutputView outputs[BH_OUTPUT_VIEWS];
+    uint32_t output_count;
+};
+
+typedef struct BhItemConstants {
+    float row_x[4];
+    float row_y[4];
+    float target_width;
+    float target_height;
+    float opacity;
+    uint32_t mode;
+    float uv[4];
+} BhItemConstants;
+
+typedef struct BhTimingQuery {
+    ID3D11Query *disjoint;
+    ID3D11Query *begin;
+    ID3D11Query *end;
+    bool pending;
+} BhTimingQuery;
+
+typedef struct BhSharedEntry {
+    uint64_t shared_handle;
+    HANDLE identity;
+    uint64_t object;
+} BhSharedEntry;
+
+typedef struct BhGfxState {
+    IDXGIFactory2 *factory;
+    ID3D11Device *device;
+    ID3D11DeviceContext *context;
+    ID3D11VideoDevice *video_device;
+    ID3D11VideoContext *video_context;
+    ID3D11VertexShader *vertex_shader;
+    ID3D11PixelShader *pixel_shader;
+    ID3D11Buffer *constants;
+    ID3D11SamplerState *point_sampler;
+    ID3D11SamplerState *linear_sampler;
+    ID3D11BlendState *blend_states[BH_BLEND_MODES];
+    ID3D11RasterizerState *rasterizer;
+    BhTimingQuery queries[BH_QUERY_SLOTS];
+    uint32_t next_query;
+    uint64_t timing_samples[BH_TIMING_SAMPLES];
+    uint64_t timing_count;
+    BhSharedEntry shared[BH_SHARED_SLOTS];
+    uint32_t next_shared;
+    uint32_t vendor;
+    uint64_t frames;
+    uint64_t skipped;
+    uint64_t late;
+    uint64_t texture_bytes;
+} BhGfxState;
+
+static BhGfxState g_gfx;
+static CRITICAL_SECTION g_gfx_critical;
+static INIT_ONCE g_gfx_critical_once = INIT_ONCE_STATIC_INIT;
+
+static const char g_shader_source[] =
+    "cbuffer Item : register(b0) { float4 row_x; float4 row_y; float2 target_size; float opacity; uint mode; float4 uv_rect; };\n"
+    "Texture2D source : register(t0);\n"
+    "SamplerState source_sampler : register(s0);\n"
+    "struct Varying { float4 position : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "Varying vertex_main(uint id : SV_VertexID) {\n"
+    "    float2 corner = float2(id & 1, id >> 1);\n"
+    "    float2 pixel = float2(dot(row_x.xyz, float3(corner, 1.0)), dot(row_y.xyz, float3(corner, 1.0)));\n"
+    "    Varying result;\n"
+    "    result.position = float4(pixel / target_size * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);\n"
+    "    result.uv = lerp(uv_rect.xy, uv_rect.zw, corner);\n"
+    "    return result;\n"
+    "}\n"
+    "float4 pixel_main(Varying input) : SV_Target {\n"
+    "    float4 color = source.Sample(source_sampler, input.uv);\n"
+    "    if (mode & 1) { color.a = 1.0; }\n"
+    "    if ((mode & 2) == 0) { color.rgb *= color.a; }\n"
+    "    return color * opacity;\n"
+    "}\n";
+
+static BOOL CALLBACK bh_gfx_init_critical(PINIT_ONCE once, PVOID parameter, PVOID *context) {
+    (void)once;
+    (void)parameter;
+    (void)context;
+    InitializeCriticalSection(&g_gfx_critical);
+    return TRUE;
+}
+
+void bh_gfx_lock(void) {
+    InitOnceExecuteOnce(&g_gfx_critical_once, bh_gfx_init_critical, NULL, NULL);
+    EnterCriticalSection(&g_gfx_critical);
+}
+
+void bh_gfx_unlock(void) {
+    LeaveCriticalSection(&g_gfx_critical);
+}
+
+ID3D11Device *bh_gfx_device(void) {
+    return g_gfx.device;
+}
+
+ID3D11DeviceContext *bh_gfx_context(void) {
+    return g_gfx.context;
+}
+
+IDXGIFactory2 *bh_gfx_factory(void) {
+    return g_gfx.factory;
+}
+
+uint32_t bh_gfx_vendor(void) {
+    return g_gfx.vendor;
+}
+
+bool bh_gfx_pick_adapter(IDXGIFactory1 *factory, IDXGIAdapter1 **adapter_out) {
+    IDXGIAdapter1 *best = NULL;
+    SIZE_T best_memory = 0;
+    IDXGIAdapter1 *adapter = NULL;
+    for (UINT i = 0; IDXGIFactory1_EnumAdapters1(factory, i, &adapter) == S_OK; ++i) {
+        DXGI_ADAPTER_DESC1 desc;
+        if (SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
+            (best == NULL || desc.DedicatedVideoMemory > best_memory)) {
+            BH_RELEASE(best);
+            best = adapter;
+            best_memory = desc.DedicatedVideoMemory;
+        } else {
+            IDXGIAdapter1_Release(adapter);
+        }
+        adapter = NULL;
+    }
+    *adapter_out = best;
+    return best != NULL;
+}
+
+static bool bh_gfx_compile(const char *entry, const char *profile, ID3DBlob **blob_out) {
+    ID3DBlob *errors = NULL;
+    HRESULT result = D3DCompile(g_shader_source, sizeof(g_shader_source) - 1, NULL, NULL, NULL, entry, profile,
+                                D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, blob_out, &errors);
+    BH_RELEASE(errors);
+    if (FAILED(result)) {
+        bh_win_fail("D3DCompile", result);
+        return false;
+    }
+    return true;
+}
+
+static bool bh_gfx_create_pipeline(void) {
+    ID3DBlob *vertex_blob = NULL;
+    ID3DBlob *pixel_blob = NULL;
+    bool ok = bh_gfx_compile("vertex_main", "vs_5_0", &vertex_blob) && bh_gfx_compile("pixel_main", "ps_5_0", &pixel_blob);
+    ok = ok && SUCCEEDED(ID3D11Device_CreateVertexShader(g_gfx.device, ID3D10Blob_GetBufferPointer(vertex_blob),
+                                                         ID3D10Blob_GetBufferSize(vertex_blob), NULL, &g_gfx.vertex_shader));
+    ok = ok && SUCCEEDED(ID3D11Device_CreatePixelShader(g_gfx.device, ID3D10Blob_GetBufferPointer(pixel_blob),
+                                                        ID3D10Blob_GetBufferSize(pixel_blob), NULL, &g_gfx.pixel_shader));
+    BH_RELEASE(vertex_blob);
+    BH_RELEASE(pixel_blob);
+
+    D3D11_BUFFER_DESC buffer = {0};
+    buffer.ByteWidth = sizeof(BhItemConstants);
+    buffer.Usage = D3D11_USAGE_DYNAMIC;
+    buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    buffer.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    ok = ok && SUCCEEDED(ID3D11Device_CreateBuffer(g_gfx.device, &buffer, NULL, &g_gfx.constants));
+
+    D3D11_SAMPLER_DESC sampler = {0};
+    sampler.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler.MaxLOD = D3D11_FLOAT32_MAX;
+    sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+    ok = ok && SUCCEEDED(ID3D11Device_CreateSamplerState(g_gfx.device, &sampler, &g_gfx.point_sampler));
+    sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    ok = ok && SUCCEEDED(ID3D11Device_CreateSamplerState(g_gfx.device, &sampler, &g_gfx.linear_sampler));
+
+    static const struct {
+        D3D11_BLEND source;
+        D3D11_BLEND destination;
+        D3D11_BLEND_OP operation;
+    } modes[BH_BLEND_MODES] = {
+        {D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD},
+        {D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD},
+        {D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_REV_SUBTRACT},
+        {D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_COLOR, D3D11_BLEND_OP_ADD},
+        {D3D11_BLEND_DEST_COLOR, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD},
+        {D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_MAX},
+        {D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_MIN},
+    };
+    for (uint32_t i = 0; i < BH_BLEND_MODES && ok; ++i) {
+        D3D11_BLEND_DESC blend = {0};
+        blend.RenderTarget[0].BlendEnable = TRUE;
+        blend.RenderTarget[0].SrcBlend = modes[i].source;
+        blend.RenderTarget[0].DestBlend = modes[i].destination;
+        blend.RenderTarget[0].BlendOp = modes[i].operation;
+        blend.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        blend.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        blend.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        ok = SUCCEEDED(ID3D11Device_CreateBlendState(g_gfx.device, &blend, &g_gfx.blend_states[i]));
+    }
+
+    D3D11_RASTERIZER_DESC raster = {0};
+    raster.FillMode = D3D11_FILL_SOLID;
+    raster.CullMode = D3D11_CULL_NONE;
+    raster.ScissorEnable = TRUE;
+    raster.DepthClipEnable = TRUE;
+    ok = ok && SUCCEEDED(ID3D11Device_CreateRasterizerState(g_gfx.device, &raster, &g_gfx.rasterizer));
+
+    D3D11_QUERY_DESC disjoint = {D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+    D3D11_QUERY_DESC timestamp = {D3D11_QUERY_TIMESTAMP, 0};
+    for (uint32_t i = 0; i < BH_QUERY_SLOTS && ok; ++i) {
+        ok = SUCCEEDED(ID3D11Device_CreateQuery(g_gfx.device, &disjoint, &g_gfx.queries[i].disjoint)) &&
+             SUCCEEDED(ID3D11Device_CreateQuery(g_gfx.device, &timestamp, &g_gfx.queries[i].begin)) &&
+             SUCCEEDED(ID3D11Device_CreateQuery(g_gfx.device, &timestamp, &g_gfx.queries[i].end));
+    }
+    return ok;
+}
+
+static void bh_gfx_release_device(void) {
+    for (uint32_t i = 0; i < BH_QUERY_SLOTS; ++i) {
+        BH_RELEASE(g_gfx.queries[i].disjoint);
+        BH_RELEASE(g_gfx.queries[i].begin);
+        BH_RELEASE(g_gfx.queries[i].end);
+    }
+    for (uint32_t i = 0; i < BH_BLEND_MODES; ++i) {
+        BH_RELEASE(g_gfx.blend_states[i]);
+    }
+    BH_RELEASE(g_gfx.rasterizer);
+    BH_RELEASE(g_gfx.point_sampler);
+    BH_RELEASE(g_gfx.linear_sampler);
+    BH_RELEASE(g_gfx.constants);
+    BH_RELEASE(g_gfx.vertex_shader);
+    BH_RELEASE(g_gfx.pixel_shader);
+    BH_RELEASE(g_gfx.video_context);
+    BH_RELEASE(g_gfx.video_device);
+    if (g_gfx.context != NULL) {
+        ID3D11DeviceContext_ClearState(g_gfx.context);
+        ID3D11DeviceContext_Flush(g_gfx.context);
+    }
+    BH_RELEASE(g_gfx.context);
+    BH_RELEASE(g_gfx.device);
+    BH_RELEASE(g_gfx.factory);
+    memset(&g_gfx, 0, sizeof(g_gfx));
+}
+
+static bool bh_gfx_create_device(void) {
+    HRESULT result = CreateDXGIFactory1(&IID_IDXGIFactory2, (void **)&g_gfx.factory);
+    if (FAILED(result)) {
+        bh_win_fail("CreateDXGIFactory1", result);
+        return false;
+    }
+    IDXGIAdapter1 *adapter = NULL;
+    if (!bh_gfx_pick_adapter((IDXGIFactory1 *)g_gfx.factory, &adapter)) {
+        bh_common_set_error("no hardware DXGI adapter");
+        return false;
+    }
+    DXGI_ADAPTER_DESC1 adapter_desc;
+    IDXGIAdapter1_GetDesc1(adapter, &adapter_desc);
+    g_gfx.vendor = adapter_desc.VendorId;
+    static const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    result = D3D11CreateDevice((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
+                               D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, levels, 2,
+                               D3D11_SDK_VERSION, &g_gfx.device, NULL, &g_gfx.context);
+    IDXGIAdapter1_Release(adapter);
+    if (FAILED(result)) {
+        bh_win_fail("D3D11CreateDevice", result);
+        return false;
+    }
+    ID3D11Multithread *multithread = NULL;
+    if (SUCCEEDED(ID3D11Device_QueryInterface(g_gfx.device, &IID_ID3D11Multithread, (void **)&multithread))) {
+        ID3D11Multithread_SetMultithreadProtected(multithread, TRUE);
+        ID3D11Multithread_Release(multithread);
+    }
+    result = ID3D11Device_QueryInterface(g_gfx.device, &IID_ID3D11VideoDevice, (void **)&g_gfx.video_device);
+    if (SUCCEEDED(result)) {
+        result = ID3D11DeviceContext_QueryInterface(g_gfx.context, &IID_ID3D11VideoContext, (void **)&g_gfx.video_context);
+    }
+    if (FAILED(result)) {
+        bh_win_fail("D3D11 video interfaces", result);
+        return false;
+    }
+    return bh_gfx_create_pipeline();
+}
+
+bool bh_gfx_ensure_device(void) {
+    bh_win_prepare();
+    bh_gfx_lock();
+    bool ready = g_gfx.device != NULL;
+    if (!ready) {
+        ready = bh_gfx_create_device();
+        if (!ready) {
+            bh_gfx_release_device();
+        }
+    }
+    bh_gfx_unlock();
+    return ready;
+}
+
+static void bh_converter_destroy(BhConverter *converter) {
+    if (converter == NULL) {
+        return;
+    }
+    for (uint32_t i = 0; i < converter->output_count; ++i) {
+        BH_RELEASE(converter->outputs[i].view);
+    }
+    BH_RELEASE(converter->input);
+    BH_RELEASE(converter->processor);
+    BH_RELEASE(converter->enumerator);
+    free(converter);
+}
+
+static void bh_gfx_object_destroy_locked(BhGfxObject *object) {
+    if (object == NULL) {
+        return;
+    }
+    bh_converter_destroy(object->converter);
+    BH_RELEASE(object->shader_view);
+    BH_RELEASE(object->target_view);
+    BH_RELEASE(object->texture);
+    g_gfx.texture_bytes -= object->bytes;
+    free(object);
+}
+
+static uint64_t bh_gfx_publish_object_locked(BhGfxObject *object) {
+    uint64_t handle = bh_handle_add(BH_HANDLE_GFX, object);
+    if (handle == 0u) {
+        object->bytes = 0u;
+        bh_gfx_object_destroy_locked(object);
+        return 0u;
+    }
+    g_gfx.texture_bytes += object->bytes;
+    return handle;
+}
+
+uint64_t bh_gfx_add_texture(BhGfxKind kind, uint32_t width, uint32_t height, DXGI_FORMAT format, const void *pixels, uint32_t flags) {
+    if (width == 0u || height == 0u || width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+        bh_common_set_error("invalid texture size");
+        return 0u;
+    }
+    if (!bh_gfx_ensure_device()) {
+        return 0u;
+    }
+    BhGfxObject *object = (BhGfxObject *)calloc(1, sizeof(BhGfxObject));
+    if (object == NULL) {
+        return 0u;
+    }
+    object->kind = kind;
+    object->width = width;
+    object->height = height;
+    object->flags = flags;
+
+    D3D11_TEXTURE2D_DESC desc = {0};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = format;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    D3D11_SUBRESOURCE_DATA initial = {pixels, width * 4u, 0};
+
+    bh_gfx_lock();
+    HRESULT result = ID3D11Device_CreateTexture2D(g_gfx.device, &desc, pixels != NULL ? &initial : NULL, &object->texture);
+    if (SUCCEEDED(result)) {
+        result = ID3D11Device_CreateShaderResourceView(g_gfx.device, (ID3D11Resource *)object->texture, NULL, &object->shader_view);
+    }
+    if (SUCCEEDED(result)) {
+        result = ID3D11Device_CreateRenderTargetView(g_gfx.device, (ID3D11Resource *)object->texture, NULL, &object->target_view);
+    }
+    uint64_t handle = 0u;
+    if (FAILED(result)) {
+        bh_win_fail("texture creation", result);
+        bh_gfx_object_destroy_locked(object);
+    } else {
+        object->bytes = (uint64_t)width * height * 4u;
+        handle = bh_gfx_publish_object_locked(object);
+    }
+    bh_gfx_unlock();
+    return handle;
+}
+
+ID3D11Texture2D *bh_gfx_texture_of(uint64_t handle) {
+    BhGfxObject *object = (BhGfxObject *)bh_handle_get(handle, BH_HANDLE_GFX);
+    return object != NULL ? object->texture : NULL;
+}
+
+uint64_t bh_gfx_add_encoder_target(BhVideoEncoder *encoder, uint32_t width, uint32_t height) {
+    uint64_t handle = bh_gfx_add_texture(BH_GFX_ENCODER_TARGET, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, NULL,
+                                         BH_TEXTURE_PREMULTIPLIED);
+    BhGfxObject *object = (BhGfxObject *)bh_handle_get(handle, BH_HANDLE_GFX);
+    if (object != NULL) {
+        object->encoder = encoder;
+    }
+    return handle;
+}
+
+uint64_t bh_gfx_add_preview(BhPreview *preview) {
+    BhGfxObject *object = (BhGfxObject *)calloc(1, sizeof(BhGfxObject));
+    if (object == NULL) {
+        return 0u;
+    }
+    object->kind = BH_GFX_PREVIEW;
+    object->preview = preview;
+    bh_gfx_lock();
+    uint64_t handle = bh_gfx_publish_object_locked(object);
+    bh_gfx_unlock();
+    return handle;
+}
+
+void bh_gfx_remove_encoder_target(uint64_t handle) {
+    bh_gfx_lock();
+    BhGfxObject *found = (BhGfxObject *)bh_handle_get(handle, BH_HANDLE_GFX);
+    if (found != NULL && found->kind == BH_GFX_ENCODER_TARGET) {
+        bh_gfx_object_destroy_locked((BhGfxObject *)bh_handle_take(handle, BH_HANDLE_GFX));
+    }
+    bh_gfx_unlock();
+}
+
+BhPreview *bh_gfx_preview_of(uint64_t handle) {
+    BhGfxObject *object = (BhGfxObject *)bh_handle_get(handle, BH_HANDLE_GFX);
+    return object != NULL ? object->preview : NULL;
+}
+
+BhPreview *bh_gfx_take_preview(uint64_t handle) {
+    BhPreview *preview = NULL;
+    bh_gfx_lock();
+    BhGfxObject *found = (BhGfxObject *)bh_handle_get(handle, BH_HANDLE_GFX);
+    if (found != NULL && found->kind == BH_GFX_PREVIEW) {
+        preview = found->preview;
+        bh_gfx_object_destroy_locked((BhGfxObject *)bh_handle_take(handle, BH_HANDLE_GFX));
+    }
+    bh_gfx_unlock();
+    return preview;
+}
+
+static void bh_gfx_shared_entry_drop_locked(BhSharedEntry *entry) {
+    bh_gfx_object_destroy_locked((BhGfxObject *)bh_handle_take(entry->object, BH_HANDLE_GFX));
+    if (entry->identity != NULL) {
+        CloseHandle(entry->identity);
+    }
+    memset(entry, 0, sizeof(*entry));
+}
+
+static uint64_t bh_gfx_open_shared_locked(uint64_t shared_handle, uint32_t flags) {
+    ID3D11Device1 *device1 = NULL;
+    HRESULT result = ID3D11Device_QueryInterface(g_gfx.device, &IID_ID3D11Device1, (void **)&device1);
+    if (FAILED(result)) {
+        bh_win_fail("ID3D11Device1", result);
+        return 0u;
+    }
+    BhGfxObject *object = (BhGfxObject *)calloc(1, sizeof(BhGfxObject));
+    if (object == NULL) {
+        ID3D11Device1_Release(device1);
+        return 0u;
+    }
+    object->kind = BH_GFX_TEXTURE;
+    object->flags = flags;
+    result = ID3D11Device1_OpenSharedResource1(device1, (HANDLE)(uintptr_t)shared_handle, &IID_ID3D11Texture2D,
+                                               (void **)&object->texture);
+    ID3D11Device1_Release(device1);
+    if (SUCCEEDED(result)) {
+        D3D11_TEXTURE2D_DESC desc;
+        ID3D11Texture2D_GetDesc(object->texture, &desc);
+        object->width = desc.Width;
+        object->height = desc.Height;
+        result = ID3D11Device_CreateShaderResourceView(g_gfx.device, (ID3D11Resource *)object->texture, NULL, &object->shader_view);
+    }
+    if (FAILED(result)) {
+        bh_win_fail("OpenSharedResource1", result);
+        bh_gfx_object_destroy_locked(object);
+        return 0u;
+    }
+    return bh_gfx_publish_object_locked(object);
+}
+
+uint64_t bh_gfx_import_shared(uint64_t shared_handle, uint32_t flags, uint32_t *width_out, uint32_t *height_out) {
+    if (shared_handle == 0u || !bh_gfx_ensure_device()) {
+        return 0u;
+    }
+    bh_gfx_lock();
+    BhSharedEntry *entry = NULL;
+    for (uint32_t i = 0; i < BH_SHARED_SLOTS; ++i) {
+        if (g_gfx.shared[i].shared_handle == shared_handle) {
+            entry = &g_gfx.shared[i];
+            break;
+        }
+    }
+    if (entry != NULL && !CompareObjectHandles((HANDLE)(uintptr_t)shared_handle, entry->identity)) {
+        bh_gfx_shared_entry_drop_locked(entry);
+        entry = NULL;
+    }
+    if (entry == NULL) {
+        uint64_t object = bh_gfx_open_shared_locked(shared_handle, flags);
+        if (object != 0u) {
+            entry = &g_gfx.shared[g_gfx.next_shared];
+            g_gfx.next_shared = (g_gfx.next_shared + 1u) % BH_SHARED_SLOTS;
+            if (entry->shared_handle != 0u) {
+                bh_gfx_shared_entry_drop_locked(entry);
+            }
+            entry->shared_handle = shared_handle;
+            entry->object = object;
+            DuplicateHandle(GetCurrentProcess(), (HANDLE)(uintptr_t)shared_handle, GetCurrentProcess(), &entry->identity, 0,
+                            FALSE, DUPLICATE_SAME_ACCESS);
+        }
+    }
+    uint64_t handle = 0u;
+    if (entry != NULL) {
+        handle = entry->object;
+        BhGfxObject *object = (BhGfxObject *)bh_handle_get(handle, BH_HANDLE_GFX);
+        if (object != NULL) {
+            if (width_out != NULL) {
+                *width_out = object->width;
+            }
+            if (height_out != NULL) {
+                *height_out = object->height;
+            }
+        }
+    }
+    bh_gfx_unlock();
+    return handle;
+}
+
+void bh_gfx_forget_shared(uint64_t shared_handle) {
+    bh_gfx_lock();
+    for (uint32_t i = 0; i < BH_SHARED_SLOTS; ++i) {
+        if (g_gfx.shared[i].shared_handle == shared_handle && shared_handle != 0u) {
+            bh_gfx_shared_entry_drop_locked(&g_gfx.shared[i]);
+        }
+    }
+    bh_gfx_unlock();
+}
+
+void bh_gfx_release_all(void) {
+    bh_gfx_lock();
+    for (uint32_t i = 0; i < BH_SHARED_SLOTS; ++i) {
+        if (g_gfx.shared[i].shared_handle != 0u) {
+            bh_gfx_shared_entry_drop_locked(&g_gfx.shared[i]);
+        }
+    }
+    uint64_t handle = 0u;
+    BhGfxObject *object = NULL;
+    while ((object = (BhGfxObject *)bh_handle_take_any(BH_HANDLE_GFX, &handle)) != NULL) {
+        if (object->preview != NULL) {
+            bh_preview_destroy(object->preview);
+        }
+        bh_gfx_object_destroy_locked(object);
+    }
+    bh_gfx_unlock();
+}
+
+void bh_gfx_shutdown(void) {
+    bh_gfx_release_all();
+    bh_gfx_lock();
+    bh_gfx_release_device();
+    bh_gfx_unlock();
+}
+
+uint64_t bh_gfx_effect(const BhEffectDesc *desc, const uint8_t *code, size_t code_len) {
+    (void)desc;
+    (void)code;
+    (void)code_len;
+    bh_common_set_error("custom effects are not implemented on windows yet");
+    return 0u;
+}
+
+uint64_t bh_gfx_image(const BhImageDesc *desc, const uint8_t *pixels, size_t len) {
+    if (desc == NULL || pixels == NULL) {
+        bh_common_set_error("image needs a descriptor and pixels");
+        return 0u;
+    }
+    if ((uint64_t)len < (uint64_t)desc->w * desc->h * 4u) {
+        bh_common_set_error("image pixel buffer is too small");
+        return 0u;
+    }
+    if (desc->format != BH_IMAGE_FORMAT_BGRA8 && desc->format != BH_IMAGE_FORMAT_RGBA8) {
+        bh_common_set_error("unsupported image format");
+        return 0u;
+    }
+    uint32_t flags = 0u;
+    if ((desc->flags & 1u) != 0u) {
+        flags |= BH_TEXTURE_PREMULTIPLIED;
+    }
+    if ((desc->flags & 2u) != 0u) {
+        flags |= BH_TEXTURE_FLIP_Y;
+    }
+    DXGI_FORMAT format = desc->format == BH_IMAGE_FORMAT_RGBA8 ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+    return bh_gfx_add_texture(BH_GFX_TEXTURE, desc->w, desc->h, format, pixels, flags);
+}
+
+uint64_t bh_gfx_target(const BhTargetDesc *desc) {
+    if (desc == NULL) {
+        return 0u;
+    }
+    if (desc->kind != BH_TARGET_CANVAS && desc->kind != BH_TARGET_SCRATCH) {
+        bh_common_set_error("preview, encoder and vcam targets come from their own open calls");
+        return 0u;
+    }
+    DXGI_FORMAT format = desc->format == BH_IMAGE_FORMAT_RGBA8 ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+    return bh_gfx_add_texture(BH_GFX_TARGET, desc->w, desc->h, format, NULL, BH_TEXTURE_PREMULTIPLIED);
+}
+
+void bh_gfx_release(uint64_t object) {
+    bh_gfx_lock();
+    BhGfxObject *found = (BhGfxObject *)bh_handle_get(object, BH_HANDLE_GFX);
+    if (found != NULL && (found->kind == BH_GFX_TEXTURE || found->kind == BH_GFX_TARGET)) {
+        bh_gfx_object_destroy_locked((BhGfxObject *)bh_handle_take(object, BH_HANDLE_GFX));
+    }
+    bh_gfx_unlock();
+}
+
+static BhConverter *bh_converter_create_locked(BhGfxObject *object) {
+    BhConverter *converter = (BhConverter *)calloc(1, sizeof(BhConverter));
+    if (converter == NULL) {
+        return NULL;
+    }
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC content = {0};
+    content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    content.InputWidth = object->width;
+    content.InputHeight = object->height;
+    content.OutputWidth = object->width;
+    content.OutputHeight = object->height;
+    content.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+    HRESULT result = ID3D11VideoDevice_CreateVideoProcessorEnumerator(g_gfx.video_device, &content, &converter->enumerator);
+    if (SUCCEEDED(result)) {
+        result = ID3D11VideoDevice_CreateVideoProcessor(g_gfx.video_device, converter->enumerator, 0, &converter->processor);
+    }
+    if (SUCCEEDED(result)) {
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input = {0};
+        input.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        result = ID3D11VideoDevice_CreateVideoProcessorInputView(g_gfx.video_device, (ID3D11Resource *)object->texture,
+                                                                 converter->enumerator, &input, &converter->input);
+    }
+    if (FAILED(result)) {
+        bh_win_fail("video processor", result);
+        bh_converter_destroy(converter);
+        return NULL;
+    }
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE rgb = {0};
+    rgb.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE bt709_limited = {0};
+    bt709_limited.YCbCr_Matrix = 1;
+    bt709_limited.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+    ID3D11VideoContext_VideoProcessorSetStreamColorSpace(g_gfx.video_context, converter->processor, 0, &rgb);
+    ID3D11VideoContext_VideoProcessorSetOutputColorSpace(g_gfx.video_context, converter->processor, &bt709_limited);
+    ID3D11VideoContext_VideoProcessorSetStreamFrameFormat(g_gfx.video_context, converter->processor, 0,
+                                                          D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+    ID3D11VideoContext_VideoProcessorSetStreamAutoProcessingMode(g_gfx.video_context, converter->processor, 0, FALSE);
+    return converter;
+}
+
+static ID3D11VideoProcessorOutputView *bh_converter_output_locked(BhConverter *converter, ID3D11Texture2D *texture, uint32_t slice) {
+    for (uint32_t i = 0; i < converter->output_count; ++i) {
+        if (converter->outputs[i].texture == texture && converter->outputs[i].slice == slice) {
+            return converter->outputs[i].view;
+        }
+    }
+    if (converter->output_count == BH_OUTPUT_VIEWS) {
+        for (uint32_t i = 0; i < converter->output_count; ++i) {
+            BH_RELEASE(converter->outputs[i].view);
+        }
+        converter->output_count = 0u;
+    }
+    D3D11_TEXTURE2D_DESC texture_desc;
+    ID3D11Texture2D_GetDesc(texture, &texture_desc);
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC desc = {0};
+    if (texture_desc.ArraySize > 1) {
+        desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
+        desc.Texture2DArray.FirstArraySlice = slice;
+        desc.Texture2DArray.ArraySize = 1;
+    } else {
+        desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    }
+    ID3D11VideoProcessorOutputView *view = NULL;
+    HRESULT result = ID3D11VideoDevice_CreateVideoProcessorOutputView(g_gfx.video_device, (ID3D11Resource *)texture,
+                                                                      converter->enumerator, &desc, &view);
+    if (FAILED(result)) {
+        bh_win_fail("NV12 output view", result);
+        return NULL;
+    }
+    BhOutputView *slot = &converter->outputs[converter->output_count++];
+    slot->texture = texture;
+    slot->slice = slice;
+    slot->view = view;
+    return view;
+}
+
+static bool bh_gfx_encode_locked(BhGfxObject *object, const BhTargetPass *pass) {
+    if (object->converter == NULL) {
+        object->converter = bh_converter_create_locked(object);
+        if (object->converter == NULL) {
+            return false;
+        }
+    }
+    ID3D11Texture2D *nv12 = NULL;
+    uint32_t slice = 0u;
+    IMFSample *sample = bh_venc_acquire_surface(object->encoder, &nv12, &slice);
+    if (sample == NULL) {
+        g_gfx.skipped += 1u;
+        return true;
+    }
+    ID3D11VideoProcessorOutputView *output = bh_converter_output_locked(object->converter, nv12, slice);
+    HRESULT result = E_FAIL;
+    if (output != NULL) {
+        D3D11_VIDEO_PROCESSOR_STREAM stream = {0};
+        stream.Enable = TRUE;
+        stream.pInputSurface = object->converter->input;
+        result = ID3D11VideoContext_VideoProcessorBlt(g_gfx.video_context, object->converter->processor, output, 0, 1, &stream);
+    }
+    ID3D11Texture2D_Release(nv12);
+    if (FAILED(result)) {
+        bh_venc_discard_surface(sample);
+        if (output != NULL) {
+            bh_win_fail("VideoProcessorBlt", result);
+        }
+        return false;
+    }
+    g_gfx.skipped += bh_venc_commit_surface(object->encoder, sample, pass->pts_ns, (pass->flags & BH_PASS_KEYFRAME) != 0u);
+    return true;
+}
+
+static bool bh_gfx_draw_item_locked(const BhDrawItem *item, const BhGfxObject *source, uint32_t width, uint32_t height) {
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (FAILED(ID3D11DeviceContext_Map(g_gfx.context, (ID3D11Resource *)g_gfx.constants, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        return false;
+    }
+    BhItemConstants *constants = (BhItemConstants *)mapped.pData;
+    memset(constants, 0, sizeof(*constants));
+    constants->row_x[0] = item->xform[0];
+    constants->row_x[1] = item->xform[2];
+    constants->row_x[2] = item->xform[4];
+    constants->row_y[0] = item->xform[1];
+    constants->row_y[1] = item->xform[3];
+    constants->row_y[2] = item->xform[5];
+    constants->target_width = (float)width;
+    constants->target_height = (float)height;
+    constants->opacity = item->opacity;
+    constants->mode = ((source->flags & BH_TEXTURE_OPAQUE) != 0u ? BH_SHADER_OPAQUE : 0u) |
+                      ((source->flags & (BH_TEXTURE_PREMULTIPLIED | BH_TEXTURE_OPAQUE)) != 0u ? BH_SHADER_PREMULTIPLIED : 0u);
+    bool full_uv = item->uv[0] == 0.0f && item->uv[1] == 0.0f && item->uv[2] == 0.0f && item->uv[3] == 0.0f;
+    float left = full_uv ? 0.0f : item->uv[0];
+    float top = full_uv ? 0.0f : item->uv[1];
+    float right = full_uv ? 1.0f : item->uv[2];
+    float bottom = full_uv ? 1.0f : item->uv[3];
+    bool flip = (source->flags & BH_TEXTURE_FLIP_Y) != 0u;
+    constants->uv[0] = left;
+    constants->uv[1] = flip ? 1.0f - top : top;
+    constants->uv[2] = right;
+    constants->uv[3] = flip ? 1.0f - bottom : bottom;
+    ID3D11DeviceContext_Unmap(g_gfx.context, (ID3D11Resource *)g_gfx.constants, 0);
+
+    D3D11_RECT scissor = {0, 0, (LONG)width, (LONG)height};
+    if (item->scissor[2] != 0u && item->scissor[3] != 0u) {
+        scissor.left = (LONG)item->scissor[0];
+        scissor.top = (LONG)item->scissor[1];
+        scissor.right = (LONG)(item->scissor[0] + item->scissor[2]);
+        scissor.bottom = (LONG)(item->scissor[1] + item->scissor[3]);
+    }
+    ID3D11DeviceContext_RSSetScissorRects(g_gfx.context, 1, &scissor);
+    uint32_t blend = item->blend < BH_BLEND_MODES ? item->blend : 0u;
+    ID3D11DeviceContext_OMSetBlendState(g_gfx.context, g_gfx.blend_states[blend], NULL, 0xffffffffu);
+    ID3D11SamplerState *sampler = item->sampler == 0u ? g_gfx.point_sampler : g_gfx.linear_sampler;
+    ID3D11DeviceContext_PSSetSamplers(g_gfx.context, 0, 1, &sampler);
+    ID3D11ShaderResourceView *view = source->shader_view;
+    ID3D11DeviceContext_PSSetShaderResources(g_gfx.context, 0, 1, &view);
+    ID3D11DeviceContext_Draw(g_gfx.context, 4, 0);
+    return true;
+}
+
+static void bh_gfx_unbind_locked(void) {
+    ID3D11ShaderResourceView *no_view = NULL;
+    ID3D11DeviceContext_PSSetShaderResources(g_gfx.context, 0, 1, &no_view);
+    ID3D11DeviceContext_OMSetRenderTargets(g_gfx.context, 0, NULL, NULL);
+}
+
+static void bh_gfx_bind_pipeline_locked(void) {
+    ID3D11DeviceContext_ClearState(g_gfx.context);
+    ID3D11DeviceContext_IASetPrimitiveTopology(g_gfx.context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    ID3D11DeviceContext_VSSetShader(g_gfx.context, g_gfx.vertex_shader, NULL, 0);
+    ID3D11DeviceContext_VSSetConstantBuffers(g_gfx.context, 0, 1, &g_gfx.constants);
+    ID3D11DeviceContext_PSSetShader(g_gfx.context, g_gfx.pixel_shader, NULL, 0);
+    ID3D11DeviceContext_PSSetConstantBuffers(g_gfx.context, 0, 1, &g_gfx.constants);
+    ID3D11DeviceContext_RSSetState(g_gfx.context, g_gfx.rasterizer);
+}
+
+static bool bh_gfx_reject(const char *message) {
+    bh_common_set_error(message);
+    return false;
+}
+
+static bool bh_gfx_pass_locked(const BhTargetPass *pass, const BhDrawItem *items, size_t n_items,
+                               BhPreview **presents, uint32_t *present_count) {
+    BhGfxObject *target = (BhGfxObject *)bh_handle_get(pass->target, BH_HANDLE_GFX);
+    if (target == NULL || target->kind == BH_GFX_TEXTURE) {
+        return bh_gfx_reject("pass target is not a render target");
+    }
+    if ((uint64_t)pass->first_item + pass->item_count > n_items) {
+        return bh_gfx_reject("pass item range is out of bounds");
+    }
+    bool encodes = target->kind == BH_GFX_ENCODER_TARGET;
+    if (pass->convert != BH_CONVERT_NONE && !(encodes && pass->convert == BH_CONVERT_NV12)) {
+        return bh_gfx_reject("only NV12 conversion on encoder targets is supported");
+    }
+    ID3D11RenderTargetView *view = target->target_view;
+    uint32_t width = target->width;
+    uint32_t height = target->height;
+    if (target->kind == BH_GFX_PREVIEW && !bh_preview_begin_locked(target->preview, &view, &width, &height)) {
+        return true;
+    }
+    D3D11_VIEWPORT viewport = {0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f};
+    ID3D11DeviceContext_OMSetRenderTargets(g_gfx.context, 1, &view, NULL);
+    ID3D11DeviceContext_RSSetViewports(g_gfx.context, 1, &viewport);
+    if (pass->load == 0u) {
+        ID3D11DeviceContext_ClearRenderTargetView(g_gfx.context, view, pass->clear);
+    }
+    bool ok = true;
+    for (uint32_t i = 0; i < pass->item_count && ok; ++i) {
+        const BhDrawItem *item = &items[pass->first_item + i];
+        const BhGfxObject *source = (const BhGfxObject *)bh_handle_get(item->texture, BH_HANDLE_GFX);
+        if (item->effect != 0u) {
+            ok = bh_gfx_reject("custom effects are not implemented on windows yet");
+        } else if (source != NULL && source != target && source->shader_view != NULL) {
+            ok = bh_gfx_draw_item_locked(item, source, width, height);
+        }
+    }
+    bh_gfx_unbind_locked();
+    if (ok && encodes && (pass->flags & BH_PASS_ENCODE) != 0u) {
+        ok = bh_gfx_encode_locked(target, pass);
+    }
+    if (ok && target->kind == BH_GFX_PREVIEW && (pass->flags & BH_PASS_PRESENT) != 0u && *present_count < BH_MAX_PRESENTS) {
+        presents[(*present_count)++] = target->preview;
+    }
+    return ok;
+}
+
+static void bh_gfx_collect_timings_locked(void) {
+    for (uint32_t i = 0; i < BH_QUERY_SLOTS; ++i) {
+        BhTimingQuery *query = &g_gfx.queries[i];
+        if (!query->pending) {
+            continue;
+        }
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint;
+        UINT64 begin = 0;
+        UINT64 end = 0;
+        UINT flags = D3D11_ASYNC_GETDATA_DONOTFLUSH;
+        if (ID3D11DeviceContext_GetData(g_gfx.context, (ID3D11Asynchronous *)query->disjoint, &disjoint, sizeof(disjoint), flags) != S_OK ||
+            ID3D11DeviceContext_GetData(g_gfx.context, (ID3D11Asynchronous *)query->begin, &begin, sizeof(begin), flags) != S_OK ||
+            ID3D11DeviceContext_GetData(g_gfx.context, (ID3D11Asynchronous *)query->end, &end, sizeof(end), flags) != S_OK) {
+            continue;
+        }
+        query->pending = false;
+        if (!disjoint.Disjoint && disjoint.Frequency != 0 && end > begin) {
+            g_gfx.timing_samples[g_gfx.timing_count % BH_TIMING_SAMPLES] =
+                (uint64_t)((double)(end - begin) * 1.0e9 / (double)disjoint.Frequency);
+            g_gfx.timing_count += 1u;
+        }
+    }
+}
+
+uint64_t bh_gfx_submit(
+    const BhFramePlanHead *head,
+    const BhTargetPass *passes,
+    size_t n_passes,
+    const BhDrawItem *items,
+    size_t n_items,
+    const uint8_t *uniforms,
+    size_t n_uniforms
+) {
+    (void)uniforms;
+    (void)n_uniforms;
+    if (head == NULL || head->abi != BH_ABI_VERSION) {
+        bh_common_set_error("invalid frame plan ABI");
+        return 0u;
+    }
+    if (n_passes == 0u) {
+        bh_gfx_lock();
+        uint64_t fence = ++g_gfx.frames;
+        bh_gfx_unlock();
+        return fence;
+    }
+    if (passes == NULL || (items == NULL && n_items != 0u)) {
+        bh_common_set_error("frame plan slices are missing");
+        return 0u;
+    }
+    if (!bh_gfx_ensure_device()) {
+        return 0u;
+    }
+    bh_gfx_lock();
+    bh_gfx_collect_timings_locked();
+    BhTimingQuery *query = &g_gfx.queries[g_gfx.next_query];
+    bool timed = !query->pending;
+    if (timed) {
+        ID3D11DeviceContext_Begin(g_gfx.context, (ID3D11Asynchronous *)query->disjoint);
+    }
+    bh_gfx_bind_pipeline_locked();
+    if (timed) {
+        ID3D11DeviceContext_End(g_gfx.context, (ID3D11Asynchronous *)query->begin);
+    }
+    BhPreview *presents[BH_MAX_PRESENTS];
+    uint32_t present_count = 0u;
+    bool ok = true;
+    for (size_t i = 0; i < n_passes && ok; ++i) {
+        ok = bh_gfx_pass_locked(&passes[i], items, n_items, presents, &present_count);
+    }
+    if (timed) {
+        ID3D11DeviceContext_End(g_gfx.context, (ID3D11Asynchronous *)query->end);
+        ID3D11DeviceContext_End(g_gfx.context, (ID3D11Asynchronous *)query->disjoint);
+        query->pending = true;
+        g_gfx.next_query = (g_gfx.next_query + 1u) % BH_QUERY_SLOTS;
+    }
+    for (uint32_t i = 0; i < present_count; ++i) {
+        if (!bh_preview_present_locked(presents[i])) {
+            g_gfx.skipped += 1u;
+        }
+    }
+    ID3D11DeviceContext_Flush(g_gfx.context);
+    HRESULT removed = ID3D11Device_GetDeviceRemovedReason(g_gfx.device);
+    if (FAILED(removed)) {
+        bh_win_event(BH_EV_GPU_LOST, (uint32_t)removed, 0u, 0u);
+        bh_win_fail("GPU device", removed);
+        ok = false;
+    }
+    uint64_t fence = 0u;
+    if (ok) {
+        fence = ++g_gfx.frames;
+        if (head->deadline_ns != 0u && bh_now_ns() > head->deadline_ns) {
+            g_gfx.late += 1u;
+        }
+    }
+    bh_gfx_unlock();
+    return fence;
+}
+
+static int bh_compare_u64(const void *left, const void *right) {
+    uint64_t a = *(const uint64_t *)left;
+    uint64_t b = *(const uint64_t *)right;
+    return a < b ? -1 : a > b ? 1 : 0;
+}
+
+uint32_t bh_gfx_stats(BhGfxStats *out) {
+    if (out == NULL) {
+        return 0u;
+    }
+    memset(out, 0, sizeof(*out));
+    bh_gfx_lock();
+    if (g_gfx.context != NULL) {
+        bh_gfx_collect_timings_locked();
+    }
+    out->frames = g_gfx.frames;
+    out->skipped = g_gfx.skipped;
+    out->late = g_gfx.late;
+    out->texture_bytes = g_gfx.texture_bytes;
+    uint64_t sorted[BH_TIMING_SAMPLES];
+    size_t count = g_gfx.timing_count < BH_TIMING_SAMPLES ? (size_t)g_gfx.timing_count : BH_TIMING_SAMPLES;
+    memcpy(sorted, g_gfx.timing_samples, count * sizeof(uint64_t));
+    bh_gfx_unlock();
+    if (count > 0u) {
+        qsort(sorted, count, sizeof(uint64_t), bh_compare_u64);
+        out->gpu_ns_p50 = sorted[(count - 1u) / 2u];
+        out->gpu_ns_p99 = sorted[(count - 1u) * 99u / 100u];
+    }
+    return 1u;
+}

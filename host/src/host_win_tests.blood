@@ -1,0 +1,316 @@
+namespace bobs.host;
+
+priv const WINDOWS_OS: u32 = 2u32
+priv const CANVAS_WIDTH: u32 = 1280u32
+priv const CANVAS_HEIGHT: u32 = 720u32
+priv const IMAGE_SIDE: u32 = 256u32
+priv const FRAME_COUNT: u64 = 60u64
+priv const AUDIO_CHUNKS: u64 = 50u64
+priv const AUDIO_CHUNK_FRAMES: u64 = 480u64
+priv const DRAIN_ENCODER: u32 = 3u32
+
+priv fn win_caps() -> bobs.hostabi.BhCaps needs { Sys } {
+    let caps = bobs.hostabi.BhCaps {
+        os: 0u32,
+        gfx_api: 0u32,
+        encoders: 0u64,
+        engines: 0u64,
+        features: 0u64,
+        max_texture: 0u32,
+        reserved: 0u32
+    }
+    let _ = Sys.caps(mut caps)
+    caps
+}
+
+priv fn win_checker_pixels() -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    for y in 0u32..IMAGE_SIDE {
+        for x in 0u32..IMAGE_SIDE {
+            let light = ((x / 32u32) + (y / 32u32)) % 2u32 == 0u32
+            pixels.push(if light { 218u8 } else { 60u8 })
+            pixels.push(if light { 229u8 } else { 44u8 })
+            pixels.push(if light { 235u8 } else { 155u8 })
+            pixels.push(255u8)
+        }
+    }
+    pixels
+}
+
+priv fn win_item(texture: u64, width: f32, height: f32, left: f32, top: f32, opacity: f32) -> bobs.hostabi.BhDrawItem {
+    bobs.hostabi.BhDrawItem {
+        texture,
+        aux_texture: 0u64,
+        effect: 0u32,
+        uniform_off: 0u32,
+        uniform_len: 0u32,
+        blend: 0u32,
+        sampler: 1u32,
+        flags: 0u32,
+        opacity,
+        reserved: 0u32,
+        xform: [width, 0.0, 0.0, height, left, top],
+        uv: [0.0, 0.0, 1.0, 1.0],
+        scissor: [0u32, 0u32, 0u32, 0u32]
+    }
+}
+
+priv fn win_pass(target: u64, pts_ns: u64, first_item: u32, item_count: u32, convert: u32, flags: u32) -> bobs.hostabi.BhTargetPass {
+    bobs.hostabi.BhTargetPass {
+        target,
+        pts_ns,
+        first_item,
+        item_count,
+        load: 0u32,
+        convert,
+        flags,
+        reserved: 0u32,
+        clear: [0.04, 0.035, 0.035, 1.0]
+    }
+}
+
+@derive(Copy)
+priv struct WinEncoded {
+    pub packets: u64
+    pub bytes: u64
+    pub keyframes: u64
+    pub ordered: bool
+    pub starts_with_parameters: bool
+    pub last_pts_ns: i64
+}
+
+priv fn win_starts_with_parameter_set(bytes: [u8], size: u64) -> bool {
+    for i in 0u64..size {
+        if i + 4u64 > size {
+            return false
+        }
+        if bytes[i] == 0u8 && bytes[i + 1u64] == 0u8 && bytes[i + 2u64] == 1u8 {
+            let kind = bytes[i + 3u64] % 32u8
+            if kind == 7u8 {
+                return true
+            }
+            if kind >= 1u8 && kind <= 5u8 {
+                return false
+            }
+        }
+    }
+    false
+}
+
+priv fn win_collect(queue: u32, encoder: u64, mut total: WinEncoded) needs { bobs.port.Packets } {
+    let empty = bobs.hostabi.BhPacket {
+        encoder: 0u64,
+        pts_ns: 0i64,
+        dts_ns: 0i64,
+        offset: 0u32,
+        size: 0u32,
+        flags: 0u32,
+        track: 0u32
+    }
+    let heads: Vec<bobs.hostabi.BhPacket> = []
+    for _ in 0u64..64u64 {
+        heads.push(empty)
+    }
+    let bytes: Vec<u8> = []
+    bytes.resize_u8(4194304u64, 0u8)
+    loop (reading: bool = true) {
+        if !reading {
+            break
+        }
+        let count = bobs.port.Packets.read(queue, mut heads, mut bytes)
+        for i in 0u64..count {
+            let head = heads[i]
+            assert head.encoder == encoder
+            assert head.size > 0u32
+            if total.packets == 0u64 {
+                total.starts_with_parameters = win_starts_with_parameter_set(bytes, head.size.to_u64())
+            } else if head.pts_ns <= total.last_pts_ns {
+                total.ordered = false
+            }
+            total.last_pts_ns = head.pts_ns
+            total.packets = total.packets + 1u64
+            total.bytes = total.bytes + head.size.to_u64()
+            if head.flags % 2u32 == 1u32 {
+                total.keyframes = total.keyframes + 1u64
+            }
+        }
+        continue(count > 0u64)
+    }
+}
+
+priv fn win_empty_total() -> WinEncoded {
+    WinEncoded { packets: 0u64, bytes: 0u64, keyframes: 0u64, ordered: true, starts_with_parameters: false, last_pts_ns: 0i64 }
+}
+
+priv fn win_has_desktop() -> bool needs { bobs.port.Sources } {
+    let display = bobs.hostabi.BhSourceDesc {
+        kind: bobs.hostabi.SRC_DISPLAY,
+        flags: 0u32,
+        w: 0u32,
+        h: 0u32,
+        fps_num: 60u32,
+        fps_den: 1u32,
+        device: 0u64
+    }
+    let config: Vec<u8> = []
+    match try bobs.port.Sources.open(display, config) {
+        .Ok(source) => {
+            bobs.port.Sources.close(source)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn win_encoder_desc(nvenc_present: bool) -> bobs.hostabi.BhVideoEncDesc {
+    bobs.hostabi.BhVideoEncDesc {
+        codec: bobs.hostabi.CODEC_H264,
+        backend: if nvenc_present { bobs.hostabi.BACKEND_NVENC } else { bobs.hostabi.BACKEND_AUTO },
+        w: CANVAS_WIDTH,
+        h: CANVAS_HEIGHT,
+        fps_num: 60u32,
+        fps_den: 1u32,
+        bitrate_kbps: 6000u32,
+        max_kbps: 6000u32,
+        keyint_frames: 30u32,
+        bframes: 0u32,
+        rate_control: 0u32,
+        profile: 0u32,
+        format: 0u32,
+        color: 0u32,
+        flags: 0u32,
+        queue: 0u32
+    }
+}
+
+priv fn win_video_pipeline(nvenc_present: bool, desktop: bool) needs { bobs.port.Clock, bobs.port.Gfx, bobs.port.Encoders, bobs.port.Packets } fails { bobs.port.HostError } {
+    let image = bobs.port.Gfx.create_image(
+        bobs.hostabi.BhImageDesc { w: IMAGE_SIDE, h: IMAGE_SIDE, format: 0u32, flags: 0u32 },
+        win_checker_pixels()
+    )?
+    let canvas = bobs.port.Gfx.create_target(
+        bobs.hostabi.BhTargetDesc {
+            kind: bobs.hostabi.TARGET_CANVAS,
+            format: 0u32,
+            w: CANVAS_WIDTH,
+            h: CANVAS_HEIGHT,
+            color: 0u32,
+            flags: 0u32,
+            owner: 0u64
+        }
+    )?
+    let encoder = bobs.port.Handle { raw: 0u64 }
+    let encoder_target = bobs.port.Handle { raw: 0u64 }
+    match try bobs.port.Encoders.open_video(win_encoder_desc(nvenc_present)) {
+        .Ok(opened) => {
+            encoder = opened
+            encoder_target = bobs.port.Encoders.video_target(opened)?
+        }
+        .Err(_) => {
+            assert !desktop
+        }
+    }
+    let encoding = encoder.raw != 0u64
+    let clock = bobs.port.Clock.open(bobs.base.Rational { num: 60u32, den: 1u32 })?
+    let before = bobs.port.Gfx.stats()
+    let total = win_empty_total()
+    for frame in 0u64..FRAME_COUNT {
+        let tick = bobs.port.Clock.wait(clock)
+        let slide = frame.to_u32().to_f32() * 16.0
+        let items: Vec<bobs.hostabi.BhDrawItem> = [
+            win_item(image.raw, 1280.0, 720.0, 0.0, 0.0, 1.0),
+            win_item(image.raw, 200.0, 200.0, slide, 260.0, 0.75),
+            win_item(canvas.raw, 1280.0, 720.0, 0.0, 0.0, 1.0)
+        ]
+        let passes: Vec<bobs.hostabi.BhTargetPass> = [
+            win_pass(canvas.raw, tick.target_ns, 0u32, 2u32, bobs.hostabi.CONVERT_NONE, 0u32)
+        ]
+        if encoding {
+            passes.push(win_pass(encoder_target.raw, tick.target_ns, 2u32, 1u32, bobs.hostabi.CONVERT_NV12, bobs.hostabi.PASS_ENCODE))
+        }
+        let head = bobs.hostabi.BhFramePlanHead {
+            abi: bobs.hostabi.ABI_VERSION,
+            pass_count: if encoding { 2u32 } else { 1u32 },
+            item_count: 3u32,
+            uniform_bytes: 0u32,
+            tick_index: tick.index,
+            deadline_ns: tick.target_ns + 16666667u64
+        }
+        let uniforms: Vec<u8> = []
+        let fence = bobs.port.Gfx.submit(head, passes, items, uniforms)?
+        assert fence.raw == before.frames + frame + 1u64
+        win_collect(0u32, encoder.raw, mut total)
+    }
+    if encoding {
+        assert bobs.port.Encoders.control_video(encoder, DRAIN_ENCODER, 0u64)
+        win_collect(0u32, encoder.raw, mut total)
+    }
+    let stats = bobs.port.Gfx.stats()
+    assert stats.frames - before.frames == FRAME_COUNT
+    assert stats.readback_bytes == 0u64
+    assert stats.gpu_ns_p50 > 0u64
+    assert stats.gpu_ns_p99 >= stats.gpu_ns_p50
+    assert stats.texture_bytes > 0u64
+    if encoding {
+        assert total.packets + (stats.skipped - before.skipped) == FRAME_COUNT
+        assert total.packets >= FRAME_COUNT / 2u64
+        assert total.bytes > 0u64
+        assert total.keyframes >= 1u64
+        assert total.ordered
+        assert total.starts_with_parameters
+        bobs.port.Encoders.close(encoder)
+    }
+    bobs.port.Clock.close(clock)
+    bobs.port.Gfx.release(canvas)
+    bobs.port.Gfx.release(image)
+    assert bobs.port.Gfx.stats().texture_bytes == 0u64
+}
+
+priv fn win_audio_pipeline() needs { bobs.port.Encoders, bobs.port.Packets } fails { bobs.port.HostError } {
+    let encoder = bobs.port.Encoders.open_audio(
+        bobs.hostabi.BhAudioEncDesc { codec: bobs.hostabi.CODEC_AAC, rate: 48000u32, channels: 2u32, bitrate_kbps: 128u32, track: 1u32, queue: 1u32 }
+    )?
+    let total = win_empty_total()
+    for chunk in 0u64..AUDIO_CHUNKS {
+        let pcm: Vec<f32> = []
+        for sample in 0u64..AUDIO_CHUNK_FRAMES {
+            let level: f32 = if (sample / 48u64) % 2u64 == 0u64 { 0.25 } else { -0.25 }
+            pcm.push(level)
+            pcm.push(level)
+        }
+        assert bobs.port.Encoders.push_audio(encoder, pcm, chunk * 10000000u64)
+        win_collect(1u32, encoder.raw, mut total)
+    }
+    assert total.packets >= 20u64
+    assert total.bytes > 0u64
+    assert total.ordered
+    bobs.port.Encoders.close(encoder)
+}
+
+priv fn win_optional_devices() needs { bobs.port.AudioIo, bobs.port.Preview, bobs.port.Web } {
+    let loopback = bobs.hostabi.BhAudioDesc { kind: bobs.hostabi.AUDIO_LOOPBACK, rate: 48000u32, channels: 2u32, quantum: 480u32, app: 0u64 }
+    let default_device: Vec<u8> = []
+    match try bobs.port.AudioIo.open(loopback, default_device) {
+        .Ok(port) => bobs.port.AudioIo.close(port)
+        .Err(_) => {}
+    }
+    let without_window = try bobs.port.Preview.open(0u64, bobs.hostabi.BhRect { x: 0i32, y: 0i32, w: 640u32, h: 360u32 })
+    assert without_window.is_err()
+    let missing_library: Vec<u8> = []
+    assert !bobs.port.Web.load_engine(bobs.hostabi.ENGINE_SERVO, missing_library)
+}
+
+test "windows composites on the GPU and encodes in hardware without readback" {
+    provide { Sys, Live } {
+        let init_cfg = bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }
+        assert Sys.init(init_cfg) == 1u32
+        let caps = win_caps()
+        if caps.os == WINDOWS_OS {
+            let nvenc_present = (caps.encoders / (1u64 << bobs.hostabi.BACKEND_NVENC.to_u64())) % 2u64 == 1u64
+            win_video_pipeline(nvenc_present, win_has_desktop())?
+            win_audio_pipeline()?
+            win_optional_devices()
+        }
+        Sys.shutdown()
+    }
+}
