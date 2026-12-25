@@ -360,3 +360,391 @@ test "meter slots round trip decibels in millibel steps" {
     assert close_to(decode_meter_db(encode_meter_db(-18.5)), -18.5, 0.001)
     assert close_to(decode_meter_db(encode_meter_db(3.25)), 3.25, 0.001)
 }
+
+priv fn settled_level(mut mixer: Mixer, meters: MeterBank, level: f32, quanta: u64) -> f32 fails { MixError } {
+    let pcm = constant_pcm(QUANTUM_FRAMES, level, level)
+    run_constant(mut mixer, meters, 0u64, pcm.view_of(), quanta)?
+    mixer.track_output(0u64)[QUANTUM_SAMPLES - CHANNEL_COUNT]
+}
+
+priv fn single_filter_mixer(kind: FilterKind) -> Mixer fails { MixError } {
+    let mixer = default_mixer(1u64)?
+    mixer.add_filter(0u64, kind)?
+    mixer
+}
+
+priv fn fill_sine(mut pcm: [f32], first_frame: u64, frequency_hz: u64, amplitude: f32) {
+    let rate = SAMPLE_RATE_HZ.to_u64()
+    for frame in 0u64..pcm.len() / CHANNEL_COUNT {
+        let phase = (((first_frame + frame) * frequency_hz) % rate).to_f32() / rate.to_f32()
+        let value = amplitude * std.f32.sin(phase * std.f32.TAU)
+        pcm[frame * CHANNEL_COUNT] = value
+        pcm[frame * CHANNEL_COUNT + 1u64] = value
+    }
+}
+
+priv fn sine_gain_db(kind: FilterKind, frequency_hz: u64) -> f32 fails { MixError } {
+    let mixer = single_filter_mixer(kind)?
+    let meters = MeterBank.new(1u64)
+    let pcm = silent_pcm(QUANTUM_FRAMES)
+    let amplitude: f32 = 0.02
+    let sum_of_squares: f64 = 0.0f64
+    for quantum in 0u64..70u64 {
+        fill_sine(mut pcm.items.slice_mut(0u64, pcm.len()), quantum * QUANTUM_FRAMES, frequency_hz, amplitude)
+        mixer.push(0u64, pcm.view_of())?
+        mixer.mix_quantum(meters)
+        if quantum >= 60u64 {
+            let output = mixer.track_output(0u64)
+            for frame in 0u64..QUANTUM_FRAMES {
+                let sample = output[frame * CHANNEL_COUNT].to_f64()
+                sum_of_squares += sample * sample
+            }
+        }
+    }
+    let rms = std.f32.sqrt((sum_of_squares / (10u64 * QUANTUM_FRAMES).to_f64()).to_f32())
+    linear_to_db(rms) - linear_to_db(amplitude / std.f32.sqrt(2.0))
+}
+
+priv fn check_eq_response(params: ThreeBandEqParams, low: f32, mid: f32, high: f32) fails { MixError } {
+    let kind = FilterKind.ThreeBandEq { params }
+    assert close_to(sine_gain_db(kind, 80u64)?, low, 0.05)
+    assert close_to(sine_gain_db(kind, 1_000u64)?, mid, 0.05)
+    assert close_to(sine_gain_db(kind, 12_000u64)?, high, 0.05)
+}
+
+test "the expander attenuates below its threshold and passes signals above it" {
+    let params = ExpanderParams { threshold_db: -30.0, ratio: 4.0 }
+    let mixer = single_filter_mixer(FilterKind.Expander { params })?
+    let meters = MeterBank.new(1u64)
+    assert close_to(linear_to_db(settled_level(mut mixer, meters, 0.01, 100u64)?), -70.0, 0.1)
+    assert close_to(settled_level(mut mixer, meters, 0.5, 100u64)?, 0.5, 0.0001)
+    assert close_to(linear_to_db(settled_level(mut mixer, meters, 0.01, 100u64)?), -70.0, 0.1)
+}
+
+test "the expander gate preset cuts deeper than the expander preset and stops at sixty decibels" {
+    assert ExpanderParams.for_preset(ExpanderPreset.Expander).ratio == 2.0
+    assert ExpanderParams.for_preset(ExpanderPreset.Gate).ratio == 10.0
+    let below: f32 = db_to_linear(-45.0)
+    let soft = single_filter_mixer(FilterKind.Expander { params: ExpanderParams.for_preset(ExpanderPreset.Expander) })?
+    let hard = single_filter_mixer(FilterKind.Expander { params: ExpanderParams.for_preset(ExpanderPreset.Gate) })?
+    let meters = MeterBank.new(1u64)
+    assert close_to(linear_to_db(settled_level(mut soft, meters, below, 200u64)?), -50.0, 0.1)
+    assert close_to(linear_to_db(settled_level(mut hard, meters, below, 200u64)?), -90.0, 0.1)
+    assert close_to(linear_to_db(settled_level(mut hard, meters, db_to_linear(-55.0), 200u64)?), -115.0, 0.2)
+}
+
+test "the expander peak detector reads a sine higher than the rms detector does" {
+    let threshold_db = linear_to_db(0.02) - 1.5
+    let peak = ExpanderParams { threshold_db, ratio: 4.0, detector: LevelDetector.Peak }
+    let rms = ExpanderParams { threshold_db, ratio: 4.0, detector: LevelDetector.Rms }
+    assert close_to(sine_gain_db(FilterKind.Expander { params: peak }, 1_000u64)?, 0.0, 0.05)
+    assert close_to(sine_gain_db(FilterKind.Expander { params: rms }, 1_000u64)?, -4.5, 0.2)
+}
+
+test "the upward compressor lifts quiet signals toward its threshold and leaves loud ones alone" {
+    let params = UpwardCompressorParams { threshold_db: -20.0, ratio: 2.0 }
+    let mixer = single_filter_mixer(FilterKind.UpwardCompressor { params })?
+    let meters = MeterBank.new(1u64)
+    assert close_to(linear_to_db(settled_level(mut mixer, meters, 0.01, 100u64)?), -30.0, 0.1)
+    assert close_to(settled_level(mut mixer, meters, 0.5, 100u64)?, 0.5, 0.0001)
+    assert close_to(linear_to_db(settled_level(mut mixer, meters, db_to_linear(-80.0), 200u64)?), -80.0, 0.1)
+    assert settled_level(mut mixer, meters, 0.0, 100u64)? == 0.0
+}
+
+test "dynamics output gain applies on top of the curve" {
+    let lifted = single_filter_mixer(FilterKind.UpwardCompressor { params: UpwardCompressorParams { output_gain_db: -6.0206 } })?
+    let expanded = single_filter_mixer(FilterKind.Expander { params: ExpanderParams { threshold_db: -30.0, output_gain_db: 6.0206 } })?
+    let meters = MeterBank.new(1u64)
+    assert close_to(settled_level(mut lifted, meters, 0.5, 100u64)?, 0.25, 0.0001)
+    assert close_to(settled_level(mut expanded, meters, 0.25, 100u64)?, 0.5, 0.0001)
+}
+
+test "a flat three band equalizer is sample exact and keeps the channels apart" {
+    let mixer = single_filter_mixer(FilterKind.ThreeBandEq { params: ThreeBandEqParams {} })?
+    let meters = MeterBank.new(1u64)
+    let pcm = constant_pcm(QUANTUM_FRAMES, 0.25, 0.0)
+    run_constant(mut mixer, meters, 0u64, pcm.view_of(), 5u64)?
+    let output = mixer.track_output(0u64)
+    for frame in 0u64..QUANTUM_FRAMES {
+        assert output[frame * CHANNEL_COUNT] == 0.25
+        assert output[frame * CHANNEL_COUNT + 1u64] == 0.0
+    }
+}
+
+test "the three band equalizer moves low, mid and high independently" {
+    check_eq_response(ThreeBandEqParams { low_db: 12.0 }, 8.225, 0.002, 0.0)?
+    check_eq_response(ThreeBandEqParams { low_db: -12.0 }, -8.225, -0.002, 0.0)?
+    check_eq_response(ThreeBandEqParams { mid_db: 12.0 }, 0.204, 12.0, 0.138)?
+    check_eq_response(ThreeBandEqParams { mid_db: -12.0 }, -0.204, -12.0, -0.138)?
+    check_eq_response(ThreeBandEqParams { high_db: 12.0 }, 0.0, 0.001, 8.597)?
+    check_eq_response(ThreeBandEqParams { high_db: -12.0 }, 0.0, -0.001, -8.597)?
+}
+
+test "three band equalizer gains are clamped to thirty decibels" {
+    check_eq_response(ThreeBandEqParams { low_db: 90.0 }, 18.609, 0.014, 0.0)?
+    check_eq_response(ThreeBandEqParams { high_db: -90.0 }, 0.0, -0.007, -19.269)?
+}
+
+priv struct SyncPair {
+    mixer: Mixer
+    meters: MeterBank
+    chunk: Vec<f32>
+    quanta: u64 = 0u64
+}
+
+priv fn sync_pair() -> SyncPair fails { MixError } {
+    let mixer = default_mixer(2u64)?
+    mixer.set_controls(1u64, StripControls { track_mask: 2u8 })?
+    SyncPair { mixer, meters: MeterBank.new(2u64), chunk: silent_pcm(QUANTUM_FRAMES) }
+}
+
+priv fn run_pair(mut pair: SyncPair, quanta: u64) fails { MixError } {
+    for _ in 0u64..quanta {
+        fill_stamped(mut pair.chunk.items.slice_mut(0u64, pair.chunk.len()), pair.quanta * QUANTUM_FRAMES)
+        pair.mixer.push(0u64, pair.chunk.view_of())?
+        pair.mixer.push(1u64, pair.chunk.view_of())?
+        pair.mixer.mix_quantum(pair.meters)
+        pair.quanta += 1u64
+    }
+}
+
+priv fn assert_delays(pair: SyncPair, first: u64, second: u64) fails { MixError } {
+    let undelayed = (pair.quanta - 2u64) * QUANTUM_FRAMES
+    assert stamped_frame(pair.mixer.track_output(0u64)[0u64]) == undelayed - first
+    assert stamped_frame(pair.mixer.track_output(1u64)[0u64]) == undelayed - second
+    assert pair.mixer.latency_frames(0u64)? == QUANTUM_FRAMES + first
+    assert pair.mixer.latency_frames(1u64)? == QUANTUM_FRAMES + second
+}
+
+test "a negative sync offset advances its strip ahead of neutral strips" {
+    let pair = sync_pair()?
+    pair.mixer.set_controls(1u64, StripControls { sync_offset_signed_frames: -600i64, track_mask: 2u8 })?
+    run_pair(mut pair, 8u64)?
+    assert_delays(pair, 600u64, 0u64)?
+
+    pair.mixer.set_controls(0u64, StripControls { sync_offset_frames: 240u64 })?
+    run_pair(mut pair, 4u64)?
+    assert_delays(pair, 840u64, 0u64)?
+
+    pair.mixer.set_controls(1u64, StripControls { sync_offset_frames: 600u64, sync_offset_signed_frames: -600i64, track_mask: 2u8 })?
+    run_pair(mut pair, 4u64)?
+    assert_delays(pair, 240u64, 0u64)?
+
+    pair.mixer.set_controls(0u64, StripControls { sync_offset_signed_frames: 100i64 })?
+    run_pair(mut pair, 4u64)?
+    assert_delays(pair, 100u64, 0u64)?
+}
+
+test "opposite full range sync offsets stay aligned" {
+    let pair = sync_pair()?
+    pair.mixer.set_controls(0u64, StripControls { sync_offset_frames: 48_000u64 })?
+    pair.mixer.set_controls(1u64, StripControls { sync_offset_signed_frames: -48_000i64, track_mask: 2u8 })?
+    run_pair(mut pair, 220u64)?
+    assert_delays(pair, 96_000u64, 0u64)?
+}
+
+test "signed sync offsets outside the configured range are refused" {
+    let mixer = default_mixer(1u64)?
+    let too_early = try mixer.set_controls(0u64, StripControls { sync_offset_signed_frames: -48_001i64 })
+    assert too_early.is_err()
+    let too_late = try mixer.set_controls(0u64, StripControls { sync_offset_signed_frames: 48_001i64 })
+    assert too_late.is_err()
+    let combined = try mixer.set_controls(0u64, StripControls { sync_offset_frames: 48_000u64, sync_offset_signed_frames: 1i64 })
+    assert combined.is_err()
+    mixer.set_controls(0u64, StripControls { sync_offset_frames: 48_000u64, sync_offset_signed_frames: -48_000i64 })?
+    assert mixer.latency_frames(0u64)? == 0u64
+}
+
+priv fn mix_levels(mut mixer: Mixer, meters: MeterBank, quanta: u64) fails { MixError } {
+    let first = constant_pcm(QUANTUM_FRAMES, 0.1, 0.1)
+    let second = constant_pcm(QUANTUM_FRAMES, 0.2, 0.2)
+    let third = constant_pcm(QUANTUM_FRAMES, 0.3, 0.3)
+    for _ in 0u64..quanta {
+        mixer.push(0u64, first.view_of())?
+        mixer.push(1u64, second.view_of())?
+        mixer.push(2u64, third.view_of())?
+        mixer.mix_quantum(meters)
+    }
+}
+
+priv fn assert_buses(mixer: Mixer, track: f32, monitor: f32) {
+    for index in 0u64..QUANTUM_SAMPLES {
+        assert close_to(mixer.track_output(0u64)[index], track, 0.000001)
+        assert close_to(mixer.monitor_output()[index], monitor, 0.000001)
+    }
+}
+
+test "monitor modes route each strip to tracks, the monitor bus, or both" {
+    let mixer = default_mixer(3u64)?
+    let meters = MeterBank.new(3u64)
+    mix_levels(mut mixer, meters, 4u64)?
+    assert_buses(mixer, 0.6, 0.0)
+
+    mixer.set_controls(1u64, StripControls { monitor_mode: MonitorMode.MonitorOnly })?
+    mixer.set_controls(2u64, StripControls { monitor_mode: MonitorMode.MonitorAndOutput })?
+    mix_levels(mut mixer, meters, 1u64)?
+    assert_buses(mixer, 0.4, 0.5)
+    assert close_to(meters.strip(1u64).peak_db, linear_to_db(0.2), 0.002)
+
+    mixer.set_controls(2u64, StripControls { monitor_mode: MonitorMode.MonitorAndOutput, muted: true })?
+    mix_levels(mut mixer, meters, 2u64)?
+    assert_buses(mixer, 0.1, 0.2)
+
+    mixer.set_controls(2u64, StripControls { monitor_mode: MonitorMode.MonitorAndOutput, muted: true, mute_monitor_when_muted: false })?
+    mix_levels(mut mixer, meters, 2u64)?
+    assert_buses(mixer, 0.1, 0.5)
+
+    mixer.set_controls(1u64, StripControls { monitor_mode: MonitorMode.MonitorOnly, gain_db: -6.0206 })?
+    mix_levels(mut mixer, meters, 2u64)?
+    assert_buses(mixer, 0.1, 0.4)
+
+    mixer.set_controls(1u64, StripControls {})?
+    mixer.set_controls(2u64, StripControls {})?
+    mix_levels(mut mixer, meters, 2u64)?
+    assert_buses(mixer, 0.6, 0.0)
+}
+
+test "meters hold the peak for twenty seconds, then let it fall, and integrate magnitude" {
+    let mixer = default_mixer(1u64)?
+    let meters = MeterBank.new(1u64)
+    assert meters.strip(0u64).peak_hold_db == SILENCE_DB
+    assert meters.strip(0u64).magnitude_db == SILENCE_DB
+    assert !meters.strip(0u64).clipped
+
+    let loud = constant_pcm(QUANTUM_FRAMES, 0.5, 0.5)
+    let quiet = constant_pcm(QUANTUM_FRAMES, 0.05, 0.05)
+    let loud_db = linear_to_db(0.5)
+    let quiet_db = linear_to_db(0.05)
+    run_constant(mut mixer, meters, 0u64, loud.view_of(), 400u64)?
+    assert close_to(meters.strip(0u64).peak_hold_db, loud_db, 0.002)
+    assert close_to(meters.strip(0u64).magnitude_db, loud_db, 0.01)
+
+    run_constant(mut mixer, meters, 0u64, quiet.view_of(), 31u64)?
+    assert close_to(meters.strip(0u64).peak_db, quiet_db, 0.002)
+    assert close_to(meters.strip(0u64).magnitude_db, -10.29, 0.1)
+
+    run_constant(mut mixer, meters, 0u64, quiet.view_of(), 1_970u64)?
+    assert close_to(meters.strip(0u64).peak_hold_db, loud_db, 0.002)
+    run_constant(mut mixer, meters, 0u64, quiet.view_of(), 40u64)?
+    assert close_to(meters.strip(0u64).peak_hold_db, loud_db - 40.0 * 0.2353, 0.01)
+    assert close_to(meters.track(0u64).peak_hold_db, loud_db - 40.0 * 0.2353, 0.01)
+    run_constant(mut mixer, meters, 0u64, quiet.view_of(), 80u64)?
+    assert close_to(meters.strip(0u64).peak_hold_db, quiet_db, 0.002)
+}
+
+test "the clip indicator latches for one second on strips and tracks" {
+    let mixer = default_mixer(1u64)?
+    let meters = MeterBank.new(1u64)
+    let hot = constant_pcm(QUANTUM_FRAMES, 1.5, 1.5)
+    let calm = constant_pcm(QUANTUM_FRAMES, 0.2, 0.2)
+    run_constant(mut mixer, meters, 0u64, hot.view_of(), 3u64)?
+    assert meters.strip(0u64).clipped
+    assert meters.track(0u64).clipped
+    run_constant(mut mixer, meters, 0u64, calm.view_of(), 90u64)?
+    assert meters.strip(0u64).clipped
+    assert meters.track(0u64).clipped
+    run_constant(mut mixer, meters, 0u64, calm.view_of(), 20u64)?
+    assert !meters.strip(0u64).clipped
+    assert !meters.track(0u64).clipped
+}
+
+priv fn assert_finite_output(mixer: Mixer, meters: MeterBank) {
+    for index in 0u64..QUANTUM_SAMPLES {
+        assert std.f32.is_finite(mixer.track_output(0u64)[index])
+        assert std.f32.is_finite(mixer.monitor_output()[index])
+    }
+    let reading = meters.strip(0u64)
+    assert std.f32.is_finite(reading.peak_hold_db)
+    assert std.f32.is_finite(reading.magnitude_db)
+}
+
+priv fn hostile_pcm() -> Vec<f32> {
+    let pcm = constant_pcm(QUANTUM_FRAMES, 0.3, 0.3)
+    pcm[0u64] = std.f32.NAN
+    pcm[1u64] = std.f32.INFINITY
+    pcm[2u64] = std.f32.NEG_INFINITY
+    pcm[3u64] = std.f32.MAX
+    pcm
+}
+
+test "non finite parameters and samples never escape the new filters" {
+    let mixer = default_mixer(1u64)?
+    let meters = MeterBank.new(1u64)
+    let nan = std.f32.NAN
+    let infinite = std.f32.INFINITY
+    mixer.set_controls(0u64, StripControls { monitor_mode: MonitorMode.MonitorAndOutput })?
+    mixer.add_filter(0u64, FilterKind.Expander { params: ExpanderParams { threshold_db: nan, ratio: infinite, attack_ms: nan, release_ms: infinite, output_gain_db: nan } })?
+    mixer.add_filter(0u64, FilterKind.UpwardCompressor { params: UpwardCompressorParams { threshold_db: infinite, ratio: nan, attack_ms: -infinite, release_ms: nan, output_gain_db: infinite } })?
+    mixer.add_filter(0u64, FilterKind.ThreeBandEq { params: ThreeBandEqParams { low_db: nan, mid_db: infinite, high_db: -infinite } })?
+    let hostile = hostile_pcm()
+    for _ in 0u64..10u64 {
+        mixer.push(0u64, hostile.view_of())?
+        mixer.mix_quantum(meters)
+        assert_finite_output(mixer, meters)
+    }
+    let clean = constant_pcm(QUANTUM_FRAMES, 0.1, 0.1)
+    run_constant(mut mixer, meters, 0u64, clean.view_of(), 5u64)?
+    assert_finite_output(mixer, meters)
+    assert meters.strip(0u64).peak_db > -60.0
+}
+
+test "an overflowing earlier stage cannot poison the equalizer or the level detectors" {
+    let mixer = default_mixer(1u64)?
+    let meters = MeterBank.new(1u64)
+    mixer.add_filter(0u64, FilterKind.Gain { db: 1_000.0 })?
+    mixer.add_filter(0u64, FilterKind.ThreeBandEq { params: ThreeBandEqParams { low_db: 30.0 } })?
+    mixer.add_filter(0u64, FilterKind.Expander { params: ExpanderParams {} })?
+    mixer.add_filter(0u64, FilterKind.UpwardCompressor { params: UpwardCompressorParams {} })?
+    let pcm = constant_pcm(QUANTUM_FRAMES, 0.3, 0.0)
+    for _ in 0u64..10u64 {
+        mixer.push(0u64, pcm.view_of())?
+        mixer.mix_quantum(meters)
+        assert_finite_output(mixer, meters)
+    }
+}
+
+priv fn loaded_strip(mut mixer: Mixer, strip: u64, key: u64) fails { MixError } {
+    mixer.add_filter(strip, FilterKind.ThreeBandEq { params: ThreeBandEqParams { low_db: 3.0, mid_db: -2.0, high_db: 4.0 } })?
+    mixer.add_filter(strip, FilterKind.Expander { params: ExpanderParams {} })?
+    mixer.add_filter(strip, FilterKind.UpwardCompressor { params: UpwardCompressorParams {} })?
+    mixer.add_filter(strip, FilterKind.Compressor { params: CompressorParams { sidechain: Option<u64>.Some(key) } })?
+    mixer.add_filter(strip, FilterKind.Limiter { params: LimiterParams {} })?
+    mixer.add_filter(strip, FilterKind.NoiseGate { params: GateParams {} })?
+    mixer.add_filter(strip, FilterKind.Gain { db: -1.0 })?
+    mixer.add_filter(strip, FilterKind.InvertPolarity)?
+}
+
+test "warm mix quanta with all filters, signed sync, monitoring and meters allocate nothing" {
+    let mixer = default_mixer(3u64)?
+    let meters = MeterBank.new(3u64)
+    loaded_strip(mut mixer, 0u64, 1u64)?
+    loaded_strip(mut mixer, 1u64, 2u64)?
+    loaded_strip(mut mixer, 2u64, 0u64)?
+    mixer.set_controls(0u64, StripControls { monitor_mode: MonitorMode.MonitorOnly, track_mask: 63u8 })?
+    mixer.set_controls(1u64, StripControls { monitor_mode: MonitorMode.MonitorAndOutput, sync_offset_signed_frames: -960i64, track_mask: 63u8 })?
+    mixer.set_controls(2u64, StripControls { sync_offset_frames: 480u64, track_mask: 63u8 })?
+    let pcm = constant_pcm(QUANTUM_FRAMES, 0.4, -0.3)
+    for _ in 0u64..10u64 {
+        for strip in 0u64..3u64 {
+            mixer.push(strip, pcm.view_of())?
+        }
+        mixer.mix_quantum(meters)
+    }
+
+    let before = std.perf.heap_allocs()
+    for quantum in 0u64..300u64 {
+        for strip in 0u64..3u64 {
+            mixer.push(strip, pcm.view_of())?
+        }
+        if quantum == 100u64 {
+            mixer.set_controls(1u64, StripControls { muted: true, mute_monitor_when_muted: false, monitor_mode: MonitorMode.MonitorAndOutput })?
+        }
+        mixer.mix_quantum(meters)
+    }
+    let after = std.perf.heap_allocs()
+
+    assert after - before == 0u64
+    let counter_probe: Vec<u64> = Vec.with_capacity(64u64)
+    counter_probe.push(1u64)
+    assert std.perf.heap_allocs() > after
+}

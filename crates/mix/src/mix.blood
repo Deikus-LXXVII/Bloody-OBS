@@ -18,6 +18,23 @@ priv const TARGET_DECAY_STEP_FRAMES: u64 = 48u64
 priv const LARGEST_PUSH_ALLOWANCE_FRAMES: u64 = 2_048u64
 priv const DEPTH_SMOOTHING: f32 = 0.02
 priv const INPUT_SAMPLE_LIMIT: f32 = 64.0
+priv const PROCESSED_SAMPLE_LIMIT: f32 = 1_000_000_000.0
+priv const SILENT_POWER: f32 = 0.00000000000000000001
+priv const SILENT_FILTER_MEMORY: f64 = 0.000000000000000000000000000001
+priv const DETECTOR_WINDOW_MS: f32 = 10.0
+priv const EXPANSION_FLOOR_DB: f32 = -60.0
+priv const UPWARD_NOISE_FLOOR_DB: f32 = -60.0
+priv const UPWARD_NOISE_FADE_DB: f32 = 12.0
+priv const EQ_GAIN_LIMIT_DB: f32 = 30.0
+priv const LOW_SHELF_HZ: f64 = 100.0
+priv const MID_PEAK_HZ: f64 = 1_000.0
+priv const HIGH_SHELF_HZ: f64 = 10_000.0
+priv const MID_PEAK_Q: f64 = 0.7071
+priv const PEAK_HOLD_QUANTA: u64 = 2_000u64
+priv const PEAK_DECAY_DB_PER_QUANTUM: f32 = 0.2353
+priv const MAGNITUDE_WINDOW_QUANTA: f32 = 30.0
+priv const CLIP_LEVEL: f32 = 1.0
+priv const CLIP_HOLD_QUANTA: u64 = 100u64
 
 @derive(Copy, Eq, Show)
 pub enum MixErrorKind {
@@ -30,6 +47,25 @@ pub enum MixErrorKind {
 
 @derive(Copy, Eq, Show)
 pub struct MixError { pub kind: MixErrorKind }
+
+@derive(Copy, Eq, Show)
+pub enum MonitorMode {
+    Off
+    MonitorOnly
+    MonitorAndOutput
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExpanderPreset {
+    Expander
+    Gate
+}
+
+@derive(Copy, Eq, Show)
+pub enum LevelDetector {
+    Rms
+    Peak
+}
 
 @derive(Copy)
 pub struct JitterPolicy {
@@ -54,7 +90,10 @@ pub struct StripControls {
     pub mono_downmix: bool = false
     pub balance: f32 = 0.0
     pub sync_offset_frames: u64 = 0u64
+    pub sync_offset_signed_frames: i64 = 0i64
     pub track_mask: u8 = 1u8
+    pub monitor_mode: MonitorMode = MonitorMode.Off
+    pub mute_monitor_when_muted: bool = true
 }
 
 @derive(Copy)
@@ -83,21 +122,101 @@ pub struct LimiterParams {
 }
 
 @derive(Copy)
+pub struct ExpanderParams {
+    pub threshold_db: f32 = -40.0
+    pub ratio: f32 = 2.0
+    pub attack_ms: f32 = 10.0
+    pub release_ms: f32 = 50.0
+    pub output_gain_db: f32 = 0.0
+    pub preset: ExpanderPreset = ExpanderPreset.Expander
+    pub detector: LevelDetector = LevelDetector.Rms
+}
+
+@derive(Copy)
+pub struct UpwardCompressorParams {
+    pub threshold_db: f32 = -20.0
+    pub ratio: f32 = 2.0
+    pub attack_ms: f32 = 10.0
+    pub release_ms: f32 = 50.0
+    pub output_gain_db: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct ThreeBandEqParams {
+    pub low_db: f32 = 0.0
+    pub mid_db: f32 = 0.0
+    pub high_db: f32 = 0.0
+}
+
+@derive(Copy)
 pub enum FilterKind {
     Gain { db: f32 }
     InvertPolarity
     NoiseGate { params: GateParams }
     Compressor { params: CompressorParams }
     Limiter { params: LimiterParams }
+    Expander { params: ExpanderParams }
+    UpwardCompressor { params: UpwardCompressorParams }
+    ThreeBandEq { params: ThreeBandEqParams }
 }
 
 @derive(Copy)
+struct BiquadCoefficients {
+    b0: f64 = 1.0f64
+    b1: f64 = 0.0f64
+    b2: f64 = 0.0f64
+    a1: f64 = 0.0f64
+    a2: f64 = 0.0f64
+}
+
+@derive(Copy)
+struct BiquadMemory {
+    first: f64 = 0.0f64
+    second: f64 = 0.0f64
+}
+
+struct EqBand {
+    coefficients: BiquadCoefficients = BiquadCoefficients {}
+    left: BiquadMemory = BiquadMemory {}
+    right: BiquadMemory = BiquadMemory {}
+}
+
 struct FilterState {
     envelope: f32 = 0.0
     gain: f32 = 1.0
     attenuation: f32 = 0.0
     held_frames: u64 = 0u64
     open: bool = false
+    mean_square: f32 = 0.0
+    gain_db: f32 = 0.0
+    low_band: EqBand = EqBand {}
+    mid_band: EqBand = EqBand {}
+    high_band: EqBand = EqBand {}
+}
+
+@derive(Copy)
+enum LevelResponse {
+    Expand
+    Lift
+}
+
+@derive(Copy)
+struct LevelFollower {
+    response: LevelResponse
+    detector: LevelDetector
+    threshold_db: f32
+    ratio: f32
+    attack: f32
+    release: f32
+    output_gain_db: f32
+}
+
+@derive(Copy)
+struct Ballistics {
+    held_peak_db: f32 = SILENCE_DB
+    hold_quanta: u64 = 0u64
+    magnitude_power: f32 = 0.0
+    clip_quanta: u64 = 0u64
 }
 
 struct Filter {
@@ -132,6 +251,9 @@ struct Strip {
     filters: Vec<Filter>
     applied_left: f32 = 1.0
     applied_right: f32 = 1.0
+    applied_monitor_left: f32 = 1.0
+    applied_monitor_right: f32 = 1.0
+    ballistics: Ballistics = Ballistics {}
 }
 
 pub struct Mixer {
@@ -140,20 +262,39 @@ pub struct Mixer {
     priv strips: Vec<Strip>
     priv blocks: Vec<f32>
     priv tracks: Vec<f32>
+    priv monitor: Vec<f32>
     priv key_levels: Vec<f32>
+    priv track_ballistics: Vec<Ballistics>
+    priv baseline_advance_frames: u64 = 0u64
+}
+
+struct MeterSlots {
+    peak: Vec<Atomic<u32>>
+    rms: Vec<Atomic<u32>>
+    peak_hold: Vec<Atomic<u32>>
+    magnitude: Vec<Atomic<u32>>
+    clipped: Vec<Atomic<u32>>
 }
 
 pub struct MeterBank {
-    priv strip_peak: Vec<Atomic<u32>>
-    priv strip_rms: Vec<Atomic<u32>>
-    priv track_peak: Vec<Atomic<u32>>
-    priv track_rms: Vec<Atomic<u32>>
+    priv strips: MeterSlots
+    priv tracks: MeterSlots
 }
 
 @derive(Copy)
 pub struct MeterReading {
     pub peak_db: f32
     pub rms_db: f32
+    pub peak_hold_db: f32
+    pub magnitude_db: f32
+    pub clipped: bool
+}
+
+pub fn ExpanderParams.for_preset(preset: ExpanderPreset) -> ExpanderParams {
+    match preset {
+        .Expander => ExpanderParams {}
+        .Gate => ExpanderParams { preset: ExpanderPreset.Gate, ratio: 10.0, release_ms: 125.0 }
+    }
 }
 
 pub fn db_to_linear(db: f32) -> f32 {
@@ -207,27 +348,44 @@ priv fn read_meter_slot(slot: Atomic<u32>) -> f32 {
     decode_meter_db(slot.load(.Relaxed))
 }
 
-pub fn MeterBank.new(strip_count: u64) -> MeterBank {
-    MeterBank {
-        strip_peak: std.Vec.zeroed_atomic_u32(strip_count),
-        strip_rms: std.Vec.zeroed_atomic_u32(strip_count),
-        track_peak: std.Vec.zeroed_atomic_u32(TRACK_COUNT),
-        track_rms: std.Vec.zeroed_atomic_u32(TRACK_COUNT)
+priv fn zeroed_slots(count: u64) -> MeterSlots {
+    MeterSlots {
+        peak: std.Vec.zeroed_atomic_u32(count),
+        rms: std.Vec.zeroed_atomic_u32(count),
+        peak_hold: std.Vec.zeroed_atomic_u32(count),
+        magnitude: std.Vec.zeroed_atomic_u32(count),
+        clipped: std.Vec.zeroed_atomic_u32(count)
     }
+}
+
+priv fn read_meter(slots: MeterSlots, index: u64) -> MeterReading {
+    MeterReading {
+        peak_db: read_meter_slot(slots.peak[index]),
+        rms_db: read_meter_slot(slots.rms[index]),
+        peak_hold_db: read_meter_slot(slots.peak_hold[index]),
+        magnitude_db: read_meter_slot(slots.magnitude[index]),
+        clipped: read_meter_flag(slots.clipped[index])
+    }
+}
+
+priv fn read_meter_flag(slot: Atomic<u32>) -> bool {
+    slot.load(.Relaxed) != 0u32
+}
+
+priv fn store_meter_slot(slot: Atomic<u32>, value: u32) {
+    slot.store(value, .Relaxed)
+}
+
+pub fn MeterBank.new(strip_count: u64) -> MeterBank {
+    MeterBank { strips: zeroed_slots(strip_count), tracks: zeroed_slots(TRACK_COUNT) }
 }
 
 pub fn MeterBank.strip(bank: MeterBank, strip: u64) -> MeterReading {
-    MeterReading {
-        peak_db: read_meter_slot(bank.strip_peak[strip]),
-        rms_db: read_meter_slot(bank.strip_rms[strip])
-    }
+    read_meter(bank.strips, strip)
 }
 
 pub fn MeterBank.track(bank: MeterBank, track: u64) -> MeterReading {
-    MeterReading {
-        peak_db: read_meter_slot(bank.track_peak[track]),
-        rms_db: read_meter_slot(bank.track_rms[track])
-    }
+    read_meter(bank.tracks, track)
 }
 
 priv fn zeroed_samples(count: u64) -> Vec<f32> {
@@ -236,6 +394,14 @@ priv fn zeroed_samples(count: u64) -> Vec<f32> {
         samples.push(0.0f32)
     }
     samples
+}
+
+priv fn silent_ballistics(count: u64) -> Vec<Ballistics> {
+    let ballistics: Vec<Ballistics> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        ballistics.push(Ballistics {})
+    }
+    ballistics
 }
 
 priv fn policy_is_valid(policy: JitterPolicy) -> bool {
@@ -255,7 +421,7 @@ pub fn Mixer.new(strip_count: u64, max_sync_frames: u64, policy: JitterPolicy) -
     }
     let strips: Vec<Strip> = Vec.with_capacity(strip_count)
     for _ in 0u64..strip_count {
-        let delay_frames = max_sync_frames + QUANTUM_FRAMES
+        let delay_frames = max_sync_frames * 2u64 + QUANTUM_FRAMES
         strips.push(Strip {
             jitter: JitterBuffer { ring: zeroed_samples(RING_CAPACITY_FRAMES * CHANNEL_COUNT), target_frames: policy.min_target_frames },
             delay: DelayLine { ring: zeroed_samples(delay_frames * CHANNEL_COUNT), capacity_frames: delay_frames },
@@ -268,8 +434,38 @@ pub fn Mixer.new(strip_count: u64, max_sync_frames: u64, policy: JitterPolicy) -
         strips,
         blocks: zeroed_samples(strip_count * QUANTUM_SAMPLES),
         tracks: zeroed_samples(TRACK_COUNT * QUANTUM_SAMPLES),
-        key_levels: zeroed_samples(QUANTUM_FRAMES)
+        monitor: zeroed_samples(QUANTUM_SAMPLES),
+        key_levels: zeroed_samples(QUANTUM_FRAMES),
+        track_ballistics: silent_ballistics(TRACK_COUNT)
     }
+}
+
+priv fn net_sync_offset(controls: StripControls) -> i64 {
+    controls.sync_offset_frames.to_i64() + controls.sync_offset_signed_frames
+}
+
+priv fn require_sync_range(controls: StripControls, max_sync_frames: u64) fails { MixError } {
+    let limit = max_sync_frames.to_i64()
+    let signed = controls.sync_offset_signed_frames
+    if controls.sync_offset_frames > max_sync_frames || signed < -limit || signed > limit {
+        fail MixError { kind: MixErrorKind.SyncOffsetTooLarge }
+    }
+    let net = net_sync_offset(controls)
+    if net < -limit || net > limit {
+        fail MixError { kind: MixErrorKind.SyncOffsetTooLarge }
+    }
+}
+
+priv fn required_advance(strips: Vec<Strip>) -> u64 {
+    let earliest: i64 = 0i64
+    for strip in strips {
+        earliest = std.num.min(earliest, net_sync_offset(strip.controls))
+    }
+    (-earliest).to_u64()
+}
+
+priv fn strip_delay_frames(controls: StripControls, advance_frames: u64) -> u64 {
+    (net_sync_offset(controls) + advance_frames.to_i64()).to_u64()
 }
 
 priv fn require_strip(mixer: Mixer, strip: u64) fails { MixError } {
@@ -284,10 +480,9 @@ pub fn Mixer.strip_count(mixer: Mixer) -> u64 {
 
 pub fn Mixer.set_controls(mut mixer: Mixer, strip: u64, controls: StripControls) fails { MixError } {
     require_strip(mixer, strip)?
-    if controls.sync_offset_frames > mixer.max_sync_frames {
-        fail MixError { kind: MixErrorKind.SyncOffsetTooLarge }
-    }
+    require_sync_range(controls, mixer.max_sync_frames)?
     mixer.strips[strip].controls = controls
+    mixer.baseline_advance_frames = required_advance(mixer.strips)
 }
 
 pub fn Mixer.add_filter(mut mixer: Mixer, strip: u64, kind: FilterKind) fails { MixError } {
@@ -302,7 +497,7 @@ pub fn Mixer.add_filter(mut mixer: Mixer, strip: u64, kind: FilterKind) fails { 
             }
         }
     }
-    mixer.strips[strip].filters.push(Filter { kind, state: FilterState {} })
+    mixer.strips[strip].filters.push(Filter { kind, state: initial_state(kind) })
 }
 
 pub fn Mixer.clear_filters(mut mixer: Mixer, strip: u64) fails { MixError } {
@@ -313,7 +508,7 @@ pub fn Mixer.clear_filters(mut mixer: Mixer, strip: u64) fails { MixError } {
 pub fn Mixer.latency_frames(mixer: Mixer, strip: u64) -> u64 fails { MixError } {
     require_strip(mixer, strip)?
     let jitter_depth = mixer.strips[strip].jitter.written_frames - mixer.strips[strip].jitter.read_frame
-    jitter_depth + mixer.strips[strip].controls.sync_offset_frames
+    jitter_depth + strip_delay_frames(mixer.strips[strip].controls, mixer.baseline_advance_frames)
 }
 
 pub fn Mixer.jitter_stats(mixer: Mixer, strip: u64) -> JitterStats fails { MixError } {
@@ -324,6 +519,10 @@ pub fn Mixer.jitter_stats(mixer: Mixer, strip: u64) -> JitterStats fails { MixEr
 pub fn Mixer.track_output(mixer: Mixer, track: u64) -> [f32] from { mixer } {
     let start = track * QUANTUM_SAMPLES
     mixer.tracks[start..start + QUANTUM_SAMPLES]
+}
+
+pub fn Mixer.monitor_output(mixer: Mixer) -> [f32] from { mixer } {
+    mixer.monitor[0u64..QUANTUM_SAMPLES]
 }
 
 priv fn sanitized(sample: f32) -> f32 {
@@ -562,6 +761,168 @@ priv fn run_limiter(params: LimiterParams, mut state: FilterState, mut block: [f
     }
 }
 
+priv fn bounded(value: f32, lowest: f32, highest: f32, fallback: f32) -> f32 {
+    if std.f32.is_nan(value) { fallback } else { std.f32.clamp(value, lowest, highest) }
+}
+
+priv fn finite_signal(sample: f32) -> f32 {
+    if std.f32.is_finite(sample) { std.f32.clamp(sample, -PROCESSED_SAMPLE_LIMIT, PROCESSED_SAMPLE_LIMIT) } else { 0.0 }
+}
+
+priv fn expander_follower(params: ExpanderParams) -> LevelFollower {
+    LevelFollower {
+        response: LevelResponse.Expand,
+        detector: params.detector,
+        threshold_db: bounded(params.threshold_db, SILENCE_DB, 0.0, -40.0),
+        ratio: bounded(params.ratio, 1.0, 20.0, 1.0),
+        attack: time_coefficient(bounded(params.attack_ms, 0.0, 60_000.0, 10.0)),
+        release: time_coefficient(bounded(params.release_ms, 0.0, 60_000.0, 50.0)),
+        output_gain_db: bounded(params.output_gain_db, -32.0, 32.0, 0.0)
+    }
+}
+
+priv fn upward_follower(params: UpwardCompressorParams) -> LevelFollower {
+    LevelFollower {
+        response: LevelResponse.Lift,
+        detector: LevelDetector.Rms,
+        threshold_db: bounded(params.threshold_db, UPWARD_NOISE_FLOOR_DB, 0.0, UPWARD_NOISE_FLOOR_DB),
+        ratio: bounded(params.ratio, 1.0, 20.0, 1.0),
+        attack: time_coefficient(bounded(params.attack_ms, 0.0, 60_000.0, 10.0)),
+        release: time_coefficient(bounded(params.release_ms, 0.0, 60_000.0, 50.0)),
+        output_gain_db: bounded(params.output_gain_db, -32.0, 32.0, 0.0)
+    }
+}
+
+priv fn detected_level_db(detector: LevelDetector, mut state: FilterState, peak: f32, window: f32) -> f32 {
+    let level = finite_signal(peak)
+    match detector {
+        .Peak => {
+            state.envelope = std.f32.max(level, state.envelope * window)
+            if state.envelope * state.envelope < SILENT_POWER {
+                state.envelope = 0.0
+            }
+            linear_to_db(state.envelope)
+        }
+        .Rms => {
+            let power = level * level
+            state.mean_square = power + window * (state.mean_square - power)
+            if state.mean_square < SILENT_POWER {
+                state.mean_square = 0.0
+            }
+            linear_to_db(std.f32.sqrt(state.mean_square))
+        }
+    }
+}
+
+priv fn follower_gain_db(follower: LevelFollower, level_db: f32) -> f32 {
+    match follower.response {
+        .Expand => {
+            let shortfall = std.f32.max(follower.threshold_db - level_db, 0.0)
+            std.f32.max(-shortfall * (follower.ratio - 1.0), EXPANSION_FLOOR_DB)
+        }
+        .Lift => {
+            let audible_level = std.f32.max(level_db, UPWARD_NOISE_FLOOR_DB)
+            let presence = std.f32.clamp((level_db - UPWARD_NOISE_FLOOR_DB) / UPWARD_NOISE_FADE_DB + 1.0, 0.0, 1.0)
+            std.f32.max(follower.threshold_db - audible_level, 0.0) * presence * (1.0 - 1.0 / follower.ratio)
+        }
+    }
+}
+
+priv fn run_follower(follower: LevelFollower, mut state: FilterState, mut block: [f32]) {
+    let window = time_coefficient(DETECTOR_WINDOW_MS)
+    for frame in 0u64..QUANTUM_FRAMES {
+        let level_db = detected_level_db(follower.detector, mut state, frame_peak(block, frame), window)
+        let target = follower_gain_db(follower, level_db)
+        let signal_grew = match follower.response {
+            .Expand => target > state.gain_db
+            .Lift => target < state.gain_db
+        }
+        let coefficient = if signal_grew { follower.attack } else { follower.release }
+        state.gain_db = target + coefficient * (state.gain_db - target)
+        scale_frame(mut block, frame, db_to_linear(state.gain_db + follower.output_gain_db))
+    }
+}
+
+priv fn normalized_biquad(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> BiquadCoefficients {
+    BiquadCoefficients { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 }
+}
+
+priv fn eq_amplitude(gain_db: f32) -> f64 {
+    std.f64.pow(10.0f64, bounded(gain_db, -EQ_GAIN_LIMIT_DB, EQ_GAIN_LIMIT_DB, 0.0).to_f64() / 40.0f64)
+}
+
+priv fn angular_frequency(frequency_hz: f64) -> f64 {
+    std.f64.TAU * frequency_hz / SAMPLE_RATE_HZ.to_u64().to_f64()
+}
+
+priv fn shelf_biquad(corner_hz: f64, gain_db: f32, low_side: f64) -> BiquadCoefficients {
+    let amplitude = eq_amplitude(gain_db)
+    let omega = angular_frequency(corner_hz)
+    let cosine = std.f64.cos(omega)
+    let slope_width = 2.0f64 * std.f64.sqrt(amplitude) * std.f64.sin(omega) / std.f64.sqrt(2.0f64)
+    let sum = amplitude + 1.0f64
+    let difference = (amplitude - 1.0f64) * low_side
+    normalized_biquad(
+        amplitude * (sum - difference * cosine + slope_width),
+        2.0f64 * low_side * amplitude * (amplitude - 1.0f64 - low_side * sum * cosine),
+        amplitude * (sum - difference * cosine - slope_width),
+        sum + difference * cosine + slope_width,
+        -2.0f64 * low_side * (amplitude - 1.0f64 + low_side * sum * cosine),
+        sum + difference * cosine - slope_width
+    )
+}
+
+priv fn peaking_biquad(center_hz: f64, gain_db: f32, quality: f64) -> BiquadCoefficients {
+    let amplitude = eq_amplitude(gain_db)
+    let omega = angular_frequency(center_hz)
+    let alpha = std.f64.sin(omega) / (2.0f64 * quality)
+    let middle = -2.0f64 * std.f64.cos(omega)
+    normalized_biquad(
+        1.0f64 + alpha * amplitude,
+        middle,
+        1.0f64 - alpha * amplitude,
+        1.0f64 + alpha / amplitude,
+        middle,
+        1.0f64 - alpha / amplitude
+    )
+}
+
+priv fn initial_state(kind: FilterKind) -> FilterState {
+    match kind {
+        .ThreeBandEq { params } => FilterState {
+            low_band: EqBand { coefficients: shelf_biquad(LOW_SHELF_HZ, params.low_db, 1.0f64) },
+            mid_band: EqBand { coefficients: peaking_biquad(MID_PEAK_HZ, params.mid_db, MID_PEAK_Q) },
+            high_band: EqBand { coefficients: shelf_biquad(HIGH_SHELF_HZ, params.high_db, -1.0f64) }
+        }
+        _ => FilterState {}
+    }
+}
+
+priv fn biquad_step(coefficients: BiquadCoefficients, mut memory: BiquadMemory, input: f32) -> f32 {
+    let sample = finite_signal(input).to_f64()
+    let output = coefficients.b0 * sample + memory.first
+    memory.first = coefficients.b1 * sample - coefficients.a1 * output + memory.second
+    memory.second = coefficients.b2 * sample - coefficients.a2 * output
+    finite_signal(output.to_f32())
+}
+
+priv fn settle_memory(mut memory: BiquadMemory) {
+    if std.f64.abs(memory.first) < SILENT_FILTER_MEMORY && std.f64.abs(memory.second) < SILENT_FILTER_MEMORY {
+        memory.first = 0.0f64
+        memory.second = 0.0f64
+    }
+}
+
+priv fn run_band(mut band: EqBand, mut block: [f32]) {
+    let coefficients = band.coefficients
+    for frame in 0u64..QUANTUM_FRAMES {
+        block[frame * CHANNEL_COUNT] = biquad_step(coefficients, mut band.left, block[frame * CHANNEL_COUNT])
+        block[frame * CHANNEL_COUNT + 1u64] = biquad_step(coefficients, mut band.right, block[frame * CHANNEL_COUNT + 1u64])
+    }
+    settle_memory(mut band.left)
+    settle_memory(mut band.right)
+}
+
 priv fn run_filter(mut filter: Filter, mut block: [f32], key_levels: [f32]) {
     match filter.kind {
         .Gain { db } => {
@@ -578,6 +939,13 @@ priv fn run_filter(mut filter: Filter, mut block: [f32], key_levels: [f32]) {
         .NoiseGate { params } => run_gate(params, mut filter.state, mut block)
         .Compressor { params } => run_compressor(params, mut filter.state, mut block, key_levels)
         .Limiter { params } => run_limiter(params, mut filter.state, mut block)
+        .Expander { params } => run_follower(expander_follower(params), mut filter.state, mut block)
+        .UpwardCompressor { params } => run_follower(upward_follower(params), mut filter.state, mut block)
+        .ThreeBandEq { .. } => {
+            run_band(mut filter.state.low_band, mut block)
+            run_band(mut filter.state.mid_band, mut block)
+            run_band(mut filter.state.high_band, mut block)
+        }
     }
 }
 
@@ -615,10 +983,7 @@ priv fn run_filters(mut mixer: Mixer, strip: u64) {
     }
 }
 
-priv fn fader_targets(controls: StripControls) -> (f32, f32) {
-    if controls.muted {
-        return (0.0f32, 0.0f32)
-    }
+priv fn balanced_gains(controls: StripControls) -> (f32, f32) {
     let gain = db_to_linear(controls.gain_db)
     let balance = std.f32.clamp(controls.balance, -1.0, 1.0)
     let left = if balance > 0.0 { gain * std.f32.cos(balance * std.f32.HALF_PI) } else { gain }
@@ -628,30 +993,82 @@ priv fn fader_targets(controls: StripControls) -> (f32, f32) {
     (silent_left, silent_right)
 }
 
+priv fn fader_targets(controls: StripControls) -> (f32, f32) {
+    if controls.muted { (0.0f32, 0.0f32) } else { balanced_gains(controls) }
+}
+
+priv fn monitor_targets(controls: StripControls) -> (f32, f32) {
+    if controls.muted && controls.mute_monitor_when_muted { (0.0f32, 0.0f32) } else { balanced_gains(controls) }
+}
+
+priv fn ramped_gain(from: f32, to: f32, frame: u64) -> f32 {
+    from + (to - from) * ((frame + 1u64).to_f32() / QUANTUM_FRAMES.to_f32())
+}
+
 priv fn apply_fader(mut strip: Strip, mut block: [f32]) {
     let (left, right) = fader_targets(strip.controls)
     let from_left = strip.applied_left
     let from_right = strip.applied_right
     for frame in 0u64..QUANTUM_FRAMES {
-        let progress = (frame + 1u64).to_f32() / QUANTUM_FRAMES.to_f32()
-        block[frame * CHANNEL_COUNT] *= from_left + (left - from_left) * progress
-        block[frame * CHANNEL_COUNT + 1u64] *= from_right + (right - from_right) * progress
+        block[frame * CHANNEL_COUNT] *= ramped_gain(from_left, left, frame)
+        block[frame * CHANNEL_COUNT + 1u64] *= ramped_gain(from_right, right, frame)
     }
     strip.applied_left = left
     strip.applied_right = right
 }
 
-priv fn write_meter(peak_slot: Atomic<u32>, rms_slot: Atomic<u32>, block: [f32]) {
+priv fn route_to_monitor(mut strip: Strip, block: [f32], mut monitor: [f32]) {
+    let (left, right) = monitor_targets(strip.controls)
+    if strip.controls.monitor_mode != MonitorMode.Off {
+        let from_left = strip.applied_monitor_left
+        let from_right = strip.applied_monitor_right
+        for frame in 0u64..QUANTUM_FRAMES {
+            monitor[frame * CHANNEL_COUNT] += block[frame * CHANNEL_COUNT] * ramped_gain(from_left, left, frame)
+            monitor[frame * CHANNEL_COUNT + 1u64] += block[frame * CHANNEL_COUNT + 1u64] * ramped_gain(from_right, right, frame)
+        }
+    }
+    strip.applied_monitor_left = left
+    strip.applied_monitor_right = right
+}
+
+priv fn advance_ballistics(mut ballistics: Ballistics, peak: f32, rms: f32) {
+    let peak_db = bounded(linear_to_db(peak), SILENCE_DB, 200.0, SILENCE_DB)
+    if peak_db >= ballistics.held_peak_db {
+        ballistics.held_peak_db = peak_db
+        ballistics.hold_quanta = PEAK_HOLD_QUANTA
+    } else if ballistics.hold_quanta > 0u64 {
+        ballistics.hold_quanta -= 1u64
+    } else {
+        ballistics.held_peak_db = std.f32.max(ballistics.held_peak_db - PEAK_DECAY_DB_PER_QUANTUM, peak_db)
+    }
+    let power = bounded(rms * rms, 0.0, PROCESSED_SAMPLE_LIMIT, 0.0)
+    let smoothing = 1.0 - std.f32.exp(-1.0 / MAGNITUDE_WINDOW_QUANTA)
+    ballistics.magnitude_power += (power - ballistics.magnitude_power) * smoothing
+    if ballistics.magnitude_power < SILENT_POWER {
+        ballistics.magnitude_power = 0.0
+    }
+    if peak >= CLIP_LEVEL {
+        ballistics.clip_quanta = CLIP_HOLD_QUANTA
+    } else if ballistics.clip_quanta > 0u64 {
+        ballistics.clip_quanta -= 1u64
+    }
+}
+
+priv fn write_meter(slots: MeterSlots, index: u64, mut ballistics: Ballistics, block: [f32]) {
     let peak = 0.0f32
     let sum_of_squares = 0.0f64
-    for index in 0u64..QUANTUM_SAMPLES {
-        let sample = block[index]
+    for position in 0u64..QUANTUM_SAMPLES {
+        let sample = block[position]
         peak = std.f32.max(peak, std.f32.abs(sample))
         sum_of_squares += sample.to_f64() * sample.to_f64()
     }
     let rms = std.f32.sqrt((sum_of_squares / QUANTUM_SAMPLES.to_f64()).to_f32())
-    peak_slot.store(encode_meter_db(linear_to_db(peak)), .Relaxed)
-    rms_slot.store(encode_meter_db(linear_to_db(rms)), .Relaxed)
+    advance_ballistics(mut ballistics, peak, rms)
+    store_meter_slot(slots.peak[index], encode_meter_db(linear_to_db(peak)))
+    store_meter_slot(slots.rms[index], encode_meter_db(linear_to_db(rms)))
+    store_meter_slot(slots.peak_hold[index], encode_meter_db(ballistics.held_peak_db))
+    store_meter_slot(slots.magnitude[index], encode_meter_db(linear_to_db(std.f32.sqrt(ballistics.magnitude_power))))
+    store_meter_slot(slots.clipped[index], if ballistics.clip_quanta > 0u64 { 1u32 } else { 0u32 })
 }
 
 priv fn route_to_tracks(mut tracks: Vec<f32>, block: [f32], track_mask: u8) {
@@ -670,7 +1087,8 @@ pub fn Mixer.mix_quantum(mut mixer: Mixer, meters: MeterBank) {
     for strip in 0u64..strip_count {
         let start = strip * QUANTUM_SAMPLES
         pull_quantum(mut mixer.strips[strip].jitter, mixer.policy, mut mixer.blocks.items.slice_mut(start, start + QUANTUM_SAMPLES))
-        delay_block(mut mixer.strips[strip].delay, mixer.strips[strip].controls.sync_offset_frames, mut mixer.blocks.items.slice_mut(start, start + QUANTUM_SAMPLES))
+        let delay_frames = strip_delay_frames(mixer.strips[strip].controls, mixer.baseline_advance_frames)
+        delay_block(mut mixer.strips[strip].delay, delay_frames, mut mixer.blocks.items.slice_mut(start, start + QUANTUM_SAMPLES))
         if mixer.strips[strip].controls.mono_downmix {
             downmix_to_mono(mut mixer.blocks.items.slice_mut(start, start + QUANTUM_SAMPLES))
         }
@@ -688,16 +1106,22 @@ pub fn Mixer.mix_quantum(mut mixer: Mixer, meters: MeterBank) {
     for index in 0u64..TRACK_COUNT * QUANTUM_SAMPLES {
         mixer.tracks[index] = 0.0
     }
+    for index in 0u64..QUANTUM_SAMPLES {
+        mixer.monitor[index] = 0.0
+    }
     for strip in 0u64..strip_count {
         let start = strip * QUANTUM_SAMPLES
+        route_to_monitor(mut mixer.strips[strip], mixer.blocks.view_of()[start..start + QUANTUM_SAMPLES], mut mixer.monitor.items.slice_mut(0u64, QUANTUM_SAMPLES))
         apply_fader(mut mixer.strips[strip], mut mixer.blocks.items.slice_mut(start, start + QUANTUM_SAMPLES))
-        if strip < meters.strip_peak.len() {
-            write_meter(meters.strip_peak[strip], meters.strip_rms[strip], mixer.blocks.view_of()[start..start + QUANTUM_SAMPLES])
+        if strip < meters.strips.peak.len() {
+            write_meter(meters.strips, strip, mut mixer.strips[strip].ballistics, mixer.blocks.view_of()[start..start + QUANTUM_SAMPLES])
         }
-        route_to_tracks(mut mixer.tracks, mixer.blocks.view_of()[start..start + QUANTUM_SAMPLES], mixer.strips[strip].controls.track_mask)
+        if mixer.strips[strip].controls.monitor_mode != MonitorMode.MonitorOnly {
+            route_to_tracks(mut mixer.tracks, mixer.blocks.view_of()[start..start + QUANTUM_SAMPLES], mixer.strips[strip].controls.track_mask)
+        }
     }
     for track in 0u64..TRACK_COUNT {
         let start = track * QUANTUM_SAMPLES
-        write_meter(meters.track_peak[track], meters.track_rms[track], mixer.tracks.view_of()[start..start + QUANTUM_SAMPLES])
+        write_meter(meters.tracks, track, mut mixer.track_ballistics[track], mixer.tracks.view_of()[start..start + QUANTUM_SAMPLES])
     }
 }
