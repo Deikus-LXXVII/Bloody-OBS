@@ -155,6 +155,7 @@ struct MeterSlots {
     short_term: Vec<Atomic<u32>>
     integrated: Vec<Atomic<u32>>
     true_peak: Vec<Atomic<u32>>
+    loudness_seq: Vec<Atomic<u32>>
 }
 
 pub struct MeterBank {
@@ -213,7 +214,8 @@ priv fn zeroed_slots(count: u64) -> MeterSlots {
         momentary: std.Vec.zeroed_atomic_u32(count),
         short_term: std.Vec.zeroed_atomic_u32(count),
         integrated: std.Vec.zeroed_atomic_u32(count),
-        true_peak: std.Vec.zeroed_atomic_u32(count)
+        true_peak: std.Vec.zeroed_atomic_u32(count),
+        loudness_seq: std.Vec.zeroed_atomic_u32(count)
     }
 }
 
@@ -228,16 +230,43 @@ priv fn read_meter(slots: MeterSlots, index: u64) -> MeterReading {
     }
 }
 
+priv fn load_atomic_acquire(slot: Atomic<u32>) -> u32 {
+    slot.load(.Acquire)
+}
+
+priv fn load_atomic_relaxed(slot: Atomic<u32>) -> u32 {
+    slot.load(.Relaxed)
+}
+
+priv fn store_atomic_release(slot: Atomic<u32>, value: u32) {
+    slot.store(value, .Release)
+}
+
 priv fn read_loudness(slots: MeterSlots, index: u64) -> Option<LoudnessReading> {
-    if !read_meter_flag(slots.loudness_enabled[index]) {
-        return Option<LoudnessReading>.None
+    for _ in 0u32..8u32 {
+        let before = load_atomic_acquire(slots.loudness_seq[index])
+        if (before & 1u32) != 0u32 {
+            continue
+        }
+        let enabled = load_atomic_acquire(slots.loudness_enabled[index]) != 0u32
+        let momentary_lufs = read_meter_slot(slots.momentary[index])
+        let short_term_lufs = read_meter_slot(slots.short_term[index])
+        let integrated_lufs = read_meter_slot(slots.integrated[index])
+        let true_peak_dbtp = read_meter_slot(slots.true_peak[index])
+        let after = load_atomic_acquire(slots.loudness_seq[index])
+        if before == after {
+            if !enabled {
+                return Option<LoudnessReading>.None
+            }
+            return Option<LoudnessReading>.Some(LoudnessReading {
+                momentary_lufs,
+                short_term_lufs,
+                integrated_lufs,
+                true_peak_dbtp
+            })
+        }
     }
-    Option<LoudnessReading>.Some(LoudnessReading {
-        momentary_lufs: read_meter_slot(slots.momentary[index]),
-        short_term_lufs: read_meter_slot(slots.short_term[index]),
-        integrated_lufs: read_meter_slot(slots.integrated[index]),
-        true_peak_dbtp: read_meter_slot(slots.true_peak[index])
-    })
+    Option<LoudnessReading>.None
 }
 
 priv fn read_meter_flag(slot: Atomic<u32>) -> bool {
@@ -782,8 +811,11 @@ priv fn feed_tap(mut tap: LoudnessTap, block: [f32]) {
 }
 
 priv fn write_loudness(slots: MeterSlots, index: u64, tap: LoudnessTap) {
+    let seq = load_atomic_relaxed(slots.loudness_seq[index])
+    store_atomic_release(slots.loudness_seq[index], seq + 1u32)
     if !tap.enabled {
-        store_meter_slot(slots.loudness_enabled[index], 0u32)
+        store_atomic_release(slots.loudness_enabled[index], 0u32)
+        store_atomic_release(slots.loudness_seq[index], seq + 2u32)
         return
     }
     let reading = tap.meter.reading()
@@ -791,7 +823,8 @@ priv fn write_loudness(slots: MeterSlots, index: u64, tap: LoudnessTap) {
     store_meter_slot(slots.short_term[index], encode_meter_db(reading.short_term_lufs))
     store_meter_slot(slots.integrated[index], encode_meter_db(reading.integrated_lufs))
     store_meter_slot(slots.true_peak[index], encode_meter_db(reading.true_peak_dbtp))
-    store_meter_slot(slots.loudness_enabled[index], 1u32)
+    store_atomic_release(slots.loudness_enabled[index], 1u32)
+    store_atomic_release(slots.loudness_seq[index], seq + 2u32)
 }
 
 priv fn route_to_tracks(mut tracks: Vec<f32>, block: [f32], track_mask: u8) {
