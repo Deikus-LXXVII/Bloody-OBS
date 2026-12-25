@@ -1,0 +1,453 @@
+namespace bobs.script
+
+priv const SCENE_SWITCHER: str = r#"
+obs = obslua
+
+local target_scene = ""
+local mic_name = ""
+local volume = 0
+local presses = 0
+
+function script_description()
+    return "Switches scenes and drives the mic"
+end
+
+function script_properties()
+    local props = obs.obs_properties_create()
+    local list = obs.obs_properties_add_list(props, "target", "Target scene",
+        obs.OBS_COMBO_TYPE_EDITABLE, obs.OBS_COMBO_FORMAT_STRING)
+    local scenes = obs.obs_frontend_get_scenes()
+    for _, scene in ipairs(scenes) do
+        local name = obs.obs_source_get_name(scene)
+        obs.obs_property_list_add_string(list, name, name)
+    end
+    obs.source_list_release(scenes)
+    obs.obs_properties_add_text(props, "mic", "Microphone", obs.OBS_TEXT_DEFAULT)
+    obs.obs_properties_add_int(props, "delay", "Delay", 0, 100, 5)
+    obs.obs_properties_add_float(props, "volume", "Volume", 0.0, 1.0, 0.05)
+    obs.obs_properties_add_bool(props, "announce", "Announce")
+    obs.obs_properties_add_color(props, "tint", "Tint")
+    obs.obs_properties_add_path(props, "cue", "Cue file", obs.OBS_PATH_FILE, "*.wav", nil)
+    obs.obs_properties_add_button(props, "save", "Save replay", function()
+        presses = presses + 1
+        obs.obs_frontend_replay_buffer_save()
+        obs.obs_properties_add_bool(props, "pressed_" .. presses, "Pressed")
+        return true
+    end)
+    return props
+end
+
+function script_defaults(settings)
+    obs.obs_data_set_default_string(settings, "target", "Gameplay")
+    obs.obs_data_set_default_string(settings, "mic", "Mic")
+    obs.obs_data_set_default_double(settings, "volume", 0.5)
+    obs.obs_data_set_default_int(settings, "delay", 20)
+    obs.obs_data_set_default_bool(settings, "announce", true)
+end
+
+function script_update(settings)
+    target_scene = obs.obs_data_get_string(settings, "target")
+    mic_name = obs.obs_data_get_string(settings, "mic")
+    volume = obs.obs_data_get_double(settings, "volume")
+    obs.script_log(obs.LOG_INFO, "update " .. target_scene .. " " .. obs.obs_data_get_int(settings, "delay")
+        .. " " .. tostring(obs.obs_data_get_bool(settings, "announce")))
+end
+
+local function switch_later()
+    obs.remove_current_callback()
+    obs.obs_frontend_set_current_scene(target_scene)
+    print("switched to " .. obs.obs_source_get_name(obs.obs_frontend_get_current_scene()))
+end
+
+local function toggle_mic(pressed)
+    if not pressed then return end
+    local mic = obs.obs_get_source_by_name(mic_name)
+    if mic then
+        obs.obs_source_set_muted(mic, not obs.obs_source_muted(mic))
+        obs.obs_source_set_volume(mic, volume)
+        script_log(obs.LOG_WARNING, "mic muted=" .. tostring(obs.obs_source_muted(mic))
+            .. " volume=" .. obs.obs_source_get_volume(mic))
+        obs.obs_source_release(mic)
+    end
+end
+
+function script_load(settings)
+    obs.timer_add(switch_later, 1000)
+    obs.obs_hotkey_register_frontend("toggle_mic", "Toggle microphone", toggle_mic)
+end
+
+function script_unload()
+    obs.obs_frontend_recording_stop()
+end
+"#
+
+priv fn studio() -> EngineState {
+    EngineState {
+        scenes: [
+            SceneState { name: "Intro", items: [SceneItemState { source: "Logo", visible: true }] },
+            SceneState { name: "Gameplay", items: [SceneItemState { source: "Camera", visible: false }] },
+        ],
+        sources: [
+            SourceState { name: "Mic", enabled: true, muted: false, volume: 1.0 },
+            SourceState { name: "Logo", enabled: true, muted: false, volume: 0.0 },
+            SourceState { name: "Camera", enabled: true, muted: false, volume: 0.0 },
+        ],
+        current_scene: "Intro",
+        recording: false,
+        streaming: false,
+        replay_buffer: false,
+    }
+}
+
+priv fn manager_with_studio() -> ScriptManager fails { ScriptError } {
+    let manager = ScriptManager.new()?
+    manager.set_engine_state(studio())
+    manager
+}
+
+priv fn logged(logs: Vec<str>, fragment: str) -> bool {
+    for index in 0..logs.len() {
+        if logs[index].contains(fragment) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn load_failure(source: str) -> ScriptErrorKind fails { ScriptError } {
+    let manager = ScriptManager.new()?
+    let loaded: Result<u64, ScriptError> = try manager.load_script("hostile", source)
+    assert manager.script_count() == 0
+    match loaded {
+        .Ok(_) => fail ScriptError { kind: .Capacity, script: "hostile", message: "script loaded" },
+        .Err(error) => error.kind,
+    }
+}
+
+test "obs script lifecycle declares properties and applies defaults" {
+    let manager = manager_with_studio()?
+    let id = manager.load_script("switcher", SCENE_SWITCHER)?
+
+    assert manager.description(id)? == "Switches scenes and drives the mic"
+    assert manager.drain_commands().is_empty()
+    assert logged(manager.drain_logs(), "[switcher] info: update Gameplay 20 true")
+
+    let properties = manager.properties(id)?
+    assert properties.len() == 8
+    assert properties[0].name == "target"
+    assert properties[0].label == "Target scene"
+    match properties[0].kind {
+        .List { options } => {
+            assert options.len() == 2
+            assert options[0] == ListOption { label: "Intro", value: .Text("Intro") }
+            assert options[1] == ListOption { label: "Gameplay", value: .Text("Gameplay") }
+        },
+        _ => assert false,
+    }
+    assert properties[1].kind is .Text
+    match properties[2].kind {
+        .Int { min, max, step } => assert min == 0 && max == 100 && step == 5,
+        _ => assert false,
+    }
+    match properties[3].kind {
+        .Float { min, max, step } => assert min == 0.0 && max == 1.0 && step == 0.05,
+        _ => assert false,
+    }
+    assert properties[4].kind is .Bool
+    assert properties[5].kind is .Color
+    match properties[6].kind {
+        .Path { filter } => assert filter == "*.wav",
+        _ => assert false,
+    }
+    assert properties[7].kind is .Button
+}
+
+test "timer hotkey button and unload emit the expected commands" {
+    let manager = manager_with_studio()?
+    let id = manager.load_script("switcher", SCENE_SWITCHER)?
+    let _ = manager.drain_logs()
+
+    manager.tick(999)
+    assert manager.drain_commands().is_empty()
+    manager.tick(1)
+    assert manager.drain_commands() == [ScriptCommand.SetCurrentScene { scene: "Gameplay" }]
+    assert logged(manager.drain_logs(), "switched to Gameplay")
+    manager.tick(5000)
+    assert manager.drain_commands().is_empty()
+
+    assert manager.trigger_hotkey("toggle_mic") == 1
+    assert manager.drain_commands() == [
+        ScriptCommand.SetSourceMuted { source: "Mic", muted: true },
+        ScriptCommand.SetSourceVolume { source: "Mic", volume: 0.5 },
+    ]
+    assert logged(manager.drain_logs(), "warning: mic muted=true volume=0.5")
+    assert manager.trigger_hotkey("toggle_mic") == 1
+    assert manager.drain_commands()[0] == ScriptCommand.SetSourceMuted { source: "Mic", muted: false }
+    assert manager.trigger_hotkey("unknown") == 0
+    assert manager.hotkey_descriptions() == ["toggle_mic: Toggle microphone"]
+
+    manager.press_button(id, "save")?
+    assert manager.drain_commands() == [ScriptCommand.SaveReplayBuffer]
+    assert manager.properties(id)?.len() == 9
+
+    manager.unload_script(id)?
+    assert manager.drain_commands() == [ScriptCommand.StopRecording]
+    assert manager.script_count() == 0
+    assert manager.trigger_hotkey("toggle_mic") == 0
+}
+
+test "applied settings override defaults and survive reload" {
+    let manager = manager_with_studio()?
+    let id = manager.load_script("switcher", SCENE_SWITCHER)?
+    let _ = manager.drain_logs()
+
+    manager.apply_settings(id, [
+        Setting { name: "target", value: .Text("Intro") },
+        Setting { name: "delay", value: .Number(35.0) },
+        Setting { name: "announce", value: .Bool(false) },
+    ])?
+    assert logged(manager.drain_logs(), "update Intro 35 false")
+
+    manager.reload_script(id, SCENE_SWITCHER)?
+    assert logged(manager.drain_logs(), "update Intro 35 false")
+    assert manager.drain_commands() == [ScriptCommand.StopRecording]
+    let effective = manager.settings(id)?
+    assert effective.contains(Setting { name: "target", value: .Text("Intro") })
+    assert effective.contains(Setting { name: "mic", value: .Text("Mic") })
+    assert effective.contains(Setting { name: "volume", value: .Number(0.5) })
+
+    manager.tick(1000)
+    assert manager.drain_commands() == [ScriptCommand.SetCurrentScene { scene: "Intro" }]
+}
+
+test "frontend controls and scene items follow the engine snapshot" {
+    let manager = manager_with_studio()?
+    let _ = manager.load_script("frontend", r#"
+obs = obslua
+function script_load()
+    if not obs.obs_frontend_recording_active() then obs.obs_frontend_recording_start() end
+    if not obs.obs_frontend_streaming_active() then obs.obs_frontend_streaming_start() end
+    obs.obs_frontend_streaming_stop()
+    assert(obs.obs_frontend_replay_buffer_active() == false)
+    local scene_source = obs.obs_get_source_by_name("Gameplay")
+    local scene = obs.obs_scene_from_source(scene_source)
+    local item = obs.obs_scene_find_source(scene, "Camera")
+    assert(not obs.obs_sceneitem_visible(item))
+    obs.obs_sceneitem_set_visible(item, true)
+    assert(obs.obs_sceneitem_visible(item))
+    assert(obs.obs_scene_find_source(scene, "Missing") == nil)
+    assert(obs.obs_get_source_by_name("Missing") == nil)
+    obs.obs_source_set_enabled(obs.obs_get_source_by_name("Logo"), false)
+    obs.obs_source_set_muted(nil, true)
+    obs.obs_sceneitem_release(item)
+    obs.obs_scene_release(scene)
+    obs.obs_source_release(scene_source)
+end
+"#)?
+    assert manager.drain_commands() == [
+        ScriptCommand.StartRecording,
+        ScriptCommand.StartStreaming,
+        ScriptCommand.StopStreaming,
+        ScriptCommand.SetSceneItemVisible { scene: "Gameplay", source: "Camera", visible: true },
+        ScriptCommand.SetSourceEnabled { source: "Logo", enabled: false },
+    ]
+}
+
+test "runaway scripts fail with a limit instead of hanging" {
+    assert load_failure("while true do end")? == .Limit
+    assert load_failure("function script_load() while true do end end")? == .Limit
+    assert load_failure("while true do pcall(function() while true do end end) end")? == .Limit
+    assert load_failure("local s = 'x' while true do s = s .. s end")? == .Limit
+    assert load_failure("local t = {} while true do t[#t + 1] = {} end")? == .Limit
+    assert load_failure("return string.rep('x', 1000000000)")? == .Limit
+    assert load_failure("local function down() return 1 + down() end down()")? == .Limit
+    assert load_failure("obs = obslua function script_load() while true do obs.obs_frontend_recording_start() end end")? == .Limit
+    assert load_failure("this is not lua")? == .Syntax
+    assert load_failure("error('boom')")? == .Runtime
+}
+
+test "a failed reload keeps the script in place and suspended" {
+    let manager = manager_with_studio()?
+    let id = manager.load_script("fragile", "function script_tick() end")?
+    let failed: Result<(), ScriptError> = try manager.reload_script(id, "error('broken')")
+    match failed {
+        .Ok(_) => assert false,
+        .Err(error) => assert error.kind == .Runtime,
+    }
+    assert manager.script_count() == 1
+    assert manager.is_suspended(id)?
+    manager.reload_script(id, "function script_tick() end")?
+    assert !manager.is_suspended(id)?
+}
+
+test "oversized names never reach the command queue" {
+    let source = "obs = obslua obs.obs_frontend_set_current_scene(string.rep('a', 1025))"
+    assert load_failure(source)? == .Host
+    let manager = manager_with_studio()?
+    let _ = manager.load_script("long", "obs = obslua obs.obs_frontend_set_current_scene(string.rep('a', 1024))")?
+    assert manager.drain_commands().len() == 1
+}
+
+test "a runaway frame hook suspends only its own script" {
+    let manager = manager_with_studio()?
+    let hostile = manager.load_script("hostile", "function script_tick() while true do end end")?
+    let healthy = manager.load_script("healthy", r#"
+obs = obslua
+function script_tick(seconds)
+    if seconds > 0.01 then obs.obs_frontend_recording_start() end
+end
+"#)?
+    manager.tick(16)
+    assert manager.is_suspended(hostile)?
+    assert !manager.is_suspended(healthy)?
+    assert manager.drain_commands() == [ScriptCommand.StartRecording]
+    assert logged(manager.drain_logs(), "script suspended until reload")
+
+    manager.tick(16)
+    assert manager.drain_commands() == [ScriptCommand.StartRecording]
+    assert manager.drain_logs().is_empty()
+    let applied: Result<(), ScriptError> = try manager.apply_settings(hostile, [])
+    match applied {
+        .Ok(_) => assert false,
+        .Err(error) => assert error.kind == .Suspended,
+    }
+
+    manager.reload_script(hostile, "obs = obslua function script_load() obs.obs_frontend_streaming_start() end")?
+    assert !manager.is_suspended(hostile)?
+    assert manager.drain_commands() == [ScriptCommand.StartStreaming]
+}
+
+test "runaway timer and hotkey callbacks are contained" {
+    let manager = manager_with_studio()?
+    let timed = manager.load_script("timed", "timer_add(function() while true do end end, 10)")?
+    let keyed = manager.load_script("keyed", r#"
+obs = obslua
+obs.obs_hotkey_register_frontend("spin", "Spin", function() while true do end end)
+"#)?
+    manager.tick(10)
+    assert manager.is_suspended(timed)?
+    assert manager.trigger_hotkey("spin") == 1
+    assert manager.is_suspended(keyed)?
+    assert manager.trigger_hotkey("spin") == 0
+}
+
+test "scripts stay isolated across load reload and unload" {
+    let manager = manager_with_studio()?
+    let first = manager.load_script("first", r#"
+obs = obslua
+shared_name = "first"
+function ping() obs.script_log(obs.LOG_INFO, "ping " .. shared_name) end
+obs.timer_add("ping", 100)
+"#)?
+    let second = manager.load_script("second", r#"
+obs = obslua
+shared_name = "second"
+local function ping() obs.script_log(obs.LOG_INFO, "ping " .. shared_name) end
+obs.timer_add(ping, 100)
+obs.timer_add(ping, 200)
+"#)?
+    assert first != second
+
+    manager.tick(100)
+    assert manager.drain_logs() == ["[first] info: ping first"]
+    manager.tick(100)
+    assert manager.drain_logs() == ["[first] info: ping first", "[second] info: ping second"]
+
+    manager.reload_script(first, "obs = obslua obs.script_log(obs.LOG_DEBUG, 'fresh ' .. tostring(shared_name))")?
+    assert manager.drain_logs() == ["[first] debug: fresh nil"]
+    manager.tick(200)
+    assert manager.drain_logs() == ["[second] info: ping second"]
+
+    let broken: Result<(), ScriptError> = try manager.reload_script(second, "syntax error here")
+    assert broken.is_err()
+    assert !manager.is_suspended(second)?
+    manager.tick(200)
+    assert manager.drain_logs() == ["[second] info: ping second"]
+
+    manager.unload_script(second)?
+    manager.tick(1000)
+    assert manager.drain_logs().is_empty()
+    assert manager.script_count() == 1
+    let missing: Result<(), ScriptError> = try manager.unload_script(second)
+    match missing {
+        .Ok(_) => assert false,
+        .Err(error) => assert error.kind == .UnknownScript,
+    }
+}
+
+test "timer_remove stops a timer and the timer count is capped" {
+    let manager = manager_with_studio()?
+    let _ = manager.load_script("timers", r#"
+obs = obslua
+local count = 0
+local function beat()
+    count = count + 1
+    obs.script_log(obs.LOG_INFO, "beat " .. count)
+    if count == 2 then obs.timer_remove(beat) end
+end
+obs.timer_add(beat, 50)
+"#)?
+    manager.tick(50)
+    manager.tick(50)
+    manager.tick(50)
+    assert manager.drain_logs() == ["[timers] info: beat 1", "[timers] info: beat 2"]
+    assert load_failure("for i = 1, 17 do timer_add(function() end, 10) end")? == .Host
+    let _ = manager.load_script("rearmed", r#"
+local function beat() end
+for i = 1, 40 do timer_add(beat, 10) end
+"#)?
+}
+
+test "log ring keeps the newest lines and truncates long ones" {
+    let manager = manager_with_studio()?
+    let _ = manager.load_script("noisy", r#"
+obs = obslua
+local function burst(pressed)
+    if not pressed then return end
+    for i = 1, 200 do obs.script_log(obs.LOG_INFO, "line " .. i) end
+end
+obs.obs_hotkey_register_frontend("burst", "Burst", burst)
+"#)?
+    assert manager.trigger_hotkey("burst") == 1
+    assert manager.trigger_hotkey("burst") == 1
+    let logs = manager.drain_logs()
+    assert logs.len() == MAX_LOG_LINES
+    assert logs[0] == "[noisy] info: line 145"
+    assert logs[logs.len() - 1] == "[noisy] info: line 200"
+
+    let _ = manager.load_script("odd", "script_log(1e300, 'huge') script_log(-1e300, 'tiny') print('printed', 7)")?
+    let odd = manager.drain_logs()
+    assert odd == ["[odd] debug: huge", "[odd] error: tiny", "[odd] info: printed\t7"]
+
+    let _ = manager.load_script("wide", "script_log(300, string.rep('a', 5000))")?
+    let wide = manager.drain_logs()
+    assert wide.len() == 1
+    assert wide[0].len() == MAX_LOG_LINE_BYTES
+}
+
+test "scripts cannot reach the host entry point or the filesystem" {
+    let manager = manager_with_studio()?
+    let _ = manager.load_script("probe", r#"
+assert(__bobs_host == nil)
+assert(io == nil and os == nil and require == nil and load == nil and loadstring == nil and dofile == nil)
+"#)?
+    assert manager.drain_commands().is_empty()
+}
+
+test "the host applies commands to its snapshot between calls" {
+    let manager = manager_with_studio()?
+    let _ = manager.load_script("toggle", r#"
+obs = obslua
+obs.obs_hotkey_register_frontend("flip", "Flip", function(pressed)
+    if not pressed then return end
+    local mic = obs.obs_get_source_by_name("Mic")
+    obs.obs_source_set_muted(mic, not obs.obs_source_muted(mic))
+end)
+"#)?
+    let _ = manager.trigger_hotkey("flip")
+    let _ = manager.trigger_hotkey("flip")
+    assert manager.drain_commands() == [
+        ScriptCommand.SetSourceMuted { source: "Mic", muted: true },
+        ScriptCommand.SetSourceMuted { source: "Mic", muted: false },
+    ]
+}
