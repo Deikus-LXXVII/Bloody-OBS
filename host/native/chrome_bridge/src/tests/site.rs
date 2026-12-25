@@ -36,6 +36,7 @@ div{position:absolute;left:10px;top:10px;width:40px;height:40px;background:rgb(0
 const MEDIA: &str = r#"<!doctype html><style>html,body{margin:0;background:transparent}
 div{position:absolute;left:10px;top:10px;width:40px;height:40px;background:rgb(255,0,0)}</style>
 <div id="report"></div><video id="preset" muted></video><audio id="plain"></audio>
+<iframe srcdoc="<audio id=inner></audio>" style="position:absolute;left:100px;top:100px;width:10px;height:10px;border:0"></iframe>
 <script>window.early=new Audio();window.mutedAtLoad=new Audio().muted;</script>"#;
 
 pub struct Site {

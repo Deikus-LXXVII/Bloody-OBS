@@ -303,11 +303,13 @@ fn host_mute_covers_new_media_and_releases_only_what_it_muted() {
     let view = harness.open(&site.url("/media"));
     harness.wait_pixel(view, 30, 30, RED);
     let media = |id: &str| format!("document.getElementById('{id}').muted");
+    let framed = "frames[0].document.getElementById('inner').muted";
     assert_in_page(&mut harness, view, &format!("!{}", media("plain")));
 
     assert_eq!(harness.command(view, WEB_CMD_SET_MUTED, &[1]), 1);
     for condition in [
         format!("{}&&{}", media("plain"), media("preset")),
+        framed.to_owned(),
         "new Audio().muted".to_owned(),
         "document.createElement('video').muted".to_owned(),
         "(window.early.play().catch(()=>{}),window.early.muted)".to_owned(),
@@ -332,7 +334,7 @@ fn host_mute_covers_new_media_and_releases_only_what_it_muted() {
         &mut harness,
         view,
         &format!(
-            "!{}&&{}&&!new Audio().muted",
+            "!{}&&{}&&!new Audio().muted&&!{framed}",
             media("plain"),
             media("preset")
         ),

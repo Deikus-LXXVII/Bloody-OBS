@@ -30,11 +30,13 @@ window.dispatchEvent(new CustomEvent('obsSourceActiveChanged',{{detail:{{active:
 }
 
 pub fn mute(muted: bool) -> String {
-    format!("({APPLY_MUTE})({muted})")
+    format!("({APPLY_MUTE})(window,{muted})")
 }
 
-const APPLY_MUTE: &str = "(muted)=>{let audio=window.__bobsAudio;\
-if(!audio){if(!muted)return;\
+const APPLY_MUTE: &str = "function applyMute(window,muted){let audio=window.__bobsAudio;\
+if(audio||muted){\
+if(!audio){\
+const {document,HTMLMediaElement,Document,MutationObserver,Node}=window;\
 const prototype=HTMLMediaElement.prototype;\
 const native=Object.getOwnPropertyDescriptor(prototype,'muted');\
 let wanted=new WeakMap();const held=new Set();\
@@ -56,4 +58,5 @@ audio=window.__bobsAudio={muted:false,apply(next){audio.muted=next;\
 if(next){document.querySelectorAll('audio,video').forEach(silence);return;}\
 held.forEach(reference=>{const media=reference.deref();if(media)native.set.call(media,wanted.get(media));});\
 held.clear();wanted=new WeakMap();}};}\
-audio.apply(muted);}";
+audio.apply(muted);}\
+Array.from(window.frames).forEach(child=>{try{applyMute(child,muted);}catch{}});}";
