@@ -1,0 +1,1003 @@
+namespace bobs.net;
+
+priv const STEP_US: u64 = 1_000u64
+priv const FRAME_NS: i64 = 33_333_333i64
+priv const PROBE_ATTEMPTS: u64 = 64u64
+priv const LIVE_PATIENCE_NS: u64 = 5_000_000_000u64
+
+priv fn bytes_of(length: u64, salt: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(length)
+    for index in 0u64..length {
+        out.push(((index * 31u64 + salt * 7u64 + 1u64) % 251u64).to_u8())
+    }
+    out
+}
+
+priv fn bytes_match(left: [u8], right: [u8]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for index in 0u64..left.len() {
+        if left[index] != right[index] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn start_coded_unit(nals: [u8], filler: u64) -> Vec<u8> {
+    let out: Vec<u8> = [0u8, 0u8, 0u8, 1u8]
+    for index in 0u64..nals.len() {
+        out.push(nals[index])
+    }
+    for index in 0u64..filler {
+        out.push((index % 200u64 + 16u64).to_u8())
+    }
+    out
+}
+
+priv fn keyframe_unit(filler: u64) -> Vec<u8> {
+    let unit = start_coded_unit([0x67u8, 0x42u8, 0x00u8, 0x1Fu8], 0u64)
+    for byte in move start_coded_unit([0x68u8, 0xCEu8, 0x3Cu8, 0x80u8], 0u64) {
+        unit.push(byte)
+    }
+    for byte in move start_coded_unit([0x65u8, 0x88u8], filler) {
+        unit.push(byte)
+    }
+    unit
+}
+
+priv fn both_streams() -> TsStreams {
+    TsStreams {
+        video: Option<bobs.mux.VideoCodec>.Some(bobs.mux.VideoCodec.H264),
+        audio: Option<bobs.mux.AudioConfig>.Some(bobs.mux.AudioConfig { sample_rate: 44_100u32 }),
+    }
+}
+
+priv struct Demux {
+    pat_continuity: Vec<u8> = []
+    pmt_continuity: Vec<u8> = []
+    video_continuity: Vec<u8> = []
+    audio_continuity: Vec<u8> = []
+    pat: Vec<u8> = []
+    pmt: Vec<u8> = []
+    video: Vec<Vec<u8>> = []
+    audio: Vec<Vec<u8>> = []
+    clock_references: Vec<u64> = []
+    random_access: u64 = 0u64
+}
+
+priv fn psi_of(packet: [u8]) -> Vec<u8> {
+    let start = 5u64 + packet[4u64].to_u64()
+    let length = (((packet[start + 1u64] & 0x0Fu8).to_u64() << 8u64) | packet[start + 2u64].to_u64()) + 3u64
+    copy_bytes(packet[start..start + length])
+}
+
+priv fn demux(stream: [u8]) -> Demux needs { std.test.Asserts } {
+    let out = Demux {}
+    assert stream.len() % TS_PACKET_BYTES == 0u64
+    let at: u64 = 0u64
+    while at < stream.len() {
+        let packet = stream[at..at + TS_PACKET_BYTES]
+        at += TS_PACKET_BYTES
+        assert packet[0u64] == 0x47u8
+        let pid = ((packet[1u64] & 0x1Fu8).to_u16() << 8u16) | packet[2u64].to_u16()
+        let unit_start = packet[1u64] & 0x40u8 != 0u8
+        let continuity = packet[3u64] & 0x0Fu8
+        let payload_at: u64 = 4u64
+        if packet[3u64] & 0x20u8 != 0u8 {
+            let adaptation = packet[4u64].to_u64()
+            payload_at = 5u64 + adaptation
+            if adaptation > 0u64 {
+                if packet[5u64] & 0x40u8 != 0u8 {
+                    out.random_access += 1u64
+                }
+                if packet[5u64] & 0x10u8 != 0u8 {
+                    let base = (packet[6u64].to_u64() << 25u64) | (packet[7u64].to_u64() << 17u64) | (packet[8u64].to_u64() << 9u64) | (packet[9u64].to_u64() << 1u64) | (packet[10u64].to_u64() >> 7u64)
+                    out.clock_references.push(base)
+                }
+            }
+        }
+        assert payload_at < TS_PACKET_BYTES
+        if pid == TS_PAT_PID {
+            out.pat_continuity.push(continuity)
+            out.pat = psi_of(packet)
+        } else if pid == TS_PMT_PID {
+            out.pmt_continuity.push(continuity)
+            out.pmt = psi_of(packet)
+        } else if pid == TS_VIDEO_PID {
+            out.video_continuity.push(continuity)
+            if unit_start {
+                out.video.push([])
+            }
+            let last = out.video.len() - 1u64
+            for index in payload_at..TS_PACKET_BYTES {
+                out.video[last].push(packet[index])
+            }
+        } else {
+            assert pid == TS_AUDIO_PID
+            out.audio_continuity.push(continuity)
+            if unit_start {
+                out.audio.push([])
+            }
+            let last = out.audio.len() - 1u64
+            for index in payload_at..TS_PACKET_BYTES {
+                out.audio[last].push(packet[index])
+            }
+        }
+    }
+    out
+}
+
+priv fn assert_continuous(counters: [u8]) needs { std.test.Asserts } {
+    for index in 1u64..counters.len() {
+        assert counters[index] == (counters[index - 1u64] + 1u8) % 16u8
+    }
+}
+
+priv fn pes_timestamp(pes: [u8], at: u64) -> u64 {
+    (((pes[at] >> 1u8) & 0x07u8).to_u64() << 30u64)
+        | (pes[at + 1u64].to_u64() << 22u64)
+        | ((pes[at + 2u64] >> 1u8).to_u64() << 15u64)
+        | (pes[at + 3u64].to_u64() << 7u64)
+        | (pes[at + 4u64] >> 1u8).to_u64()
+}
+
+priv fn pes_payload(pes: [u8]) -> Vec<u8> {
+    copy_bytes(pes[9u64 + pes[8u64].to_u64()..pes.len()])
+}
+
+test "crc32 mpeg-2 matches the published check value" {
+    assert crc32_mpeg2(std.bytes.of_str("123456789").view_of()) == 0x0376E6E7u32
+}
+
+test "transport stream carries tables, clock, timestamps and exact elementary bytes" {
+    let muxer = TsMuxer.new(both_streams())?
+    let out = std.bytes.Bytes.new()
+    let video: Vec<Vec<u8>> = []
+    let audio: Vec<Vec<u8>> = []
+    for frame in 0u64..40u64 {
+        let pts = frame.to_i64() * FRAME_NS
+        let unit = if frame % 20u64 == 0u64 { keyframe_unit(frame * 97u64 % 900u64) } else { start_coded_unit([0x41u8, 0x9Au8], frame * 97u64 % 900u64) }
+        let keyframe = muxer.push_video(unit.view_of(), pts, pts + FRAME_NS, mut out)?
+        assert keyframe == (frame % 20u64 == 0u64)
+        video.push(unit)
+        let sound = bytes_of(1u64 + frame * 53u64 % 400u64, frame)
+        muxer.push_audio(sound.view_of(), pts, mut out)?
+        audio.push(sound)
+    }
+    let seen = demux(out.view_of())
+    assert_continuous(seen.pat_continuity.view_of())
+    assert_continuous(seen.pmt_continuity.view_of())
+    assert_continuous(seen.video_continuity.view_of())
+    assert_continuous(seen.audio_continuity.view_of())
+    assert seen.pat.len() == 16u64 && crc32_mpeg2(seen.pat.view_of()) == 0u32
+    assert seen.pat[0u64] == 0u8 && seen.pat[10u64] == 0xF0u8 && seen.pat[11u64] == 0u8
+    assert crc32_mpeg2(seen.pmt.view_of()) == 0u32
+    assert seen.pmt[12u64] == TS_STREAM_TYPE_H264 && seen.pmt[17u64] == TS_STREAM_TYPE_AAC_ADTS
+    assert seen.pat_continuity.len() >= 10u64
+    assert seen.video.len() == 40u64 && seen.audio.len() == 40u64 && seen.clock_references.len() == 40u64
+    for frame in 0u64..40u64 {
+        let ticks = frame.to_i64() * FRAME_NS * 9i64 / 100_000i64
+        let shown = (frame.to_i64() + 1i64) * FRAME_NS * 9i64 / 100_000i64
+        assert seen.clock_references[frame] == (ticks + 63_000i64).to_u64()
+        assert pes_timestamp(seen.video[frame].view_of(), 9u64) == (shown + 126_000i64).to_u64()
+        assert pes_timestamp(seen.video[frame].view_of(), 14u64) == (ticks + 126_000i64).to_u64()
+        assert pes_timestamp(seen.audio[frame].view_of(), 9u64) == (ticks + 126_000i64).to_u64()
+        let picture = pes_payload(seen.video[frame].view_of())
+        assert picture[4u64] == 0x09u8
+        let sent = video[frame].view_of()
+        assert bytes_match(picture[6u64..picture.len()], sent)
+        let sound = pes_payload(seen.audio[frame].view_of())
+        assert sound[0u64] == 0xFFu8 && sound[1u64] == 0xF1u8 && sound[2u64] == 0x50u8
+        let declared = ((sound[3u64] & 3u8).to_u64() << 11u64) | (sound[4u64].to_u64() << 3u64) | (sound[5u64] >> 5u8).to_u64()
+        assert declared == sound.len()
+        assert bytes_match(sound[7u64..sound.len()], audio[frame].view_of())
+    }
+    assert seen.random_access == 42u64
+}
+
+test "keyframes without parameter sets reuse the cached ones" {
+    let muxer = TsMuxer.new(TsStreams { video: Option<bobs.mux.VideoCodec>.Some(bobs.mux.VideoCodec.H264), audio: Option<bobs.mux.AudioConfig>.None })?
+    let out = std.bytes.Bytes.new()
+    let _ = muxer.push_video(keyframe_unit(10u64).view_of(), 0i64, 0i64, mut out)?
+    out.clear()
+    let bare = start_coded_unit([0x65u8, 0x88u8], 10u64)
+    assert muxer.push_video(bare.view_of(), FRAME_NS, FRAME_NS, mut out)?
+    let picture = pes_payload(demux(out.view_of()).video[0u64].view_of())
+    assert picture[10u64] == 0x67u8 && picture[18u64] == 0x68u8 && picture[26u64] == 0x65u8
+}
+
+test "muxer refuses streams a decoder could not start or follow" {
+    assert (try TsMuxer.new(TsStreams { video: Option<bobs.mux.VideoCodec>.None, audio: Option<bobs.mux.AudioConfig>.None })) is .Err(.NoElementaryStream)
+    assert (try TsMuxer.new(TsStreams { video: Option<bobs.mux.VideoCodec>.Some(bobs.mux.VideoCodec.Av1), audio: Option<bobs.mux.AudioConfig>.None })) is .Err(.UnsupportedCodec)
+    let muxer = TsMuxer.new(both_streams())?
+    let out = std.bytes.Bytes.new()
+    assert (try muxer.push_video(start_coded_unit([0x41u8, 0x9Au8], 4u64).view_of(), 0i64, 0i64, mut out)) is .Err(.AwaitingKeyframe)
+    assert (try muxer.push_video(start_coded_unit([0x65u8, 0x88u8], 4u64).view_of(), 0i64, 0i64, mut out)) is .Err(.MissingParameterSets)
+    assert (try muxer.push_video(start_coded_unit([0x09u8, 0xF0u8], 0u64).view_of(), 0i64, 0i64, mut out)) is .Err(.EmptyAccessUnit)
+    assert out.is_empty()
+    let _ = muxer.push_video(keyframe_unit(4u64).view_of(), FRAME_NS, FRAME_NS, mut out)?
+    assert (try muxer.push_video(keyframe_unit(4u64).view_of(), FRAME_NS, FRAME_NS, mut out)) is .Err(.NonMonotonicTimestamp)
+    assert (try muxer.push_video(keyframe_unit(4u64).view_of(), 2i64 * FRAME_NS, FRAME_NS, mut out)) is .Err(.InvalidTimestamp)
+    assert (try muxer.push_audio(bytes_of(9_000u64, 1u64).view_of(), 0i64, mut out)) is .Err(.OversizedAccessUnit)
+    assert (try muxer.push_audio(bytes_of(8u64, 1u64).view_of(), -10_000_000_000i64, mut out)) is .Err(.InvalidTimestamp)
+}
+
+test "audio that leads the first video frame does not upset the table schedule" {
+    let muxer = TsMuxer.new(both_streams())?
+    let out = std.bytes.Bytes.new()
+    muxer.push_audio(bytes_of(32u64, 1u64).view_of(), 200_000_000i64, mut out)?
+    let _ = muxer.push_video(keyframe_unit(4u64).view_of(), 0i64, 0i64, mut out)?
+    let seen = demux(out.view_of())
+    assert seen.pat_continuity.len() == 2u64 && seen.video.len() == 1u64
+}
+
+test "datagrams are seven packets at most and lose nothing" {
+    for packets in 0u64..23u64 {
+        let stream = bytes_of(packets * TS_PACKET_BYTES, packets)
+        let datagrams = ts_datagrams(stream.view_of())?
+        assert datagrams.len() == (packets + 6u64) / 7u64
+        let joined: Vec<u8> = []
+        for datagram in datagrams {
+            assert datagram.len() <= TS_DATAGRAM_BYTES && datagram.len() % TS_PACKET_BYTES == 0u64
+            for index in 0u64..datagram.len() {
+                joined.push(datagram[index])
+            }
+        }
+        assert bytes_match(joined.view_of(), stream.view_of())
+    }
+    assert (try ts_datagrams(bytes_of(189u64, 0u64).view_of())) is .Err(.UnalignedStream)
+}
+
+test "srt urls are parsed and bounded" {
+    let url = SrtUrl.parse("srt://ingest.example:9000?streamid=%23!::r=live,m=publish&latency=200&mode=listener&pbkeylen=16&passphrase=abcdefghij")?
+    assert url.host == "ingest.example" && url.port == 9_000u16
+    assert url.stream_id == "#!::r=live,m=publish" && url.latency_ms == 200u64
+    assert url.mode == .Listener && url.key_bytes == 16u64 && (url.passphrase ?? "") == "abcdefghij"
+    let plain = SrtUrl.parse("srt://[::1]:9000")?
+    assert plain.host == "::1" && plain.latency_ms == 120u64 && plain.mode == .Caller && plain.passphrase.is_none()
+    assert SrtUrl.parse("srt://h:1?latency=20")?.latency_ms == 20u64 && SrtUrl.parse("srt://h:1?latency=8000")?.latency_ms == 8_000u64
+    for bad in ["srt://h", "srt://h:0", "srt://h:65536", "srt://:9000", "rist://h:9000", "srt://h:9000/path", "srt://u@h:9000", "srt://h:9000?latency=19", "srt://h:9000?latency=8001", "srt://h:9000?latency=fast", "srt://h:9000?pbkeylen=8", "srt://h:9000?mode=rendezvous", "srt://h:9000?streamid=a%0Ab", "srt://h:9000?streamid=a%2", "srt://h:9000?streamid=a&streamid=b", "srt://h:9000?unknown=1", "srt://h:9000?latency", "srt://h:9000?streamid=a b"] {
+        assert (try SrtUrl.parse(bad)) is .Err(.InvalidUrl)
+    }
+    assert (try SrtUrl.parse("srt://h:9000?passphrase=short")) is .Err(.InvalidCredential)
+    let longest = repeated_letter(79u64)
+    let oversized = repeated_letter(80u64)
+    assert SrtUrl.parse("srt://h:9000?passphrase=$longest")?.passphrase.is_some()
+    assert (try SrtUrl.parse("srt://h:9000?passphrase=$oversized")) is .Err(.InvalidCredential)
+}
+
+priv fn repeated_letter(length: u64) -> str {
+    let out = ""
+    for _ in 0u64..length {
+        out.push("p")
+    }
+    out
+}
+
+test "srt refuses to send in the clear when encryption was asked for" {
+    let url = SrtUrl.parse("srt://h:9000?passphrase=abcdefghij")?
+    assert (try SrtCaller.new(url, 7u32, 1u32)) is .Err(.InvalidCredential)
+    let sized = SrtUrl.parse("srt://h:9000?pbkeylen=32")?
+    assert (try SrtCaller.new(sized, 7u32, 1u32)) is .Err(.InvalidCredential)
+}
+
+@derive(Copy)
+priv struct Lossy {
+    state: u64
+    percent: u64
+}
+
+priv fn Lossy.drops(mut loss: Lossy) -> bool {
+    loss.state = std.u64.wrapping_add(std.u64.wrapping_mul(loss.state, 6_364_136_223_846_793_005u64), 1_442_695_040_888_963_407u64)
+    (loss.state >> 33u64) % 100u64 < loss.percent
+}
+
+priv struct SrtPair {
+    caller: SrtCaller
+    listener: SrtListener
+    now_us: u64
+    to_listener: Vec<Vec<u8>>
+    to_caller: Vec<Vec<u8>>
+    loss: Lossy
+    data_seen: u64
+    drop_data: Vec<u64>
+    delivered: Vec<Vec<u8>>
+}
+
+priv fn cookie_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([7u8; 16])
+}
+
+priv fn srt_pair(url: str, initial_sequence: u32, percent: u64, seed: u64) -> SrtPair fails { NetError } {
+    let parsed = SrtUrl.parse(url)?
+    let caller = SrtCaller.new(parsed, 0x1111u32, initial_sequence)?
+    let listener = SrtListener.new(SrtUrl.parse("srt://h:9000?latency=300")?, 0x2222u32, cookie_key())?
+    let first: Vec<Vec<u8>> = []
+    caller.start(1_000_000u64, mut first)?
+    SrtPair {
+        caller,
+        listener,
+        now_us: 1_000_000u64,
+        to_listener: first,
+        to_caller: [],
+        loss: Lossy { state: seed, percent },
+        data_seen: 0u64,
+        drop_data: [],
+        delivered: [],
+    }
+}
+
+priv fn SrtPair.step(mut pair: SrtPair) fails { NetError } {
+    pair.now_us += STEP_US
+    let empty: Vec<Vec<u8>> = []
+    let inbound = std.mem.replace(mut pair.to_listener, move empty)
+    for datagram in inbound {
+        let is_data = datagram[0u64] & 0x80u8 == 0u8
+        if is_data {
+            pair.data_seen += 1u64
+            if pair.drop_data.contains(pair.data_seen) {
+                continue
+            }
+        }
+        if !pair.loss.drops() {
+            pair.listener.receive(std.bytes.of_str("peer").view_of(), datagram.view_of(), pair.now_us, mut pair.to_caller)?
+        }
+    }
+    let none: Vec<Vec<u8>> = []
+    let replies = std.mem.replace(mut pair.to_caller, move none)
+    for datagram in replies {
+        if !pair.loss.drops() {
+            pair.caller.receive(datagram.view_of(), pair.now_us, mut pair.to_listener)?
+        }
+    }
+    pair.caller.tick(pair.now_us, mut pair.to_listener)?
+    pair.listener.tick(pair.now_us, mut pair.to_caller)?
+    for payload in move pair.listener.take_payloads() {
+        pair.delivered.push(payload)
+    }
+}
+
+priv fn SrtPair.connect(mut pair: SrtPair) fails { NetError } {
+    for _ in 0u64..2_900u64 {
+        pair.step()?
+        if pair.caller.phase() == .Connected && pair.listener.phase() == .Connected {
+            return
+        }
+    }
+    fail .TimedOut
+}
+
+priv fn SrtPair.stream(mut pair: SrtPair, count: u64, steps_after: u64) fails { NetError } {
+    for index in 0u64..count {
+        let packet = pair.caller.send(bytes_of(1u64 + index * 191u64 % SRT_PAYLOAD_BYTES, index).view_of(), pair.now_us)?
+        pair.to_listener.push(packet)
+        pair.step()?
+    }
+    for _ in 0u64..steps_after {
+        pair.step()?
+    }
+}
+
+priv fn assert_srt_delivered(delivered: [Vec<u8>], count: u64) needs { std.test.Asserts } {
+    assert delivered.len() == count
+    for index in 0u64..count {
+        assert bytes_match(delivered[index].view_of(), bytes_of(1u64 + index * 191u64 % SRT_PAYLOAD_BYTES, index).view_of())
+    }
+}
+
+test "srt handshake negotiates the stream id and latency and delivers in order" {
+    let pair = srt_pair("srt://h:9000?streamid=publish/live/key&latency=200", 0x7FFF_FFF0u32, 0u64, 1u64)?
+    pair.connect()?
+    assert pair.listener.stream_id() == "publish/live/key"
+    pair.stream(200u64, 300u64)?
+    assert_srt_delivered(pair.delivered.view_of(), 200u64)
+    assert pair.caller.unacknowledged() == 0u64
+    let stats = pair.caller.stats()
+    assert stats.sent == 200u64 && stats.retransmitted == 0u64 && pair.listener.stats().dropped == 0u64
+    let goodbye: Vec<Vec<u8>> = []
+    pair.caller.close(pair.now_us, mut goodbye)
+    pair.to_listener.append_move(move goodbye)
+    pair.step()?
+    assert pair.listener.phase() == .Closed
+}
+
+test "srt retransmits exactly the packets a range or single nak names" {
+    let pair = srt_pair("srt://h:9000", 40u32, 0u64, 1u64)?
+    pair.connect()?
+    pair.drop_data = [5u64, 9u64, 10u64, 11u64, 30u64]
+    pair.stream(60u64, 400u64)?
+    assert_srt_delivered(pair.delivered.view_of(), 60u64)
+    assert pair.caller.stats().retransmitted == 5u64
+    assert pair.listener.stats().dropped == 0u64
+}
+
+test "srt recovers the final packet when nothing follows it" {
+    let pair = srt_pair("srt://h:9000", 3u32, 0u64, 1u64)?
+    pair.connect()?
+    pair.drop_data = [10u64]
+    pair.stream(10u64, 600u64)?
+    assert_srt_delivered(pair.delivered.view_of(), 10u64)
+    assert pair.caller.unacknowledged() == 0u64
+}
+
+test "srt repeats an acknowledgement that was lost after the last packet" {
+    let pair = srt_pair("srt://h:9000", 500u32, 0u64, 1u64)?
+    pair.connect()?
+    for _ in 0u64..20u64 {
+        pair.step()?
+    }
+    let packet = pair.caller.send(bytes_of(40u64, 0u64).view_of(), pair.now_us)?
+    let lost: Vec<Vec<u8>> = []
+    pair.listener.receive(std.bytes.of_str("peer").view_of(), packet.view_of(), pair.now_us, mut lost)?
+    pair.now_us += 20_000u64
+    pair.listener.tick(pair.now_us, mut lost)?
+    assert !lost.is_empty() && pair.caller.unacknowledged() == 1u64
+    for _ in 0u64..2_000u64 {
+        pair.step()?
+    }
+    assert pair.caller.unacknowledged() == 0u64
+}
+
+test "srt resynchronizes after a gap wider than its receive window" {
+    let pair = srt_pair("srt://h:9000", 500u32, 0u64, 1u64)?
+    pair.connect()?
+    for index in 0u64..8_200u64 {
+        let _ = pair.caller.send(bytes_of(4u64, index).view_of(), pair.now_us)?
+    }
+    let packet = pair.caller.send(bytes_of(4u64, 9u64).view_of(), pair.now_us)?
+    pair.to_listener.push(packet)
+    pair.step()?
+    assert pair.delivered.len() == 1u64
+    assert pair.listener.stats().dropped == 8_200u64
+}
+
+test "srt delivers everything across lossy links in both directions" (seed: u64) {
+    let pair = srt_pair("srt://h:9000?latency=2000", 0x7FFF_FF80u32, 12u64, seed + 99u64)?
+    pair.connect()?
+    pair.stream(300u64, 3_000u64)?
+    assert_srt_delivered(pair.delivered.view_of(), 300u64)
+    assert pair.listener.stats().dropped == 0u64
+    assert pair.caller.unacknowledged() == 0u64
+}
+
+test "srt gives up on a packet older than the latency window instead of stalling" {
+    let pair = srt_pair("srt://h:9000?latency=50", 100u32, 0u64, 1u64)?
+    pair.connect()?
+    pair.drop_data = [3u64]
+    for index in 0u64..6u64 {
+        let packet = pair.caller.send(bytes_of(10u64, index).view_of(), pair.now_us)?
+        pair.to_listener.push(packet)
+    }
+    pair.now_us += STEP_US
+    let burst = std.mem.replace(mut pair.to_listener, [])
+    let ordinal: u64 = 0u64
+    for datagram in burst {
+        ordinal += 1u64
+        if ordinal != 3u64 {
+            pair.listener.receive(std.bytes.of_str("peer").view_of(), datagram.view_of(), pair.now_us, mut pair.to_caller)?
+        }
+    }
+    assert pair.listener.take_payloads().len() == 2u64
+    pair.to_caller = []
+    pair.listener.tick(pair.now_us + 400_000u64, mut pair.to_caller)?
+    assert pair.listener.take_payloads().len() == 3u64
+    assert pair.listener.stats().dropped == 1u64
+}
+
+test "srt ignores strangers and forged cookies, and times out a silent peer" {
+    let pair = srt_pair("srt://h:9000", 1u32, 0u64, 1u64)?
+    pair.connect()?
+    let packet = pair.caller.send(bytes_of(20u64, 0u64).view_of(), pair.now_us)?
+    pair.listener.receive(std.bytes.of_str("stranger").view_of(), packet.view_of(), pair.now_us, mut pair.to_caller)?
+    assert pair.listener.take_payloads().is_empty()
+    let failure = try pair.caller.tick(pair.now_us + 6_000_000u64, mut pair.to_listener)
+    assert failure is .Err(.TimedOut)
+    assert pair.caller.phase() == .Failed
+
+    let fresh = srt_pair("srt://h:9000", 1u32, 0u64, 1u64)?
+    fresh.step()?
+    assert fresh.to_listener.len() == 1u64
+    let forged = fresh.to_listener[0u64].clone()
+    forged[47u64] = forged[47u64] ^ 0xFFu8
+    fresh.listener.receive(std.bytes.of_str("peer").view_of(), forged.view_of(), fresh.now_us, mut fresh.to_caller)?
+    assert fresh.listener.phase() == .Idle
+}
+
+test "srt connect attempts stop after the timeout" {
+    let url = SrtUrl.parse("srt://h:9000")?
+    let caller = SrtCaller.new(url, 9u32, 1u32)?
+    let out: Vec<Vec<u8>> = []
+    caller.start(0u64, mut out)?
+    caller.tick(250_000u64, mut out)?
+    assert out.len() == 2u64
+    assert (try caller.send(bytes_of(1u64, 0u64).view_of(), 1u64)) is .Err(.NotReady)
+    let late = try caller.tick(3_100_000u64, mut out)
+    assert late is .Err(.TimedOut)
+}
+
+priv fn candidate_port(attempt: u64) -> u16 needs { std.sys.Random } {
+    let drawn = try std.sys.Random.bytes(2u64)
+    let base: u64 = if drawn is .Ok(entropy) { (entropy[0u64].to_u64() * 256u64 + entropy[1u64].to_u64()) % 20_000u64 } else { attempt }
+    ((20_000u64 + base) / 2u64 * 2u64).to_u16()
+}
+
+priv fn open_srt_listener() -> (SrtSocket, u16) needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock } fails { NetError } {
+    for attempt in 0u64..PROBE_ATTEMPTS {
+        let port = candidate_port(attempt)
+        let opened = try SrtSocket.open(SrtUrl.parse("srt://127.0.0.1:$port?mode=listener")?)
+        match move opened {
+            .Ok(socket) => return (socket, port)
+            .Err(_) => {}
+        }
+    }
+    fail .SocketFailed
+}
+
+priv fn exchange_over_loopback(mut sender: SrtSocket, mut receiver: SrtSocket, stream: [u8], expected: u64) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    let started = std.sys.Clock.now()
+    while sender.phase() != .Connected || receiver.phase() != .Connected {
+        let _ = sender.poll_once()?
+        let _ = receiver.poll_once()?
+        if std.sys.Clock.now() - started > LIVE_PATIENCE_NS {
+            fail .TimedOut
+        }
+    }
+    let _ = sender.publish(stream)?
+    let received: Vec<Vec<u8>> = []
+    while received.len() < expected {
+        let _ = sender.poll_once()?
+        let _ = receiver.poll_once()?
+        for payload in move receiver.take_payloads() {
+            received.push(payload)
+        }
+        if std.sys.Clock.now() - started > LIVE_PATIENCE_NS {
+            fail .TimedOut
+        }
+    }
+    received
+}
+
+test "srt publishes a transport stream over live udp loopback" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        let (receiver, port) = open_srt_listener()?
+        let opened = try {
+            SrtSocket.open(SrtUrl.parse("srt://127.0.0.1:$port?streamid=loopback")?)?
+        }
+        match move opened {
+            .Ok(socket) => {
+                let sender = socket
+                let stream = bytes_of(40u64 * TS_PACKET_BYTES, 3u64)
+                let outcome = try exchange_over_loopback(mut sender, mut receiver, stream.view_of(), 6u64)
+                let negotiated = receiver.stream_id()
+                assert sender.close()
+                let _closed = receiver.close()
+                let received = outcome?
+                assert negotiated == "loopback"
+                let joined: Vec<u8> = []
+                for payload in received {
+                    for index in 0u64..payload.len() {
+                        joined.push(payload[index])
+                    }
+                }
+                assert bytes_match(joined.view_of(), stream.view_of())
+            }
+            .Err(error) => {
+                let _closed = receiver.close()
+                fail error
+            }
+        }
+    }
+}
+
+test "rist urls are parsed and bounded" {
+    let url = RistUrl.parse("rist://[::1]:5000?buffer=500&cname=studio%20a&bandwidth=8000&profile=simple")?
+    assert url.host == "::1" && url.port == 5_000u16 && url.buffer_ms == 500u64
+    assert url.cname == "studio a" && url.bandwidth_kbps == 8_000u64 && url.profile == .Simple
+    let plain = RistUrl.parse("rist://ingest.example:5001")?
+    assert plain.profile == .Main && plain.buffer_ms == 1_000u64 && plain.bandwidth_kbps == 100_000u64
+    for bad in ["rist://h", "rist://h:0", "srt://h:5000", "rist://h:5001?profile=simple", "rist://h:65534?profile=simple", "rist://h:5000?buffer=49", "rist://h:5000?buffer=30001", "rist://h:5000?bandwidth=99", "rist://h:5000?profile=advanced", "rist://h:5000?secret=abc", "rist://h:5000?cname=", "rist://h:5000?cname=a%00"] {
+        assert (try RistUrl.parse(bad)) is .Err(.InvalidUrl)
+    }
+}
+
+test "rtp and rtcp messages survive the wire" {
+    let packet = RistRtp { sequence: 65_535u16, timestamp: 0xDEADBEEFu32, ssrc: 0x1234_5678u32, payload: bytes_of(188u64, 1u64) }
+    let wire = packet.encode()
+    assert wire.len() == 200u64 && wire[0u64] == 0x80u8 && wire[1u64] == 33u8
+    let back = RistRtp.decode(wire.view_of())?
+    assert back.sequence == 65_535u16 && back.timestamp == 0xDEADBEEFu32 && back.ssrc == 0x1234_5678u32
+    assert bytes_match(back.payload.view_of(), packet.payload.view_of())
+    assert (try RistRtp.decode(wire.view_of()[0u64..11u64])) is .Err(.ProtocolViolation)
+
+    let wanted: Vec<u16> = [65_530u16, 65_531u16, 65_535u16, 0u16, 14u16, 400u16]
+    let out = std.bytes.Bytes.new()
+    rist_receiver_report(mut out, 2u32)
+    rist_source_description(mut out, 2u32, "receiver")
+    rist_generic_nack(mut out, 2u32, 4u32, wanted.view_of())
+    rist_range_nack(mut out, 4u32, wanted.view_of())
+    assert out.len() % 4u64 == 0u64
+    let decoded = rist_decode_rtcp(out.view_of())?
+    assert decoded.len() == 4u64
+    assert decoded[0u64] is .ReceiverReport { .. }
+    if decoded[1u64] is .Cname { cname, .. } {
+        assert cname == "receiver"
+    } else {
+        assert false
+    }
+    for index in 2u64..4u64 {
+        if decoded[index] is .Nack { media_ssrc, sequences } {
+            assert media_ssrc == 4u32 && sequences.len() == wanted.len()
+            for position in 0u64..wanted.len() {
+                assert sequences[position] == wanted[position]
+            }
+        } else {
+            assert false
+        }
+    }
+    assert out.view_of()[out.len() - 28u64] == 0x80u8 && out.view_of()[out.len() - 27u64] == 204u8
+    assert (try rist_decode_rtcp(out.view_of()[0u64..out.len() - 1u64])) is .Err(.ProtocolViolation)
+}
+
+test "gre reduced framing round trips and refuses encrypted frames" {
+    let body = bytes_of(64u64, 9u64)
+    let framed = rist_gre_wrap(5u32, 0x8000u16, RIST_CONTROL_VIRTUAL_PORT, body.view_of())
+    assert framed[0u64] == 0x10u8 && framed[1u64] == 0x08u8 && framed[2u64] == 0x88u8 && framed[3u64] == 0xB6u8
+    let frame = rist_gre_unwrap(framed.view_of())?
+    assert frame.destination_port == RIST_CONTROL_VIRTUAL_PORT && bytes_match(frame.payload.view_of(), body.view_of())
+    let locked = framed.clone()
+    locked[0u64] = 0x30u8
+    assert (try rist_gre_unwrap(locked.view_of())) is .Err(.InvalidCredential)
+}
+
+priv struct RistRun {
+    delivered: Vec<Vec<u8>>
+    sender: RistStats
+    receiver: RistStats
+}
+
+priv fn rist_recovery(style: RistNackStyle, percent: u64, seed: u64, count: u64) -> RistRun fails { NetError } {
+    let url = RistUrl.parse("rist://h:5000?buffer=20000")?
+    let sender = RistSender.new(url, 0xABCD_0001u32, 65_500u16)
+    let receiver = RistReceiver.new(url, 0x5000u32, style)
+    let loss = Lossy { state: seed, percent }
+    let delivered: Vec<Vec<u8>> = []
+    let now: u64 = 1_000_000u64
+    for step in 0u64..count + 2_000u64 {
+        now += STEP_US * 5u64
+        let media: Vec<Vec<u8>> = []
+        let control: Vec<Vec<u8>> = []
+        if step < count {
+            let packet = sender.send(bytes_of(188u64 * (1u64 + step % 7u64), step).view_of(), now)?
+            if step == 0u64 || !loss.drops() {
+                media.push(packet)
+            }
+        } else if step % 40u64 == 0u64 {
+            media.push(sender.send(bytes_of(188u64, step).view_of(), now)?)
+        }
+        for index in 0u64..media.len() {
+            receiver.receive_rtp(media[index].view_of(), now)?
+        }
+        if receiver.feedback(now) is .Some(report) {
+            if !loss.drops() {
+                let resent: Vec<Vec<u8>> = []
+                sender.receive_rtcp(report.view_of(), now, mut resent, mut control)?
+                for index in 0u64..resent.len() {
+                    if !loss.drops() {
+                        receiver.receive_rtp(resent[index].view_of(), now)?
+                    }
+                }
+            }
+        }
+        for payload in move receiver.take_payloads() {
+            delivered.push(payload)
+        }
+    }
+    RistRun { delivered, sender: sender.stats(), receiver: receiver.stats() }
+}
+
+test "rist nacks recover every lost packet across the sequence wrap" (seed: u64) {
+    let style: RistNackStyle = if seed % 2u64 == 0u64 { .Range } else { .Bitmask }
+    let run = rist_recovery(style, 15u64, seed + 5u64, 300u64)?
+    assert run.delivered.len() >= 300u64
+    for step in 0u64..300u64 {
+        assert bytes_match(run.delivered[step].view_of(), bytes_of(188u64 * (1u64 + step % 7u64), step).view_of())
+    }
+    assert run.receiver.dropped == 0u64 && run.receiver.recovered > 0u64 && run.sender.retransmitted > 0u64
+}
+
+test "rist resynchronizes after a gap wider than its receive window" {
+    let url = RistUrl.parse("rist://h:5000")?
+    let sender = RistSender.new(url, 0xABCD_0001u32, 1u16)
+    let receiver = RistReceiver.new(url, 0x5000u32, .Bitmask)
+    receiver.receive_rtp(sender.send(bytes_of(188u64, 0u64).view_of(), 1_000u64)?.view_of(), 1_000u64)?
+    for index in 0u64..8_200u64 {
+        let _ = sender.send(bytes_of(188u64, index).view_of(), 2_000u64 + index * 1_000u64)?
+    }
+    let now: u64 = 20_000_000u64
+    receiver.receive_rtp(sender.send(bytes_of(188u64, 9u64).view_of(), now)?.view_of(), now)?
+    assert receiver.take_payloads().len() == 2u64
+    assert receiver.stats().dropped == 8_200u64
+}
+
+test "rist retransmissions are marked, bounded by the buffer age and answer echo requests" {
+    let url = RistUrl.parse("rist://h:5000?buffer=100")?
+    let sender = RistSender.new(url, 0x0000_0101u32, 7u16)
+    let original = sender.send(bytes_of(188u64, 1u64).view_of(), 1_000u64)?
+    assert original[11u64] == 0x00u8
+    let request = std.bytes.Bytes.new()
+    rist_range_nack(mut request, 0x0000_0100u32, [7u16, 8u16])
+    let resent: Vec<Vec<u8>> = []
+    let control: Vec<Vec<u8>> = []
+    sender.receive_rtcp(request.view_of(), 2_000u64, mut resent, mut control)?
+    assert resent.len() == 1u64 && resent[0u64][11u64] == 0x01u8
+    assert bytes_match(resent[0u64].view_of()[12u64..resent[0u64].len()], bytes_of(188u64, 1u64).view_of())
+    let stale: Vec<Vec<u8>> = []
+    sender.receive_rtcp(request.view_of(), 500_000u64, mut stale, mut control)?
+    assert stale.is_empty() && sender.stats().refused == 3u64
+    let echo = std.bytes.Bytes.new()
+    echo.push_u32_be(0x82CC_0005u32)
+    echo.push_u32_be(9u32)
+    echo.push_str("RIST")
+    echo.push_u64_be(0x0102_0304_0506_0708u64)
+    echo.push_u32_be(0u32)
+    sender.receive_rtcp(echo.view_of(), 500_001u64, mut stale, mut control)?
+    assert control.len() == 1u64 && control[0u64][0u64] == 0x83u8 && control[0u64].len() == 24u64
+    assert bytes_match(control[0u64].view_of()[4u64..20u64], echo.view_of()[4u64..20u64])
+}
+
+priv fn open_rist_listener(profile: str, style: RistNackStyle) -> (RistSocket, u16) needs { std.sys.Net, std.sys.Dns, std.sys.Random } fails { NetError } {
+    for attempt in 0u64..PROBE_ATTEMPTS {
+        let port = candidate_port(attempt)
+        let opened = try RistSocket.listen(RistUrl.parse("rist://127.0.0.1:$port?profile=$profile")?, style)
+        match move opened {
+            .Ok(socket) => return (socket, port)
+            .Err(_) => {}
+        }
+    }
+    fail .SocketFailed
+}
+
+priv fn rist_exchange(mut sender: RistSocket, mut receiver: RistSocket, stream: [u8], expected: u64) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    let started = std.sys.Clock.now()
+    let _ = sender.publish(stream)?
+    let received: Vec<Vec<u8>> = []
+    while received.len() < expected || sender.stats().peer_reports == 0u64 || receiver.stats().peer_reports == 0u64 {
+        sender.poll_once()?
+        receiver.poll_once()?
+        for payload in move receiver.take_payloads() {
+            received.push(payload)
+        }
+        if std.sys.Clock.now() - started > LIVE_PATIENCE_NS {
+            fail .TimedOut
+        }
+    }
+    received
+}
+
+priv fn rist_loopback(profile: str) needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.test.Asserts } fails { NetError } {
+    let (receiver, port) = open_rist_listener(profile, .Range)?
+    let opened = try {
+        RistSocket.open(RistUrl.parse("rist://127.0.0.1:$port?profile=$profile")?)?
+    }
+    match move opened {
+        .Ok(socket) => {
+            let sender = socket
+            let stream = bytes_of(30u64 * TS_PACKET_BYTES, 4u64)
+            let outcome = try rist_exchange(mut sender, mut receiver, stream.view_of(), 5u64)
+            sender.close()
+            receiver.close()
+            let received = outcome?
+            let joined: Vec<u8> = []
+            for payload in received {
+                for index in 0u64..payload.len() {
+                    joined.push(payload[index])
+                }
+            }
+            assert bytes_match(joined.view_of(), stream.view_of())
+        }
+        .Err(error) => {
+            receiver.close()
+            fail error
+        }
+    }
+}
+
+test "rist simple profile publishes over live udp loopback" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        rist_loopback("simple")?
+    }
+}
+
+test "rist main profile publishes over live udp loopback" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        rist_loopback("main")?
+    }
+}
+
+priv struct MediaCase {
+    video: bobs.mux.VideoCodec
+    audio: bobs.mux.AudioCodec
+    encoder_args: str
+}
+
+priv fn run_tool(line: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let parts = line.split(" ")
+    let command = std.sys.command(parts[0u64])
+    for index in 1u64..parts.len() {
+        std.sys.arg(mut command, parts[index].clone())
+    }
+    command.timeout_ns = 60_000_000_000u64
+    std.sys.Process.run_status(command)?
+}
+
+priv fn clean_exit() -> std.sys.Exit {
+    std.sys.Exit.Code { code: 0u8 }
+}
+
+priv fn delimiter_of(codec: bobs.mux.VideoCodec, first: u8) -> bool {
+    if codec == bobs.mux.VideoCodec.Hevc { (first >> 1u8) & 0x3Fu8 == 35u8 } else { first & 0x1Fu8 == 9u8 }
+}
+
+priv fn access_units(codec: bobs.mux.VideoCodec, stream: [u8]) -> Vec<Vec<u8>> {
+    let units: Vec<Vec<u8>> = []
+    for span in bobs.mux.annex_b_units(stream) {
+        if delimiter_of(codec, stream[span.start]) || units.is_empty() {
+            units.push([])
+        }
+        let last = units.len() - 1u64
+        for byte in [0u8, 0u8, 0u8, 1u8] {
+            units[last].push(byte)
+        }
+        for index in span.start..span.end {
+            units[last].push(stream[index])
+        }
+    }
+    units
+}
+
+priv fn adts_payloads(stream: [u8]) -> Vec<Vec<u8>> {
+    let frames: Vec<Vec<u8>> = []
+    let at: u64 = 0u64
+    while at + 7u64 <= stream.len() {
+        let length = ((stream[at + 3u64] & 3u8).to_u64() << 11u64) | (stream[at + 4u64].to_u64() << 3u64) | (stream[at + 5u64] >> 5u8).to_u64()
+        if length < 7u64 || at + length > stream.len() {
+            break
+        }
+        frames.push(copy_bytes(stream[at + 7u64..at + length]))
+        at += length
+    }
+    frames
+}
+
+priv fn opus_payloads(stream: [u8]) -> Vec<Vec<u8>> {
+    let frames: Vec<Vec<u8>> = []
+    let pending: Vec<u8> = []
+    let at: u64 = 0u64
+    let page: u64 = 0u64
+    while at + 27u64 <= stream.len() {
+        let segments = stream[at + 26u64].to_u64()
+        let data_at = at + 27u64 + segments
+        for segment in 0u64..segments {
+            let length = stream[at + 27u64 + segment].to_u64()
+            for index in data_at..data_at + length {
+                pending.push(stream[index])
+            }
+            data_at += length
+            if length < 255u64 {
+                if page >= 2u64 {
+                    frames.push(pending.clone())
+                }
+                pending.clear()
+            }
+        }
+        at = data_at
+        page += 1u64
+    }
+    frames
+}
+
+priv fn mux_elementary(media: MediaCase, video: Vec<Vec<u8>>, audio: Vec<Vec<u8>>) -> Vec<u8> fails { TsError } {
+    let opus = media.audio == bobs.mux.AudioCodec.Opus
+    let muxer = TsMuxer.new(TsStreams {
+        video: Option<bobs.mux.VideoCodec>.Some(media.video),
+        audio: Option<bobs.mux.AudioConfig>.Some(bobs.mux.AudioConfig { codec: media.audio }),
+    })?
+    let out = std.bytes.Bytes.new()
+    let frame_ns: i64 = if opus { 20_000_000i64 } else { 21_333_333i64 }
+    let sound: u64 = 0u64
+    for index in 0u64..video.len() {
+        let at = index.to_i64() * FRAME_NS
+        let _ = muxer.push_video(video[index].view_of(), at, at, mut out)?
+        while sound < audio.len() && sound.to_i64() * frame_ns <= at {
+            muxer.push_audio(audio[sound].view_of(), sound.to_i64() * frame_ns, mut out)?
+            sound += 1u64
+        }
+    }
+    while sound < audio.len() {
+        muxer.push_audio(audio[sound].view_of(), sound.to_i64() * frame_ns, mut out)?
+        sound += 1u64
+    }
+    let joined: Vec<u8> = []
+    for datagram in move ts_datagrams(out.view_of())? {
+        for index in 0u64..datagram.len() {
+            joined.push(datagram[index])
+        }
+    }
+    joined
+}
+
+priv fn mux_and_probe(directory: str, media: MediaCase) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let video_path = "$directory/video.es"
+    let audio_path = "$directory/audio.es"
+    let output_path = "$directory/out.ts"
+    let opus = media.audio == bobs.mux.AudioCodec.Opus
+    let video_format = if media.video == bobs.mux.VideoCodec.Hevc { "hevc" } else { "h264" }
+    let audio_format = if opus { "ogg" } else { "adts" }
+    let audio_codec = if opus { "libopus -frame_duration 20" } else { "aac" }
+    let made_video = run_tool("ffmpeg -v error -y -f lavfi -i testsrc2=size=320x180:rate=30 -frames:v 90 ${media.encoder_args} -f $video_format $video_path")?
+    if made_video.status != clean_exit() {
+        return "ffmpeg could not encode video"
+    }
+    let made_audio = run_tool("ffmpeg -v error -y -f lavfi -i sine=frequency=440:sample_rate=48000:duration=3 -ac 2 -c:a $audio_codec -f $audio_format $audio_path")?
+    if made_audio.status != clean_exit() {
+        return "ffmpeg could not encode audio"
+    }
+    let video = access_units(media.video, std.sys.Fs.read(video_path)?.view_of())
+    let encoded = std.sys.Fs.read(audio_path)?
+    let audio = if opus { opus_payloads(encoded.view_of()) } else { adts_payloads(encoded.view_of()) }
+    if video.len() != 90u64 || audio.len() <= 100u64 {
+        return "unexpected elementary frame counts"
+    }
+    let muxed = try mux_elementary(media, video, audio)
+    let joined = match move muxed {
+        .Ok(stream) => stream
+        .Err(error) => return "the muxer refused real encoder output: $error"
+    }
+    std.sys.Fs.write(output_path, joined)?
+    let decoded = run_tool("ffmpeg -v warning -xerror -i $output_path -f null -")?
+    if decoded.status != clean_exit() || !decoded.stderr.is_empty() {
+        return "ffmpeg rejected the stream: ${decoded.stderr}"
+    }
+    let probed = run_tool("ffprobe -v error -count_frames -show_entries stream=codec_name,nb_read_frames -of csv=p=0 $output_path")?
+    if probed.status != clean_exit() || !probed.stderr.is_empty() {
+        return "ffprobe rejected the stream: ${probed.stderr}"
+    }
+    let tables = run_tool("ffprobe -v error -show_entries program=program_num,pmt_pid,pcr_pid -of default=noprint_wrappers=1 $output_path")?
+    if !tables.stdout.contains("program_num=1") || !tables.stdout.contains("pmt_pid=4096") || !tables.stdout.contains("pcr_pid=256") {
+        return "ffprobe did not read the program tables: ${tables.stdout}"
+    }
+    let audio_name = if opus { "opus" } else { "aac" }
+    let total = audio.len()
+    if !probed.stdout.contains("$video_format,90") || !probed.stdout.contains("$audio_name,$total") {
+        return "ffprobe saw different frames than $total audio and 90 video: ${probed.stdout}"
+    }
+    ""
+}
+
+priv fn verify_with_ffmpeg(media: MediaCase) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let base = if std.sys.Fs.exists("/tmp")? { "/tmp" } else { "." }
+    let directory = std.r#test.TempDir.new_in(base, "bobs-mpegts")?
+    let path = directory.path().clone()
+    let verdict = try {
+        mux_and_probe(path, media)?
+    } catch {
+        std.sys.IoError { path, .. } => "a tool or file operation failed: $path"
+    }
+    directory.close()?
+    assert verdict == ""
+    assert !std.sys.Fs.exists(path)?
+}
+
+test "ffmpeg and ffprobe decode muxed h264 and aac without a warning" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        verify_with_ffmpeg(MediaCase { video: .H264, audio: .Aac, encoder_args: "-c:v libx264 -preset veryfast -bf 0 -g 30 -x264-params aud=1" })?
+    }
+}
+
+test "ffmpeg and ffprobe decode muxed hevc and opus without a warning" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        verify_with_ffmpeg(MediaCase { video: .Hevc, audio: .Opus, encoder_args: "-c:v libx265 -preset veryfast -x265-params aud=1:bframes=0:keyint=30:log-level=none" })?
+    }
+}

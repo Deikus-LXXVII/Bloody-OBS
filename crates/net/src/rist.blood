@@ -1,0 +1,1145 @@
+namespace bobs.net;
+
+pub const RIST_PAYLOAD_BYTES: u64 = 1_316u64
+pub const RIST_PAYLOAD_TYPE: u8 = 33u8
+pub const RIST_SEND_CAPACITY: u64 = 8_192u64
+pub const RIST_DEFAULT_BUFFER_MS: u64 = 1_000u64
+pub const RIST_MIN_BUFFER_MS: u64 = 50u64
+pub const RIST_MAX_BUFFER_MS: u64 = 30_000u64
+pub const RIST_DEFAULT_BANDWIDTH_KBPS: u64 = 100_000u64
+pub const RIST_MIN_BANDWIDTH_KBPS: u64 = 100u64
+pub const RIST_MAX_BANDWIDTH_KBPS: u64 = 1_000_000u64
+pub const RIST_MAX_CNAME_BYTES: u64 = 127u64
+pub const RIST_DATA_VIRTUAL_PORT: u16 = 1_968u16
+pub const RIST_CONTROL_VIRTUAL_PORT: u16 = 1_969u16
+
+priv const RTP_HEADER_BYTES: u64 = 12u64
+priv const RTCP_SENDER_REPORT: u8 = 200u8
+priv const RTCP_RECEIVER_REPORT: u8 = 201u8
+priv const RTCP_SOURCE_DESCRIPTION: u8 = 202u8
+priv const RTCP_APPLICATION: u8 = 204u8
+priv const RTCP_TRANSPORT_FEEDBACK: u8 = 205u8
+priv const RTCP_APP_RANGE_NACK: u8 = 0u8
+priv const RTCP_APP_ECHO_REQUEST: u8 = 2u8
+priv const RTCP_APP_ECHO_RESPONSE: u8 = 3u8
+priv const RTCP_GENERIC_NACK_FORMAT: u8 = 1u8
+priv const SDES_CNAME: u8 = 1u8
+priv const GRE_SEQUENCE_FLAG: u8 = 0x10u8
+priv const GRE_CHECKSUM_FLAG: u8 = 0x80u8
+priv const GRE_KEY_FLAG: u8 = 0x20u8
+priv const GRE_VERSION: u8 = 0x08u8
+priv const GRE_PROTOCOL_REDUCED: u16 = 0x88B6u16
+priv const GRE_PROTOCOL_KEEPALIVE: u16 = 0x88B5u16
+priv const GRE_DATA_SOURCE_PORT: u16 = 0x8001u16
+priv const GRE_CONTROL_SOURCE_PORT: u16 = 0x8000u16
+priv const GRE_KEEPALIVE_CAPABILITIES: u16 = 0x2520u16
+priv const MAX_NACKS_PER_COMPOUND: u64 = 4_096u64
+priv const MAX_REPORT_PACKETS: u64 = 64u64
+priv const MAX_NACK_RANGES_PER_REPORT: u64 = 256u64
+priv const SEQUENCE_HALF: u16 = 0x8000u16
+priv const RECEIVE_WINDOW: u16 = 8_192u16
+priv const RECEIVE_SEQUENCE_HALF: u16 = 32_768u16
+priv const RECEIVE_DELIVERED_LIMIT: u64 = 8_192u64
+priv const REPORT_INTERVAL_US: u64 = 100_000u64
+priv const NACK_INTERVAL_US: u64 = 20_000u64
+priv const KEEPALIVE_INTERVAL_MICROS: u64 = 1_000_000u64
+priv const BURST_FLOOR_BYTES: u64 = 84_224u64
+priv const NTP_UNIX_OFFSET_SECONDS: u64 = 2_208_988_800u64
+priv const RIST_MAX_DATAGRAMS_PER_POLL: u64 = 512u64
+priv const RIST_DATAGRAM_READ_BYTES: u64 = 2_048u64
+
+@derive(Copy, Eq, Show)
+pub enum RistProfile {
+    Simple,
+    Main,
+}
+
+pub struct RistUrl {
+    pub host: str
+    pub port: u16
+    pub buffer_ms: u64
+    pub cname: str
+    pub bandwidth_kbps: u64
+    pub profile: RistProfile
+}
+
+pub fn RistUrl.parse(url: str) -> RistUrl fails { NetError } {
+    let parsed = parse_transport_url(url, "rist://")?
+    let out = RistUrl {
+        host: parsed.authority.host.clone(),
+        port: parsed.authority.port,
+        buffer_ms: RIST_DEFAULT_BUFFER_MS,
+        cname: "",
+        bandwidth_kbps: RIST_DEFAULT_BANDWIDTH_KBPS,
+        profile: RistProfile.Main,
+    }
+    for index in 0u64..parsed.query.len() {
+        let key = parsed.query[index].key.clone()
+        let value = parsed.query[index].value.clone()
+        if key == "buffer" {
+            out.buffer_ms = parse_bounded(value, RIST_MIN_BUFFER_MS, RIST_MAX_BUFFER_MS)?
+        } else if key == "cname" {
+            if value.is_empty() || value.len() > RIST_MAX_CNAME_BYTES {
+                fail .InvalidUrl
+            }
+            out.cname = value
+        } else if key == "bandwidth" {
+            out.bandwidth_kbps = parse_bounded(value, RIST_MIN_BANDWIDTH_KBPS, RIST_MAX_BANDWIDTH_KBPS)?
+        } else if key == "profile" {
+            if value == "simple" {
+                out.profile = RistProfile.Simple
+            } else if value == "main" {
+                out.profile = RistProfile.Main
+            } else {
+                fail .InvalidUrl
+            }
+        } else {
+            fail .InvalidUrl
+        }
+    }
+    if out.profile == RistProfile.Simple && (out.port % 2u16 != 0u16 || out.port == 65_534u16) {
+        fail .InvalidUrl
+    }
+    out
+}
+
+pub struct RistRtp {
+    pub sequence: u16
+    pub timestamp: u32
+    pub ssrc: u32
+    pub payload: Vec<u8>
+}
+
+pub fn RistRtp.encode(packet: RistRtp) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(RTP_HEADER_BYTES + packet.payload.len())
+    out.push_byte(0x80u8)
+    out.push_byte(RIST_PAYLOAD_TYPE)
+    out.push_u16_be(packet.sequence)
+    out.push_u32_be(packet.timestamp)
+    out.push_u32_be(packet.ssrc)
+    out.push_bytes(packet.payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn RistRtp.decode(data: [u8]) -> RistRtp fails { NetError } {
+    if data.len() < RTP_HEADER_BYTES || data[0u64] >> 6u8 != 2u8 || data[1u64] & 0x7Fu8 != RIST_PAYLOAD_TYPE {
+        fail .ProtocolViolation
+    }
+    let start = RTP_HEADER_BYTES + (data[0u64] & 0x0Fu8).to_u64() * 4u64
+    let end = data.len()
+    if data[0u64] & 0x10u8 != 0u8 {
+        if start + 4u64 > end {
+            fail .ProtocolViolation
+        }
+        start += 4u64 + read_u16(data, start + 2u64).to_u64() * 4u64
+    }
+    if data[0u64] & 0x20u8 != 0u8 {
+        let padding = data[end - 1u64].to_u64()
+        if padding == 0u64 || padding > end {
+            fail .ProtocolViolation
+        }
+        end -= padding
+    }
+    if start >= end {
+        fail .ProtocolViolation
+    }
+    RistRtp {
+        sequence: read_u16(data, 2u64),
+        timestamp: read_u32(data, 4u64),
+        ssrc: read_u32(data, 8u64),
+        payload: copy_bytes(data[start..end]),
+    }
+}
+
+@derive(Copy)
+pub struct RistEcho {
+    pub ssrc: u32
+    pub timestamp: u64
+    pub delay_us: u32
+}
+
+pub enum RistRtcp {
+    SenderReport { ssrc: u32 },
+    ReceiverReport { ssrc: u32 },
+    Cname { ssrc: u32, cname: str },
+    Nack { media_ssrc: u32, sequences: Vec<u16> },
+    EchoRequest(RistEcho),
+    EchoResponse(RistEcho),
+    Other,
+}
+
+priv fn push_rtcp_header(mut out: std.bytes.Bytes, count: u8, packet_type: u8, total_bytes: u64) {
+    out.push_byte(0x80u8 | count)
+    out.push_byte(packet_type)
+    out.push_u16_be((total_bytes / 4u64 - 1u64).to_u16())
+}
+
+pub fn rist_sender_report(mut out: std.bytes.Bytes, ssrc: u32, ntp: u64, rtp_timestamp: u32, packets: u32, octets: u32) {
+    push_rtcp_header(mut out, 0u8, RTCP_SENDER_REPORT, 28u64)
+    out.push_u32_be(ssrc)
+    out.push_u64_be(ntp)
+    out.push_u32_be(rtp_timestamp)
+    out.push_u32_be(packets)
+    out.push_u32_be(octets)
+}
+
+pub fn rist_receiver_report(mut out: std.bytes.Bytes, ssrc: u32) {
+    push_rtcp_header(mut out, 0u8, RTCP_RECEIVER_REPORT, 8u64)
+    out.push_u32_be(ssrc)
+}
+
+pub fn rist_source_description(mut out: std.bytes.Bytes, ssrc: u32, cname: str) {
+    let length = std.num.min(cname.len(), RIST_MAX_CNAME_BYTES)
+    let item = 2u64 + length + 1u64
+    let padded = (item + 3u64) / 4u64 * 4u64
+    push_rtcp_header(mut out, 1u8, RTCP_SOURCE_DESCRIPTION, 8u64 + padded)
+    out.push_u32_be(ssrc)
+    out.push_byte(SDES_CNAME)
+    out.push_byte(length.to_u8())
+    for index in 0u64..length {
+        out.push_byte(cname.byte(index))
+    }
+    for _ in 2u64 + length..padded {
+        out.push_byte(0u8)
+    }
+}
+
+pub fn rist_generic_nack(mut out: std.bytes.Bytes, sender_ssrc: u32, media_ssrc: u32, sequences: [u16]) {
+    let words = std.bytes.Bytes.new()
+    let at: u64 = 0u64
+    while at < sequences.len() {
+        let packet_id = sequences[at]
+        let mask: u16 = 0u16
+        at += 1u64
+        while at < sequences.len() {
+            let distance = std.u16.wrapping_sub(sequences[at], packet_id)
+            if distance == 0u16 || distance > 16u16 {
+                break
+            }
+            mask = mask | (1u16 << (distance - 1u16))
+            at += 1u64
+        }
+        words.push_u16_be(packet_id)
+        words.push_u16_be(mask)
+    }
+    push_rtcp_header(mut out, RTCP_GENERIC_NACK_FORMAT, RTCP_TRANSPORT_FEEDBACK, 12u64 + words.len())
+    out.push_u32_be(sender_ssrc)
+    out.push_u32_be(media_ssrc)
+    out.push_bytes(words.view_of())
+}
+
+pub fn rist_range_nack(mut out: std.bytes.Bytes, media_ssrc: u32, sequences: [u16]) {
+    let words = std.bytes.Bytes.new()
+    let at: u64 = 0u64
+    while at < sequences.len() {
+        let start = sequences[at]
+        let extra: u16 = 0u16
+        at += 1u64
+        while at < sequences.len() && std.u16.wrapping_sub(sequences[at], start) == extra + 1u16 {
+            extra += 1u16
+            at += 1u64
+        }
+        words.push_u16_be(start)
+        words.push_u16_be(extra)
+    }
+    push_rtcp_header(mut out, RTCP_APP_RANGE_NACK, RTCP_APPLICATION, 12u64 + words.len())
+    out.push_u32_be(media_ssrc)
+    out.push_str("RIST")
+    out.push_bytes(words.view_of())
+}
+
+priv fn push_echo(mut out: std.bytes.Bytes, subtype: u8, echo: RistEcho) {
+    push_rtcp_header(mut out, subtype, RTCP_APPLICATION, 24u64)
+    out.push_u32_be(echo.ssrc)
+    out.push_str("RIST")
+    out.push_u64_be(echo.timestamp)
+    out.push_u32_be(echo.delay_us)
+}
+
+priv fn read_u64(data: [u8], at: u64) -> u64 {
+    (read_u32(data, at).to_u64() << 32u64) | read_u32(data, at + 4u64).to_u64()
+}
+
+priv fn is_rist_name(data: [u8]) -> bool {
+    data.len() >= 12u64 && data[8u64] == 'R' && data[9u64] == 'I' && data[10u64] == 'S' && data[11u64] == 'T'
+}
+
+priv fn decode_generic_nack(packet: [u8], mut sequences: Vec<u16>) {
+    let at: u64 = 12u64
+    while at + 4u64 <= packet.len() && sequences.len() < MAX_NACKS_PER_COMPOUND {
+        let packet_id = read_u16(packet, at)
+        let mask = read_u16(packet, at + 2u64)
+        sequences.push(packet_id)
+        for bit in 0u16..16u16 {
+            if mask & (1u16 << bit) != 0u16 {
+                sequences.push(std.u16.wrapping_add(packet_id, bit + 1u16))
+            }
+        }
+        at += 4u64
+    }
+}
+
+priv fn decode_range_nack(packet: [u8], mut sequences: Vec<u16>) {
+    let at: u64 = 12u64
+    while at + 4u64 <= packet.len() && sequences.len() < MAX_NACKS_PER_COMPOUND {
+        let start = read_u16(packet, at)
+        let extra = read_u16(packet, at + 2u64)
+        let step: u16 = 0u16
+        while sequences.len() < MAX_NACKS_PER_COMPOUND {
+            sequences.push(std.u16.wrapping_add(start, step))
+            if step == extra {
+                break
+            }
+            step += 1u16
+        }
+        at += 4u64
+    }
+}
+
+priv fn decode_cname(packet: [u8]) -> RistRtcp {
+    if packet.len() < 10u64 || packet[8u64] != SDES_CNAME {
+        return RistRtcp.Other
+    }
+    let length = packet[9u64].to_u64()
+    if 10u64 + length > packet.len() {
+        return RistRtcp.Other
+    }
+    RistRtcp.Cname {
+        ssrc: read_u32(packet, 4u64),
+        cname: std.text.from_utf8_lossy(packet[10u64..10u64 + length]),
+    }
+}
+
+priv fn decode_rtcp_packet(packet: [u8]) -> RistRtcp {
+    if packet.len() < 8u64 {
+        return RistRtcp.Other
+    }
+    let count = packet[0u64] & 0x1Fu8
+    let packet_type = packet[1u64]
+    let ssrc = read_u32(packet, 4u64)
+    if packet_type == RTCP_SENDER_REPORT {
+        return RistRtcp.SenderReport { ssrc }
+    }
+    if packet_type == RTCP_RECEIVER_REPORT {
+        return RistRtcp.ReceiverReport { ssrc }
+    }
+    if packet_type == RTCP_SOURCE_DESCRIPTION {
+        return decode_cname(packet)
+    }
+    if packet_type == RTCP_TRANSPORT_FEEDBACK && count == RTCP_GENERIC_NACK_FORMAT && packet.len() >= 16u64 {
+        let sequences: Vec<u16> = []
+        decode_generic_nack(packet, mut sequences)
+        return RistRtcp.Nack { media_ssrc: read_u32(packet, 8u64), sequences }
+    }
+    if packet_type == RTCP_APPLICATION && is_rist_name(packet) {
+        if count == RTCP_APP_RANGE_NACK {
+            let sequences: Vec<u16> = []
+            decode_range_nack(packet, mut sequences)
+            return RistRtcp.Nack { media_ssrc: ssrc, sequences }
+        }
+        if (count == RTCP_APP_ECHO_REQUEST || count == RTCP_APP_ECHO_RESPONSE) && packet.len() >= 24u64 {
+            let echo = RistEcho { ssrc, timestamp: read_u64(packet, 12u64), delay_us: read_u32(packet, 20u64) }
+            return if count == RTCP_APP_ECHO_REQUEST { RistRtcp.EchoRequest(echo) } else { RistRtcp.EchoResponse(echo) }
+        }
+    }
+    RistRtcp.Other
+}
+
+pub fn rist_decode_rtcp(data: [u8]) -> Vec<RistRtcp> fails { NetError } {
+    let packets: Vec<RistRtcp> = []
+    let at: u64 = 0u64
+    while at < data.len() {
+        if at + 4u64 > data.len() || data[at] >> 6u8 != 2u8 || packets.len() >= MAX_REPORT_PACKETS {
+            fail .ProtocolViolation
+        }
+        let length = (read_u16(data, at + 2u64).to_u64() + 1u64) * 4u64
+        if length > data.len() - at {
+            fail .ProtocolViolation
+        }
+        packets.push(decode_rtcp_packet(data[at..at + length]))
+        at += length
+    }
+    packets
+}
+
+pub struct RistGreFrame {
+    pub protocol: u16
+    pub destination_port: u16
+    pub payload: Vec<u8>
+}
+
+priv fn push_gre_header(mut out: std.bytes.Bytes, protocol: u16, sequence: u32) {
+    out.push_byte(GRE_SEQUENCE_FLAG)
+    out.push_byte(GRE_VERSION)
+    out.push_u16_be(protocol)
+    out.push_u32_be(sequence)
+}
+
+pub fn rist_gre_wrap(sequence: u32, source_port: u16, destination_port: u16, packet: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(packet.len() + 12u64)
+    push_gre_header(mut out, GRE_PROTOCOL_REDUCED, sequence)
+    out.push_u16_be(source_port)
+    out.push_u16_be(destination_port)
+    out.push_bytes(packet)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn rist_gre_keepalive(sequence: u32, identity: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    push_gre_header(mut out, GRE_PROTOCOL_KEEPALIVE, sequence)
+    out.push_byte(0x02u8)
+    out.push_byte(0x00u8)
+    out.push_u32_be(identity)
+    out.push_u16_be(GRE_KEEPALIVE_CAPABILITIES)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn rist_gre_unwrap(datagram: [u8]) -> RistGreFrame fails { NetError } {
+    if datagram.len() < 4u64 {
+        fail .ProtocolViolation
+    }
+    let flags = datagram[0u64]
+    if flags & GRE_KEY_FLAG != 0u8 {
+        fail .InvalidCredential
+    }
+    let protocol = read_u16(datagram, 2u64)
+    let at: u64 = 4u64
+    if flags & GRE_CHECKSUM_FLAG != 0u8 {
+        at += 4u64
+    }
+    if flags & GRE_SEQUENCE_FLAG != 0u8 {
+        at += 4u64
+    }
+    if at > datagram.len() {
+        fail .ProtocolViolation
+    }
+    if protocol != GRE_PROTOCOL_REDUCED {
+        return RistGreFrame { protocol, destination_port: 0u16, payload: [] }
+    }
+    if at + 4u64 > datagram.len() {
+        fail .ProtocolViolation
+    }
+    RistGreFrame {
+        protocol,
+        destination_port: read_u16(datagram, at + 2u64),
+        payload: copy_bytes(datagram[at + 4u64..datagram.len()]),
+    }
+}
+
+priv struct RistStored {
+    sequence: u16
+    sent_us: u64
+    packet: Vec<u8>
+}
+
+pub struct RistSendBuffer {
+    priv slots: Vec<Option<RistStored>>
+}
+
+pub fn RistSendBuffer.new() -> RistSendBuffer {
+    let slots: Vec<Option<RistStored>> = Vec.with_capacity(RIST_SEND_CAPACITY)
+    for _ in 0u64..RIST_SEND_CAPACITY {
+        slots.push(Option<RistStored>.None)
+    }
+    RistSendBuffer { slots }
+}
+
+pub fn RistSendBuffer.store(mut buffer: RistSendBuffer, sequence: u16, now_us: u64, move packet: Vec<u8>) {
+    buffer.slots[sequence.to_u64() % RIST_SEND_CAPACITY] = .Some(RistStored { sequence, sent_us: now_us, packet })
+}
+
+pub fn RistSendBuffer.fetch(buffer: RistSendBuffer, sequence: u16, now_us: u64, max_age_us: u64) -> Option<Vec<u8>> {
+    match buffer.slots[sequence.to_u64() % RIST_SEND_CAPACITY] {
+        .Some(stored) => if stored.sequence == sequence && std.u64.saturating_sub(now_us, stored.sent_us) <= max_age_us {
+            .Some(copy_bytes(stored.packet.view_of()))
+        } else {
+            .None
+        }
+        .None => .None
+    }
+}
+
+@derive(Copy)
+pub struct RistStats {
+    pub sent: u64
+    pub retransmitted: u64
+    pub refused: u64
+    pub received: u64
+    pub recovered: u64
+    pub dropped: u64
+    pub peer_reports: u64
+    pub rejected: u64
+}
+
+pub struct RistSender {
+    priv ssrc: u32
+    priv cname: str
+    priv next_sequence: u16
+    priv buffer: RistSendBuffer
+    priv buffer_us: u64
+    priv bytes_per_second: u64
+    priv tokens: u64
+    priv refilled_us: u64
+    priv sent: u64
+    priv octets: u64
+    priv retransmitted: u64
+    priv refused: u64
+    priv peer_reports: u64
+    priv last_timestamp: u32
+}
+
+priv fn cname_or_default(cname: str, ssrc: u32) -> str {
+    if cname.is_empty() { "bobs-$ssrc" } else { cname.clone() }
+}
+
+pub fn RistSender.new(url: RistUrl, ssrc: u32, initial_sequence: u16) -> RistSender {
+    let even = ssrc & 0xFFFF_FFFEu32
+    let rate = url.bandwidth_kbps * 1_000u64 / 8u64
+    RistSender {
+        ssrc: even,
+        cname: cname_or_default(url.cname, even),
+        next_sequence: initial_sequence,
+        buffer: RistSendBuffer.new(),
+        buffer_us: url.buffer_ms * 1_000u64,
+        bytes_per_second: rate,
+        tokens: std.num.max(rate / 10u64, BURST_FLOOR_BYTES),
+        refilled_us: 0u64,
+        sent: 0u64,
+        octets: 0u64,
+        retransmitted: 0u64,
+        refused: 0u64,
+        peer_reports: 0u64,
+        last_timestamp: 0u32,
+    }
+}
+
+priv fn rtp_clock(now_us: u64) -> u32 {
+    (now_us / 100u64 * 9u64 & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn RistSender.send(mut sender: RistSender, payload: [u8], now_us: u64) -> Vec<u8> fails { NetError } {
+    if payload.is_empty() || payload.len() > RIST_PAYLOAD_BYTES {
+        fail .ProtocolViolation
+    }
+    let packet = RistRtp {
+        sequence: sender.next_sequence,
+        timestamp: rtp_clock(now_us),
+        ssrc: sender.ssrc,
+        payload: copy_bytes(payload),
+    }
+    let datagram = packet.encode()
+    sender.buffer.store(packet.sequence, now_us, copy_bytes(datagram.view_of()))
+    sender.next_sequence = std.u16.wrapping_add(sender.next_sequence, 1u16)
+    sender.sent += 1u64
+    sender.octets += payload.len()
+    sender.last_timestamp = packet.timestamp
+    datagram
+}
+
+pub fn RistSender.report(sender: RistSender, ntp: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    rist_sender_report(mut out, sender.ssrc, ntp, sender.last_timestamp, (sender.sent & 0xFFFF_FFFFu64).to_u32(), (sender.octets & 0xFFFF_FFFFu64).to_u32())
+    rist_source_description(mut out, sender.ssrc, sender.cname)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn refill_tokens(mut sender: RistSender, now_us: u64) {
+    let elapsed = std.num.min(std.u64.saturating_sub(now_us, sender.refilled_us), 1_000_000u64)
+    let earned = elapsed * sender.bytes_per_second / 1_000_000u64
+    let ceiling = std.num.max(sender.bytes_per_second / 10u64, BURST_FLOOR_BYTES)
+    if earned > 0u64 {
+        sender.refilled_us = now_us
+        sender.tokens = std.num.min(sender.tokens + earned, ceiling)
+    }
+}
+
+priv fn retransmit(mut sender: RistSender, sequences: [u16], now_us: u64, mut media: Vec<Vec<u8>>) {
+    let handled: Set<u16> = Set.new()
+    for index in 0u64..sequences.len() {
+        let sequence = sequences[index]
+        if !handled.insert(sequence) {
+            continue
+        }
+        let .Some(packet) = sender.buffer.fetch(sequence, now_us, sender.buffer_us) else {
+            sender.refused += 1u64
+            continue
+        }
+        if packet.len() > sender.tokens {
+            sender.refused += 1u64
+            continue
+        }
+        sender.tokens -= packet.len()
+        let marked = packet.clone()
+        marked[11u64] = marked[11u64] | 1u8
+        media.push(marked)
+        sender.retransmitted += 1u64
+    }
+}
+
+pub fn RistSender.receive_rtcp(mut sender: RistSender, data: [u8], now_us: u64, mut media: Vec<Vec<u8>>, mut control: Vec<Vec<u8>>) fails { NetError } {
+    let packets = rist_decode_rtcp(data)?
+    refill_tokens(mut sender, now_us)
+    for packet in packets {
+        match packet {
+            .ReceiverReport { .. } => {
+                sender.peer_reports += 1u64
+            }
+            .Nack { media_ssrc, sequences } => {
+                if media_ssrc & 0xFFFF_FFFEu32 == sender.ssrc {
+                    retransmit(mut sender, sequences.view_of(), now_us, mut media)
+                }
+            }
+            .EchoRequest(echo) => {
+                let out = std.bytes.Bytes.new()
+                push_echo(mut out, RTCP_APP_ECHO_RESPONSE, RistEcho { ssrc: echo.ssrc, timestamp: echo.timestamp, delay_us: 0u32 })
+                control.push(std.bytes.Bytes.into_vec(move out))
+            }
+            .SenderReport { .. } | .Cname { .. } | .EchoResponse(_) | .Other => {}
+        }
+    }
+}
+
+pub fn RistSender.stats(sender: RistSender) -> RistStats {
+    RistStats {
+        sent: sender.sent,
+        retransmitted: sender.retransmitted,
+        refused: sender.refused,
+        received: 0u64,
+        recovered: 0u64,
+        dropped: 0u64,
+        peer_reports: sender.peer_reports,
+        rejected: 0u64,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RistNackStyle {
+    Bitmask,
+    Range,
+}
+
+pub struct RistReceiver {
+    priv ssrc: u32
+    priv cname: str
+    priv style: RistNackStyle
+    priv buffer_us: u64
+    priv media_ssrc: Option<u32>
+    priv expected: u16
+    priv edge: u16
+    priv reorder: Map<u16, Vec<u8>>
+    priv delivered: Vec<Vec<u8>>
+    priv gap_since_us: Option<u64>
+    priv nack_us: u64
+    priv report_us: u64
+    priv received: u64
+    priv recovered: u64
+    priv dropped: u64
+    priv peer_reports: u64
+}
+
+pub fn RistReceiver.new(url: RistUrl, ssrc: u32, style: RistNackStyle) -> RistReceiver {
+    let even = ssrc & 0xFFFF_FFFEu32
+    RistReceiver {
+        ssrc: even,
+        cname: cname_or_default(url.cname, even),
+        style,
+        buffer_us: url.buffer_ms * 1_000u64,
+        media_ssrc: Option<u32>.None,
+        expected: 0u16,
+        edge: 0u16,
+        reorder: Map.new(),
+        delivered: [],
+        gap_since_us: Option<u64>.None,
+        nack_us: 0u64,
+        report_us: 0u64,
+        received: 0u64,
+        recovered: 0u64,
+        dropped: 0u64,
+        peer_reports: 0u64,
+    }
+}
+
+priv fn drain_in_order(mut receiver: RistReceiver) {
+    let advanced = false
+    while receiver.reorder.contains(receiver.expected) {
+        if receiver.reorder.remove(receiver.expected) is .Some(payload) {
+            if receiver.delivered.len() < RECEIVE_DELIVERED_LIMIT {
+                receiver.delivered.push(payload.clone())
+            } else {
+                receiver.dropped += 1u64
+            }
+        }
+        receiver.expected = std.u16.wrapping_add(receiver.expected, 1u16)
+        advanced = true
+    }
+    if advanced {
+        receiver.gap_since_us = .None
+    }
+}
+
+priv fn resynchronize(mut receiver: RistReceiver, sequence: u16) {
+    for _ in 0u16..RECEIVE_WINDOW {
+        if receiver.reorder.contains(receiver.expected) {
+            drain_in_order(mut receiver)
+        } else {
+            receiver.dropped += 1u64
+            receiver.expected = std.u16.wrapping_add(receiver.expected, 1u16)
+        }
+        if receiver.reorder.len() == 0u64 {
+            break
+        }
+    }
+    receiver.dropped += std.u16.wrapping_sub(sequence, receiver.expected).to_u64()
+    receiver.expected = sequence
+    receiver.edge = sequence
+    receiver.gap_since_us = .None
+}
+
+pub fn RistReceiver.receive_rtp(mut receiver: RistReceiver, datagram: [u8], now_us: u64) fails { NetError } {
+    let packet = RistRtp.decode(datagram)?
+    let source = packet.ssrc & 0xFFFF_FFFEu32
+    if receiver.media_ssrc.is_none() {
+        receiver.media_ssrc = .Some(source)
+        receiver.expected = packet.sequence
+        receiver.edge = packet.sequence
+    }
+    if receiver.media_ssrc is .Some(known) {
+        if known != source {
+            return
+        }
+    }
+    if std.u16.wrapping_sub(packet.sequence, receiver.expected) >= RECEIVE_SEQUENCE_HALF {
+        return
+    }
+    if std.u16.wrapping_sub(packet.sequence, receiver.expected) >= RECEIVE_WINDOW {
+        resynchronize(mut receiver, packet.sequence)
+    }
+    let offset = std.u16.wrapping_sub(packet.sequence, receiver.expected)
+    let span = std.u16.wrapping_sub(receiver.edge, receiver.expected)
+    if offset >= span {
+        receiver.edge = std.u16.wrapping_add(packet.sequence, 1u16)
+    }
+    if !receiver.reorder.contains(packet.sequence) {
+        receiver.reorder.insert(packet.sequence, packet.payload.clone())
+        receiver.received += 1u64
+        if packet.ssrc & 1u32 != 0u32 {
+            receiver.recovered += 1u64
+        }
+    }
+    drain_in_order(mut receiver)
+    if receiver.reorder.len() > 0u64 && receiver.gap_since_us.is_none() {
+        receiver.gap_since_us = .Some(now_us)
+    }
+}
+
+pub fn RistReceiver.receive_rtcp(mut receiver: RistReceiver, data: [u8]) fails { NetError } {
+    let packets = rist_decode_rtcp(data)?
+    for packet in packets {
+        if packet is .SenderReport { .. } {
+            receiver.peer_reports += 1u64
+        }
+    }
+}
+
+priv fn missing_sequences(receiver: RistReceiver) -> Vec<u16> {
+    let missing: Vec<u16> = []
+    let at = receiver.expected
+    while at != receiver.edge && missing.len() < MAX_NACK_RANGES_PER_REPORT {
+        if !receiver.reorder.contains(at) {
+            missing.push(at)
+        }
+        at = std.u16.wrapping_add(at, 1u16)
+    }
+    missing
+}
+
+priv fn skip_expired(mut receiver: RistReceiver, now_us: u64) {
+    let .Some(since) = receiver.gap_since_us else {
+        return
+    }
+    if std.u64.saturating_sub(now_us, since) <= receiver.buffer_us {
+        return
+    }
+    while !receiver.reorder.contains(receiver.expected) && receiver.expected != receiver.edge {
+        receiver.expected = std.u16.wrapping_add(receiver.expected, 1u16)
+        receiver.dropped += 1u64
+    }
+    receiver.gap_since_us = .None
+    drain_in_order(mut receiver)
+    if receiver.reorder.len() > 0u64 && receiver.gap_since_us.is_none() {
+        receiver.gap_since_us = .Some(now_us)
+    }
+}
+
+pub fn RistReceiver.feedback(mut receiver: RistReceiver, now_us: u64) -> Option<Vec<u8>> {
+    skip_expired(mut receiver, now_us)
+    let missing = missing_sequences(receiver)
+    let nack_due = !missing.is_empty() && std.u64.saturating_sub(now_us, receiver.nack_us) >= NACK_INTERVAL_US
+    let report_due = std.u64.saturating_sub(now_us, receiver.report_us) >= REPORT_INTERVAL_US
+    if !nack_due && !report_due {
+        return .None
+    }
+    receiver.report_us = now_us
+    let out = std.bytes.Bytes.new()
+    rist_receiver_report(mut out, receiver.ssrc)
+    rist_source_description(mut out, receiver.ssrc, receiver.cname)
+    if nack_due {
+        if receiver.media_ssrc is .Some(media) {
+            receiver.nack_us = now_us
+            match receiver.style {
+                .Bitmask => rist_generic_nack(mut out, receiver.ssrc, media, missing.view_of())
+                .Range => rist_range_nack(mut out, media, missing.view_of())
+            }
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn RistReceiver.take_payloads(mut receiver: RistReceiver) -> Vec<Vec<u8>> {
+    let empty: Vec<Vec<u8>> = []
+    std.mem.replace(mut receiver.delivered, move empty)
+}
+
+pub fn RistReceiver.stats(receiver: RistReceiver) -> RistStats {
+    RistStats {
+        sent: 0u64,
+        retransmitted: 0u64,
+        refused: 0u64,
+        received: receiver.received,
+        recovered: receiver.recovered,
+        dropped: receiver.dropped,
+        peer_reports: receiver.peer_reports,
+        rejected: 0u64,
+    }
+}
+
+pub linear struct RistSocket {
+    priv profile: RistProfile
+    priv media: std.os.Fd
+    priv control: Vec<std.os.Fd>
+    priv senders: Vec<RistSender>
+    priv receivers: Vec<RistReceiver>
+    priv media_remote: Option<std.sys.SocketAddr>
+    priv control_remote: Option<std.sys.SocketAddr>
+    priv gre_sequence: u32
+    priv identity: u32
+    priv report_us: u64
+    priv keepalive_us: u64
+    priv rejected: u64
+    priv inbound: std.bytes.Bytes
+}
+
+priv fn with_port(address: std.sys.SocketAddr, port: u16) -> std.sys.SocketAddr {
+    match address {
+        .V4 { ip, .. } => std.sys.SocketAddr.V4 { ip, port }
+        .V6 { ip, scope_id, .. } => std.sys.SocketAddr.V6 { ip, port, scope_id }
+    }
+}
+
+priv fn port_of_address(address: std.sys.SocketAddr) -> u16 {
+    match address {
+        .V4 { port, .. } => port
+        .V6 { port, .. } => port
+    }
+}
+
+priv fn same_host(left: std.sys.SocketAddr, right: std.sys.SocketAddr) -> bool {
+    with_port(left, 0u16) == with_port(right, 0u16)
+}
+
+priv fn open_control(profile: RistProfile, local: std.sys.SocketAddr) -> Vec<std.os.Fd> needs { std.sys.Net } fails { NetError } {
+    if profile == RistProfile.Simple {
+        return [open_datagram(local)?]
+    }
+    []
+}
+
+priv fn close_descriptors(move descriptors: Vec<std.os.Fd>) needs { std.sys.Net } {
+    for fd in move descriptors {
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+@derive(Copy)
+priv struct RistSeeds {
+    ssrc: u32
+    sequence: u16
+}
+
+priv fn draw_seeds() -> RistSeeds needs { std.sys.Random } fails { NetError } {
+    let drawn = try std.sys.Random.bytes(6u64)
+    let .Ok(entropy) = drawn else { fail .SocketFailed }
+    RistSeeds { ssrc: read_u32(entropy.view_of(), 0u64), sequence: read_u16(entropy.view_of(), 4u64) }
+}
+
+pub fn RistSocket.open(url: RistUrl) -> RistSocket needs { std.sys.Net, std.sys.Dns, std.sys.Random } fails { NetError } {
+    let seeds = draw_seeds()?
+    let address = resolve_address(url.host, url.port)?
+    let local = wildcard_address(family_of(address))?
+    let control_port: u16 = if url.profile == RistProfile.Simple { url.port + 1u16 } else { url.port }
+    let media = open_datagram(local)?
+    let control = try open_control(url.profile, local)
+    match move control {
+        .Ok(descriptors) => RistSocket {
+            profile: url.profile,
+            media,
+            control: descriptors,
+            senders: [RistSender.new(url, seeds.ssrc, seeds.sequence)],
+            receivers: [],
+            media_remote: Option<std.sys.SocketAddr>.Some(address),
+            control_remote: Option<std.sys.SocketAddr>.Some(with_port(address, control_port)),
+            gre_sequence: 0u32,
+            identity: seeds.ssrc,
+            report_us: 0u64,
+            keepalive_us: 0u64,
+            rejected: 0u64,
+            inbound: std.bytes.Bytes.new(),
+        }
+        .Err(error) => {
+            std.sys.Net.close_quiet(move media)
+            fail error
+        }
+    }
+}
+
+pub fn RistSocket.listen(url: RistUrl, style: RistNackStyle) -> RistSocket needs { std.sys.Net, std.sys.Dns, std.sys.Random } fails { NetError } {
+    let seeds = draw_seeds()?
+    let address = resolve_address(url.host, url.port)?
+    let media = open_datagram(address)?
+    let control_port: u16 = if url.profile == RistProfile.Simple { url.port + 1u16 } else { url.port }
+    let control = try open_control(url.profile, with_port(address, control_port))
+    match move control {
+        .Ok(descriptors) => RistSocket {
+            profile: url.profile,
+            media,
+            control: descriptors,
+            senders: [],
+            receivers: [RistReceiver.new(url, seeds.ssrc, style)],
+            media_remote: Option<std.sys.SocketAddr>.None,
+            control_remote: Option<std.sys.SocketAddr>.None,
+            gre_sequence: 0u32,
+            identity: seeds.ssrc,
+            report_us: 0u64,
+            keepalive_us: 0u64,
+            rejected: 0u64,
+            inbound: std.bytes.Bytes.new(),
+        }
+        .Err(error) => {
+            std.sys.Net.close_quiet(move media)
+            fail error
+        }
+    }
+}
+
+pub fn RistSocket.local_port(socket: RistSocket) -> u16 needs { std.sys.Net } fails { NetError } {
+    let found = try std.sys.Net.local_port(socket.media)
+    let .Ok(port) = found else { fail .SocketFailed }
+    port
+}
+
+pub fn RistSocket.stats(socket: RistSocket) -> RistStats {
+    let stats = if socket.senders.is_empty() { socket.receivers[0u64].stats() } else { socket.senders[0u64].stats() }
+    stats.rejected = socket.rejected
+    stats
+}
+
+pub fn RistSocket.take_payloads(mut socket: RistSocket) -> Vec<Vec<u8>> {
+    let empty: Vec<Vec<u8>> = []
+    if socket.receivers.is_empty() { empty } else { socket.receivers[0u64].take_payloads() }
+}
+
+priv fn next_gre_sequence(mut socket: RistSocket) -> u32 {
+    let sequence = socket.gre_sequence
+    socket.gre_sequence = std.u32.wrapping_add(sequence, 1u32)
+    sequence
+}
+
+priv fn transmit_media(mut socket: RistSocket, packet: [u8]) needs { std.sys.Net } fails { NetError } {
+    let .Some(remote) = socket.media_remote else { fail .NotReady }
+    let datagram = if socket.profile == RistProfile.Main {
+        rist_gre_wrap(next_gre_sequence(mut socket), GRE_DATA_SOURCE_PORT, RIST_DATA_VIRTUAL_PORT, packet)
+    } else {
+        copy_bytes(packet)
+    }
+    send_datagrams(socket.media, remote, [datagram])?
+}
+
+priv fn transmit_control(mut socket: RistSocket, packet: [u8]) needs { std.sys.Net } fails { NetError } {
+    let .Some(remote) = socket.control_remote else { return }
+    if socket.profile == RistProfile.Main {
+        let datagram = rist_gre_wrap(next_gre_sequence(mut socket), GRE_CONTROL_SOURCE_PORT, RIST_CONTROL_VIRTUAL_PORT, packet)
+        send_datagrams(socket.media, remote, [datagram])?
+    } else {
+        send_datagrams(socket.control[0u64], remote, [copy_bytes(packet)])?
+    }
+}
+
+priv fn deliver_control(mut socket: RistSocket, data: [u8], now_us: u64) needs { std.sys.Net } fails { NetError } {
+    let media: Vec<Vec<u8>> = []
+    let replies: Vec<Vec<u8>> = []
+    let refused: u64 = 0u64
+    for sender in mut socket.senders {
+        let handled = try sender.receive_rtcp(data, now_us, mut media, mut replies)
+        if handled.is_err() {
+            refused += 1u64
+        }
+    }
+    for receiver in mut socket.receivers {
+        let handled = try receiver.receive_rtcp(data)
+        if handled.is_err() {
+            refused += 1u64
+        }
+    }
+    socket.rejected += refused
+    for index in 0u64..media.len() {
+        transmit_media(mut socket, media[index].view_of())?
+    }
+    for index in 0u64..replies.len() {
+        transmit_control(mut socket, replies[index].view_of())?
+    }
+}
+
+priv fn deliver_media(mut socket: RistSocket, data: [u8], now_us: u64) {
+    let refused: u64 = 0u64
+    for receiver in mut socket.receivers {
+        let accepted = try receiver.receive_rtp(data, now_us)
+        if accepted.is_err() {
+            refused += 1u64
+        }
+    }
+    socket.rejected += refused
+}
+
+priv fn accept_source(mut socket: RistSocket, from: std.sys.SocketAddr, on_control: bool) -> bool {
+    if !socket.senders.is_empty() {
+        let .Some(remote) = socket.control_remote else { return false }
+        return same_host(remote, from) && (socket.profile == RistProfile.Simple || port_of_address(remote) == port_of_address(from))
+    }
+    if socket.profile == RistProfile.Main || !on_control {
+        if socket.media_remote is .Some(known) {
+            if known != from {
+                return false
+            }
+        }
+        socket.media_remote = .Some(from)
+    }
+    if socket.profile == RistProfile.Main || on_control {
+        if socket.control_remote is .Some(known) {
+            if !same_host(known, from) {
+                return false
+            }
+        }
+        socket.control_remote = .Some(from)
+    }
+    true
+}
+
+priv fn route_datagram(mut socket: RistSocket, from: std.sys.SocketAddr, data: [u8], on_control: bool, now_us: u64) needs { std.sys.Net } fails { NetError } {
+    if socket.profile == RistProfile.Main {
+        let unwrapped = try rist_gre_unwrap(data)
+        let .Ok(frame) = move unwrapped else { return }
+        if frame.protocol != GRE_PROTOCOL_REDUCED || !accept_source(mut socket, from, on_control) {
+            return
+        }
+        if frame.destination_port == RIST_DATA_VIRTUAL_PORT {
+            deliver_media(mut socket, frame.payload.view_of(), now_us)
+        } else {
+            deliver_control(mut socket, frame.payload.view_of(), now_us)?
+        }
+    } else {
+        if !accept_source(mut socket, from, on_control) {
+            return
+        }
+        if on_control {
+            deliver_control(mut socket, data, now_us)?
+        } else {
+            deliver_media(mut socket, data, now_us)
+        }
+    }
+}
+
+priv fn receive_datagram(media: std.os.Fd, control: Vec<std.os.Fd>, on_control: bool, mut into: std.bytes.Bytes) -> std.sys.DatagramInfo needs { std.sys.Net } fails { std.sys.IoError } {
+    if on_control {
+        for fd in control {
+            return std.sys.Net.recv_from(fd, mut into, RIST_DATAGRAM_READ_BYTES)?
+        }
+    }
+    std.sys.Net.recv_from(media, mut into, RIST_DATAGRAM_READ_BYTES)?
+}
+
+priv fn drain_descriptor(mut socket: RistSocket, on_control: bool) needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    for _ in 0u64..RIST_MAX_DATAGRAMS_PER_POLL {
+        socket.inbound.clear()
+        let received = try receive_datagram(socket.media, socket.control, on_control, mut socket.inbound)
+        match received {
+            .Ok(info) => {
+                let data = copy_bytes(socket.inbound.view_of())
+                route_datagram(mut socket, info.addr, data.view_of(), on_control, now_micros())?
+            }
+            .Err(error) => {
+                if would_block(error) {
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn ntp_now() -> u64 needs { std.sys.Clock } {
+    let nanos = std.num.max(std.sys.Clock.wall().ns, 0i64).to_u64()
+    let seconds = nanos / 1_000_000_000u64 + NTP_UNIX_OFFSET_SECONDS
+    let fraction = ((nanos % 1_000_000_000u64) << 32u64) / 1_000_000_000u64
+    (seconds << 32u64) | fraction
+}
+
+priv fn send_periodic(mut socket: RistSocket, now_us: u64) needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    if socket.profile == RistProfile.Main && socket.media_remote.is_some() && now_us - socket.keepalive_us >= KEEPALIVE_INTERVAL_MICROS {
+        socket.keepalive_us = now_us
+        if socket.media_remote is .Some(remote) {
+            let datagram = rist_gre_keepalive(next_gre_sequence(mut socket), socket.identity)
+            send_datagrams(socket.media, remote, [datagram])?
+        }
+    }
+    if !socket.senders.is_empty() && now_us - socket.report_us >= REPORT_INTERVAL_US {
+        socket.report_us = now_us
+        let report = socket.senders[0u64].report(ntp_now())
+        transmit_control(mut socket, report.view_of())?
+    }
+    let feedback: Vec<Vec<u8>> = []
+    for receiver in mut socket.receivers {
+        if receiver.feedback(now_us) is .Some(packet) {
+            feedback.push(packet.clone())
+        }
+    }
+    for index in 0u64..feedback.len() {
+        transmit_control(mut socket, feedback[index].view_of())?
+    }
+}
+
+pub fn RistSocket.poll_once(mut socket: RistSocket) needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    send_periodic(mut socket, now_micros())?
+    drain_descriptor(mut socket, false)?
+    if !socket.control.is_empty() {
+        drain_descriptor(mut socket, true)?
+    }
+    send_periodic(mut socket, now_micros())?
+}
+
+pub fn RistSocket.publish(mut socket: RistSocket, ts_stream: [u8]) -> u64 needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    let chunked = try ts_datagrams(ts_stream)
+    let .Ok(chunks) = move chunked else { fail .ProtocolViolation }
+    if socket.senders.is_empty() {
+        fail .NotReady
+    }
+    for index in 0u64..chunks.len() {
+        let packet = socket.senders[0u64].send(chunks[index].view_of(), now_micros())?
+        transmit_media(mut socket, packet.view_of())?
+    }
+    chunks.len()
+}
+
+pub fn RistSocket.close(move socket: RistSocket) needs { std.sys.Net } {
+    let RistSocket { profile: _, media, control, senders: _, receivers: _, media_remote: _, control_remote: _, gre_sequence: _, identity: _, report_us: _, keepalive_us: _, rejected: _, inbound: _ } = move socket
+    std.sys.Net.close_quiet(move media)
+    close_descriptors(move control)
+}
