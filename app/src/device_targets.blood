@@ -2,23 +2,29 @@ namespace bobs.app;
 
 priv const MAX_LISTED_DEVICES: u64 = 256u64
 priv const MAX_PROCESS_ID: u64 = 2_147_483_647u64
-priv const MAX_PROCESS_ID_DIGITS: u64 = 10u64
+priv const MAC_WINDOW_ID_PREFIX: str = "window:"
+priv const MAC_WINDOW_NAME_SEPARATOR: str = " - "
 priv const MAC_HIDE_CURSOR: u32 = 1u32
 priv const WINDOWS_SHOW_CURSOR: u32 = 1u32
 
-fn process_id(app: str) -> u64 {
-    if app.is_empty() || app.len() > MAX_PROCESS_ID_DIGITS {
-        return 0u64
-    }
+priv fn decimal_id(text: str, limit: u64) -> u64 {
     let parsed: u64 = 0u64
-    for index in 0u64..app.len() {
-        let digit = app.byte(index)
-        if digit < '0' || digit > '9' {
+    for index in 0u64..text.len() {
+        let byte = text.byte(index)
+        if byte < '0' || byte > '9' {
             return 0u64
         }
-        parsed = parsed * 10u64 + (digit - '0').to_u64()
+        let digit = (byte - '0').to_u64()
+        if digit > limit || parsed > (limit - digit) / 10u64 {
+            return 0u64
+        }
+        parsed = parsed * 10u64 + digit
     }
-    if parsed > MAX_PROCESS_ID { 0u64 } else { parsed }
+    parsed
+}
+
+fn process_id(app: str) -> u64 {
+    decimal_id(app, MAX_PROCESS_ID)
 }
 
 fn cursor_flags(os: bobs.base.Os, cursor: bool) -> u32 {
@@ -44,22 +50,29 @@ priv fn listed_devices(kind: u32) -> Vec<bobs.hostabi.BhDevice> needs { bobs.por
     listed
 }
 
-priv fn device_with_uid(devices: Vec<bobs.hostabi.BhDevice>, wanted: str) -> u64 {
+priv fn device_with_text(devices: Vec<bobs.hostabi.BhDevice>, wanted: str, text_of: (bobs.hostabi.BhDevice) -> str) -> u64 {
+    if wanted.is_empty() {
+        return 0u64
+    }
     for device in devices {
-        if !wanted.is_empty() && std.text.eq_ignore_ascii_case(fixed_text(device.uid), wanted) {
+        if text_of(device) == wanted {
+            return device.id
+        }
+    }
+    for device in devices {
+        if std.text.eq_ignore_ascii_case(text_of(device), wanted) {
             return device.id
         }
     }
     0u64
 }
 
+priv fn device_with_uid(devices: Vec<bobs.hostabi.BhDevice>, wanted: str) -> u64 {
+    device_with_text(devices, wanted, { device => fixed_text(device.uid) })
+}
+
 priv fn device_with_name(devices: Vec<bobs.hostabi.BhDevice>, wanted: str) -> u64 {
-    for device in devices {
-        if !wanted.is_empty() && std.text.eq_ignore_ascii_case(fixed_text(device.name), wanted) {
-            return device.id
-        }
-    }
-    0u64
+    device_with_text(devices, wanted, { device => fixed_text(device.name) })
 }
 
 priv fn obs_window_part(part: str) -> str {
@@ -76,19 +89,75 @@ fn app_device(os: bobs.base.Os, app: str) -> u64 needs { bobs.port.Devices } {
     if by_executable != 0u64 { by_executable } else { device_with_name(devices, app) }
 }
 
+priv fn device_with_id(devices: Vec<bobs.hostabi.BhDevice>, wanted: u64) -> Option<bobs.hostabi.BhDevice> {
+    for device in devices {
+        if wanted != 0u64 && device.id == wanted {
+            return .Some(device)
+        }
+    }
+    .None
+}
+
+priv fn matching_device(devices: Vec<bobs.hostabi.BhDevice>, wanted: str) -> Option<bobs.hostabi.BhDevice> {
+    if device_with_id(devices, decimal_id(wanted, std.u64.MAX)) is .Some(device) {
+        return .Some(device)
+    }
+    let by_uid = device_with_uid(devices, wanted)
+    device_with_id(devices, if by_uid != 0u64 { by_uid } else { device_with_name(devices, wanted) })
+}
+
+fn display_device(display: str) -> Option<u64> needs { bobs.port.Devices } {
+    for main_name in ["", "default", "primary"] {
+        if std.text.eq_ignore_ascii_case(display, main_name) {
+            return .Some(0u64)
+        }
+    }
+    if matching_device(listed_devices(bobs.hostabi.SRC_DISPLAY), display) is .Some(device) { .Some(device.id) } else { .None }
+}
+
+struct CameraTarget {
+    device: u64
+    config: Vec<u8>
+}
+
+fn camera_target(camera: str) -> Option<CameraTarget> needs { bobs.port.Devices } {
+    if camera.is_empty() || std.text.eq_ignore_ascii_case(camera, "default") {
+        return .Some(CameraTarget { device: 0u64, config: [] })
+    }
+    if matching_device(listed_devices(bobs.hostabi.SRC_CAMERA), camera) is .Some(device) {
+        return .Some(CameraTarget { device: device.id, config: std.bytes.of_str(fixed_text(device.uid)) })
+    }
+    .None
+}
+
+priv fn mac_window_title(device: bobs.hostabi.BhDevice) -> str {
+    let name = fixed_text(device.name)
+    let app_end = std.bytes.find(std.bytes.of_str(name), 0u64, name.len(), std.bytes.of_str(MAC_WINDOW_NAME_SEPARATOR))
+    if app_end < name.len() { name[app_end + MAC_WINDOW_NAME_SEPARATOR.len()..name.len()].clone() } else { "" }
+}
+
+priv fn window_titled(os: bobs.base.Os, devices: Vec<bobs.hostabi.BhDevice>, title: str) -> u64 {
+    let by_name = device_with_name(devices, title)
+    if by_name != 0u64 || os != bobs.base.Os.MacOs { by_name } else { device_with_text(devices, title, { device => mac_window_title(device) }) }
+}
+
 fn window_device(os: bobs.base.Os, window: str) -> u64 needs { bobs.port.Devices } {
-    if os != bobs.base.Os.Windows {
+    if window.trim().is_empty() {
         return 0u64
     }
     let devices = listed_devices(bobs.hostabi.SRC_WINDOW)
-    let by_title = device_with_name(devices, window)
+    if matching_device(devices, window) is .Some(device) {
+        return device.id
+    }
+    let by_title = window_titled(os, devices, window)
     if by_title != 0u64 {
         return by_title
     }
     let parts = window.split(":")
-    if parts.len() == 3u64 {
-        let by_obs_title = device_with_name(devices, obs_window_part(parts[0u64]))
+    let is_mac_id = os == bobs.base.Os.MacOs && window.starts_with(MAC_WINDOW_ID_PREFIX)
+    if parts.len() == 3u64 && !is_mac_id {
+        let by_obs_title = window_titled(os, devices, obs_window_part(parts[0u64]))
         return if by_obs_title != 0u64 { by_obs_title } else { device_with_uid(devices, obs_window_part(parts[1u64])) }
     }
-    device_with_uid(devices, window)
+    decimal_id(window, if os == bobs.base.Os.MacOs { std.u32.MAX.to_u64() } else { std.u64.MAX })
 }
