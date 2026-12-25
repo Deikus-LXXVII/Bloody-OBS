@@ -934,7 +934,7 @@ test "scene item requests transform reorder and duplicate items" {
     let session = identified(mut state)
     expect_status(mut session, mut state, "SetSceneItemTransform", r#"{"sceneName":"Gameplay","sceneItemId":1,"sceneItemTransform":{}}"#, 403u64)
     expect_status(mut session, mut state, "SetSceneItemTransform", r#"{"sceneName":"Gameplay","sceneItemId":1,"sceneItemTransform":{"unknown":1}}"#, 703u64)
-    expect_status(mut session, mut state, "SetSceneItemTransform", r#"{"sceneName":"Gameplay","sceneItemId":1,"sceneItemTransform":{"positionX":12.5,"rotation":90,"scaleX":2,"cropTop":4,"boundsType":"OBS_BOUNDS_STRETCH","boundsWidth":100,"cropToBounds":true}}"#, 100u64)
+    expect_status(mut session, mut state, "SetSceneItemTransform", r#"{"sceneName":"Gameplay","sceneItemId":1,"sceneItemTransform":{"positionX":12.5,"rotation":90,"scaleX":2,"cropTop":4,"boundsType":"OBS_BOUNDS_STRETCH","boundsWidth":100,"boundsHeight":50,"cropToBounds":true}}"#, 100u64)
     let transform = member(response_of(mut session, mut state, "GetSceneItemTransform", r#"{"sceneName":"Gameplay","sceneItemId":1}"#), "sceneItemTransform")
     let position = member(transform, "positionX")
     assert (position.as_f64() ?? 0.0) == 12.5
@@ -1276,4 +1276,132 @@ test "output timer pauses with the recording only when asked" {
     timer.observe(.StartRecord)
     assert !timer.tick(999u64).stop_record
     assert timer.tick(1u64).stop_record
+}
+
+priv fn batch_of(id: str, request: str, count: u64) -> str {
+    let requests: Vec<str> = []
+    for _ in 0u64..count {
+        requests.push(request.clone())
+    }
+    let joined = std.text.join(requests, ",")
+    "{\"op\":8,\"d\":{\"requestId\":\"$id\",\"requests\":[$joined]}}"
+}
+
+priv const ONE_SLEEP: str = r#"{"requestType":"Sleep","requestData":{"sleepMillis":1}}"#
+
+priv fn status_code_at(results: std.json.Value, index: u64) -> u64 {
+    number_of(member(element(results, index), "requestStatus"), "code")
+}
+
+test "a batch is limited in requests" {
+    let state = sample_state()
+    let session = identified(mut state)
+    let full = session.receive(mut state, batch_of("full", r#"{"requestType":"GetVersion"}"#, MAX_BATCH_REQUESTS))
+    assert full.close.is_none() && full.messages.len() == 1
+    expect_close(true, batch_of("over", r#"{"requestType":"GetVersion"}"#, MAX_BATCH_REQUESTS + 1u64), .InvalidDataFieldValue)
+}
+
+test "a batch is limited in sleeps" {
+    let state = sample_state()
+    let session = identified(mut state)
+    let reply = session.receive(mut state, batch_of("sleepy", ONE_SLEEP, MAX_BATCH_SLEEPS + 1u64))
+    let pauses = 0u64
+    while reply.pause is .Some(pause) {
+        pauses += 1u64
+        assert pauses <= MAX_BATCH_SLEEPS
+        reply = session.resume(mut state, pause.token)
+    }
+    assert pauses == MAX_BATCH_SLEEPS
+    let results = batch_results(reply.messages[0u64])
+    assert status_code_at(results, MAX_BATCH_SLEEPS - 1u64) == 100u64
+    assert status_code_at(results, MAX_BATCH_SLEEPS) == 603u64
+}
+
+test "a session holds a limited number of sleeping batches" {
+    let state = sample_state()
+    let session = identified(mut state)
+    let first_token = 0u64
+    for index in 0u64..MAX_SUSPENDED_BATCHES {
+        let reply = session.receive(mut state, batch_of("held", ONE_SLEEP, 1u64))
+        let .Some(pause) = reply.pause else {
+            assert false
+            return
+        }
+        if index == 0u64 {
+            first_token = pause.token
+        }
+    }
+    let refused = session.receive(mut state, batch_of("extra", ONE_SLEEP, 1u64))
+    assert refused.close.is_none() && refused.pause.is_none()
+    assert status_code_at(batch_results(refused.messages[0u64]), 0u64) == 603u64
+    let finished = session.resume(mut state, first_token)
+    assert finished.messages.len() == 1
+    let again = session.receive(mut state, batch_of("room", ONE_SLEEP, 1u64))
+    assert again.pause.is_some()
+}
+
+test "batch variables are refused in every execution mode" {
+    expect_close(true, r#"{"op":8,"d":{"requestId":"v","variables":{},"requests":[]}}"#, .UnsupportedFeature)
+    expect_close(true, r#"{"op":8,"d":{"requestId":"v","executionType":1,"variables":{"a":1},"requests":[]}}"#, .UnsupportedFeature)
+    expect_close(true, r#"{"op":8,"d":{"requestId":"v","variables":null,"requests":[]}}"#, .UnsupportedFeature)
+}
+
+test "an explicit null envelope field is a wrong type, not an absent field" {
+    expect_close(false, r#"{"op":1,"d":{"rpcVersion":1,"eventSubscriptions":null}}"#, .InvalidDataFieldType)
+    expect_close(true, r#"{"op":6,"d":{"requestType":"GetVersion","requestId":null}}"#, .InvalidDataFieldType)
+    expect_close(true, r#"{"op":8,"d":{"requestId":null,"requests":[]}}"#, .InvalidDataFieldType)
+}
+
+test "persistent data accepts an explicit null to clear a slot" {
+    let state = sample_state()
+    let session = identified(mut state)
+    let slot = r#""realm":"OBS_WEBSOCKET_DATA_REALM_GLOBAL","slotName":"layout""#
+    expect_status(mut session, mut state, "SetPersistentData", "{$slot,\"slotValue\":1}", 100u64)
+    expect_status(mut session, mut state, "SetPersistentData", "{$slot,\"slotValue\":null}", 100u64)
+    assert member(response_of(mut session, mut state, "GetPersistentData", "{$slot}"), "slotValue").is_null()
+    expect_status(mut session, mut state, "SetPersistentData", "{$slot}", 300u64)
+}
+
+test "half a video pair is a missing field" {
+    let state = sample_state()
+    let session = identified(mut state)
+    expect_status(mut session, mut state, "SetVideoSettings", r#"{"baseWidth":1280,"baseHeight":720,"outputWidth":1280}"#, 300u64)
+    expect_status(mut session, mut state, "SetVideoSettings", r#"{"baseWidth":1280,"baseHeight":720,"fpsDenominator":1}"#, 300u64)
+    expect_status(mut session, mut state, "SetVideoSettings", r#"{"outputHeight":720,"fpsNumerator":30,"fpsDenominator":1}"#, 300u64)
+    expect_status(mut session, mut state, "SetVideoSettings", r#"{"baseWidth":1280,"baseHeight":null}"#, 300u64)
+    assert state.video.base_width == 1920u64
+}
+
+test "scene item scale and bounds stay drawable before the source size is known" {
+    let state = sample_state()
+    let session = identified(mut state)
+    let item = r#""sceneName":"Gameplay","sceneItemId":1"#
+    expect_status(mut session, mut state, "SetSceneItemTransform", "{$item,\"sceneItemTransform\":{\"scaleX\":1e300}}", 402u64)
+    expect_status(mut session, mut state, "SetSceneItemTransform", "{$item,\"sceneItemTransform\":{\"scaleX\":-1e300}}", 402u64)
+    expect_status(mut session, mut state, "SetSceneItemTransform", "{$item,\"sceneItemTransform\":{\"boundsType\":\"OBS_BOUNDS_STRETCH\"}}", 402u64)
+    expect_status(mut session, mut state, "SetSceneItemTransform", "{$item,\"sceneItemTransform\":{\"boundsType\":\"OBS_BOUNDS_STRETCH\",\"boundsWidth\":100}}", 402u64)
+    expect_status(mut session, mut state, "SetSceneItemTransform", "{$item,\"sceneItemTransform\":{\"boundsType\":\"OBS_BOUNDS_NONE\"}}", 100u64)
+    expect_status(mut session, mut state, "SetSceneItemTransform", "{$item,\"sceneItemTransform\":{\"boundsType\":\"OBS_BOUNDS_STRETCH\",\"boundsWidth\":100,\"boundsHeight\":50}}", 100u64)
+}
+
+test "title patterns bound the pattern and the title" {
+    expect_rejected(std.text.join(wide_pieces("a", 1025u64), ""))
+    expect_rejected(std.text.join(wide_pieces("a", 5000u64), ""))
+    let longest = std.text.join(wide_pieces("я", 1024u64), "")
+    expect_match(longest, longest, true)
+    expect_match(".*", std.text.join(wide_pieces("a", PATTERN_TEXT_BYTE_LIMIT), ""), true)
+    expect_match(".*", std.text.join(wide_pieces("a", PATTERN_TEXT_BYTE_LIMIT + 1u64), ""), false)
+}
+
+priv fn wide_pieces(piece: str, count: u64) -> Vec<str> {
+    let pieces: Vec<str> = []
+    for _ in 0u64..count {
+        pieces.push(piece.clone())
+    }
+    pieces
+}
+
+test "overlaid settings keep one value per key" {
+    let merged = overlaid_object(r#"{"a":1,"b":2,"c":3}"#, r#"{"b":20,"d":4,"d":40}"#)
+    assert merged == r#"{"a":1,"c":3,"b":20,"d":40}"#
 }

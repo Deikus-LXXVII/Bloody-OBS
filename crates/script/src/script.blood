@@ -9,6 +9,10 @@ pub const MAX_PENDING_COMMANDS: u64 = 1024u64
 pub const MAX_LOG_LINES: u64 = 256u64
 pub const MAX_LOG_LINE_BYTES: u64 = 1024u64
 pub const MAX_NAME_BYTES: u64 = 1024u64
+pub const MAX_DESCRIPTION_BYTES: u64 = 4096u64
+pub const MAX_PROPERTIES: u64 = 128u64
+pub const MAX_LIST_OPTIONS: u64 = 256u64
+pub const MAX_VOLUME_MULTIPLIER: f64 = 20.0
 
 priv const LIFECYCLE_STEPS: u64 = 2_000_000u64
 priv const FRAME_STEPS: u64 = 100_000u64
@@ -21,7 +25,7 @@ priv const OBSLUA_PRELUDE: str = r#"
 local host = __bobs_host
 __bobs_host = nil
 
-local type, pairs, tostring = type, pairs, tostring
+local type, pairs, tostring, error = type, pairs, tostring, error
 local floor, ceil = math.floor, math.ceil
 
 local function new_data()
@@ -74,6 +78,10 @@ end
 obs.blog = obs.script_log
 
 function obs.timer_add(callback, interval_ms)
+    local kind = type(callback)
+    if kind ~= "function" and (kind ~= "string" or callback == "") then
+        error("obslua: timer callback must be a function or a function name")
+    end
     local id = timer_ids[callback]
     if not id then
         next_timer = next_timer + 1
@@ -321,6 +329,8 @@ function __bobs_fire(id)
         current_timer = id
         resolve(callback)()
         current_timer = nil
+    else
+        host("timer_remove", id)
     end
 end
 function __bobs_hotkey(id)
@@ -531,6 +541,7 @@ priv struct Session {
     pub effects: Vec<ScriptEffect>
     pub timers: Vec<i64>
     pub hotkeys: Vec<str>
+    pub rollback: Option<EngineState>
 }
 
 priv fn Session.empty() -> Session {
@@ -541,6 +552,7 @@ priv fn Session.empty() -> Session {
         effects: [],
         timers: [],
         hotkeys: [],
+        rollback: .None,
     }
 }
 
@@ -556,6 +568,9 @@ priv fn Session.record(mut session: Session, move effect: ScriptEffect) fails { 
 }
 
 priv fn Session.command(mut session: Session, move command: ScriptCommand) fails { lua.Error } {
+    if session.rollback.is_none() {
+        session.rollback = .Some(session.engine.clone())
+    }
     predict(mut session.engine, command)
     session.record(.Command(move command))?
 }
@@ -670,6 +685,9 @@ priv fn serve(mut session: Session, args: [lua.Value]) -> Vec<lua.Value> fails {
         },
         "hotkey_register" => {
             let id = name_argument(args, 1)?
+            if id.is_empty() {
+                fail lua.Error.host("obslua: hotkey id is empty")
+            }
             let description = name_argument(args, 2)?
             session.register_hotkey(id, description)?
             []
@@ -739,7 +757,7 @@ priv fn serve(mut session: Session, args: [lua.Value]) -> Vec<lua.Value> fails {
         },
         "set_volume" => {
             let source = name_argument(args, 1)?
-            let volume = std.num.max(number_argument(args, 2)?, 0.0)
+            let volume = std.num.clamp(number_argument(args, 2)?, 0.0, MAX_VOLUME_MULTIPLIER)
             session.command(.SetSourceVolume { source: move source, volume })?
             []
         },
@@ -867,6 +885,7 @@ pub struct ScriptInstance {
     priv hotkeys: Vec<Hotkey>
     priv has_tick: bool
     priv suspended: bool
+    priv user_values: Vec<Setting>
 }
 
 pub struct ScriptManager {
@@ -875,6 +894,7 @@ pub struct ScriptManager {
     priv scripts: Vec<ScriptInstance>
     priv prelude: lua.Chunk
     priv next_id: u64
+    priv hash_key: Option<std.crypto.SipKey>
 }
 
 priv enum Target {
@@ -1008,6 +1028,7 @@ priv fn invoke(
         effects: [],
         timers: timer_callbacks(instance.timers),
         hotkeys: hotkey_ids(instance.hotkeys),
+        rollback: .None,
     }
     let result: Result<lua.Value, lua.Error> = provide { ScriptHost(move session) } {
         let outcome: Result<lua.Value, lua.Error> = match target {
@@ -1017,7 +1038,11 @@ priv fn invoke(
         let finished = SessionOutbox.finish()
         engine = std.mem.replace(mut finished.engine, EngineState.empty())
         outbox.logs = std.mem.replace(mut finished.logs, LogRing.empty())
-        settle(mut instance, mut outbox, std.mem.take(mut finished.effects))
+        if outcome is .Ok(_) {
+            settle(mut instance, mut outbox, std.mem.take(mut finished.effects))
+        } else if finished.rollback is .Some(before) {
+            engine = before.clone()
+        }
         outcome
     }
     let _ = instance.vm.take_output()
@@ -1099,6 +1124,14 @@ priv fn parse_settings(table: lua.Value) -> Vec<Setting> {
     settings
 }
 
+priv fn truncated(text: str, limit: u64) -> str {
+    if text.len() <= limit {
+        return text.clone()
+    }
+    let end = text.floor_char_boundary(limit)
+    text[0..end].clone()
+}
+
 priv fn text_field(table: lua.Value, key: str) -> str {
     let .Some(field) = lua.Value.get_view(table, key) else {
         return ""
@@ -1125,11 +1158,18 @@ priv fn parse_options(property: lua.Value) -> Vec<ListOption> {
     }
     if table is .Table(entries) {
         for index in 0..entries.len() {
+            if options.len() >= MAX_LIST_OPTIONS {
+                break
+            }
             let .Some(value) = lua.Value.get_view(entries[index].value, "value") else {
                 continue
             }
             if setting_value(value) is .Some(parsed) {
-                options.push(ListOption { label: text_field(entries[index].value, "label"), value: move parsed })
+                if parsed is .Text(text) && text.len() > MAX_NAME_BYTES {
+                    continue
+                }
+                let label = truncated(text_field(entries[index].value, "label"), MAX_NAME_BYTES)
+                options.push(ListOption { label, value: move parsed })
             }
         }
     }
@@ -1154,7 +1194,7 @@ priv fn parse_property_kind(property: lua.Value) -> Option<PropertyKind> {
         "list" => .Some(.List { options: parse_options(property) }),
         "button" => .Some(.Button),
         "color" => .Some(.Color),
-        "path" => .Some(.Path { filter: text_field(property, "filter") }),
+        "path" => .Some(.Path { filter: truncated(text_field(property, "filter"), MAX_NAME_BYTES) }),
         _ => .None,
     }
 }
@@ -1163,10 +1203,17 @@ priv fn parse_properties(table: lua.Value) -> Vec<ScriptProperty> {
     let properties: Vec<ScriptProperty> = []
     if table is .Table(entries) {
         for index in 0..entries.len() {
+            if properties.len() >= MAX_PROPERTIES {
+                break
+            }
+            let name = text_field(entries[index].value, "name")
+            if name.len() > MAX_NAME_BYTES {
+                continue
+            }
             if parse_property_kind(entries[index].value) is .Some(kind) {
                 properties.push(ScriptProperty {
-                    name: text_field(entries[index].value, "name"),
-                    label: text_field(entries[index].value, "label"),
+                    name,
+                    label: truncated(text_field(entries[index].value, "label"), MAX_NAME_BYTES),
                     kind: move kind,
                 })
             }
@@ -1183,6 +1230,7 @@ priv fn boot(
     chunk: lua.Chunk,
     user_values: [Setting],
 ) fails { ScriptError } {
+    remember_settings(mut instance.user_values, user_values)
     let limits = lifecycle_limits()
     let registered: Result<(), lua.Error> = try instance.vm.register_fn(HOST_FUNCTION)
     if registered is .Err(error) {
@@ -1194,7 +1242,7 @@ priv fn boot(
     let _ = invoke(mut instance, mut engine, mut outbox, apply, limits)?
     let _ = invoke(mut instance, mut engine, mut outbox, hook_target("script_defaults"), limits)?
     let described = invoke(mut instance, mut engine, mut outbox, call_target("__bobs_description", []), limits)?
-    instance.description = lua.Value.to_str(described) ?? ""
+    instance.description = truncated(lua.Value.to_str(described) ?? "", MAX_DESCRIPTION_BYTES)
     let declared = invoke(mut instance, mut engine, mut outbox, call_target("__bobs_properties", []), limits)?
     instance.properties = parse_properties(declared)
     let _ = invoke(mut instance, mut engine, mut outbox, hook_target("script_load"), limits)?
@@ -1206,8 +1254,30 @@ priv fn boot(
     }
 }
 
-priv fn blank_instance(id: u64, name: str) -> ScriptInstance fails { ScriptError } {
-    let created: Result<lua.Vm, lua.Error> = try lua.Vm.with_limits(lifecycle_limits())
+priv fn sandbox_vm(hash_key: Option<std.crypto.SipKey>) -> lua.Vm fails { lua.Error } {
+    if hash_key is .Some(key) {
+        return lua.Vm.with_hash_key(key, lifecycle_limits())?
+    }
+    lua.Vm.with_limits(lifecycle_limits())?
+}
+
+priv fn remember_settings(mut known: Vec<Setting>, changes: [Setting]) {
+    for index in 0..changes.len() {
+        let replaced = false
+        for position in 0..known.len() {
+            if known[position].name == changes[index].name {
+                known[position].value = changes[index].value.clone()
+                replaced = true
+            }
+        }
+        if !replaced {
+            known.push(Setting { name: changes[index].name.clone(), value: changes[index].value.clone() })
+        }
+    }
+}
+
+priv fn blank_instance(id: u64, name: str, hash_key: Option<std.crypto.SipKey>) -> ScriptInstance fails { ScriptError } {
+    let created: Result<lua.Vm, lua.Error> = try sandbox_vm(hash_key)
     match created {
         .Ok(vm) => ScriptInstance {
             id,
@@ -1219,6 +1289,7 @@ priv fn blank_instance(id: u64, name: str) -> ScriptInstance fails { ScriptError
             hotkeys: [],
             has_tick: false,
             suspended: false,
+            user_values: [],
         },
         .Err(error) => fail from_lua_error(name, error),
     }
@@ -1244,9 +1315,16 @@ pub fn ScriptManager.new() -> ScriptManager fails { ScriptError } {
             scripts: [],
             prelude: move prelude,
             next_id: 1,
+            hash_key: .None,
         },
         .Err(error) => fail from_lua_error("obslua", error),
     }
+}
+
+pub fn ScriptManager.with_hash_key(key: std.crypto.SipKey) -> ScriptManager fails { ScriptError } {
+    let manager = ScriptManager.new()?
+    manager.hash_key = .Some(key)
+    manager
 }
 
 pub fn ScriptManager.set_engine_state(mut manager: ScriptManager, move state: EngineState) {
@@ -1276,7 +1354,7 @@ pub fn ScriptManager.load_script(mut manager: ScriptManager, name: str, source: 
     }
     let chunk = compile_script(name, source)?
     let id = manager.next_id
-    let instance = blank_instance(id, name)?
+    let instance = blank_instance(id, name, manager.hash_key)?
     boot(mut instance, mut manager.engine, mut manager.outbox, manager.prelude, chunk, [])?
     manager.next_id += 1
     manager.scripts.push(move instance)
@@ -1298,21 +1376,21 @@ pub fn ScriptManager.reload_script(mut manager: ScriptManager, id: u64, source: 
     let index = manager.index_of(id)?
     let name = manager.scripts[index].name.clone()
     let chunk = compile_script(name, source)?
-    let fresh = blank_instance(id, name)?
+    let fresh = blank_instance(id, name, manager.hash_key)?
     let old = std.mem.replace(mut manager.scripts[index], move fresh)
-    let exported: Result<lua.Value, ScriptError> = try invoke(
-        mut old,
-        mut manager.engine,
-        mut manager.outbox,
-        call_target("__bobs_values", []),
-        lifecycle_limits(),
-    )
-    let user_values: Vec<Setting> = match exported {
-        .Ok(table) => parse_settings(table),
-        .Err(error) => {
-            manager.outbox.logs.push(name, 200, "settings were lost on reload: ${error.message}")
-            []
-        },
+    let user_values = std.mem.take(mut old.user_values)
+    if !old.suspended {
+        let exported: Result<lua.Value, ScriptError> = try invoke(
+            mut old,
+            mut manager.engine,
+            mut manager.outbox,
+            call_target("__bobs_values", []),
+            lifecycle_limits(),
+        )
+        match exported {
+            .Ok(table) => user_values = parse_settings(table),
+            .Err(error) => manager.outbox.logs.push(name, 200, "reload kept only the applied settings: ${error.message}"),
+        }
     }
     if !old.suspended {
         invoke_logged(mut old, mut manager.engine, mut manager.outbox, hook_target("script_unload"), lifecycle_limits())
@@ -1335,6 +1413,7 @@ pub fn ScriptManager.apply_settings(mut manager: ScriptManager, id: u64, setting
     let index = manager.runnable_index(id)?
     let apply = call_target("__bobs_apply", [settings_table(settings)])
     let _ = invoke(mut manager.scripts[index], mut manager.engine, mut manager.outbox, apply, lifecycle_limits())?
+    remember_settings(mut manager.scripts[index].user_values, settings)
     let update = hook_target("script_update")
     let _ = invoke(mut manager.scripts[index], mut manager.engine, mut manager.outbox, update, lifecycle_limits())?
 }
@@ -1361,7 +1440,7 @@ priv fn tick_instance(mut instance: ScriptInstance, mut engine: EngineState, mut
     }
     let due: Vec<i64> = []
     for timer in mut instance.timers {
-        timer.elapsed_ms += elapsed_ms
+        timer.elapsed_ms = if elapsed_ms > std.u64.MAX - timer.elapsed_ms { std.u64.MAX } else { timer.elapsed_ms + elapsed_ms }
         if timer.elapsed_ms >= timer.interval_ms {
             timer.elapsed_ms = 0
             due.push(timer.callback)
