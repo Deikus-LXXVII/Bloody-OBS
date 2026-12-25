@@ -1,0 +1,962 @@
+namespace bobs.app;
+
+pub const DEFAULT_RECORD_FRAMES: u64 = 120u64
+pub const MAX_RECORD_FRAMES: u64 = 36_000u64
+pub const RECORD_WIDTH: u32 = 1280u32
+pub const RECORD_HEIGHT: u32 = 720u32
+pub const RECORD_FPS: u32 = 60u32
+pub const CARD_SIDE: u32 = 256u32
+pub const CARD_SOURCE_HANDLE: u64 = 0xffff_ffff_ffff_fff0u64
+pub const TONE_HZ: u64 = 440u64
+pub const VIDEO_QUEUE: u32 = 0u32
+pub const AUDIO_QUEUE: u32 = 1u32
+pub const PACKET_KEYFRAME: u32 = 1u32
+pub const PACKET_CONFIG: u32 = 2u32
+pub const ENCODER_FLUSH: u32 = 3u32
+
+priv const VIDEO_KBPS: u32 = 6_000u32
+priv const VIDEO_MAX_KBPS: u32 = 9_000u32
+priv const KEYFRAME_INTERVAL: u32 = 30u32
+priv const AUDIO_KBPS: u32 = 128u32
+priv const AUDIO_TRACK: u32 = 1u32
+priv const TONE_LEVEL: f32 = 0.25f32
+priv const TEXTURE_PREMULTIPLIED: u32 = 1u32
+priv const CARD_CELL: u32 = 32u32
+priv const CARD_STEP_PX: u64 = 8u64
+priv const PACKET_HEADS: u64 = 64u64
+priv const PACKET_BYTES: u64 = 4_194_304u64
+priv const NANOS_PER_SECOND: u64 = 1_000_000_000u64
+
+priv const WINDOW_W: f32 = 1280.0f32
+priv const WINDOW_H: f32 = 800.0f32
+priv const UI_NODES: u64 = 1_024u64
+priv const BROWSER_DEMO_URL: str = "https://example.test/overlay"
+priv const USAGE: str = "usage: bloody-obs [--record-test <output.mp4> [--frames N] | --headless-ui-check]"
+
+@derive(Eq)
+pub enum Mode {
+    Window
+    HeadlessUiCheck
+    RecordTest { path: str, frames: u64 }
+}
+
+pub struct UsageError { pub why: str }
+
+pub struct AppError { pub stage: str }
+
+priv fn usage_error(why: str) -> UsageError {
+    UsageError { why: why.clone() }
+}
+
+priv fn failed(stage: str) -> AppError {
+    AppError { stage: stage.clone() }
+}
+
+priv fn parse_frame_count(text: str) -> u64 fails { UsageError } {
+    let count = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail usage_error("--frames needs a whole number")
+        std.Overflow { .. } => fail usage_error("--frames is too large")
+    }
+    if count == 0u64 || count > MAX_RECORD_FRAMES {
+        fail usage_error("--frames must be between 1 and 36000")
+    }
+    count
+}
+
+pub fn parse_arguments(args: [str]) -> Mode fails { UsageError } {
+    if args.is_empty() {
+        return Mode.Window
+    }
+    if args[0u64] == "--headless-ui-check" {
+        if args.len() != 1u64 {
+            fail usage_error("--headless-ui-check takes no arguments")
+        }
+        return Mode.HeadlessUiCheck
+    }
+    if args[0u64] != "--record-test" {
+        fail usage_error("unknown argument")
+    }
+    if args.len() < 2u64 || args[1u64].starts_with("--") {
+        fail usage_error("--record-test needs an output path")
+    }
+    let frames = DEFAULT_RECORD_FRAMES
+    if args.len() == 4u64 && args[2u64] == "--frames" {
+        frames = parse_frame_count(args[3u64])?
+    } else if args.len() != 2u64 {
+        fail usage_error("unknown argument after the output path")
+    }
+    Mode.RecordTest { path: args[1u64].clone(), frames }
+}
+
+pub layer bobs.port.Sources.TestCard(frame: bobs.hostabi.BhSourceFrame): bobs.port.Sources needs { bobs.port.Sources } {
+    fn latch(mut frames: [bobs.hostabi.BhSourceFrame]) -> u64 {
+        let latched = std.num.min(bobs.port.Sources.latch(mut frames), frames.len())
+        if latched == frames.len() {
+            return latched
+        }
+        frames[latched] = frame
+        latched + 1u64
+    }
+    ..
+}
+
+pub struct TestCard {
+    pub doc: bobs.doc.Document
+    pub card: bobs.base.SourceId
+}
+
+pub fn test_card_document() -> TestCard fails { bobs.doc.Rejected } {
+    let doc = bobs.doc.Document.new(RECORD_WIDTH, RECORD_HEIGHT, bobs.base.Rational { num: RECORD_FPS, den: 1u32 })
+    let scene = doc.scenes[0u64].id
+    let _ = doc.apply(bobs.doc.Cmd.AddSource { name: "Backdrop", kind: bobs.doc.SourceKind.Color { rgba: 0x141311ffu32 } })?
+    let backdrop = bobs.base.SourceId { raw: doc.last_created }
+    let _ = doc.apply(bobs.doc.Cmd.AddItem { scene, source: backdrop })?
+    let _ = doc.apply(bobs.doc.Cmd.AddSource { name: "Test card", kind: bobs.doc.SourceKind.Image { path: "" } })?
+    let card = bobs.base.SourceId { raw: doc.last_created }
+    let _ = doc.apply(bobs.doc.Cmd.AddItem { scene, source: card })?
+    TestCard { doc, card }
+}
+
+pub fn card_pixels() -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity(CARD_SIDE.to_u64() * CARD_SIDE.to_u64() * 4u64)
+    for y in 0u32..CARD_SIDE {
+        for x in 0u32..CARD_SIDE {
+            let marble = ((x / CARD_CELL) + (y / CARD_CELL)) % 2u32 == 0u32
+            pixels.push(if marble { 0xebu8 } else { 0x9bu8 })
+            pixels.push(if marble { 0xe5u8 } else { 0x2cu8 })
+            pixels.push(if marble { 0xdau8 } else { 0x3fu8 })
+            pixels.push(0xffu8)
+        }
+    }
+    pixels
+}
+
+pub fn rgba_image_format(os: bobs.base.Os) -> u32 {
+    match os {
+        .MacOs => 0u32
+        .Windows => 1u32
+    }
+}
+
+pub fn card_offset_x(frame: u64) -> f32 {
+    let travel = (RECORD_WIDTH - CARD_SIDE).to_u64()
+    let phase = (frame * CARD_STEP_PX) % (travel * 2u64)
+    let offset = if phase <= travel { phase } else { travel * 2u64 - phase }
+    offset.to_f32()
+}
+
+priv fn card_placement(frame: u64) -> bobs.base.Affine {
+    let top = ((RECORD_HEIGHT - CARD_SIDE) / 2u32).to_f32()
+    bobs.base.Affine { a: 1.0f32, b: 0.0f32, c: 0.0f32, d: 1.0f32, tx: card_offset_x(frame), ty: top }
+}
+
+priv fn zeroed_pcm() -> Vec<f32> {
+    let pcm: Vec<f32> = Vec.with_capacity(bobs.mix.QUANTUM_SAMPLES)
+    for _ in 0u64..bobs.mix.QUANTUM_SAMPLES {
+        pcm.push(0.0f32)
+    }
+    pcm
+}
+
+pub fn fill_tone(mut pcm: [f32], first_frame: u64) {
+    let rate = bobs.mix.SAMPLE_RATE_HZ.to_u64()
+    for frame in 0u64..bobs.mix.QUANTUM_FRAMES {
+        let cycle = ((first_frame + frame) % rate) * TONE_HZ % rate
+        let sample = TONE_LEVEL * std.f32.sin(cycle.to_f32() / rate.to_f32() * 2.0f32 * std.f32.PI)
+        pcm[frame * bobs.mix.CHANNEL_COUNT] = sample
+        pcm[frame * bobs.mix.CHANNEL_COUNT + 1u64] = sample
+    }
+}
+
+pub struct ToneTrack {
+    pub mixer: bobs.mix.Mixer
+    pub mixed_frames: u64
+    meters: bobs.mix.MeterBank
+    input: Vec<f32>
+    generated_frames: u64
+}
+
+priv fn push_tone_quantum(mut tone: ToneTrack) fails { bobs.mix.MixError } {
+    fill_tone(mut tone.input, tone.generated_frames)
+    tone.mixer.push(0u64, tone.input)?
+    tone.generated_frames += bobs.mix.QUANTUM_FRAMES
+}
+
+pub fn ToneTrack.new() -> ToneTrack fails { bobs.mix.MixError } {
+    let tone = ToneTrack {
+        mixer: bobs.mix.Mixer.new(1u64, 0u64, bobs.mix.JitterPolicy {})?
+        mixed_frames: 0u64
+        meters: bobs.mix.MeterBank.new(1u64)
+        input: zeroed_pcm()
+        generated_frames: 0u64
+    }
+    push_tone_quantum(mut tone)?
+    tone
+}
+
+pub fn ToneTrack.mix_next(mut tone: ToneTrack) fails { bobs.mix.MixError } {
+    push_tone_quantum(mut tone)?
+    tone.mixer.mix_quantum(tone.meters)
+    tone.mixed_frames += bobs.mix.QUANTUM_FRAMES
+}
+
+pub fn audio_frames_through(elapsed_ns: u64) -> u64 {
+    (elapsed_ns * bobs.mix.SAMPLE_RATE_HZ.to_u64() + NANOS_PER_SECOND / 2u64) / NANOS_PER_SECOND
+}
+
+pub fn aac_block_ceiling(frames: u64) -> u64 {
+    (frames + bobs.mux.AAC_FRAME_SAMPLES - 1u64) / bobs.mux.AAC_FRAME_SAMPLES * bobs.mux.AAC_FRAME_SAMPLES
+}
+
+priv fn encode_tone_until(mut tone: ToneTrack, encoder: bobs.port.Handle, origin_ns: u64, frames: u64) needs { bobs.port.Encoders } fails { bobs.mix.MixError, AppError } {
+    while tone.mixed_frames < frames {
+        let pts_ns = origin_ns + tone.mixed_frames * NANOS_PER_SECOND / bobs.mix.SAMPLE_RATE_HZ.to_u64()
+        tone.mix_next()?
+        if !bobs.port.Encoders.push_audio(encoder, tone.mixer.track_output(0u64), pts_ns) {
+            fail failed("audio encoder push")
+        }
+    }
+}
+
+struct PacketReader {
+    heads: Vec<bobs.hostabi.BhPacket>
+    bytes: Vec<u8>
+}
+
+priv fn PacketReader.new() -> PacketReader {
+    let heads: Vec<bobs.hostabi.BhPacket> = Vec.with_capacity(PACKET_HEADS)
+    for _ in 0u64..PACKET_HEADS {
+        heads.push(bobs.hostabi.BhPacket { encoder: 0u64, pts_ns: 0i64, dts_ns: 0i64, offset: 0u32, size: 0u32, flags: 0u32, track: 0u32 })
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(PACKET_BYTES)
+    for _ in 0u64..PACKET_BYTES {
+        bytes.push(0u8)
+    }
+    PacketReader { heads, bytes }
+}
+
+pub struct Container {
+    pub file: std.bytes.Bytes
+    pub video_packets: u64
+    pub audio_packets: u64
+    muxer: bobs.mux.Fmp4Muxer
+}
+
+priv fn Container.new() -> Container {
+    let video = bobs.mux.VideoConfig { width: RECORD_WIDTH, height: RECORD_HEIGHT, frame_rate: bobs.base.Rational { num: RECORD_FPS, den: 1u32 }, bitrate_kbps: VIDEO_KBPS }
+    let audio = bobs.mux.AudioConfig { sample_rate: bobs.mix.SAMPLE_RATE_HZ, channels: 2u32, bitrate_kbps: AUDIO_KBPS }
+    Container {
+        file: std.bytes.Bytes.new()
+        video_packets: 0u64
+        audio_packets: 0u64
+        muxer: bobs.mux.Fmp4Muxer.new(video, Option<bobs.mux.AudioConfig>.Some(audio))
+    }
+}
+
+priv fn drain_video(mut container: Container, mut reader: PacketReader) needs { bobs.port.Packets } fails { bobs.mux.MuxError } {
+    loop {
+        let count = bobs.port.Packets.read(VIDEO_QUEUE, mut reader.heads, mut reader.bytes)
+        if count == 0u64 {
+            break
+        }
+        for index in 0u64..count {
+            let head = reader.heads[index]
+            let start = head.offset.to_u64()
+            container.muxer.push_video(reader.bytes[start..start + head.size.to_u64()], head.dts_ns, head.pts_ns)?
+            if (head.flags & PACKET_KEYFRAME) != 0u32 && container.video_packets > 0u64 {
+                container.muxer.flush_fragment(mut container.file)?
+            }
+            container.video_packets += 1u64
+        }
+    }
+}
+
+priv fn drain_audio(mut container: Container, mut reader: PacketReader) needs { bobs.port.Packets } fails { bobs.mux.MuxError } {
+    loop {
+        let count = bobs.port.Packets.read(AUDIO_QUEUE, mut reader.heads, mut reader.bytes)
+        if count == 0u64 {
+            break
+        }
+        for index in 0u64..count {
+            let head = reader.heads[index]
+            if (head.flags & PACKET_CONFIG) != 0u32 {
+                continue
+            }
+            let start = head.offset.to_u64()
+            container.muxer.push_audio(reader.bytes[start..start + head.size.to_u64()], head.pts_ns)?
+            container.audio_packets += 1u64
+        }
+    }
+}
+
+@derive(std.Json)
+pub struct RecordReport {
+    pub mode: str
+    pub frames: u64
+    pub video_packets: u64
+    pub audio_packets: u64
+    pub file_bytes: u64
+    pub readback_bytes: u64
+    pub gpu_ns_p50: u64
+    pub gpu_ns_p99: u64
+    pub ok: bool
+}
+
+pub struct Take {
+    pub file: std.bytes.Bytes
+    pub report: RecordReport
+}
+
+priv fn video_description() -> bobs.hostabi.BhVideoEncDesc {
+    bobs.hostabi.BhVideoEncDesc {
+        codec: bobs.hostabi.CODEC_H264
+        backend: bobs.hostabi.BACKEND_AUTO
+        w: RECORD_WIDTH
+        h: RECORD_HEIGHT
+        fps_num: RECORD_FPS
+        fps_den: 1u32
+        bitrate_kbps: VIDEO_KBPS
+        max_kbps: VIDEO_MAX_KBPS
+        keyint_frames: KEYFRAME_INTERVAL
+        bframes: 0u32
+        rate_control: 0u32
+        profile: 0u32
+        format: 0u32
+        color: 0u32
+        flags: 0u32
+        queue: VIDEO_QUEUE
+    }
+}
+
+priv fn canvas_description(kind: u32, width: u32, height: u32) -> bobs.hostabi.BhTargetDesc {
+    bobs.hostabi.BhTargetDesc { kind, format: 0u32, w: width, h: height, color: 0u32, flags: 0u32, owner: 0u64 }
+}
+
+priv fn record_stages(frames: u64, os: bobs.base.Os) -> Take needs { bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx, bobs.port.Encoders, bobs.port.Packets } fails { bobs.port.HostError, bobs.doc.Rejected, bobs.mix.MixError, bobs.mux.MuxError, AppError } {
+    let show = test_card_document()?
+    let canvas = bobs.port.Gfx.create_target(canvas_description(bobs.hostabi.TARGET_CANVAS, RECORD_WIDTH, RECORD_HEIGHT))?
+    defer bobs.port.Gfx.release(canvas)
+    let card_texture = bobs.port.Gfx.create_image(bobs.hostabi.BhImageDesc { w: CARD_SIDE, h: CARD_SIDE, format: rgba_image_format(os), flags: TEXTURE_PREMULTIPLIED }, card_pixels())?
+    defer bobs.port.Gfx.release(card_texture)
+    let video = bobs.port.Encoders.open_video(video_description())?
+    defer bobs.port.Encoders.close(video)
+    let audio = bobs.port.Encoders.open_audio(bobs.hostabi.BhAudioEncDesc { codec: bobs.hostabi.CODEC_AAC, rate: bobs.mix.SAMPLE_RATE_HZ, channels: 2u32, bitrate_kbps: AUDIO_KBPS, track: AUDIO_TRACK, queue: AUDIO_QUEUE })?
+    defer bobs.port.Encoders.close(audio)
+    let video_target = bobs.port.Encoders.video_target(video)?
+
+    let snapshot = bobs.compose.SceneSnapshot.with_capacity(bobs.compose.SnapshotCapacity {})
+    bobs.compose.build_snapshot(show.doc, mut snapshot)
+    snapshot.targets.canvas = canvas.raw
+    snapshot.targets.encoders.push(bobs.compose.EncodeTarget { target: video_target.raw, w: RECORD_WIDTH, h: RECORD_HEIGHT })
+    snapshot.bindings.push(bobs.compose.SourceBinding { source: show.card, handle: CARD_SOURCE_HANDLE, animated: true })
+    let card_at: u64 = 0u64
+    for index in 0u64..snapshot.items.len() {
+        if snapshot.items[index].source == show.card {
+            card_at = index
+        }
+    }
+
+    let card_frame = bobs.hostabi.BhSourceFrame { source: CARD_SOURCE_HANDLE, texture: card_texture.raw, pts_ns: 0u64, seq: 0u64, width: CARD_SIDE, height: CARD_SIDE, format: 0u32, color: 0u32, flags: bobs.hostabi.FRAME_PREMULTIPLIED, rotation: 0u32 }
+    let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity {})
+    let tone = ToneTrack.new()?
+    let container = Container.new()
+    let reader = PacketReader.new()
+    let rate = snapshot.rate
+    let frame_ns = rate.frame_ns(1u64)
+    let origin_ns: u64 = 0u64
+    let needed_audio: u64 = 0u64
+    let clock = bobs.port.Clock.open(rate)?
+    defer bobs.port.Clock.close(clock)
+
+    provide { bobs.port.Sources.TestCard(card_frame) } {
+        for frame in 0u64..frames {
+            let tick = bobs.port.Clock.wait(clock)
+            if frame == 0u64 {
+                origin_ns = tick.target_ns
+            }
+            snapshot.items[card_at].xform = card_placement(frame)
+            let _ = bobs.engine.render_tick(snapshot, mut renderer, tick)?
+            needed_audio = audio_frames_through(tick.target_ns - origin_ns + frame_ns)
+            encode_tone_until(mut tone, audio, origin_ns, needed_audio)?
+            drain_video(mut container, mut reader)?
+            drain_audio(mut container, mut reader)?
+        }
+    }
+
+    if !bobs.port.Encoders.control_video(video, ENCODER_FLUSH, 0u64) {
+        fail failed("video encoder flush")
+    }
+    encode_tone_until(mut tone, audio, origin_ns, aac_block_ceiling(needed_audio))?
+    drain_video(mut container, mut reader)?
+    drain_audio(mut container, mut reader)?
+    container.muxer.finish(mut container.file)?
+
+    let stats = bobs.port.Gfx.stats()
+    let report = RecordReport {
+        mode: "record-test"
+        frames
+        video_packets: container.video_packets
+        audio_packets: container.audio_packets
+        file_bytes: container.file.len()
+        readback_bytes: stats.readback_bytes
+        gpu_ns_p50: stats.gpu_ns_p50
+        gpu_ns_p99: stats.gpu_ns_p99
+        ok: container.video_packets == frames && container.audio_packets > 0u64 && stats.readback_bytes == 0u64
+    }
+    let Container { file, .. } = container
+    Take { file, report }
+}
+
+pub fn record(frames: u64, os: bobs.base.Os) -> Take needs { bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx, bobs.port.Encoders, bobs.port.Packets } fails { AppError } {
+    try {
+        record_stages(frames, os)?
+    } catch {
+        bobs.port.HostError { code } => fail failed("host call failed with code $code")
+        bobs.doc.Rejected { why } => fail failed("test scene rejected: $why")
+        bobs.mix.MixError { .. } => fail failed("audio mix failed")
+        bobs.mux.MuxError { kind } => fail failed("muxer refused a packet: $kind")
+        AppError { stage } => fail AppError { stage }
+    }
+}
+
+priv fn start_host() needs { bobs.host.Sys } fails { AppError } {
+    if bobs.host.Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 0u32 {
+        fail failed("host init")
+    }
+}
+
+priv fn host_os() -> bobs.base.Os needs { bobs.host.Sys } {
+    let caps = bobs.hostabi.BhCaps { os: 0u32, gfx_api: 0u32, encoders: 0u64, engines: 0u64, features: 0u64, max_texture: 0u32, reserved: 0u32 }
+    let _ = bobs.host.Sys.caps(mut caps)
+    if caps.os == 2u32 { bobs.base.Os.Windows } else { bobs.base.Os.MacOs }
+}
+
+priv fn record_to_file(path: str, frames: u64) -> RecordReport needs { bobs.host.Sys, bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx, bobs.port.Encoders, bobs.port.Packets, std.sys.Fs } fails { AppError } {
+    let _ = bobs.host.Sys.thread_promote(bobs.hostabi.ROLE_RENDER)
+    let Take { file, report } = record(frames, host_os())?
+    try {
+        std.sys.Fs.write_atomic(path, file.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail failed("cannot write the output file")
+    }
+    report
+}
+
+pub fn demo_shell() -> bobs.shell.ShellState {
+    let state = bobs.shell.ShellState.new()
+    let cmds = ui.Cmds.new<bobs.shell.ShellMsg>()
+    bobs.shell.update_shell(mut state, bobs.shell.ShellMsg.AddDisplaySource, mut cmds)
+    bobs.shell.update_shell(mut state, bobs.shell.ShellMsg.SetBrowserUrlDraft { url: BROWSER_DEMO_URL }, mut cmds)
+    bobs.shell.update_shell(mut state, bobs.shell.ShellMsg.AddBrowserSource, mut cmds)
+    state
+}
+
+priv fn source_kind_name(kind: bobs.doc.SourceKind) -> str {
+    match kind {
+        .Display { .. } => "screen_capture"
+        .Window { .. } => "window_capture"
+        .Camera { .. } => "av_capture_input"
+        .Image { .. } => "image_source"
+        .Color { .. } => "color_source"
+        .Text { .. } => "text_source"
+        .Media { .. } => "media_source"
+        .Browser { .. } => "browser_source"
+        .AudioInput { .. } => "audio_input_capture"
+        .AudioOutput { .. } => "audio_output_capture"
+        .AppAudio { .. } => "app_audio_capture"
+        .Nested { .. } => "scene"
+        .Group => "group"
+    }
+}
+
+pub fn control_state(doc: bobs.doc.Document) -> bobs.ctl.State {
+    let scenes: Vec<bobs.ctl.Scene> = []
+    for scene in doc.scenes {
+        let items: Vec<bobs.ctl.SceneItem> = []
+        for item in doc.items {
+            if item.scene == scene.id {
+                items.push(bobs.ctl.SceneItem { id: item.id, input: item.source, enabled: item.visible })
+            }
+        }
+        scenes.push(bobs.ctl.Scene { id: scene.id, uuid: "scene-${scene.id.raw}", name: scene.name.clone(), items })
+    }
+    let inputs: Vec<bobs.ctl.Input> = []
+    for source in doc.sources {
+        let has_audio = false
+        let muted = false
+        let volume_mul = 1.0f64
+        if doc.strip_index(source.id) is .Some(index) {
+            has_audio = true
+            muted = doc.audio_strips[index].muted
+            volume_mul = bobs.ctl.multiplier_from_decibels(doc.audio_strips[index].gain_db.to_f64())
+        }
+        inputs.push(bobs.ctl.Input { id: source.id, uuid: "input-${source.id.raw}", name: source.name.clone(), kind: source_kind_name(source.kind), has_audio, muted, volume_mul })
+    }
+    bobs.ctl.State {
+        platform: control_platform()
+        stats: bobs.ctl.Stats { cpu_percent: 0.0, memory_megabytes: 0.0, free_disk_megabytes: 0.0, active_fps: 0.0, average_render_ms: 0.0, render_skipped_frames: 0u64, render_total_frames: 0u64, output_skipped_frames: 0u64, output_total_frames: 0u64 }
+        scenes
+        inputs
+        program: doc.program_scene
+        preview: doc.preview_scene ?? doc.program_scene
+        studio_mode: doc.preview_scene.is_some()
+        record: bobs.ctl.Output.idle()
+        record_path: ""
+        stream: bobs.ctl.Output.idle()
+        replay_buffer_available: false
+        replay_buffer_active: false
+        profiles: bobs.ctl.Catalog { current: "Default", names: ["Default"] }
+        collections: bobs.ctl.Catalog { current: "Default", names: ["Default"] }
+    }
+}
+
+priv fn control_platform() -> bobs.ctl.Platform {
+    bobs.ctl.Platform { name: "bloody-obs", description: "Bloody-OBS", obs_version: "33.0.0", websocket_version: "5.5.0" }
+}
+
+pub fn control_scene_count(doc: bobs.doc.Document) -> u64 {
+    let state = control_state(doc)
+    let greeting = bobs.ctl.Session.open(control_platform(), .None)
+    let session = greeting.session
+    let _ = session.receive(mut state, r#"{"op":1,"d":{"rpcVersion":1}}"#)
+    let reply = session.receive(mut state, r#"{"op":6,"d":{"requestType":"GetSceneList","requestId":"scenes"}}"#)
+    if reply.messages.len() != 1u64 {
+        return 0u64
+    }
+    let listed: u64 = 0u64
+    for scene in doc.scenes {
+        if reply.messages[0u64].contains("\"sceneName\":\"${scene.name}\"") {
+            listed += 1u64
+        }
+    }
+    listed
+}
+
+@derive(std.Json)
+pub struct UiCheckReport {
+    pub mode: str
+    pub scenes: u64
+    pub sources: u64
+    pub browser_engine: str
+    pub nodes: u64
+    pub preview_w: u32
+    pub preview_h: u32
+    pub control_scenes: u64
+    pub ok: bool
+}
+
+priv fn engine_name(engine: bobs.base.Engine) -> str {
+    match engine {
+        .WebKit => "webkit"
+        .Servo => "servo"
+        .Chrome => "chrome"
+    }
+}
+
+priv fn auto_browser_count(doc: bobs.doc.Document) -> u64 {
+    let found: u64 = 0u64
+    for source in doc.sources {
+        if source.kind is .Browser { engine, .. } {
+            if engine == bobs.base.EngineChoice.Auto {
+                found += 1u64
+            }
+        }
+    }
+    found
+}
+
+pub fn headless_ui_check() -> UiCheckReport needs { bobs.host.Sys, ui.WindowHost } {
+    let state = demo_shell()
+    let engine = bobs.base.EngineChoice.resolve(.Auto, host_os(), false)
+
+    let scene = ui.Scene.open<bobs.shell.ShellMsg>(UI_NODES, WINDOW_W, WINDOW_H)
+    scene.prefer(.Instant)
+    let window = ui.Window.headless(.Dark)
+    for _ in 0u64..4u64 {
+        scene.invalidate()
+        let _ = scene.step_host_with(state, mut window, bobs.shell.draw_shell)
+    }
+    let _ = state.place_preview(ui.Size { w: WINDOW_W, h: WINDOW_H }, 2.0f32)
+
+    let scenes = state.doc.scenes.len()
+    let sources = state.doc.sources.len()
+    let nodes = scene.node_count()
+    let control_scenes = control_scene_count(state.doc)
+    let drawn = nodes > 1u64 && scene.rect_of(bobs.shell.stage_id()).is_some()
+    UiCheckReport {
+        mode: "headless-ui-check"
+        scenes
+        sources
+        browser_engine: engine_name(engine)
+        nodes
+        preview_w: state.preview_rect.w
+        preview_h: state.preview_rect.h
+        control_scenes
+        ok: drawn && sources == 2u64 && auto_browser_count(state.doc) == 1u64 && control_scenes == scenes && state.underlay_visible()
+    }
+}
+
+pub struct LiveSource {
+    pub source: bobs.base.SourceId
+    pub handle: bobs.port.Handle
+    signature: str
+}
+
+priv enum CaptureRequest {
+    Display { width: u32, height: u32 }
+    Browser { url: str, width: u32, height: u32, fps: u32, engine: u32 }
+}
+
+priv fn engine_code(engine: bobs.base.Engine) -> u32 {
+    match engine {
+        .WebKit => bobs.hostabi.ENGINE_WEBKIT
+        .Servo => bobs.hostabi.ENGINE_SERVO
+        .Chrome => bobs.hostabi.ENGINE_CHROME
+    }
+}
+
+priv fn capture_request(doc: bobs.doc.Document, kind: bobs.doc.SourceKind, os: bobs.base.Os) -> Option<CaptureRequest> {
+    match kind {
+        .Display { .. } => .Some(CaptureRequest.Display { width: doc.canvas_w, height: doc.canvas_h })
+        .Browser { url, w, h, fps, engine, .. } => .Some(CaptureRequest.Browser { url: url.clone(), width: w, height: h, fps, engine: engine_code(bobs.base.EngineChoice.resolve(engine, os, false)) })
+        _ => .None
+    }
+}
+
+priv fn signature_of(request: CaptureRequest) -> str {
+    match request {
+        .Display { width, height } => "display:${width}x${height}"
+        .Browser { url, width, height, fps, engine } => "browser:${width}x${height}@${fps}:${engine}:${url}"
+    }
+}
+
+priv fn open_capture(request: CaptureRequest) -> bobs.port.Handle needs { bobs.port.Sources, bobs.port.Web } {
+    try {
+        match request {
+            .Display { width, height } => {
+                let nothing: Vec<u8> = []
+                bobs.port.Sources.open(bobs.hostabi.BhSourceDesc { kind: bobs.hostabi.SRC_DISPLAY, flags: 0u32, w: width, h: height, fps_num: RECORD_FPS, fps_den: 1u32, device: 0u64 }, nothing)?
+            }
+            .Browser { url, width, height, fps, engine } => bobs.port.Web.open(bobs.hostabi.BhWebDesc { engine, w: width, h: height, fps, flags: 0u32, reserved: 0u32 }, std.bytes.of_str(url))?
+        }
+    } catch {
+        bobs.port.HostError { .. } => bobs.port.Handle { raw: 0u64 }
+    }
+}
+
+pub struct SourceSet {
+    pub open: Vec<LiveSource>
+}
+
+@derive(Copy)
+pub struct SourceChange {
+    pub changed: bool
+    pub refused: bool
+}
+
+priv fn still_wanted(doc: bobs.doc.Document, live: LiveSource, os: bobs.base.Os) -> bool {
+    let .Some(index) = doc.source_index(live.source) else {
+        return false
+    }
+    let .Some(request) = capture_request(doc, doc.sources[index].kind, os) else {
+        return false
+    }
+    signature_of(request) == live.signature
+}
+
+priv fn SourceSet.holds(set: SourceSet, source: bobs.base.SourceId) -> bool {
+    for live in set.open {
+        if live.source == source {
+            return true
+        }
+    }
+    false
+}
+
+pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.base.Os, mut bindings: Vec<bobs.compose.SourceBinding>) -> SourceChange needs { bobs.port.Sources, bobs.port.Web } {
+    let change = SourceChange { changed: false, refused: false }
+    let kept: Vec<LiveSource> = []
+    for live in set.open {
+        if still_wanted(doc, live, os) {
+            kept.push(LiveSource { source: live.source, handle: live.handle, signature: live.signature.clone() })
+        } else {
+            if live.handle.raw != 0u64 {
+                bobs.port.Sources.close(live.handle)
+            }
+            change.changed = true
+        }
+    }
+    set.open = move kept
+    for source in doc.sources {
+        if set.holds(source.id) {
+            continue
+        }
+        let .Some(request) = capture_request(doc, source.kind, os) else {
+            continue
+        }
+        let signature = signature_of(request)
+        let handle = open_capture(request)
+        if handle.raw == 0u64 {
+            change.refused = true
+        }
+        set.open.push(LiveSource { source: source.id, handle, signature })
+        change.changed = true
+    }
+    bindings.clear()
+    for live in set.open {
+        if live.handle.raw != 0u64 {
+            bindings.push(bobs.compose.SourceBinding { source: live.source, handle: live.handle.raw, animated: false })
+        }
+    }
+    change
+}
+
+pub fn SourceSet.close_all(mut set: SourceSet) needs { bobs.port.Sources } {
+    for live in set.open {
+        if live.handle.raw != 0u64 {
+            bobs.port.Sources.close(live.handle)
+        }
+    }
+    set.open.clear()
+}
+
+priv fn unconnected_output(msg: bobs.shell.ShellMsg) -> Option<str> {
+    match msg {
+        .ToggleRecording => .Some("Recording")
+        .ToggleStreaming => .Some("Streaming")
+        .ToggleReplayBuffer => .Some("Replay buffer")
+        _ => .None
+    }
+}
+
+pub fn update_window(mut state: bobs.shell.ShellState, move msg: bobs.shell.ShellMsg, mut cmds: ui.Cmds<bobs.shell.ShellMsg>) {
+    if unconnected_output(msg) is .Some(output) {
+        state.status_notice = "$output is not connected yet"
+        return
+    }
+    bobs.shell.update_shell(mut state, move msg, mut cmds)
+}
+
+priv fn declare_window(state: bobs.shell.ShellState, mut shell: ui.app.Shell<ui.app.Main, bobs.shell.ShellMsg>) {
+    shell.window(ui.app.MAIN, "Bloody OBS", WINDOW_W, WINDOW_H)
+}
+
+priv fn draw_window(window: ui.app.Main, state: bobs.shell.ShellState, mut view: ui.View<bobs.shell.ShellMsg>) {
+    bobs.shell.draw_shell(state, mut view)
+}
+
+struct Stage {
+    targets: bobs.compose.RenderTargets
+    bindings: Vec<bobs.compose.SourceBinding>
+    sources: SourceSet
+    preview: Option<bobs.port.Handle>
+    preview_refused: bool
+    published_rev: u64
+    stale: bool
+}
+
+priv fn create_canvas(width: u32, height: u32) -> u64 needs { bobs.port.Gfx } fails { bobs.port.HostError } {
+    bobs.port.Gfx.create_target(canvas_description(bobs.hostabi.TARGET_CANVAS, width, height))?.raw
+}
+
+priv fn Stage.open(doc: bobs.doc.Document) -> Stage needs { bobs.port.Gfx } fails { bobs.port.HostError } {
+    let targets = bobs.compose.RenderTargets.none()
+    targets.canvas = create_canvas(doc.canvas_w, doc.canvas_h)?
+    targets.studio_canvas = create_canvas(doc.canvas_w, doc.canvas_h)?
+    targets.transition_from = create_canvas(doc.canvas_w, doc.canvas_h)?
+    targets.transition_to = create_canvas(doc.canvas_w, doc.canvas_h)?
+    Stage { targets, bindings: [], sources: SourceSet { open: [] }, preview: .None, preview_refused: false, published_rev: 0u64, stale: true }
+}
+
+priv fn sync_stage(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, window: ui.Size, scale: f32, ui_host: u64, os: bobs.base.Os) -> bool needs { bobs.port.Sources, bobs.port.Web, bobs.port.Preview } {
+    let redraw = false
+    let moved = state.place_preview(window, scale)
+    if stage.preview is .Some(preview) {
+        if moved {
+            let _ = state.sync_preview(preview)
+            stage.stale = true
+        }
+    } else if !stage.preview_refused && state.preview_rect.w > 0u32 && state.preview_rect.h > 0u32 {
+        try {
+            let preview = bobs.port.Preview.open(ui_host, state.preview_rect)?
+            stage.preview = .Some(preview)
+            stage.targets.preview = preview.raw
+            let _ = state.sync_preview(preview)
+            stage.stale = true
+        } catch {
+            bobs.port.HostError { .. } => {
+                stage.preview_refused = true
+                state.status_notice = "Preview is unavailable"
+                redraw = true
+            }
+        }
+    }
+    if state.doc.rev != stage.published_rev {
+        let change = stage.sources.reconcile(state.doc, os, mut stage.bindings)
+        if change.refused {
+            state.status_notice = "A source could not be opened"
+            redraw = true
+        }
+        stage.stale = true
+    }
+    if stage.stale {
+        state.size_preview_target(mut stage.targets)
+        if link.publish(state.doc, stage.bindings, stage.targets) {
+            stage.published_rev = state.doc.rev
+            stage.stale = false
+        }
+    }
+    redraw
+}
+
+priv fn render_thread(link: bobs.engine.SnapshotLink, control: bobs.engine.LoopControl) -> bool needs { bobs.host.Sys, bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx } {
+    let _ = bobs.host.Sys.thread_promote(bobs.hostabi.ROLE_RENDER)
+    try {
+        bobs.engine.render_loop(link, control, bobs.compose.PlanCapacity {})?
+        true
+    } catch {
+        bobs.port.HostError { .. } => false
+    }
+}
+
+priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, mut state: bobs.shell.ShellState, os: bobs.base.Os) needs { bobs.port.Sources, bobs.port.Web, bobs.port.Preview, ui.WindowHost } fails { AppError } {
+    let runner = ui.app.Runner.open<ui.app.Main, bobs.shell.ShellMsg>()
+    defer runner.close()
+    runner.wake_now()
+    let opened = false
+    while runner.next(mut state, declare_window, draw_window, update_window) {
+        if runner.window(ui.app.MAIN) is .Some(info) {
+            opened = true
+            let size = ui.Size { w: info.w, h: info.h }
+            if sync_stage(mut stage, mut state, link, size, info.scale, runner.window_handle(ui.app.MAIN), os) {
+                runner.invalidate(ui.app.MAIN)
+                runner.wake_now()
+            }
+            if stage.stale {
+                runner.wake_now()
+            }
+        }
+    }
+    if stage.preview is .Some(preview) {
+        bobs.port.Preview.close(preview)
+    }
+    if !opened {
+        fail failed("cannot open the window")
+    }
+}
+
+priv fn run_window() needs { bobs.host.Sys, bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx, bobs.port.Web, bobs.port.Preview, ui.WindowHost, std.tasks.Tasks } fails { AppError } {
+    let os = host_os()
+    let state = bobs.shell.ShellState.new()
+    let stage = try {
+        Stage.open(state.doc)?
+    } catch {
+        bobs.port.HostError { .. } => fail failed("cannot create the canvas")
+    }
+    let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+    defer bobs.engine.SnapshotLink.close(move link)
+    let control = bobs.engine.LoopControl.new()
+    let rendered = scope {
+        let render = fork { render_thread(link, control) }
+        let driven = try drive_window(mut stage, link, mut state, os)
+        control.stop.store(true, .Release)
+        let finished = render.join_ok()
+        if driven is .Err(refused) {
+            fail AppError { stage: refused.stage.clone() }
+        }
+        finished
+    }
+    stage.sources.close_all()
+    if !rendered {
+        fail failed("the render clock could not start")
+    }
+}
+
+priv fn emit(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str("$text\n").view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn exit_code(success: bool) -> u8 {
+    if success { 0u8 } else { 1u8 }
+}
+
+priv fn failure_line(mode: str, stage: str) -> str {
+    "{\"mode\":${std.json.encode(mode)},\"ok\":false,\"error\":${std.json.encode(stage)}}"
+}
+
+priv fn report_record(path: str, frames: u64) -> u8 needs { bobs.host.Sys, bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx, bobs.port.Encoders, bobs.port.Packets, std.sys.Fs, std.sys.Stdio } {
+    try {
+        start_host()?
+        defer bobs.host.Sys.shutdown()
+        let report = record_to_file(path, frames)?
+        exit_code(emit(std.json.encode(report)) && report.ok)
+    } catch {
+        AppError { stage } => {
+            let _ = emit(failure_line("record-test", stage))
+            1u8
+        }
+    }
+}
+
+priv fn report_headless_ui() -> u8 needs { bobs.host.Sys, ui.WindowHost, std.sys.Stdio } {
+    try {
+        start_host()?
+        defer bobs.host.Sys.shutdown()
+        let report = headless_ui_check()
+        exit_code(emit(std.json.encode(report)) && report.ok)
+    } catch {
+        AppError { stage } => {
+            let _ = emit(failure_line("headless-ui-check", stage))
+            1u8
+        }
+    }
+}
+
+priv fn report_desktop() -> u8 needs { bobs.host.Sys, bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx, bobs.port.Web, bobs.port.Preview, ui.WindowHost, std.tasks.Tasks, std.sys.Stdio } {
+    try {
+        start_host()?
+        defer bobs.host.Sys.shutdown()
+        run_window()?
+        0u8
+    } catch {
+        AppError { stage } => {
+            std.sys.Stdio.eprintln("bloody-obs: $stage")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            match parse_arguments(std.os.args())? {
+                .Window => provide { bobs.host.Sys, ui.WindowHost, std.tasks.PoolTasks } {
+                    provide { bobs.host.Live } {
+                        report_desktop()
+                    }
+                }
+                .HeadlessUiCheck => provide { bobs.host.Sys, ui.WindowHost } {
+                    report_headless_ui()
+                }
+                .RecordTest { path, frames } => provide { bobs.host.Sys } {
+                    provide { bobs.host.Live } {
+                        report_record(path, frames)
+                    }
+                }
+            }
+        } catch {
+            UsageError { why } => {
+                std.sys.Stdio.eprintln("bloody-obs: $why")
+                std.sys.Stdio.eprintln(USAGE)
+                2u8
+            }
+        }
+    }
+}

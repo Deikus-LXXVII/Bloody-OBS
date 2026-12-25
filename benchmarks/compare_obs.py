@@ -24,8 +24,8 @@ QT_PLUGIN_DIRS = ("platforms", "styles", "imageformats", "iconengines")
 WINDOWS_CEF_NAMES = ("libcef", "chrome_elf", "icudtl", "snapshot_blob", "v8_context_snapshot", "obs-browser", "libegl", "libglesv2", "vk_swiftshader", "vulkan-1")
 
 GATE_BUDGETS = {
-    "readback_bytes_max": ("host_readback_bytes", 1.0, "stub host: no GPU executor yet, so this is not a GPU measurement"),
-    "submit_interval_p99_jitter_ms_max": ("host_clock_jitter_p99_ns", 1e-6, "host clock over 60 ticks, submit is a stub"),
+    "readback_bytes_max": ("host_readback_bytes", 1.0, "live GPU submit of 60 canvas frames on the host; no encoder or preview pass"),
+    "submit_interval_p99_jitter_ms_max": ("host_clock_jitter_p99_ns", 1e-6, "host clock over 60 ticks with a live GPU canvas submit on each tick"),
     "warm_tick_heap_allocs_max": ("warm_render_tick_allocs", 1.0, "render tick over Gfx.Sim"),
     "snapshot_link_p99_us_max": ("snapshot_link_p99_ns", 1e-3, "publish plus receive on one thread"),
     "audio_quantum_p99_ms_max": ("audio_quantum_p99_ns", 1e-6, "6 strips, 4 filters each, 6 tracks"),
@@ -34,17 +34,17 @@ GATE_BUDGETS = {
 }
 
 NOT_MEASURED_REASONS = {
-    "static_ui_wakeups_per_sec_max": "no UI yet",
-    "idle_cpu_pct_one_core_max": "no app to leave idle yet",
-    "dropped_frames_max": "no recording pipeline yet",
-    "av_offset_ms_max": "no recording pipeline yet",
-    "capture_to_encode_p50_ms_max": "no capture or encoder yet",
-    "cpu_ratio_vs_obs_max": "no app, and OBS is not run by this script",
-    "rss_ratio_vs_obs_max": "no app, and OBS is not run by this script",
-    "browser_restart_recovery_s_max": "no browser engine yet",
+    "static_ui_wakeups_per_sec_max": "not measured by this script",
+    "idle_cpu_pct_one_core_max": "not measured by this script",
+    "dropped_frames_max": "not measured by this script",
+    "av_offset_ms_max": "not measured by this script",
+    "capture_to_encode_p50_ms_max": "not measured by this script",
+    "cpu_ratio_vs_obs_max": "OBS is not run by this script",
+    "rss_ratio_vs_obs_max": "OBS is not run by this script",
+    "browser_restart_recovery_s_max": "not measured by this script",
     "macos_bundle_mb_max": "no app bundle yet",
     "windows_base_mb_max": "no Windows package yet",
-    "browser_handoff_p99_ms_max": "no browser engine yet",
+    "browser_handoff_p99_ms_max": "not measured by this script",
 }
 
 
@@ -180,10 +180,14 @@ def judge(limit, values, expected_count):
     return {"status": "pass" if max(values) <= limit else "fail", "limit": limit, **summarize(values)}
 
 
-def evaluate_budgets(budgets, runs, binary_bytes):
+def evaluate_budgets(budgets, runs, gate_bytes, app_bytes=None):
+    if app_bytes is None:
+        binary_bytes, binary_basis = gate_bytes, "proxy: gate binary; pass --app-bin to measure the app"
+    else:
+        binary_bytes, binary_basis = app_bytes, "bloody-obs app binary"
     proxies = {
         "rss_mb_max": ([run["peak_rss_bytes"] / BYTES_PER_MB for run in runs], "proxy: gate runner process, not the app"),
-        "binary_mb_max": ([binary_bytes / BYTES_PER_MB] * len(runs), "proxy: gate binary, no app binary yet"),
+        "binary_mb_max": ([binary_bytes / BYTES_PER_MB] * len(runs), binary_basis),
     }
     rows = []
     for phase, entries in budgets.items():
@@ -207,17 +211,22 @@ def format_number(value):
     return f"{value:.3f}".rstrip("0").rstrip(".")
 
 
-def disk_table(obs, binary_bytes):
-    lines = ["| Component | OBS Studio (MB) | Bloody-OBS gate binary (MB) |", "|---|---:|---:|"]
+def disk_table(obs, gate_bytes, app_bytes=None):
+    own_binaries = [("Bloody-OBS gate binary (MB)", gate_bytes)]
+    if app_bytes is not None:
+        own_binaries.insert(0, ("Bloody-OBS app binary (MB)", app_bytes))
+    headers = ["Component", "OBS Studio (MB)"] + [header for header, _ in own_binaries]
+    lines = [f"| {' | '.join(headers)} |", f"|---|{'---:|' * (len(headers) - 1)}"]
     for component in OBS_COMPONENTS:
-        obs_cell = f"{obs['bytes'][component] / BYTES_PER_MB:.1f}" if obs["installed"] else "not installed"
-        if component == "total":
-            own_cell = f"{binary_bytes / BYTES_PER_MB:.2f}"
-        elif component == "other":
-            own_cell = "-"
-        else:
-            own_cell = "0 (not linked)"
-        lines.append(f"| {OBS_LABELS[component]} | {obs_cell} | {own_cell} |")
+        cells = [OBS_LABELS[component], f"{obs['bytes'][component] / BYTES_PER_MB:.1f}" if obs["installed"] else "not installed"]
+        for _, own_bytes in own_binaries:
+            if component == "total":
+                cells.append(f"{own_bytes / BYTES_PER_MB:.2f}")
+            elif component == "other":
+                cells.append("-")
+            else:
+                cells.append("0 (not linked)")
+        lines.append(f"| {' | '.join(cells)} |")
     return "\n".join(lines)
 
 
@@ -235,12 +244,15 @@ def budget_table(rows):
 def parse_arguments():
     parser = argparse.ArgumentParser(description="Compare Bloody-OBS performance gates and disk size against OBS Studio.")
     parser.add_argument("--gate-bin", required=True, type=Path, help="built bobs.gate binary")
+    parser.add_argument("--app-bin", type=Path, help="built bloody-obs app binary")
     parser.add_argument("--runs", type=int, default=5, help="number of gate runs")
     arguments = parser.parse_args()
     if arguments.runs < 1:
         parser.error("--runs must be at least 1")
     if not arguments.gate_bin.is_file():
         parser.error(f"gate binary not found: {arguments.gate_bin}")
+    if arguments.app_bin is not None and not arguments.app_bin.is_file():
+        parser.error(f"app binary not found: {arguments.app_bin}")
     return arguments
 
 
@@ -250,16 +262,17 @@ def main():
     with BUDGETS_PATH.open("rb") as handle:
         budgets = tomllib.load(handle)
     obs = measure_obs()
-    binary_bytes = gate_bin.stat().st_size
+    gate_bytes = gate_bin.stat().st_size
+    app_bytes = None if arguments.app_bin is None else arguments.app_bin.stat().st_size
     runs = [run_gate_once(gate_bin) for _ in range(arguments.runs)]
-    rows = evaluate_budgets(budgets, runs, binary_bytes)
+    rows = evaluate_budgets(budgets, runs, gate_bytes, app_bytes)
     passed = all(run["exit_code"] == 0 and run["report"].get("all_gates_passed") is True for run in runs) and not any(row["status"] == "fail" for row in rows)
     report = {
         "platform": {"system": platform.system(), "machine": platform.machine(), "logical_cpus": os.cpu_count()},
         "load_average": list(os.getloadavg()) if hasattr(os, "getloadavg") else None,
         "runs": arguments.runs,
         "obs": obs,
-        "bloody_obs": {"gate_binary_bytes": binary_bytes},
+        "bloody_obs": {"gate_binary_bytes": gate_bytes, "app_binary_bytes": app_bytes},
         "process": {
             "first_run_wall_ms": runs[0]["wall_ms"],
             "wall_ms": summarize([run["wall_ms"] for run in runs]),
@@ -273,7 +286,7 @@ def main():
         "all_passed": passed,
     }
     print(json.dumps(report, indent=2), flush=True)
-    print(disk_table(obs, binary_bytes), file=sys.stderr)
+    print(disk_table(obs, gate_bytes, app_bytes), file=sys.stderr)
     print(file=sys.stderr)
     print(budget_table(rows), file=sys.stderr)
     return 0 if passed else 1
