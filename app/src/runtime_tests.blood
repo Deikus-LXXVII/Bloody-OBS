@@ -189,6 +189,79 @@ test "the replay buffer keeps compressed packets on disk and saves them as a pla
     }
 }
 
+test "the second segment of a split fragmented MP4 recording keeps its video and audio" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-fragments-")?
+        defer folder.close_quiet()
+        split_recording_files(.FragmentedMp4, folder.join("take.mp4")?)
+        let first = remux_file(folder.join("take.mp4")?, folder.join("first.mp4")?)?
+        assert first.video_packets > 0u64 && first.audio_packets > 0u64
+        let second = remux_file(folder.join("take (2).mp4")?, folder.join("second.mp4")?)?
+        assert second.video_packets > 0u64 && second.audio_packets > 0u64
+    }
+}
+
+test "keyframes without parameter sets inherit the remembered ones" {
+    let described: [u8; 19] = [0u8, 0u8, 0u8, 1u8, 0x67u8, 0x42u8, 0u8, 0u8, 0u8, 1u8, 0x68u8, 0xceu8, 0u8, 0u8, 0u8, 1u8, 0x65u8, 0x88u8, 0x80u8]
+    let bare: [u8; 7] = [0u8, 0u8, 0u8, 1u8, 0x65u8, 0x88u8, 0x81u8]
+    let remembered: Vec<u8> = []
+    let first = with_parameter_sets(.H264, mut remembered, described)
+    assert same_bytes(first.view_of(), described)
+    let second = with_parameter_sets(.H264, mut remembered, bare)
+    assert second.len() == 19u64
+    assert same_bytes(second.view_of()[0u64..12u64], described[0u64..12u64])
+    assert same_bytes(second.view_of()[12u64..19u64], bare)
+}
+
+test "a remux never overwrites and reports the packets it moved" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-remux-")?
+        defer folder.close_quiet()
+        let source = folder.join("take.mkv")?
+        let target = folder.join("take.mp4")?
+        let _ = scripted_recording(.Mkv, source)?
+        let summary = remux_file(source, target)?
+        assert summary.ok && summary.format == "mkv"
+        assert summary.video_packets > 0u64 && summary.audio_packets > 0u64
+        let written = std.sys.Fs.read(target)?
+        assert is_mp4(written.view_of()) && written.len() == summary.output_bytes
+        assert (try remux_file(source, target)).is_err()
+        assert std.sys.Fs.read(target)?.len() == written.len()
+        assert (try remux_file(folder.join("missing.mkv")?, folder.join("missing.mp4")?)).is_err()
+        assert !std.sys.Fs.exists(folder.join("missing.mp4")?)?
+    }
+}
+
+priv fn paused_before_first_frame(path: str) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock, std.test.Asserts } {
+    provide { bobs.port.Encoders.Scripted(120u64, true) } {
+        let manager = OutputManager.new(.MacOs)
+        let shell = bobs.shell.ShellState.new()
+        shell.profile.record.format = .HybridMp4
+        let started = try manager.start_recording(shell.profile, path)
+        assert started.is_ok()
+        manager.pause_recording()
+        feed_frames(mut manager, 10u64)
+        manager.resume_recording()
+        feed_frames(mut manager, 90u64)
+        let stopped = try manager.stop_recording()
+        assert stopped.is_ok()
+        assert close_manager(move manager).is_empty()
+    }
+}
+
+test "pausing before the first frame keeps the later duration" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-early-pause-")?
+        defer folder.close_quiet()
+        paused_before_first_frame(folder.join("take.mp4")?)
+        let remuxed = bobs.mux.remux_to_mp4(std.sys.Fs.read(folder.join("take.mp4")?)?.view_of(), .Auto)
+        match move remuxed {
+            .Ok(output) => assert output.report.video_packets > 0u64 && output.report.duration_ns > 0i64
+            .Err(_) => assert false
+        }
+    }
+}
+
 priv fn toggled_requests(mut desktop: Desktop, move msg: bobs.shell.ShellMsg) -> Vec<OutputRequest> {
     let cmds = ui.Cmds.new<bobs.shell.ShellMsg>()
     update_window(mut desktop, move msg, mut cmds)
@@ -247,6 +320,12 @@ test "stream targets take the key from a variable or the end of the URL" {
         assert (try resolve_stream_target("rtmp://live.example.test/app", "")).is_err()
         assert (try resolve_stream_target("", "")).is_err()
         assert (try resolve_stream_target("rtmp://live.example.test/app", "BOBS_UNSET_STREAM_KEY")).is_err()
+        let query = resolve_stream_target("rtmps://live.example.test/app/secret?auth=a/b", "")?
+        assert query.0 == "rtmps://live.example.test/app" && query.1 == "secret?auth=a/b"
+        let trailing = resolve_stream_target("rtmp://live.example.test/app/secret-key/", "")?
+        assert trailing.0 == "rtmp://live.example.test/app" && trailing.1 == "secret-key"
+        assert (try resolve_stream_target("live.example.test/app/secret-key", "")).is_err()
+        assert (try resolve_stream_target("srt://live.example.test/app/secret-key", "")).is_err()
     }
 }
 
@@ -292,6 +371,15 @@ test "a host without custom effects is reported once and filter parameters still
     }
 }
 
+priv fn readings_of(runtime: AudioRuntime) -> Vec<bobs.shell.StripMeter> {
+    let board = MeterBoard.new()
+    runtime.publish_meters(board)
+    match board.read() {
+        .Some(readings) => readings
+        .None => []
+    }
+}
+
 priv fn peak_of(meters: Vec<bobs.shell.StripMeter>) -> f32 {
     assert meters.len() == 1u64
     meters[0u64].peak_db
@@ -308,7 +396,7 @@ test "audio strips reconcile onto ports, mix, meter and follow mixer edits" {
         for quantum in 0u64..20u64 {
             runtime.tick(quantum * 10_000_000u64)?
         }
-        shell.meters = runtime.readings()
+        shell.meters = readings_of(runtime)
         let source = shell.meters[0u64].source
         let loud = peak_of(shell.meters)
         assert loud > -9.0f32 && loud < -3.0f32
@@ -317,13 +405,18 @@ test "audio strips reconcile onto ports, mix, meter and follow mixer edits" {
         for quantum in 20u64..400u64 {
             runtime.tick(quantum * 10_000_000u64)?
         }
-        assert peak_of(runtime.readings()) < loud - 10.0f32
+        assert peak_of(readings_of(runtime)) < loud - 10.0f32
         bobs.shell.update_shell(mut shell, .AddAppAudioSource, mut cmds)
         runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64))?
         assert runtime.refused == 1u64
-        assert runtime.readings().len() == 2u64
+        assert readings_of(runtime).len() == 2u64
+        let _ = shell.doc.apply(bobs.doc.Cmd.SetStrip { source, gain_db: 0.0f32, muted: false, tracks: 1u8, sync_ns: 20_000_000_000i64 })?
+        runtime.reconcile(audio_plan(shell.doc, shell.profile, 0u64))?
+        runtime.tick(4_000_000_000u64)?
+        assert runtime.sync_capacity == 960_000u64
+        assert readings_of(runtime).len() == 2u64
         runtime.close()
-        assert runtime.readings().is_empty()
+        assert readings_of(runtime).is_empty()
     }
 }
 
@@ -390,7 +483,7 @@ priv fn exchange(mut control: ControlRuntime, mut shell: bobs.shell.ShellState, 
     let started = std.sys.Clock.now()
     loop {
         for request in control.poll(mut shell, flags, 1u64) {
-            client.requests.push(request)
+            client.requests.push(request.clone())
         }
         let _ = try std.sys.Net.recv_upto(socket, mut client.inbound, 65_536u64)
         if marker == "\r\n\r\n" {
@@ -520,10 +613,19 @@ test "a dirty previous exit or the safe mode flag restricts the next session" {
         assert first.close_clean()
         let second = SafetySession.open(marker, false)
         assert !second.policy.disable_scripts
+        let beside = SafetySession.open(marker, false)
+        assert !beside.policy.disable_scripts
+        assert beside.close_clean()
+        second.note("Recording started with stream_key=live_secret_value")
+        second.unlock()
         let crashed = SafetySession.open(marker, false)
         assert crashed.policy.disable_scripts && crashed.policy.disable_websocket_auto
+        let report = match crashed.crash_report("macos") {
+            .Some(text) => text
+            .None => ""
+        }
+        assert report.contains("Recording started") && !report.contains("live_secret_value")
         assert crashed.close_clean()
-        assert second.close_clean()
         let forced = SafetySession.open(marker, true)
         assert forced.policy.disable_scripts
         assert forced.close_clean()
