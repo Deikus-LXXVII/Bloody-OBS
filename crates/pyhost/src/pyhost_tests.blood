@@ -486,3 +486,325 @@ test "configuration is validated before any process starts" {
         assert refuses_configuration(PyHostConfig { startup_timeout_ms: 600_001u64 })
     }
 }
+
+priv const OVERSIZED_PROPERTIES: str = r#"
+import obspython as obs
+
+
+def add_list(props, name):
+    chooser = obs.obs_properties_add_list(props, name, "\u00e9" * 4000, obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_STRING)
+    for index in range(256):
+        obs.obs_property_list_add_string(chooser, "\u00e9" * 4000, "\u00e9" * 4000)
+
+
+def script_properties():
+    props = obs.obs_properties_create()
+    for name in ("first", "second")[:LISTS]:
+        add_list(props, name)
+    return props
+"#
+
+priv const OVERSIZED_SETTINGS: str = r#"
+import obspython as obs
+
+
+def script_save(settings):
+    for index in range(256):
+        obs.obs_data_set_string(settings, "key%d" % index, "\x01" * 4096)
+"#
+
+priv const FORGES_COMMANDS: str = r#"
+import __main__
+
+
+def script_tick(seconds):
+    __main__.outbox.command("set_current_scene", scene="Nowhere")
+    __main__.outbox.command("set_source_muted", name="Ghost", flag=True)
+    __main__.outbox.command("set_source_enabled", name="Ghost", flag=False)
+    __main__.outbox.command("set_source_volume", name="Game", value=3.0)
+    __main__.outbox.command("set_current_scene", scene="Game")
+"#
+
+priv const HOTKEY_BINDINGS: str = r#"
+import obspython as obs
+
+hotkey_id = None
+
+
+def script_load(settings):
+    global hotkey_id
+    hotkey_id = obs.obs_hotkey_register_frontend("toggle", "Toggle", lambda pressed: None)
+    bound = obs.obs_data_get_array(settings, "toggle")
+    obs.obs_hotkey_load(hotkey_id, bound)
+    obs.script_log(obs.LOG_INFO, "bound %d" % obs.obs_data_array_count(bound))
+    obs.obs_data_array_release(bound)
+
+
+def script_save(settings):
+    bound = obs.obs_hotkey_save(hotkey_id)
+    obs.obs_data_set_array(settings, "toggle", bound)
+    obs.obs_data_array_release(bound)
+"#
+
+priv const COUNTS_NULL_DESCRIPTORS: str = r#"
+import os
+import stat
+import obspython as obs
+
+
+def script_load(settings):
+    sink = os.stat(os.devnull)
+    leaked = 0
+    for descriptor in range(3, 64):
+        try:
+            found = os.fstat(descriptor)
+        except OSError:
+            continue
+        if os.name == "posix" and stat.S_ISCHR(found.st_mode) and found.st_rdev == sink.st_rdev:
+            leaked += 1
+    obs.script_log(obs.LOG_INFO, "leaked %d" % leaked)
+"#
+
+priv fn first_list_shape(properties: [bobs.script.ScriptProperty]) -> (u64, u64) {
+    if properties.len() > 0u64 {
+        if properties[0u64].kind is .List { options } {
+            return (options.len(), properties[0u64].label.len())
+        }
+    }
+    (0u64, 0u64)
+}
+
+priv fn large_replies_are_clipped_or_refused(mut manager: PyScriptManager) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let fits = manager.load("fits.py", OVERSIZED_PROPERTIES.replace("LISTS", "1"), [])?
+    let whole = manager.properties(fits)?
+    let (options, label_bytes) = first_list_shape(whole.view_of())
+    assert whole.len() == 1u64 && options == 256u64 && label_bytes == 1024u64
+
+    let trimmed = manager.load("trimmed.py", OVERSIZED_PROPERTIES.replace("LISTS", "2"), [])?
+    let shortened = manager.properties(trimmed)?
+    let (kept, _) = first_list_shape(shortened.view_of())
+    assert shortened.len() == 2u64 && kept > 0u64 && kept < 256u64
+
+    let hoarder = manager.load("hoarder.py", OVERSIZED_SETTINGS, [])?
+    let saved = try manager.save(hoarder)
+    if saved is .Err(error) {
+        assert error.kind == .Limit && error.message == "script reply is larger than 2 MiB"
+    } else {
+        assert false
+    }
+    assert manager.len() == 3u64 && manager.tick(0.1).is_empty()
+}
+
+priv fn forged_commands_are_dropped(mut manager: PyScriptManager) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let _ = manager.load("forger.py", FORGES_COMMANDS, [])?
+    assert manager.tick(0.1).is_empty()
+    let commands = manager.drain_commands()
+    assert commands.len() == 1u64 && commands[0u64] == bobs.script.ScriptCommand.SetCurrentScene { scene: "Game" }
+    assert manager.current_scene() == "Game"
+}
+
+priv fn saved_text(settings: [bobs.script.Setting], name: str) -> str {
+    for index in 0u64..settings.len() {
+        if settings[index].name == name {
+            if settings[index].value is .Text(text) {
+                return text.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn hotkey_bindings_round_trip(mut manager: PyScriptManager) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let stored = "bobs-array:[{\"key\":\"OBS_KEY_F1\"}]"
+    let first = manager.load("bindings.py", HOTKEY_BINDINGS, [text_setting("toggle", stored)])?
+    let loaded = manager.drain_logs()
+    assert has_log(loaded.view_of(), 300i64, "bound 1")
+    let saved = manager.save(first)?
+    assert saved.len() == 1u64 && saved_text(saved.view_of(), "toggle") == stored
+    manager.unload(first)?
+    let _ = manager.load("bindings.py", HOTKEY_BINDINGS, saved.view_of())?
+    let reloaded = manager.drain_logs()
+    assert has_log(reloaded.view_of(), 300i64, "bound 1")
+}
+
+priv fn shim_leaks_nothing(mut manager: PyScriptManager) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let _ = manager.load("descriptors.py", COUNTS_NULL_DESCRIPTORS, [])?
+    let logs = manager.drain_logs()
+    assert has_log(logs.view_of(), 300i64, "leaked 0")
+}
+
+priv const INTEGER_SETTING_REQUEST: str = r#"{"id":1,"op":"load","name":"n.py","source":"","key":"","seconds":0.0,"budget_ms":10000,"settings":[{"name":"delay","kind":"number","text":"","number":9,"flag":false}],"engine":{"scenes":[],"sources":[],"current_scene":"","recording":false,"streaming":false,"replay_buffer":false}}"#
+
+priv fn system_python_answers_an_integer_setting() needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let python = if std.sys.Fs.exists("/usr/bin/python3")? { "/usr/bin/python3" } else { "python3" }
+    let child = launch(PyHostConfig { python })?
+    let inbound = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    line.push_str(INTEGER_SETTING_REQUEST)
+    line.push_byte('\n')
+    let deadline = std.sys.Clock.now() + 10_000_000_000u64
+    let sent = try send_line(mut child, mut inbound, line, deadline)
+    let answer = try receive_line(mut child, mut inbound, deadline)
+    std.sys.IoChild.abort(move child)
+    assert sent.is_ok()
+    if answer is .Ok(text) {
+        assert text.contains("\"ok\": true")
+    } else {
+        assert false
+    }
+}
+
+test "large replies are clipped by bytes and trimmed or refused without killing the script" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(10_000u64, 10_000u64)?
+        let outcome = try large_replies_are_clipped_or_refused(mut manager)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+test "commands that name unknown scenes or sources are dropped" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try forged_commands_are_dropped(mut manager)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+test "hotkey bindings survive a save and a reload" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try hotkey_bindings_round_trip(mut manager)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+test "the shim leaks no descriptor to the null device" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try shim_leaks_nothing(mut manager)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+test "the shim accepts an integer typed number on the system python" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs } {
+        system_python_answers_an_integer_setting()?
+    }
+}
+
+test "the log buffer keeps the newest lines in order" {
+    let logs: Vec<PyLogLine> = []
+    for index in 0u64..bobs.script.MAX_LOG_LINES + 44u64 {
+        push_log(mut logs, PyLogLine { script: "s", level: 300i64, message: "$index" })
+    }
+    assert logs.len() == bobs.script.MAX_LOG_LINES
+    assert logs[0u64].message == "44" && logs[logs.len() - 1u64].message == "299"
+}
+
+priv fn make_named_pipe(path: str) -> bool needs { std.sys.Process } {
+    let command = std.sys.command("mkfifo")
+    std.sys.arg(mut command, path)
+    let made = try std.sys.Process.run_status(command)
+    match made {
+        .Ok(output) => output.status == std.sys.Exit.Code { code: 0u8 }
+        .Err(_) => false
+    }
+}
+
+priv fn refused_kind(mut manager: PyScriptManager, path: str) -> Option<bobs.script.ScriptErrorKind> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let attempt = try manager.load_file(path, [])
+    match attempt {
+        .Ok(_) => .None
+        .Err(error) => .Some(error.kind)
+    }
+}
+
+priv fn unreadable_sources_are_refused(directory: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let manager = manager_with(2_000u64, 10_000u64)?
+    let oversized = "$directory/oversized.py"
+    let filler = std.bytes.Bytes.new()
+    for _ in 0u64..bobs.script.MAX_SOURCE_BYTES + 1u64 {
+        filler.push_byte('#')
+    }
+    let written = try std.sys.Fs.write(oversized, std.bytes.Bytes.into_vec(move filler))
+    let pipe = "$directory/pipe.py"
+    let piped = make_named_pipe(pipe)
+    let long_path = "$directory/"
+    for _ in 0u64..bobs.script.MAX_NAME_BYTES {
+        long_path.push("p")
+    }
+    let device = refused_kind(mut manager, "/dev/zero")
+    let folder = refused_kind(mut manager, directory)
+    let huge = refused_kind(mut manager, oversized)
+    let fifo = if piped { refused_kind(mut manager, pipe) } else { Option<bobs.script.ScriptErrorKind>.Some(.Limit) }
+    let overlong = refused_kind(mut manager, long_path)
+    let count = manager.len()
+    let errors = manager.close()
+    assert written.is_ok() && errors.is_empty() && count == 0u64
+    assert device.is_some()
+    assert folder.is_some()
+    assert huge is .Some(.Limit)
+    assert fifo is .Some(.Limit)
+    assert overlong is .Some(.Limit)
+}
+
+test "load_file refuses devices, directories, pipes, long paths and oversized files" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs } {
+        let base = if std.sys.Fs.exists("/tmp")? { "/tmp" } else { "." }
+        let directory = std.r#test.TempDir.new_in(base, "bobs-pyhost")?
+        let path = directory.path().clone()
+        let outcome = try unreadable_sources_are_refused(path)
+        directory.close()?
+        outcome?
+    }
+}
+
+priv fn piped_python(program: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("python3")
+    std.sys.arg(mut command, "-c")
+    std.sys.arg(mut command, program)
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = std.sys.Stream.Null
+    std.sys.spawn_io(command, options)?
+}
+
+priv fn sending_is_bounded() needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let idle = piped_python("import time; time.sleep(30)")?
+    let inbound = std.bytes.Bytes.new()
+    let short = std.bytes.Bytes.new()
+    short.push_str("x\n")
+    let late = try send_line(mut idle, mut inbound, short, 0u64)
+    std.sys.IoChild.abort(move idle)
+    assert late is .Err(.TimedOut)
+
+    let flooding = piped_python("import sys, time; sys.stdout.write('x' * 8000000); sys.stdout.flush(); time.sleep(30)")?
+    let long = std.bytes.Bytes.new()
+    for _ in 0u64..4_000_000u64 {
+        long.push_byte('y')
+    }
+    let flooded = try send_line(mut flooding, mut inbound, long, std.sys.Clock.now() + 20_000_000_000u64)
+    let buffered = inbound.len()
+    std.sys.IoChild.abort(move flooding)
+    assert flooded is .Err(.Oversized)
+    assert buffered < MAX_REPLY_BYTES + 1_048_576u64
+
+    let finished = piped_python("pass")?
+    let complete = std.bytes.Bytes.new()
+    for _ in 0u64..MAX_REPLY_BYTES + 1u64 {
+        complete.push_byte('z')
+    }
+    complete.push_byte('\n')
+    let oversized = try receive_line(mut finished, mut complete, std.sys.Clock.now() + 5_000_000_000u64)
+    std.sys.IoChild.abort(move finished)
+    assert oversized is .Err(.Oversized)
+}
+
+test "pipe traffic is bounded by the deadline and the reply size" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        sending_is_bounded()?
+    }
+}

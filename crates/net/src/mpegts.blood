@@ -57,7 +57,9 @@ pub struct TsMuxer {
     priv video_continuity: u8
     priv audio_continuity: u8
     priv tables_at: Option<u64>
-    priv parameter_sets: std.bytes.Bytes
+    priv video_sets: std.bytes.Bytes
+    priv sequence_sets: std.bytes.Bytes
+    priv picture_sets: std.bytes.Bytes
     priv started: bool
     priv last_video_dts_ns: Option<i64>
     priv last_audio_pts_ns: Option<i64>
@@ -94,7 +96,9 @@ pub fn TsMuxer.new(streams: TsStreams) -> TsMuxer fails { TsError } {
         video_continuity: 0u8,
         audio_continuity: 0u8,
         tables_at: Option<u64>.None,
-        parameter_sets: std.bytes.Bytes.new(),
+        video_sets: std.bytes.Bytes.new(),
+        sequence_sets: std.bytes.Bytes.new(),
+        picture_sets: std.bytes.Bytes.new(),
         started: false,
         last_video_dts_ns: Option<i64>.None,
         last_audio_pts_ns: Option<i64>.None,
@@ -355,6 +359,10 @@ priv fn is_parameter_set(codec: bobs.mux.VideoCodec, kind: u8) -> bool {
     }
 }
 
+priv fn is_video_set(codec: bobs.mux.VideoCodec, kind: u8) -> bool {
+    codec == bobs.mux.VideoCodec.Hevc && kind == 32u8
+}
+
 priv fn is_sequence_set(codec: bobs.mux.VideoCodec, kind: u8) -> bool {
     if codec == bobs.mux.VideoCodec.Hevc { kind == 33u8 } else { kind == 7u8 }
 }
@@ -383,21 +391,41 @@ priv fn push_delimiter(codec: bobs.mux.VideoCodec, mut out: std.bytes.Bytes) {
     }
 }
 
+priv fn remember_parameter_sets(mut muxer: TsMuxer, move video_sets: std.bytes.Bytes, move sequence_sets: std.bytes.Bytes, move picture_sets: std.bytes.Bytes) {
+    if !video_sets.is_empty() {
+        muxer.video_sets = video_sets
+    }
+    if !sequence_sets.is_empty() {
+        muxer.sequence_sets = sequence_sets
+    }
+    if !picture_sets.is_empty() {
+        muxer.picture_sets = picture_sets
+    }
+}
+
 priv fn prepare_access_unit(mut muxer: TsMuxer, codec: bobs.mux.VideoCodec, data: [u8]) -> AccessUnit fails { TsError } {
     if data.len() > TS_MAX_ACCESS_UNIT_BYTES {
         fail .OversizedAccessUnit
     }
     let units = bobs.mux.annex_b_units(data)
     let keyframe = false
-    let carries_sequence_set = false
     let pictures: u64 = 0u64
-    let found = std.bytes.Bytes.new()
+    let video_sets = std.bytes.Bytes.new()
+    let sequence_sets = std.bytes.Bytes.new()
+    let picture_sets = std.bytes.Bytes.new()
     for span in units {
         let kind = nal_kind(codec, data[span.start])
         if is_parameter_set(codec, kind) {
-            push_start_code(mut found)
-            found.push_bytes(data[span.start..span.end])
-            carries_sequence_set = carries_sequence_set || is_sequence_set(codec, kind)
+            if is_video_set(codec, kind) {
+                push_start_code(mut video_sets)
+                video_sets.push_bytes(data[span.start..span.end])
+            } else if is_sequence_set(codec, kind) {
+                push_start_code(mut sequence_sets)
+                sequence_sets.push_bytes(data[span.start..span.end])
+            } else {
+                push_start_code(mut picture_sets)
+                picture_sets.push_bytes(data[span.start..span.end])
+            }
         } else if !is_delimiter(codec, kind) {
             pictures += 1u64
             keyframe = keyframe || is_random_access(codec, kind)
@@ -409,19 +437,27 @@ priv fn prepare_access_unit(mut muxer: TsMuxer, codec: bobs.mux.VideoCodec, data
     if !muxer.started && !keyframe {
         fail .AwaitingKeyframe
     }
-    if keyframe && !carries_sequence_set && muxer.parameter_sets.is_empty() {
+    let needs_video_set = codec == bobs.mux.VideoCodec.Hevc
+    let self_contained = (!needs_video_set || !video_sets.is_empty()) && !sequence_sets.is_empty() && !picture_sets.is_empty()
+    let video_set_known = !needs_video_set || !video_sets.is_empty() || !muxer.video_sets.is_empty()
+    let sequence_set_known = !sequence_sets.is_empty() || !muxer.sequence_sets.is_empty()
+    let picture_set_known = !picture_sets.is_empty() || !muxer.picture_sets.is_empty()
+    if keyframe && !(video_set_known && sequence_set_known && picture_set_known) {
         fail .MissingParameterSets
     }
-    if carries_sequence_set {
-        muxer.parameter_sets = found
-    }
-    let payload = std.bytes.Bytes.with_capacity(data.len() + muxer.parameter_sets.len() + 16u64)
+    remember_parameter_sets(mut muxer, move video_sets, move sequence_sets, move picture_sets)
+    let replayed = keyframe && !self_contained
+    let cached_bytes = muxer.video_sets.len() + muxer.sequence_sets.len() + muxer.picture_sets.len()
+    let payload = std.bytes.Bytes.with_capacity(data.len() + cached_bytes + 16u64)
     push_delimiter(codec, mut payload)
-    if keyframe && !carries_sequence_set {
-        payload.push_bytes(muxer.parameter_sets.view_of())
+    if replayed {
+        payload.push_bytes(muxer.video_sets.view_of())
+        payload.push_bytes(muxer.sequence_sets.view_of())
+        payload.push_bytes(muxer.picture_sets.view_of())
     }
     for span in units {
-        if !is_delimiter(codec, nal_kind(codec, data[span.start])) {
+        let kind = nal_kind(codec, data[span.start])
+        if !is_delimiter(codec, kind) && !(replayed && is_parameter_set(codec, kind)) {
             push_start_code(mut payload)
             payload.push_bytes(data[span.start..span.end])
         }

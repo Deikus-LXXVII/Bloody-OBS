@@ -34,6 +34,8 @@ priv const GRE_DATA_SOURCE_PORT: u16 = 0x8001u16
 priv const GRE_CONTROL_SOURCE_PORT: u16 = 0x8000u16
 priv const GRE_KEEPALIVE_CAPABILITIES: u16 = 0x2520u16
 priv const MAX_NACKS_PER_COMPOUND: u64 = 4_096u64
+priv const MAX_RETRANSMITS_PER_COMPOUND: u64 = 128u64
+priv const RETRANSMIT_COOLDOWN_US: u64 = 10_000u64
 priv const MAX_REPORT_PACKETS: u64 = 64u64
 priv const MAX_NACK_RANGES_PER_REPORT: u64 = 256u64
 priv const SEQUENCE_HALF: u16 = 0x8000u16
@@ -97,7 +99,7 @@ pub fn RistUrl.parse(url: str) -> RistUrl fails { NetError } {
             fail .InvalidUrl
         }
     }
-    if out.profile == RistProfile.Simple && (out.port % 2u16 != 0u16 || out.port == 65_534u16) {
+    if out.profile == RistProfile.Simple && out.port % 2u16 != 0u16 {
         fail .InvalidUrl
     }
     out
@@ -235,7 +237,7 @@ pub fn rist_range_nack(mut out: std.bytes.Bytes, media_ssrc: u32, sequences: [u1
         let start = sequences[at]
         let extra: u16 = 0u16
         at += 1u64
-        while at < sequences.len() && std.u16.wrapping_sub(sequences[at], start) == extra + 1u16 {
+        while at < sequences.len() && extra < std.u16.MAX && std.u16.wrapping_sub(sequences[at], start) == extra + 1u16 {
             extra += 1u16
             at += 1u64
         }
@@ -264,29 +266,36 @@ priv fn is_rist_name(data: [u8]) -> bool {
     data.len() >= 12u64 && data[8u64] == 'R' && data[9u64] == 'I' && data[10u64] == 'S' && data[11u64] == 'T'
 }
 
-priv fn decode_generic_nack(packet: [u8], mut sequences: Vec<u16>) {
+priv fn push_nacked(mut sequences: Vec<u16>, mut nack_budget: u64, sequence: u16) {
+    if nack_budget > 0u64 {
+        sequences.push(sequence)
+        nack_budget -= 1u64
+    }
+}
+
+priv fn decode_generic_nack(packet: [u8], mut sequences: Vec<u16>, mut nack_budget: u64) {
     let at: u64 = 12u64
-    while at + 4u64 <= packet.len() && sequences.len() < MAX_NACKS_PER_COMPOUND {
+    while at + 4u64 <= packet.len() && nack_budget > 0u64 {
         let packet_id = read_u16(packet, at)
         let mask = read_u16(packet, at + 2u64)
-        sequences.push(packet_id)
+        push_nacked(mut sequences, mut nack_budget, packet_id)
         for bit in 0u16..16u16 {
             if mask & (1u16 << bit) != 0u16 {
-                sequences.push(std.u16.wrapping_add(packet_id, bit + 1u16))
+                push_nacked(mut sequences, mut nack_budget, std.u16.wrapping_add(packet_id, bit + 1u16))
             }
         }
         at += 4u64
     }
 }
 
-priv fn decode_range_nack(packet: [u8], mut sequences: Vec<u16>) {
+priv fn decode_range_nack(packet: [u8], mut sequences: Vec<u16>, mut nack_budget: u64) {
     let at: u64 = 12u64
-    while at + 4u64 <= packet.len() && sequences.len() < MAX_NACKS_PER_COMPOUND {
+    while at + 4u64 <= packet.len() && nack_budget > 0u64 {
         let start = read_u16(packet, at)
         let extra = read_u16(packet, at + 2u64)
         let step: u16 = 0u16
-        while sequences.len() < MAX_NACKS_PER_COMPOUND {
-            sequences.push(std.u16.wrapping_add(start, step))
+        while nack_budget > 0u64 {
+            push_nacked(mut sequences, mut nack_budget, std.u16.wrapping_add(start, step))
             if step == extra {
                 break
             }
@@ -310,7 +319,7 @@ priv fn decode_cname(packet: [u8]) -> RistRtcp {
     }
 }
 
-priv fn decode_rtcp_packet(packet: [u8]) -> RistRtcp {
+priv fn decode_rtcp_packet(packet: [u8], mut nack_budget: u64) -> RistRtcp {
     if packet.len() < 8u64 {
         return RistRtcp.Other
     }
@@ -328,13 +337,13 @@ priv fn decode_rtcp_packet(packet: [u8]) -> RistRtcp {
     }
     if packet_type == RTCP_TRANSPORT_FEEDBACK && count == RTCP_GENERIC_NACK_FORMAT && packet.len() >= 16u64 {
         let sequences: Vec<u16> = []
-        decode_generic_nack(packet, mut sequences)
+        decode_generic_nack(packet, mut sequences, mut nack_budget)
         return RistRtcp.Nack { media_ssrc: read_u32(packet, 8u64), sequences }
     }
     if packet_type == RTCP_APPLICATION && is_rist_name(packet) {
         if count == RTCP_APP_RANGE_NACK {
             let sequences: Vec<u16> = []
-            decode_range_nack(packet, mut sequences)
+            decode_range_nack(packet, mut sequences, mut nack_budget)
             return RistRtcp.Nack { media_ssrc: ssrc, sequences }
         }
         if (count == RTCP_APP_ECHO_REQUEST || count == RTCP_APP_ECHO_RESPONSE) && packet.len() >= 24u64 {
@@ -348,6 +357,7 @@ priv fn decode_rtcp_packet(packet: [u8]) -> RistRtcp {
 pub fn rist_decode_rtcp(data: [u8]) -> Vec<RistRtcp> fails { NetError } {
     let packets: Vec<RistRtcp> = []
     let at: u64 = 0u64
+    let nack_budget = MAX_NACKS_PER_COMPOUND
     while at < data.len() {
         if at + 4u64 > data.len() || data[at] >> 6u8 != 2u8 || packets.len() >= MAX_REPORT_PACKETS {
             fail .ProtocolViolation
@@ -356,7 +366,7 @@ pub fn rist_decode_rtcp(data: [u8]) -> Vec<RistRtcp> fails { NetError } {
         if length > data.len() - at {
             fail .ProtocolViolation
         }
-        packets.push(decode_rtcp_packet(data[at..at + length]))
+        packets.push(decode_rtcp_packet(data[at..at + length], mut nack_budget))
         at += length
     }
     packets
@@ -434,22 +444,37 @@ priv struct RistStored {
 
 pub struct RistSendBuffer {
     priv slots: Vec<Option<RistStored>>
+    priv resent: Vec<Option<u64>>
 }
 
 pub fn RistSendBuffer.new() -> RistSendBuffer {
     let slots: Vec<Option<RistStored>> = Vec.with_capacity(RIST_SEND_CAPACITY)
+    let resent: Vec<Option<u64>> = Vec.with_capacity(RIST_SEND_CAPACITY)
     for _ in 0u64..RIST_SEND_CAPACITY {
         slots.push(Option<RistStored>.None)
+        resent.push(Option<u64>.None)
     }
-    RistSendBuffer { slots }
+    RistSendBuffer { slots, resent }
+}
+
+priv fn rist_slot_of(sequence: u16) -> u64 {
+    sequence.to_u64() % RIST_SEND_CAPACITY
+}
+
+priv fn RistSendBuffer.cooling(buffer: RistSendBuffer, sequence: u16, now_us: u64) -> bool {
+    match buffer.resent[rist_slot_of(sequence)] {
+        .Some(resent_us) => std.u64.saturating_sub(now_us, resent_us) < RETRANSMIT_COOLDOWN_US
+        .None => false
+    }
 }
 
 pub fn RistSendBuffer.store(mut buffer: RistSendBuffer, sequence: u16, now_us: u64, move packet: Vec<u8>) {
-    buffer.slots[sequence.to_u64() % RIST_SEND_CAPACITY] = .Some(RistStored { sequence, sent_us: now_us, packet })
+    buffer.slots[rist_slot_of(sequence)] = .Some(RistStored { sequence, sent_us: now_us, packet })
+    buffer.resent[rist_slot_of(sequence)] = .None
 }
 
 pub fn RistSendBuffer.fetch(buffer: RistSendBuffer, sequence: u16, now_us: u64, max_age_us: u64) -> Option<Vec<u8>> {
-    match buffer.slots[sequence.to_u64() % RIST_SEND_CAPACITY] {
+    match buffer.slots[rist_slot_of(sequence)] {
         .Some(stored) => if stored.sequence == sequence && std.u64.saturating_sub(now_us, stored.sent_us) <= max_age_us {
             .Some(copy_bytes(stored.packet.view_of()))
         } else {
@@ -553,11 +578,15 @@ priv fn refill_tokens(mut sender: RistSender, now_us: u64) {
     }
 }
 
-priv fn retransmit(mut sender: RistSender, sequences: [u16], now_us: u64, mut media: Vec<Vec<u8>>) {
+priv fn retransmit(mut sender: RistSender, sequences: [u16], now_us: u64, mut burst_budget: u64, mut media: Vec<Vec<u8>>) {
     let handled: Set<u16> = Set.new()
     for index in 0u64..sequences.len() {
         let sequence = sequences[index]
         if !handled.insert(sequence) {
+            continue
+        }
+        if burst_budget == 0u64 || sender.buffer.cooling(sequence, now_us) {
+            sender.refused += 1u64
             continue
         }
         let .Some(packet) = sender.buffer.fetch(sequence, now_us, sender.buffer_us) else {
@@ -569,6 +598,8 @@ priv fn retransmit(mut sender: RistSender, sequences: [u16], now_us: u64, mut me
             continue
         }
         sender.tokens -= packet.len()
+        sender.buffer.resent[rist_slot_of(sequence)] = .Some(now_us)
+        burst_budget -= 1u64
         let marked = packet.clone()
         marked[11u64] = marked[11u64] | 1u8
         media.push(marked)
@@ -579,6 +610,7 @@ priv fn retransmit(mut sender: RistSender, sequences: [u16], now_us: u64, mut me
 pub fn RistSender.receive_rtcp(mut sender: RistSender, data: [u8], now_us: u64, mut media: Vec<Vec<u8>>, mut control: Vec<Vec<u8>>) fails { NetError } {
     let packets = rist_decode_rtcp(data)?
     refill_tokens(mut sender, now_us)
+    let burst_budget = MAX_RETRANSMITS_PER_COMPOUND
     for packet in packets {
         match packet {
             .ReceiverReport { .. } => {
@@ -586,7 +618,7 @@ pub fn RistSender.receive_rtcp(mut sender: RistSender, data: [u8], now_us: u64, 
             }
             .Nack { media_ssrc, sequences } => {
                 if media_ssrc & 0xFFFF_FFFEu32 == sender.ssrc {
-                    retransmit(mut sender, sequences.view_of(), now_us, mut media)
+                    retransmit(mut sender, sequences.view_of(), now_us, mut burst_budget, mut media)
                 }
             }
             .EchoRequest(echo) => {
@@ -836,13 +868,6 @@ priv fn with_port(address: std.sys.SocketAddr, port: u16) -> std.sys.SocketAddr 
     }
 }
 
-priv fn port_of_address(address: std.sys.SocketAddr) -> u16 {
-    match address {
-        .V4 { port, .. } => port
-        .V6 { port, .. } => port
-    }
-}
-
 priv fn same_host(left: std.sys.SocketAddr, right: std.sys.SocketAddr) -> bool {
     with_port(left, 0u16) == with_port(right, 0u16)
 }
@@ -1010,10 +1035,16 @@ priv fn deliver_media(mut socket: RistSocket, data: [u8], now_us: u64) {
     socket.rejected += refused
 }
 
+priv fn is_rtcp_compound(data: [u8]) -> bool {
+    let decoded = try rist_decode_rtcp(data)
+    let .Ok(packets) = move decoded else { return false }
+    !packets.is_empty()
+}
+
 priv fn accept_source(mut socket: RistSocket, from: std.sys.SocketAddr, on_control: bool) -> bool {
     if !socket.senders.is_empty() {
         let .Some(remote) = socket.control_remote else { return false }
-        return same_host(remote, from) && (socket.profile == RistProfile.Simple || port_of_address(remote) == port_of_address(from))
+        return remote == from
     }
     if socket.profile == RistProfile.Main || !on_control {
         if socket.media_remote is .Some(known) {
@@ -1025,7 +1056,12 @@ priv fn accept_source(mut socket: RistSocket, from: std.sys.SocketAddr, on_contr
     }
     if socket.profile == RistProfile.Main || on_control {
         if socket.control_remote is .Some(known) {
-            if !same_host(known, from) {
+            if known != from {
+                return false
+            }
+        }
+        if socket.media_remote is .Some(media_source) {
+            if !same_host(media_source, from) {
                 return false
             }
         }
@@ -1047,6 +1083,10 @@ priv fn route_datagram(mut socket: RistSocket, from: std.sys.SocketAddr, data: [
             deliver_control(mut socket, frame.payload.view_of(), now_us)?
         }
     } else {
+        if on_control && !is_rtcp_compound(data) {
+            socket.rejected += 1u64
+            return
+        }
         if !accept_source(mut socket, from, on_control) {
             return
         }
@@ -1080,6 +1120,7 @@ priv fn drain_descriptor(mut socket: RistSocket, on_control: bool) needs { std.s
                 if would_block(error) {
                     break
                 }
+                fail .SocketFailed
             }
         }
     }
@@ -1093,14 +1134,14 @@ priv fn ntp_now() -> u64 needs { std.sys.Clock } {
 }
 
 priv fn send_periodic(mut socket: RistSocket, now_us: u64) needs { std.sys.Net, std.sys.Clock } fails { NetError } {
-    if socket.profile == RistProfile.Main && socket.media_remote.is_some() && now_us - socket.keepalive_us >= KEEPALIVE_INTERVAL_MICROS {
+    if socket.profile == RistProfile.Main && socket.media_remote.is_some() && std.u64.saturating_sub(now_us, socket.keepalive_us) >= KEEPALIVE_INTERVAL_MICROS {
         socket.keepalive_us = now_us
         if socket.media_remote is .Some(remote) {
             let datagram = rist_gre_keepalive(next_gre_sequence(mut socket), socket.identity)
             send_datagrams(socket.media, remote, [datagram])?
         }
     }
-    if !socket.senders.is_empty() && now_us - socket.report_us >= REPORT_INTERVAL_US {
+    if !socket.senders.is_empty() && std.u64.saturating_sub(now_us, socket.report_us) >= REPORT_INTERVAL_US {
         socket.report_us = now_us
         let report = socket.senders[0u64].report(ntp_now())
         transmit_control(mut socket, report.view_of())?
