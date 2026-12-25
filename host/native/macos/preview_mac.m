@@ -1,14 +1,16 @@
-#include <dlfcn.h>
 #import "mac_internal.h"
 
-typedef void *(*BhMacUiWindow)(uint64_t host);
+__attribute__((weak)) void *blood_mac_nswindow(uint64_t host) {
+    (void)host;
+    return NULL;
+}
 
 @implementation BhMacPreview
 @end
 
 static NSWindow *bh_mac_ui_window(uint64_t ui_host) {
-    BhMacUiWindow lookup = (BhMacUiWindow)dlsym(RTLD_DEFAULT, "blood_mac_nswindow");
-    return lookup != NULL ? (__bridge NSWindow *)lookup(ui_host) : nil;
+    void *window = blood_mac_nswindow(ui_host);
+    return window != NULL ? (__bridge NSWindow *)window : nil;
 }
 
 static NSView *bh_mac_ui_metal_view(NSView *content) {
