@@ -5,6 +5,8 @@
 #include <mach/thread_policy.h>
 #include <os/lock.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #import "mac_internal.h"
 
@@ -592,6 +594,33 @@ uint32_t bh_caps(BhCaps *out) {
 
 uint64_t bh_last_error(uint8_t *msg, size_t cap) {
     return bh_common_get_error(msg, cap);
+}
+
+static uint64_t bh_mac_timeval_ns(struct timeval value) {
+    return (uint64_t)value.tv_sec * BH_MAC_NS_PER_SECOND + (uint64_t)value.tv_usec * NSEC_PER_USEC;
+}
+
+uint32_t bh_sys_stats(const char *disk_path, BhSysStats *out) {
+    if (out == NULL) {
+        return 0u;
+    }
+    memset(out, 0, sizeof(*out));
+    struct rusage usage;
+    task_vm_info_data_t memory;
+    mach_msg_type_number_t memory_count = TASK_VM_INFO_COUNT;
+    if (getrusage(RUSAGE_SELF, &usage) != 0
+        || task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&memory, &memory_count) != KERN_SUCCESS) {
+        bh_common_set_error("process usage query failed");
+        return 0u;
+    }
+    out->cpu_time_ns = bh_mac_timeval_ns(usage.ru_utime) + bh_mac_timeval_ns(usage.ru_stime);
+    out->wall_time_ns = bh_now_ns();
+    out->memory_bytes = memory.phys_footprint;
+    struct statvfs disk;
+    if (statvfs(disk_path != NULL && disk_path[0] != '\0' ? disk_path : ".", &disk) == 0) {
+        out->disk_free_bytes = (uint64_t)disk.f_bavail * disk.f_frsize;
+    }
+    return 1u;
 }
 
 uint32_t bh_thread_promote(uint32_t role) {

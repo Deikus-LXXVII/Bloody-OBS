@@ -437,4 +437,17 @@ _Static_assert(offsetof(BhSurface, h) == 20, "BhSurface.h: offset");
 _Static_assert(offsetof(BhSurface, flags) == 24, "BhSurface.flags: offset");
 _Static_assert(offsetof(BhSurface, reserved) == 28, "BhSurface.reserved: offset");
 
+typedef struct BhSysStats {
+    uint64_t cpu_time_ns;
+    uint64_t wall_time_ns;
+    uint64_t memory_bytes;
+    uint64_t disk_free_bytes;
+} BhSysStats;
+_Static_assert(sizeof(BhSysStats) == 32, "BhSysStats: size");
+_Static_assert(_Alignof(BhSysStats) == 8, "BhSysStats: align");
+_Static_assert(offsetof(BhSysStats, cpu_time_ns) == 0, "BhSysStats.cpu_time_ns: offset");
+_Static_assert(offsetof(BhSysStats, wall_time_ns) == 8, "BhSysStats.wall_time_ns: offset");
+_Static_assert(offsetof(BhSysStats, memory_bytes) == 16, "BhSysStats.memory_bytes: offset");
+_Static_assert(offsetof(BhSysStats, disk_free_bytes) == 24, "BhSysStats.disk_free_bytes: offset");
+
 #endif

@@ -148,6 +148,7 @@ void bh_shutdown(void);
 uint64_t bh_now_ns(void);
 uint32_t bh_caps(BhCaps *out);
 uint64_t bh_last_error(uint8_t *msg, size_t cap);
+uint32_t bh_sys_stats(const char *disk_path, BhSysStats *out);
 uint32_t bh_thread_promote(uint32_t role);
 uint64_t bh_events_poll(BhEvent *out, size_t cap);
 uint64_t bh_enum(uint32_t kind, BhDevice *out, size_t cap);
@@ -179,6 +180,7 @@ uint64_t bh_gfx_submit(
     size_t n_uniforms
 );
 uint32_t bh_gfx_stats(BhGfxStats *out);
+uint32_t bh_gfx_readback_rgba(uint64_t target_handle, uint8_t *rgba_out, size_t capacity, uint32_t *w_out, uint32_t *h_out);
 
 uint64_t bh_preview_open(uint64_t ui_host, const BhRect *rect_px);
 uint32_t bh_preview_place(uint64_t preview, const BhRect *rect_px, uint32_t visible);

@@ -4,8 +4,11 @@
 #include <string.h>
 #include "win_internal.h"
 #include <combaseapi.h>
+#include <psapi.h>
 
 #define BH_CLOCK_IDLE_WAIT_MS 200u
+#define BH_FILETIME_TICK_NS 100u
+#define BH_DISK_PATH_CAP 4096
 
 typedef struct BhWinClock {
     struct BhWinClock *next;
@@ -273,6 +276,41 @@ uint32_t bh_caps(BhCaps *out) {
 
 uint64_t bh_last_error(uint8_t *msg, size_t cap) {
     return bh_common_get_error(msg, cap);
+}
+
+static uint64_t bh_win_filetime_ns(FILETIME time) {
+    return (((uint64_t)time.dwHighDateTime << 32) | time.dwLowDateTime) * BH_FILETIME_TICK_NS;
+}
+
+static uint64_t bh_win_disk_free(const char *disk_path) {
+    wchar_t wide[BH_DISK_PATH_CAP] = L".";
+    if (disk_path != NULL && disk_path[0] != '\0'
+        && bh_win_wide((const uint8_t *)disk_path, strlen(disk_path), wide, BH_DISK_PATH_CAP) == 0) {
+        return 0u;
+    }
+    ULARGE_INTEGER available;
+    return GetDiskFreeSpaceExW(wide, &available, NULL, NULL) ? available.QuadPart : 0u;
+}
+
+uint32_t bh_sys_stats(const char *disk_path, BhSysStats *out) {
+    if (out == NULL) {
+        return 0u;
+    }
+    memset(out, 0, sizeof(*out));
+    FILETIME created;
+    FILETIME exited;
+    FILETIME kernel;
+    FILETIME user;
+    PROCESS_MEMORY_COUNTERS memory;
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)
+        || !GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory))) {
+        return bh_win_fail("process usage query", HRESULT_FROM_WIN32(GetLastError()));
+    }
+    out->cpu_time_ns = bh_win_filetime_ns(kernel) + bh_win_filetime_ns(user);
+    out->wall_time_ns = bh_now_ns();
+    out->memory_bytes = memory.WorkingSetSize;
+    out->disk_free_bytes = bh_win_disk_free(disk_path);
+    return 1u;
 }
 
 uint32_t bh_thread_promote(uint32_t role) {

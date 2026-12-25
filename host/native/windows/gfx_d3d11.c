@@ -532,6 +532,87 @@ bool bh_gfx_read_texels(uint64_t handle, uint32_t left, uint32_t top, uint32_t w
     return SUCCEEDED(result);
 }
 
+static HRESULT bh_gfx_map_target_copy_locked(ID3D11Texture2D *source, ID3D11Texture2D **staging_out, D3D11_MAPPED_SUBRESOURCE *mapped) {
+    D3D11_TEXTURE2D_DESC desc;
+    ID3D11Texture2D_GetDesc(source, &desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0u;
+    desc.MiscFlags = 0u;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    HRESULT result = ID3D11Device_CreateTexture2D(g_gfx.device, &desc, NULL, staging_out);
+    if (FAILED(result)) {
+        return result;
+    }
+    ID3D11DeviceContext_CopyResource(g_gfx.context, (ID3D11Resource *)*staging_out, (ID3D11Resource *)source);
+    result = ID3D11DeviceContext_Map(g_gfx.context, (ID3D11Resource *)*staging_out, 0, D3D11_MAP_READ, 0, mapped);
+    if (FAILED(result)) {
+        BH_RELEASE(*staging_out);
+    }
+    return result;
+}
+
+static void bh_gfx_copy_rgba_rows(const D3D11_MAPPED_SUBRESOURCE *mapped, bool bgra, uint32_t width, uint32_t height, uint8_t *rgba_out) {
+    size_t row_bytes = (size_t)width * 4u;
+    for (uint32_t row = 0; row < height; ++row) {
+        const uint8_t *source = (const uint8_t *)mapped->pData + (size_t)row * mapped->RowPitch;
+        uint8_t *destination = rgba_out + row * row_bytes;
+        if (!bgra) {
+            memcpy(destination, source, row_bytes);
+            continue;
+        }
+        for (size_t offset = 0; offset < row_bytes; offset += 4u) {
+            destination[offset] = source[offset + 2u];
+            destination[offset + 1u] = source[offset + 1u];
+            destination[offset + 2u] = source[offset];
+            destination[offset + 3u] = source[offset + 3u];
+        }
+    }
+}
+
+uint32_t bh_gfx_readback_rgba(uint64_t target_handle, uint8_t *rgba_out, size_t capacity, uint32_t *w_out, uint32_t *h_out) {
+    if (rgba_out == NULL || w_out == NULL || h_out == NULL) {
+        return bh_win_refuse("target readback needs a pixel buffer and size outputs");
+    }
+    *w_out = 0u;
+    *h_out = 0u;
+    bh_gfx_lock();
+    BhGfxObject *object = (BhGfxObject *)bh_handle_get(target_handle, BH_HANDLE_GFX);
+    if (g_gfx.device == NULL || object == NULL || object->kind != BH_GFX_TARGET) {
+        bh_gfx_unlock();
+        return bh_win_refuse("target readback needs a canvas or scratch target");
+    }
+    uint32_t width = object->width;
+    uint32_t height = object->height;
+    if (capacity < (size_t)width * height * 4u) {
+        bh_gfx_unlock();
+        return bh_win_refuse("target readback buffer is smaller than the target");
+    }
+    D3D11_TEXTURE2D_DESC desc;
+    ID3D11Texture2D_GetDesc(object->texture, &desc);
+    ID3D11Texture2D *staging = NULL;
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    HRESULT result = bh_gfx_map_target_copy_locked(object->texture, &staging, &mapped);
+    ID3D11DeviceContext *context = g_gfx.context;
+    ID3D11DeviceContext_AddRef(context);
+    bh_gfx_unlock();
+    if (SUCCEEDED(result)) {
+        bh_gfx_copy_rgba_rows(&mapped, desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM, width, height, rgba_out);
+    }
+    bh_gfx_lock();
+    if (SUCCEEDED(result)) {
+        ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)staging, 0);
+    }
+    BH_RELEASE(staging);
+    ID3D11DeviceContext_Release(context);
+    bh_gfx_unlock();
+    if (FAILED(result)) {
+        return bh_win_fail("target readback", result);
+    }
+    *w_out = width;
+    *h_out = height;
+    return 1u;
+}
+
 uint64_t bh_gfx_add_encoder_target(BhVideoEncoder *encoder, uint32_t width, uint32_t height) {
     return bh_gfx_add_owned_texture(BH_GFX_ENCODER_TARGET, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, NULL,
                                     BH_TEXTURE_PREMULTIPLIED, encoder, NULL);
