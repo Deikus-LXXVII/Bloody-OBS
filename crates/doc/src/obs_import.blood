@@ -109,7 +109,10 @@ priv fn start_import(json_text: str) -> ObsImport {
     doc.next_id = 1u32
     let transitions: Vec<ObsTransition> = []
     for entry in elements_of(json_text, "transitions") {
-        transitions.push(ObsTransition { name: text_of(entry, "name", ""), type_id: text_of(entry, "id", "") })
+        let type_id = text_of(entry, "id", "")
+        if !type_id.is_empty() {
+            transitions.push(ObsTransition { name: text_of(entry, "name", ""), type_id })
+        }
     }
     ObsImport { doc, transitions, warnings, objects: [], by_name: Map.new(), by_uuid: Map.new(), source_ids: Map.new(), scene_ids: Map.new(), expanded_entries: 0u64, truncated: false }
 }
@@ -128,23 +131,27 @@ priv fn add_transition_overrides(mut import: ObsImport, order: Vec<u64>) {
             continue
         }
         let type_id = transition_type_id(import, name)
-        if type_id.is_empty() {
+        let .Some(kind) = transition_of_type(type_id) else {
             import.warnings.push("scene '${import.doc.scenes[index].name}' overrides with unknown transition '${name}'; override dropped")
             continue
         }
-        let dur_ns = transition_nanos(integer_of(private_settings, "transition_duration", OBS_DEFAULT_TRANSITION_MILLIS))
-        import.doc.scenes[index].transition_override = .Some(TransitionSpec { kind: transition_of_type(type_id), dur_ns })
+        let dur_ns = transition_duration_nanos(private_settings, "transition_duration")
+        import.doc.scenes[index].transition_override = .Some(TransitionSpec { kind, dur_ns })
     }
 }
 
-priv fn item_transition_from_obs(entry: str, key: str) -> Option<TransitionSpec> {
+priv fn item_transition_from_obs(mut warnings: Vec<str>, item_name: str, entry: str, key: str) -> Option<TransitionSpec> {
     let saved = object_of(entry, key)
     let type_id = text_of(saved, "id", "")
     if type_id.is_empty() {
         return .None
     }
-    let dur_ns = transition_nanos(integer_of(saved, "duration", OBS_DEFAULT_TRANSITION_MILLIS))
-    .Some(TransitionSpec { kind: transition_of_type(type_id), dur_ns })
+    let .Some(kind) = transition_of_type(type_id) else {
+        warnings.push("scene item '${item_name}' uses unknown ${key} '${type_id}'; dropped")
+        return .None
+    }
+    let dur_ns = transition_duration_nanos(saved, "duration")
+    .Some(TransitionSpec { kind, dur_ns })
 }
 
 priv fn read_object(json: str) -> ObsObject {
@@ -365,8 +372,8 @@ priv fn add_scene_item(mut import: ObsImport, container: ItemContainer, entry: s
         parent_group: container.group
         source_w: if extent.assumed { 0.0f32 } else { extent.width }
         source_h: if extent.assumed { 0.0f32 } else { extent.height }
-        show_transition: item_transition_from_obs(entry, "show_transition")
-        hide_transition: item_transition_from_obs(entry, "hide_transition")
+        show_transition: item_transition_from_obs(mut import.warnings, item_name, entry, "show_transition")
+        hide_transition: item_transition_from_obs(mut import.warnings, item_name, entry, "hide_transition")
     })
     if import.doc.sources[source_at].kind is .Group {
         let group_settings = object_of(import.objects[object_at].json, "settings")
@@ -522,20 +529,27 @@ priv fn transition_type_id(import: ObsImport, name: str) -> str {
     resolved
 }
 
-priv fn transition_of_type(type_id: str) -> TransitionKind {
+priv fn transition_of_type(type_id: str) -> Option<TransitionKind> {
     match type_id {
-        "cut_transition" => TransitionKind.Cut
-        "swipe_transition" => TransitionKind.Swipe
-        "slide_transition" => TransitionKind.Slide
-        "obs_stinger_transition" => TransitionKind.Stinger
-        "fade_to_color_transition" => TransitionKind.FadeToColor
-        "wipe_transition" => TransitionKind.LumaWipe
-        _ => TransitionKind.Fade
+        "cut_transition" => .Some(TransitionKind.Cut)
+        "fade_transition" => .Some(TransitionKind.Fade)
+        "swipe_transition" => .Some(TransitionKind.Swipe)
+        "slide_transition" => .Some(TransitionKind.Slide)
+        "obs_stinger_transition" => .Some(TransitionKind.Stinger)
+        "fade_to_color_transition" => .Some(TransitionKind.FadeToColor)
+        "wipe_transition" => .Some(TransitionKind.LumaWipe)
+        _ => .None
     }
 }
 
-priv fn transition_nanos(millis: i64) -> u64 {
-    std.num.clamp(millis, 0i64, OBS_MAX_TRANSITION_MILLIS).to_u64() * NANOS_PER_MILLI
+priv fn transition_duration_nanos(json: str, key: str) -> u64 {
+    let parsed = duration_f64_of(json, key, OBS_DEFAULT_TRANSITION_MILLIS.to_f64())
+    if parsed != parsed {
+        return OBS_DEFAULT_TRANSITION_MILLIS.to_u64() * NANOS_PER_MILLI
+    }
+    let max_millis = OBS_MAX_TRANSITION_MILLIS.to_f64()
+    let clamped = if parsed <= 0.0f64 { 0.0f64 } else if parsed >= max_millis { max_millis } else { parsed }
+    (clamped + 0.5f64).to_u64() * NANOS_PER_MILLI
 }
 
 priv fn scene_named(import: ObsImport, name: str) -> Option<bobs.base.SceneId> {
@@ -555,8 +569,14 @@ priv fn select_program(mut import: ObsImport, json_text: str) {
     if scene_named(import, current) is .Some(selected) && selected != program {
         import.doc.preview_scene = .Some(selected)
     }
-    let kind = transition_of_type(transition_type_id(import, text_of(json_text, "current_transition", "Fade")))
-    let dur_ns = transition_nanos(integer_of(json_text, "transition_duration", OBS_DEFAULT_TRANSITION_MILLIS))
+    let chosen_name = text_of(json_text, "current_transition", "Fade")
+    let kind = if transition_of_type(transition_type_id(import, chosen_name)) is .Some(mapped) {
+        mapped
+    } else {
+        import.warnings.push("collection uses unknown current transition '${chosen_name}'; defaulted to Fade")
+        TransitionKind.Fade
+    }
+    let dur_ns = transition_duration_nanos(json_text, "transition_duration")
     import.doc.program_scene = program
     import.doc.program_switch = ProgramSwitch { serial: 1u64, from: program, kind, dur_ns }
 }
