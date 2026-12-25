@@ -1,0 +1,217 @@
+namespace bobs.mix;
+
+priv const BLOCK_FRAMES: u64 = 4_800u64
+priv const MOMENTARY_BLOCKS: u64 = 4u64
+priv const SHORT_TERM_BLOCKS: u64 = 30u64
+priv const HISTOGRAM_BINS: u64 = 1_000u64
+priv const HISTOGRAM_BINS_PER_LU: f64 = 10.0
+priv const ABSOLUTE_GATE_LUFS: f64 = -70.0
+priv const RELATIVE_GATE_LU: f64 = 10.0
+priv const LOUDNESS_OFFSET: f64 = -0.691
+priv const SURROUND_WEIGHT: f64 = 1.41
+priv const TRUE_PEAK_TAPS: u64 = 12u64
+priv const TRUE_PEAK_PHASES: u64 = 4u64
+
+priv const TRUE_PEAK_FILTER: [f32; 48] = [
+    0.0017089844f32, 0.010986328f32, -0.01965332f32, 0.033203125f32, -0.059448242f32, 0.13732910f32, 0.97216797f32, -0.10229492f32, 0.047607422f32, -0.026611328f32, 0.014892578f32, -0.008300781f32,
+    -0.029174805f32, 0.029296875f32, -0.05175781f32, 0.089111328f32, -0.16650391f32, 0.46508789f32, 0.77978516f32, -0.20031738f32, 0.10156250f32, -0.058227539f32, 0.033081055f32, -0.018920898f32,
+    -0.018920898f32, 0.033081055f32, -0.058227539f32, 0.10156250f32, -0.20031738f32, 0.77978516f32, 0.46508789f32, -0.16650391f32, 0.089111328f32, -0.05175781f32, 0.029296875f32, -0.029174805f32,
+    -0.008300781f32, 0.014892578f32, -0.026611328f32, 0.047607422f32, -0.10229492f32, 0.97216797f32, 0.13732910f32, -0.059448242f32, 0.033203125f32, -0.01965332f32, 0.010986328f32, 0.0017089844f32
+]
+
+@derive(Copy)
+pub struct LoudnessReading {
+    pub momentary_lufs: f32 = SILENCE_DB
+    pub short_term_lufs: f32 = SILENCE_DB
+    pub integrated_lufs: f32 = SILENCE_DB
+    pub true_peak_dbtp: f32 = SILENCE_DB
+}
+
+@derive(Copy)
+struct ChannelWeighting {
+    weight: f64
+    shelf: BiquadMemory = BiquadMemory {}
+    highpass: BiquadMemory = BiquadMemory {}
+}
+
+pub struct LoudnessMeter {
+    priv channels: Vec<ChannelWeighting>
+    priv history: Vec<f32>
+    priv history_position: u64 = 0u64
+    priv block_energy: f64 = 0.0
+    priv block_frames: u64 = 0u64
+    priv blocks: Vec<f64>
+    priv block_count: u64 = 0u64
+    priv gated_counts: Vec<u64>
+    priv gated_energy: Vec<f64>
+    priv true_peak: f32 = 0.0
+    priv reading: LoudnessReading = LoudnessReading {}
+}
+
+priv fn loudness_weight(layout: SpeakerLayout, speaker: Speaker) -> f64 {
+    match speaker {
+        .LowFrequency => 0.0f64
+        .SideLeft => SURROUND_WEIGHT
+        .SideRight => SURROUND_WEIGHT
+        .BackLeft => if layout == SpeakerLayout.Layout51 { SURROUND_WEIGHT } else { 1.0f64 }
+        .BackRight => if layout == SpeakerLayout.Layout51 { SURROUND_WEIGHT } else { 1.0f64 }
+        .FrontLeft => 1.0f64
+        .FrontRight => 1.0f64
+        .FrontCenter => 1.0f64
+        .BackCenter => 1.0f64
+    }
+}
+
+pub fn LoudnessMeter.new(layout: SpeakerLayout) -> LoudnessMeter {
+    let count = SpeakerLayout.channel_count(layout)
+    let channels: Vec<ChannelWeighting> = Vec.with_capacity(count)
+    for channel in 0u64..count {
+        channels.push(ChannelWeighting { weight: loudness_weight(layout, SpeakerLayout.speaker(layout, channel)) })
+    }
+    LoudnessMeter {
+        channels,
+        history: Vec.filled(count * TRUE_PEAK_TAPS, 0.0f32),
+        blocks: Vec.filled(SHORT_TERM_BLOCKS, 0.0f64),
+        gated_counts: Vec.filled(HISTOGRAM_BINS, 0u64),
+        gated_energy: Vec.filled(HISTOGRAM_BINS, 0.0f64)
+    }
+}
+
+pub fn LoudnessMeter.reading(meter: LoudnessMeter) -> LoudnessReading {
+    meter.reading
+}
+
+pub fn LoudnessMeter.reset(mut meter: LoudnessMeter) {
+    for channel in mut meter.channels {
+        channel.shelf = BiquadMemory {}
+        channel.highpass = BiquadMemory {}
+    }
+    for sample in mut meter.history {
+        sample = 0.0
+    }
+    for index in 0u64..SHORT_TERM_BLOCKS {
+        meter.blocks[index] = 0.0
+    }
+    for index in 0u64..HISTOGRAM_BINS {
+        meter.gated_counts[index] = 0u64
+        meter.gated_energy[index] = 0.0
+    }
+    meter.history_position = 0u64
+    meter.block_energy = 0.0
+    meter.block_frames = 0u64
+    meter.block_count = 0u64
+    meter.true_peak = 0.0
+    meter.reading = LoudnessReading {}
+}
+
+priv fn shelf_stage() -> BiquadCoefficients {
+    BiquadCoefficients { b0: 1.53512485958697f64, b1: -2.69169618940638f64, b2: 1.19839281085285f64, a1: -1.69065929318241f64, a2: 0.73248077421585f64 }
+}
+
+priv fn highpass_stage() -> BiquadCoefficients {
+    BiquadCoefficients { b0: 1.0f64, b1: -2.0f64, b2: 1.0f64, a1: -1.99004745483398f64, a2: 0.99007225036621f64 }
+}
+
+priv fn weighting_step(coefficients: BiquadCoefficients, mut memory: BiquadMemory, sample: f64) -> f64 {
+    let output = coefficients.b0 * sample + memory.first
+    memory.first = coefficients.b1 * sample - coefficients.a1 * output + memory.second
+    memory.second = coefficients.b2 * sample - coefficients.a2 * output
+    output
+}
+
+priv fn oversampled_peak(history: [f32], channel: u64, newest: u64) -> f32 {
+    let base = channel * TRUE_PEAK_TAPS
+    let peak = 0.0f32
+    for phase in 0u64..TRUE_PEAK_PHASES {
+        let value = 0.0f32
+        for tap in 0u64..TRUE_PEAK_TAPS {
+            value += TRUE_PEAK_FILTER[phase * TRUE_PEAK_TAPS + tap] * history[base + (newest + TRUE_PEAK_TAPS - tap) % TRUE_PEAK_TAPS]
+        }
+        peak = std.f32.max(peak, std.f32.abs(value))
+    }
+    peak
+}
+
+priv fn loudness_of_energy(energy: f64) -> f32 {
+    if !(energy > 0.0f64) {
+        return SILENCE_DB
+    }
+    std.f32.max((LOUDNESS_OFFSET + 10.0f64 * std.f64.log10(energy)).to_f32(), SILENCE_DB)
+}
+
+priv fn recent_energy(meter: LoudnessMeter, count: u64) -> f64 {
+    let sum = 0.0f64
+    for age in 0u64..count {
+        sum += meter.blocks[(meter.block_count - 1u64 - age) % SHORT_TERM_BLOCKS]
+    }
+    sum / count.to_f64()
+}
+
+priv fn histogram_bin(lufs: f64) -> u64 {
+    let position = (lufs - ABSOLUTE_GATE_LUFS) * HISTOGRAM_BINS_PER_LU
+    std.num.min(std.f64.max(position, 0.0f64).to_u64(), HISTOGRAM_BINS - 1u64)
+}
+
+priv fn mean_energy_from(meter: LoudnessMeter, first_bin: u64) -> f64 {
+    let count = 0u64
+    let energy = 0.0f64
+    for bin in first_bin..HISTOGRAM_BINS {
+        count += meter.gated_counts[bin]
+        energy += meter.gated_energy[bin]
+    }
+    if count == 0u64 { 0.0f64 } else { energy / count.to_f64() }
+}
+
+priv fn gate_block(mut meter: LoudnessMeter, energy: f64) {
+    if !(energy > 0.0f64) {
+        return
+    }
+    let lufs = LOUDNESS_OFFSET + 10.0f64 * std.f64.log10(energy)
+    if !(lufs > ABSOLUTE_GATE_LUFS) {
+        return
+    }
+    let bin = histogram_bin(lufs)
+    meter.gated_counts[bin] += 1u64
+    meter.gated_energy[bin] += energy
+    let ungated = mean_energy_from(meter, 0u64)
+    let threshold = LOUDNESS_OFFSET + 10.0f64 * std.f64.log10(ungated) - RELATIVE_GATE_LU
+    meter.reading.integrated_lufs = loudness_of_energy(mean_energy_from(meter, histogram_bin(threshold)))
+}
+
+priv fn close_block(mut meter: LoudnessMeter) {
+    meter.blocks[meter.block_count % SHORT_TERM_BLOCKS] = meter.block_energy / BLOCK_FRAMES.to_f64()
+    meter.block_count += 1u64
+    meter.block_energy = 0.0
+    meter.block_frames = 0u64
+    if meter.block_count >= MOMENTARY_BLOCKS {
+        let energy = recent_energy(meter, MOMENTARY_BLOCKS)
+        meter.reading.momentary_lufs = loudness_of_energy(energy)
+        gate_block(mut meter, energy)
+    }
+    if meter.block_count >= SHORT_TERM_BLOCKS {
+        meter.reading.short_term_lufs = loudness_of_energy(recent_energy(meter, SHORT_TERM_BLOCKS))
+    }
+}
+
+pub fn LoudnessMeter.process(mut meter: LoudnessMeter, samples: [f32]) {
+    let shelf = shelf_stage()
+    let highpass = highpass_stage()
+    let count = meter.channels.len()
+    for frame in 0u64..samples.len() / count {
+        for channel in 0u64..count {
+            let sample = finite_signal(samples[frame * count + channel])
+            meter.history[channel * TRUE_PEAK_TAPS + meter.history_position] = sample
+            let peak = std.f32.max(std.f32.abs(sample), oversampled_peak(meter.history.view_of(), channel, meter.history_position))
+            meter.true_peak = std.f32.max(meter.true_peak, peak)
+            let shelved = weighting_step(shelf, mut meter.channels[channel].shelf, sample.to_f64())
+            let weighted = weighting_step(highpass, mut meter.channels[channel].highpass, shelved)
+            meter.block_energy += meter.channels[channel].weight * weighted * weighted
+        }
+        meter.history_position = (meter.history_position + 1u64) % TRUE_PEAK_TAPS
+        meter.block_frames += 1u64
+        if meter.block_frames == BLOCK_FRAMES {
+            close_block(mut meter)
+        }
+    }
+    meter.reading.true_peak_dbtp = linear_to_db(meter.true_peak)
+}

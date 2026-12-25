@@ -1,0 +1,429 @@
+namespace bobs.mix;
+
+priv const FFT_SIZE: u64 = 1_024u64
+priv const FFT_HALF: u64 = 512u64
+priv const BIN_COUNT: u64 = 513u64
+priv const WINDOW_FRAMES: u64 = 960u64
+priv const MINIMUM_SUBWINDOW_QUANTA: u64 = 15u64
+priv const MINIMUM_SUBWINDOWS: u64 = 10u64
+priv const WARMUP_QUANTA: u64 = 2u64
+priv const UNSEEN_POWER: f32 = 1_000_000_000_000_000_000_000_000_000_000.0
+priv const AUDIBLE_FRAME_POWER: f32 = 0.000000001
+priv const TINY_NOISE_POWER: f32 = 0.000000000000000000000000000001
+priv const PERIODOGRAM_SMOOTHING: f32 = 0.8
+priv const MINIMUM_BIAS: f32 = 2.5
+priv const DECISION_DIRECTED_WEIGHT: f32 = 0.96
+priv const SPEECH_RELEASE: f32 = 0.9
+priv const SPEECH_LOW_BIN: u64 = 4u64
+priv const SPEECH_HIGH_BIN: u64 = 171u64
+priv const TONE_LOW_BIN: u64 = 6u64
+priv const TONE_HIGH_BIN: u64 = 107u64
+priv const TONE_GUARD_BINS: u64 = 6u64
+priv const TONE_REACH_BINS: u64 = 18u64
+priv const TONE_PROMINENCE: f32 = 4.0
+priv const TONE_PROTECTION_QUANTA: u64 = 1_000u64
+priv const DEFAULT_SUPPRESS_DB: f32 = -30.0
+priv const DEEPEST_SUPPRESS_DB: f32 = -60.0
+priv const DEFAULT_VAD_THRESHOLD: f32 = 0.35
+
+@derive(Copy, Eq, Show)
+pub enum NoiseSuppressMethod {
+    SpectralFast
+    SpectralQuality
+}
+
+@derive(Copy)
+pub struct NoiseSuppressParams {
+    pub method: NoiseSuppressMethod = NoiseSuppressMethod.SpectralQuality
+    pub suppress_db: f32 = -30.0
+    pub vad_threshold: f32 = 0.35
+    pub enabled: bool = true
+}
+
+struct SpectralBuffers {
+    window: Vec<f32> = []
+    twiddle_cosine: Vec<f32> = []
+    twiddle_sine: Vec<f32> = []
+    reversed: Vec<u64> = []
+    real: Vec<f32> = []
+    imaginary: Vec<f32> = []
+    history: Vec<f32> = []
+    overlap: Vec<f32> = []
+}
+
+struct NoiseTracker {
+    power: Vec<f32> = []
+    smoothed: Vec<f32> = []
+    running_minimum: Vec<f32> = []
+    past_minimum: Vec<f32> = []
+    minimum_ring: Vec<f32> = []
+    noise: Vec<f32> = []
+    effective_noise: Vec<f32> = []
+    prefix: Vec<f64> = []
+    tone_age: Vec<u64> = []
+    audible_quanta: u64 = 0u64
+    ring_position: u64 = 0u64
+    speech: f32 = 0.0
+}
+
+struct GainEstimator {
+    band_of_bin: Vec<u64> = []
+    band_power: Vec<f32> = []
+    band_noise: Vec<f32> = []
+    clean_ratio: Vec<f32> = []
+    raw_gain: Vec<f32> = []
+    gain: Vec<f32> = []
+    band_count: u64 = 0u64
+}
+
+pub struct NoiseSuppressor {
+    priv params: NoiseSuppressParams = NoiseSuppressParams {}
+    priv floor_gain: f32 = 1.0
+    priv spectral: SpectralBuffers = SpectralBuffers {}
+    priv tracker: NoiseTracker = NoiseTracker {}
+    priv estimator: GainEstimator = GainEstimator {}
+}
+
+priv fn bit_reversed(index: u64, bits: u64) -> u64 {
+    let reversed = 0u64
+    for bit in 0u64..bits {
+        reversed = (reversed << 1u64) | ((index >> bit) & 1u64)
+    }
+    reversed
+}
+
+priv fn bark_of_bin(bin: u64) -> f64 {
+    let hertz = bin.to_f64() * SAMPLE_RATE_HZ.to_u64().to_f64() / FFT_SIZE.to_f64()
+    let high = hertz / 7_500.0f64
+    13.0f64 * std.f64.atan(0.00076f64 * hertz) + 3.5f64 * std.f64.atan(high * high)
+}
+
+priv fn spectral_buffers() -> SpectralBuffers {
+    let window: Vec<f32> = Vec.with_capacity(WINDOW_FRAMES)
+    for frame in 0u64..WINDOW_FRAMES {
+        window.push(std.f64.sin(std.f64.PI * (frame.to_f64() + 0.5f64) / WINDOW_FRAMES.to_f64()).to_f32())
+    }
+    let twiddle_cosine: Vec<f32> = Vec.with_capacity(FFT_HALF)
+    let twiddle_sine: Vec<f32> = Vec.with_capacity(FFT_HALF)
+    for step in 0u64..FFT_HALF {
+        let angle = -std.f64.TAU * step.to_f64() / FFT_SIZE.to_f64()
+        twiddle_cosine.push(std.f64.cos(angle).to_f32())
+        twiddle_sine.push(std.f64.sin(angle).to_f32())
+    }
+    let reversed: Vec<u64> = Vec.with_capacity(FFT_SIZE)
+    for index in 0u64..FFT_SIZE {
+        reversed.push(bit_reversed(index, 10u64))
+    }
+    SpectralBuffers {
+        window,
+        twiddle_cosine,
+        twiddle_sine,
+        reversed,
+        real: Vec.filled(FFT_SIZE, 0.0f32),
+        imaginary: Vec.filled(FFT_SIZE, 0.0f32),
+        history: Vec.filled(QUANTUM_SAMPLES, 0.0f32),
+        overlap: Vec.filled(QUANTUM_SAMPLES, 0.0f32)
+    }
+}
+
+priv fn noise_tracker() -> NoiseTracker {
+    NoiseTracker {
+        power: Vec.filled(BIN_COUNT, 0.0f32),
+        smoothed: Vec.filled(BIN_COUNT, 0.0f32),
+        running_minimum: Vec.filled(BIN_COUNT, UNSEEN_POWER),
+        past_minimum: Vec.filled(BIN_COUNT, UNSEEN_POWER),
+        minimum_ring: Vec.filled(BIN_COUNT * MINIMUM_SUBWINDOWS, UNSEEN_POWER),
+        noise: Vec.filled(BIN_COUNT, 0.0f32),
+        effective_noise: Vec.filled(BIN_COUNT, 0.0f32),
+        prefix: Vec.filled(BIN_COUNT + 1u64, 0.0f64),
+        tone_age: Vec.filled(BIN_COUNT, 0u64)
+    }
+}
+
+priv fn gain_estimator() -> GainEstimator {
+    let band_of_bin: Vec<u64> = Vec.with_capacity(BIN_COUNT)
+    for bin in 0u64..BIN_COUNT {
+        band_of_bin.push(bark_of_bin(bin).to_u64())
+    }
+    let band_count = band_of_bin[BIN_COUNT - 1u64] + 1u64
+    GainEstimator {
+        band_of_bin,
+        band_power: Vec.filled(band_count, 0.0f32),
+        band_noise: Vec.filled(band_count, 0.0f32),
+        clean_ratio: Vec.filled(BIN_COUNT, 0.0f32),
+        raw_gain: Vec.filled(BIN_COUNT, 1.0f32),
+        gain: Vec.filled(BIN_COUNT, 1.0f32),
+        band_count
+    }
+}
+
+pub fn NoiseSuppressor.new(params: NoiseSuppressParams) -> NoiseSuppressor {
+    let suppress_db = bounded(params.suppress_db, DEEPEST_SUPPRESS_DB, 0.0, DEFAULT_SUPPRESS_DB)
+    let vad_threshold = bounded(params.vad_threshold, 0.0, 1.0, DEFAULT_VAD_THRESHOLD)
+    NoiseSuppressor {
+        params: NoiseSuppressParams { method: params.method, suppress_db, vad_threshold, enabled: params.enabled },
+        floor_gain: db_to_linear(suppress_db),
+        spectral: spectral_buffers(),
+        tracker: noise_tracker(),
+        estimator: gain_estimator()
+    }
+}
+
+pub fn NoiseSuppressor.latency_frames(suppressor: NoiseSuppressor) -> u64 {
+    if suppressor.params.enabled { QUANTUM_FRAMES } else { 0u64 }
+}
+
+pub fn NoiseSuppressor.speech_probability(suppressor: NoiseSuppressor) -> f32 {
+    suppressor.tracker.speech
+}
+
+priv fn transform(mut spectral: SpectralBuffers) {
+    for index in 0u64..FFT_SIZE {
+        let partner = spectral.reversed[index]
+        if partner > index {
+            let real = spectral.real[index]
+            let imaginary = spectral.imaginary[index]
+            spectral.real[index] = spectral.real[partner]
+            spectral.imaginary[index] = spectral.imaginary[partner]
+            spectral.real[partner] = real
+            spectral.imaginary[partner] = imaginary
+        }
+    }
+    let half: u64 = 1u64
+    while half < FFT_SIZE {
+        let stride = FFT_HALF / half
+        let group: u64 = 0u64
+        while group < FFT_SIZE {
+            for offset in 0u64..half {
+                let cosine = spectral.twiddle_cosine[offset * stride]
+                let sine = spectral.twiddle_sine[offset * stride]
+                let low = group + offset
+                let high = low + half
+                let real = spectral.real[high] * cosine - spectral.imaginary[high] * sine
+                let imaginary = spectral.real[high] * sine + spectral.imaginary[high] * cosine
+                spectral.real[high] = spectral.real[low] - real
+                spectral.imaginary[high] = spectral.imaginary[low] - imaginary
+                spectral.real[low] += real
+                spectral.imaginary[low] += imaginary
+            }
+            group += half + half
+        }
+        half += half
+    }
+}
+
+priv fn analyze(mut spectral: SpectralBuffers, block: [f32]) {
+    for frame in 0u64..QUANTUM_FRAMES {
+        let early = spectral.window[frame]
+        let late = spectral.window[QUANTUM_FRAMES + frame]
+        let left = frame * CHANNEL_COUNT
+        let right = left + 1u64
+        let new_left = finite_signal(block[left])
+        let new_right = finite_signal(block[right])
+        spectral.real[frame] = spectral.history[left] * early
+        spectral.imaginary[frame] = spectral.history[right] * early
+        spectral.real[QUANTUM_FRAMES + frame] = new_left * late
+        spectral.imaginary[QUANTUM_FRAMES + frame] = new_right * late
+        spectral.history[left] = new_left
+        spectral.history[right] = new_right
+    }
+    for index in WINDOW_FRAMES..FFT_SIZE {
+        spectral.real[index] = 0.0
+        spectral.imaginary[index] = 0.0
+    }
+    transform(mut spectral)
+}
+
+priv fn mirrored_bin(bin: u64) -> u64 {
+    (FFT_SIZE - bin) % FFT_SIZE
+}
+
+priv fn measure_power(spectral: SpectralBuffers, mut tracker: NoiseTracker) -> f32 {
+    let total = 0.0f32
+    for bin in 0u64..BIN_COUNT {
+        let mirror = mirrored_bin(bin)
+        let power = 0.5 * (spectral.real[bin] * spectral.real[bin] + spectral.imaginary[bin] * spectral.imaginary[bin]
+            + spectral.real[mirror] * spectral.real[mirror] + spectral.imaginary[mirror] * spectral.imaginary[mirror])
+        tracker.power[bin] = power
+        total += power
+    }
+    total
+}
+
+priv fn rotate_minimum_ring(mut tracker: NoiseTracker) {
+    let row = tracker.ring_position * BIN_COUNT
+    for bin in 0u64..BIN_COUNT {
+        tracker.minimum_ring[row + bin] = tracker.running_minimum[bin]
+        tracker.running_minimum[bin] = tracker.smoothed[bin]
+        let lowest = UNSEEN_POWER
+        for slot in 0u64..MINIMUM_SUBWINDOWS {
+            lowest = std.f32.min(lowest, tracker.minimum_ring[slot * BIN_COUNT + bin])
+        }
+        tracker.past_minimum[bin] = lowest
+    }
+    tracker.ring_position = (tracker.ring_position + 1u64) % MINIMUM_SUBWINDOWS
+}
+
+priv fn track_noise(mut tracker: NoiseTracker) {
+    let first = tracker.audible_quanta == 0u64
+    for bin in 0u64..BIN_COUNT {
+        tracker.smoothed[bin] = if first {
+            tracker.power[bin]
+        } else {
+            tracker.power[bin] + PERIODOGRAM_SMOOTHING * (tracker.smoothed[bin] - tracker.power[bin])
+        }
+    }
+    tracker.audible_quanta += 1u64
+    if tracker.audible_quanta <= WARMUP_QUANTA {
+        return
+    }
+    for bin in 0u64..BIN_COUNT {
+        tracker.running_minimum[bin] = std.f32.min(tracker.running_minimum[bin], tracker.smoothed[bin])
+        tracker.noise[bin] = MINIMUM_BIAS * std.f32.min(tracker.running_minimum[bin], tracker.past_minimum[bin])
+    }
+    if (tracker.audible_quanta - WARMUP_QUANTA) % MINIMUM_SUBWINDOW_QUANTA == 0u64 {
+        rotate_minimum_ring(mut tracker)
+    }
+}
+
+priv fn mean_between(prefix: [f64], first: u64, end: u64) -> f64 {
+    (prefix[end] - prefix[first]) / (end - first).to_f64()
+}
+
+priv fn protect_tones(mut tracker: NoiseTracker) {
+    for bin in 0u64..BIN_COUNT {
+        tracker.prefix[bin + 1u64] = tracker.prefix[bin] + tracker.noise[bin].to_f64()
+        tracker.effective_noise[bin] = tracker.noise[bin]
+    }
+    for bin in TONE_LOW_BIN..=TONE_HIGH_BIN {
+        let below_first = if bin > TONE_REACH_BINS { bin - TONE_REACH_BINS } else { 1u64 }
+        let below_end = std.num.max(if bin > TONE_GUARD_BINS { bin - TONE_GUARD_BINS } else { 0u64 }, below_first + 1u64)
+        let above_first = bin + TONE_GUARD_BINS
+        let above_end = bin + TONE_REACH_BINS
+        let neighbourhood = std.f64.min(
+            mean_between(tracker.prefix.view_of(), below_first, below_end),
+            mean_between(tracker.prefix.view_of(), above_first, above_end)
+        )
+        let ceiling = TONE_PROMINENCE * neighbourhood.to_f32()
+        if tracker.noise[bin] <= ceiling {
+            tracker.tone_age[bin] = 0u64
+        } else if tracker.tone_age[bin] < TONE_PROTECTION_QUANTA {
+            tracker.tone_age[bin] += 1u64
+            tracker.effective_noise[bin] = std.f32.max(ceiling, 0.0)
+        }
+    }
+}
+
+priv fn detect_speech(mut tracker: NoiseTracker) {
+    let signal = 0.0f32
+    let noise = 0.0f32
+    for bin in SPEECH_LOW_BIN..SPEECH_HIGH_BIN {
+        signal += tracker.power[bin]
+        noise += tracker.effective_noise[bin]
+    }
+    let excess = if noise > TINY_NOISE_POWER {
+        std.f32.max(signal / noise - 1.0, 0.0)
+    } else if signal > TINY_NOISE_POWER {
+        1_000_000.0f32
+    } else {
+        0.0f32
+    }
+    let probability = std.f32.min(excess / (excess + 1.0), 1.0)
+    tracker.speech = std.f32.max(probability, tracker.speech * SPEECH_RELEASE)
+}
+
+priv fn wiener_gain(power: f32, noise: f32, mut clean_ratio: f32) -> f32 {
+    if !(noise > TINY_NOISE_POWER) {
+        clean_ratio = 1.0
+        return 1.0
+    }
+    let posterior = std.f32.min(power / noise, 1_000_000.0)
+    let prior = DECISION_DIRECTED_WEIGHT * clean_ratio + (1.0 - DECISION_DIRECTED_WEIGHT) * std.f32.max(posterior - 1.0, 0.0)
+    let gain = prior / (prior + 1.0)
+    clean_ratio = gain * gain * posterior
+    gain
+}
+
+priv fn estimate_bin_gains(mut estimator: GainEstimator, tracker: NoiseTracker) {
+    for bin in 0u64..BIN_COUNT {
+        estimator.raw_gain[bin] = wiener_gain(tracker.power[bin], tracker.effective_noise[bin], mut estimator.clean_ratio[bin])
+    }
+}
+
+priv fn estimate_band_gains(mut estimator: GainEstimator, tracker: NoiseTracker) {
+    for band in 0u64..estimator.band_count {
+        estimator.band_power[band] = 0.0
+        estimator.band_noise[band] = 0.0
+    }
+    for bin in 0u64..BIN_COUNT {
+        let band = estimator.band_of_bin[bin]
+        estimator.band_power[band] += tracker.power[bin]
+        estimator.band_noise[band] += tracker.effective_noise[bin]
+    }
+    for band in 0u64..estimator.band_count {
+        estimator.band_power[band] = wiener_gain(estimator.band_power[band], estimator.band_noise[band], mut estimator.clean_ratio[band])
+    }
+    for bin in 0u64..BIN_COUNT {
+        estimator.raw_gain[bin] = estimator.band_power[estimator.band_of_bin[bin]]
+    }
+}
+
+priv fn shape_gains(mut estimator: GainEstimator, floor_gain: f32, speech_weight: f32) {
+    for bin in 0u64..BIN_COUNT {
+        let below = if bin > 0u64 { bin - 1u64 } else { bin }
+        let above = std.num.min(bin + 1u64, BIN_COUNT - 1u64)
+        let smoothed = 0.25 * estimator.raw_gain[below] + 0.5 * estimator.raw_gain[bin] + 0.25 * estimator.raw_gain[above]
+        let floored = std.f32.clamp(smoothed, floor_gain, 1.0)
+        estimator.gain[bin] = floor_gain + (floored - floor_gain) * speech_weight
+    }
+}
+
+priv fn scale_bin(mut spectral: SpectralBuffers, bin: u64, gain: f32) {
+    spectral.real[bin] *= gain
+    spectral.imaginary[bin] *= gain
+}
+
+priv fn synthesize(mut spectral: SpectralBuffers, gain: [f32], mut block: [f32]) {
+    for bin in 0u64..BIN_COUNT {
+        scale_bin(mut spectral, bin, gain[bin])
+        if bin > 0u64 && bin < FFT_HALF {
+            scale_bin(mut spectral, FFT_SIZE - bin, gain[bin])
+        }
+    }
+    for index in 0u64..FFT_SIZE {
+        spectral.imaginary[index] = -spectral.imaginary[index]
+    }
+    transform(mut spectral)
+    let scale: f32 = 1.0 / FFT_SIZE.to_f32()
+    for frame in 0u64..QUANTUM_FRAMES {
+        let early = spectral.window[frame] * scale
+        let late = spectral.window[QUANTUM_FRAMES + frame] * scale
+        let left = frame * CHANNEL_COUNT
+        let right = left + 1u64
+        block[left] = spectral.overlap[left] + spectral.real[frame] * early
+        block[right] = spectral.overlap[right] - spectral.imaginary[frame] * early
+        spectral.overlap[left] = spectral.real[QUANTUM_FRAMES + frame] * late
+        spectral.overlap[right] = -spectral.imaginary[QUANTUM_FRAMES + frame] * late
+    }
+}
+
+pub fn NoiseSuppressor.process(mut suppressor: NoiseSuppressor, mut block: [f32]) {
+    if !suppressor.params.enabled {
+        return
+    }
+    analyze(mut suppressor.spectral, block)
+    let frame_power = measure_power(suppressor.spectral, mut suppressor.tracker)
+    if frame_power > AUDIBLE_FRAME_POWER {
+        track_noise(mut suppressor.tracker)
+        protect_tones(mut suppressor.tracker)
+        detect_speech(mut suppressor.tracker)
+    }
+    match suppressor.params.method {
+        .SpectralFast => estimate_band_gains(mut suppressor.estimator, suppressor.tracker)
+        .SpectralQuality => estimate_bin_gains(mut suppressor.estimator, suppressor.tracker)
+    }
+    let threshold = suppressor.params.vad_threshold
+    let speech_weight: f32 = if threshold > 0.0 { std.f32.min(suppressor.tracker.speech / threshold, 1.0) } else { 1.0 }
+    shape_gains(mut suppressor.estimator, suppressor.floor_gain, speech_weight)
+    synthesize(mut suppressor.spectral, suppressor.estimator.gain.view_of(), mut block)
+}

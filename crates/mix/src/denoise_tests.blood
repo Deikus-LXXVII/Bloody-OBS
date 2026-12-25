@@ -1,0 +1,180 @@
+namespace bobs.mix;
+
+priv const NOISE_AMPLITUDE: f32 = 0.02
+priv const TONE_AMPLITUDE: f32 = 0.2
+
+@derive(Copy)
+priv enum Background {
+    Silence
+    White
+    Pink
+}
+
+@derive(Copy)
+priv struct Signal {
+    seed: u64 = 0x2545F4914F6CDD1Du64
+    slow: f32 = 0.0
+    medium: f32 = 0.0
+    fast: f32 = 0.0
+    frame: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct Levels {
+    input_power: f64 = 0.0
+    output_power: f64 = 0.0
+    tone_sine: f64 = 0.0
+    tone_cosine: f64 = 0.0
+    frames: u64 = 0u64
+}
+
+priv fn white_sample(mut signal: Signal) -> f32 {
+    signal.seed = signal.seed ^ (signal.seed << 13u64)
+    signal.seed = signal.seed ^ (signal.seed >> 7u64)
+    signal.seed = signal.seed ^ (signal.seed << 17u64)
+    (signal.seed >> 40u64).to_f32() / 8_388_608.0 - 1.0
+}
+
+priv fn background_sample(mut signal: Signal, background: Background) -> f32 {
+    match background {
+        .Silence => 0.0
+        .White => NOISE_AMPLITUDE * white_sample(mut signal)
+        .Pink => {
+            let white = white_sample(mut signal)
+            signal.slow = 0.99765 * signal.slow + white * 0.0990460
+            signal.medium = 0.96300 * signal.medium + white * 0.2965164
+            signal.fast = 0.57000 * signal.fast + white * 1.0526913
+            NOISE_AMPLITUDE * 0.25 * (signal.slow + signal.medium + signal.fast + white * 0.1848)
+        }
+    }
+}
+
+priv fn tone_phase(frame: u64) -> f32 {
+    (frame % 48u64).to_f32() / 48.0 * std.f32.TAU
+}
+
+priv fn run_signal(mut suppressor: NoiseSuppressor, mut signal: Signal, background: Background, tone: f32, quanta: u64, measured_from: u64) -> Levels {
+    let block: Vec<f32> = Vec.filled(QUANTUM_SAMPLES, 0.0f32)
+    let levels = Levels {}
+    for quantum in 0u64..quanta {
+        let input_power = 0.0f64
+        for frame in 0u64..QUANTUM_FRAMES {
+            let sample = background_sample(mut signal, background) + tone * std.f32.sin(tone_phase(signal.frame))
+            signal.frame += 1u64
+            block[frame * CHANNEL_COUNT] = sample
+            block[frame * CHANNEL_COUNT + 1u64] = sample
+            input_power += sample.to_f64() * sample.to_f64()
+        }
+        suppressor.process(mut block.items.slice_mut(0u64, QUANTUM_SAMPLES))
+        if quantum >= measured_from {
+            levels.input_power += input_power
+            for frame in 0u64..QUANTUM_FRAMES {
+                let sample = block[frame * CHANNEL_COUNT].to_f64()
+                assert std.f32.abs(block[frame * CHANNEL_COUNT + 1u64] - block[frame * CHANNEL_COUNT]) < 0.00001
+                let phase = tone_phase(levels.frames).to_f64()
+                levels.output_power += sample * sample
+                levels.tone_sine += sample * std.f64.sin(phase)
+                levels.tone_cosine += sample * std.f64.cos(phase)
+                levels.frames += 1u64
+            }
+        }
+    }
+    levels
+}
+
+priv fn attenuation_db(levels: Levels) -> f64 {
+    10.0f64 * std.f64.log10(levels.input_power / levels.output_power)
+}
+
+priv fn tone_loss_db(levels: Levels, amplitude: f32) -> f64 {
+    let measured = 2.0f64 / levels.frames.to_f64() * std.f64.sqrt(levels.tone_sine * levels.tone_sine + levels.tone_cosine * levels.tone_cosine)
+    -20.0f64 * std.f64.log10(measured / amplitude.to_f64())
+}
+
+priv fn check_noise_and_tone(method: NoiseSuppressMethod, background: Background) {
+    let suppressor = NoiseSuppressor.new(NoiseSuppressParams { method })
+    let signal = Signal {}
+    let noise_only = run_signal(mut suppressor, mut signal, background, 0.0, 300u64, 200u64)
+    assert attenuation_db(noise_only) >= 15.0f64
+    let with_tone = run_signal(mut suppressor, mut signal, background, TONE_AMPLITUDE, 100u64, 10u64)
+    assert std.f64.abs(tone_loss_db(with_tone, TONE_AMPLITUDE)) < 1.5f64
+    let after = run_signal(mut suppressor, mut signal, background, 0.0, 200u64, 100u64)
+    assert attenuation_db(after) >= 15.0f64
+}
+
+test "quality suppression removes a white noise floor and keeps a speech band tone" {
+    check_noise_and_tone(NoiseSuppressMethod.SpectralQuality, Background.White)
+}
+
+test "quality suppression removes a pink noise floor and keeps a speech band tone" {
+    check_noise_and_tone(NoiseSuppressMethod.SpectralQuality, Background.Pink)
+}
+
+test "fast suppression removes a white noise floor and keeps a speech band tone" {
+    check_noise_and_tone(NoiseSuppressMethod.SpectralFast, Background.White)
+}
+
+test "fast suppression removes a pink noise floor and keeps a speech band tone" {
+    check_noise_and_tone(NoiseSuppressMethod.SpectralFast, Background.Pink)
+}
+
+priv fn check_tone_from_the_start(method: NoiseSuppressMethod, background: Background) {
+    let suppressor = NoiseSuppressor.new(NoiseSuppressParams { method })
+    let signal = Signal {}
+    let levels = run_signal(mut suppressor, mut signal, background, TONE_AMPLITUDE, 400u64, 300u64)
+    assert std.f64.abs(tone_loss_db(levels, TONE_AMPLITUDE)) < 1.5f64
+}
+
+test "a tone that is present before any noise is learned is not mistaken for noise" {
+    check_tone_from_the_start(NoiseSuppressMethod.SpectralQuality, Background.Silence)
+    check_tone_from_the_start(NoiseSuppressMethod.SpectralQuality, Background.White)
+    check_tone_from_the_start(NoiseSuppressMethod.SpectralFast, Background.Silence)
+    check_tone_from_the_start(NoiseSuppressMethod.SpectralFast, Background.White)
+}
+
+test "the suppression depth limits how far noise is pushed down" {
+    let suppressor = NoiseSuppressor.new(NoiseSuppressParams { suppress_db: -12.0 })
+    let signal = Signal {}
+    let levels = run_signal(mut suppressor, mut signal, Background.White, 0.0, 300u64, 200u64)
+    assert attenuation_db(levels) > 9.0f64 && attenuation_db(levels) <= 12.1f64
+}
+
+priv fn check_one_quantum_delay(params: NoiseSuppressParams, delay_frames: u64) {
+    let suppressor = NoiseSuppressor.new(params)
+    let signal = Signal {}
+    let original: Vec<f32> = Vec.with_capacity(20u64 * QUANTUM_SAMPLES)
+    for _ in 0u64..20u64 * QUANTUM_SAMPLES {
+        original.push(white_sample(mut signal) * 0.5)
+    }
+    let processed = original.clone()
+    for quantum in 0u64..20u64 {
+        let start = quantum * QUANTUM_SAMPLES
+        suppressor.process(mut processed.items.slice_mut(start, start + QUANTUM_SAMPLES))
+    }
+    assert suppressor.latency_frames() == delay_frames
+    for index in delay_frames * CHANNEL_COUNT..processed.len() {
+        assert std.f32.abs(processed[index] - original[index - delay_frames * CHANNEL_COUNT]) < 0.00001
+    }
+}
+
+test "zero depth reconstructs the input one quantum later" {
+    check_one_quantum_delay(NoiseSuppressParams { suppress_db: 0.0 }, QUANTUM_FRAMES)
+}
+
+test "a disabled suppressor leaves the signal untouched and adds no delay" {
+    check_one_quantum_delay(NoiseSuppressParams { enabled: false }, 0u64)
+}
+
+test "non finite samples and parameters do not poison the suppressor" {
+    let suppressor = NoiseSuppressor.new(NoiseSuppressParams { suppress_db: std.f32.NAN, vad_threshold: std.f32.INFINITY })
+    let block: Vec<f32> = Vec.filled(QUANTUM_SAMPLES, 0.1f32)
+    block[0u64] = std.f32.NAN
+    block[1u64] = std.f32.INFINITY
+    block[2u64] = std.f32.MAX
+    for _ in 0u64..50u64 {
+        suppressor.process(mut block.items.slice_mut(0u64, QUANTUM_SAMPLES))
+        for index in 0u64..QUANTUM_SAMPLES {
+            assert std.f32.is_finite(block[index])
+        }
+    }
+}
