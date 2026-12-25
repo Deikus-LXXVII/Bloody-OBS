@@ -1,0 +1,355 @@
+namespace bobs.engine;
+
+pub const SNAPSHOT_BUFFERS: u64 = 3u64
+pub const MAX_LATCHED_SOURCES: u64 = 256u64
+
+pub struct SnapshotLink {
+    fresh: std.sync.Channel<bobs.compose.SceneSnapshot>
+    spare: std.sync.Channel<bobs.compose.SceneSnapshot>
+    capacity: bobs.compose.SnapshotCapacity
+}
+
+pub fn SnapshotLink.open(capacity: bobs.compose.SnapshotCapacity) -> SnapshotLink {
+    let fresh = std.sync.Channel.new<bobs.compose.SceneSnapshot>(SNAPSHOT_BUFFERS)
+    let spare = std.sync.Channel.new<bobs.compose.SceneSnapshot>(SNAPSHOT_BUFFERS)
+    for _ in 1u64..SNAPSHOT_BUFFERS {
+        let _ = spare.try_send(bobs.compose.SceneSnapshot.with_capacity(capacity))
+    }
+    SnapshotLink { fresh, spare, capacity }
+}
+
+pub fn SnapshotLink.reader_buffer(link: SnapshotLink) -> bobs.compose.SceneSnapshot {
+    bobs.compose.SceneSnapshot.with_capacity(link.capacity)
+}
+
+pub fn SnapshotLink.publish(link: SnapshotLink, doc: bobs.doc.Document, bindings: [bobs.compose.SourceBinding], targets: bobs.compose.RenderTargets) -> bool {
+    match move link.spare.try_recv() {
+        .Ok(buffer) => {
+            bobs.compose.build_snapshot(doc, mut buffer)
+            buffer.targets.copy_from(targets)
+            buffer.bindings.clear()
+            for binding in bindings {
+                buffer.bindings.push(binding)
+            }
+            link.fresh.try_send(move buffer).is_ok()
+        }
+        .Err(_) => false
+    }
+}
+
+pub fn latest_snapshot(link: SnapshotLink, mut current: bobs.compose.SceneSnapshot) -> bool {
+    let changed = false
+    loop (draining: bool = true) {
+        if !draining {
+            break changed
+        }
+        match move link.fresh.try_recv() {
+            .Ok(newer) => {
+                let older = std.mem.replace(mut current, move newer)
+                let _ = link.spare.try_send(move older)
+                changed = true
+                continue(true)
+            }
+            .Err(_) => continue(false)
+        }
+    }
+}
+
+pub fn SnapshotLink.close(move link: SnapshotLink) {
+    let SnapshotLink { fresh, spare, .. } = link
+    std.sync.Channel.release(move fresh)
+    std.sync.Channel.release(move spare)
+}
+
+@derive(Copy)
+pub struct RetryPolicy {
+    pub max_attempts: u32 = 20u32
+    pub base_delay_ns: u64 = 2000000000u64
+}
+
+@derive(Copy, Eq)
+pub enum OutputState {
+    Idle
+    Starting { since_ns: u64 }
+    Live { since_ns: u64 }
+    Reconnecting { attempt: u32, retry_at_ns: u64, connecting: bool }
+    Stopping { since_ns: u64 }
+    Failed { code: u32 }
+}
+
+@derive(Copy, Eq)
+pub enum OutputEvent {
+    Start
+    Connected
+    Lost { code: u32 }
+    RetryDue
+    Stop
+    Flushed
+}
+
+pub fn OutputState.step(state: OutputState, event: OutputEvent, now_ns: u64, policy: RetryPolicy) -> OutputState {
+    match state {
+        .Idle => if event is .Start { OutputState.Starting { since_ns: now_ns } } else { state }
+        .Failed { .. } => match event {
+            .Start => OutputState.Starting { since_ns: now_ns }
+            .Stop => OutputState.Idle
+            _ => state
+        }
+        .Starting { .. } => match event {
+            .Connected => OutputState.Live { since_ns: now_ns }
+            .Lost { code } => OutputState.Failed { code }
+            .Stop => OutputState.Stopping { since_ns: now_ns }
+            _ => state
+        }
+        .Live { .. } => match event {
+            .Lost { code } => if policy.max_attempts == 0u32 {
+                OutputState.Failed { code }
+            } else {
+                OutputState.Reconnecting { attempt: 1u32, retry_at_ns: now_ns + policy.base_delay_ns, connecting: false }
+            }
+            .Stop => OutputState.Stopping { since_ns: now_ns }
+            _ => state
+        }
+        .Reconnecting { attempt, retry_at_ns, connecting } => match event {
+            .RetryDue => if !connecting && now_ns >= retry_at_ns { OutputState.Reconnecting { attempt, retry_at_ns, connecting: true } } else { state }
+            .Connected => if connecting { OutputState.Live { since_ns: now_ns } } else { state }
+            .Lost { code } => if !connecting {
+                state
+            } else if attempt >= policy.max_attempts {
+                OutputState.Failed { code }
+            } else {
+                OutputState.Reconnecting { attempt: attempt + 1u32, retry_at_ns: now_ns + policy.base_delay_ns, connecting: false }
+            }
+            .Stop => OutputState.Idle
+            _ => state
+        }
+        .Stopping { .. } => match event {
+            .Flushed | .Lost { .. } => OutputState.Idle
+            _ => state
+        }
+    }
+}
+
+@derive(Copy)
+pub struct SourcePolicy {
+    pub stall_after_ns: u64 = 2000000000u64
+    pub retry_delay_ns: u64 = 1000000000u64
+}
+
+@derive(Copy, Eq)
+pub enum SourceState {
+    Closed
+    Opening { since_ns: u64 }
+    Active { seq: u64, last_pts_ns: u64 }
+    Stalled { since_ns: u64 }
+    Failed { code: u32, retry_at_ns: u64 }
+}
+
+@derive(Copy, Eq)
+pub enum SourceEvent {
+    Open
+    Frame { seq: u64, pts_ns: u64 }
+    Clock
+    Error { code: u32 }
+    Close
+}
+
+pub fn SourceState.step(state: SourceState, event: SourceEvent, now_ns: u64, policy: SourcePolicy) -> SourceState {
+    if event is .Close {
+        return SourceState.Closed
+    }
+    match state {
+        .Closed => if event is .Open { SourceState.Opening { since_ns: now_ns } } else { state }
+        .Opening { .. } | .Stalled { .. } => match event {
+            .Frame { seq, pts_ns } => SourceState.Active { seq, last_pts_ns: pts_ns }
+            .Error { code } => SourceState.Failed { code, retry_at_ns: now_ns + policy.retry_delay_ns }
+            _ => state
+        }
+        .Active { seq: held_seq, last_pts_ns } => match event {
+            .Frame { seq, pts_ns } => if seq != held_seq { SourceState.Active { seq, last_pts_ns: pts_ns } } else { state }
+            .Error { code } => SourceState.Failed { code, retry_at_ns: now_ns + policy.retry_delay_ns }
+            .Clock => if now_ns > last_pts_ns + policy.stall_after_ns { SourceState.Stalled { since_ns: now_ns } } else { state }
+            _ => state
+        }
+        .Failed { retry_at_ns, .. } => match event {
+            .Clock => if now_ns >= retry_at_ns { SourceState.Opening { since_ns: now_ns } } else { state }
+            .Open => SourceState.Opening { since_ns: now_ns }
+            _ => state
+        }
+    }
+}
+
+@derive(Copy)
+pub struct WebPolicy {
+    pub max_restarts: u32 = 5u32
+    pub base_delay_ns: u64 = 500000000u64
+    pub max_delay_ns: u64 = 30000000000u64
+    pub stable_after_ns: u64 = 60000000000u64
+}
+
+@derive(Copy, Eq)
+pub enum WebState {
+    Unloaded
+    Loading { engine: bobs.base.Engine, restarts: u32 }
+    Ready { engine: bobs.base.Engine, restarts: u32, since_ns: u64 }
+    Crashed { engine: bobs.base.Engine, restarts: u32, retry_at_ns: u64 }
+    GaveUp { engine: bobs.base.Engine }
+    Suspended { engine: bobs.base.Engine }
+}
+
+@derive(Copy, Eq)
+pub enum WebEvent {
+    Load { engine: bobs.base.Engine }
+    Loaded
+    Crash
+    RetryDue
+    Hide
+    Show
+    Reload
+    UserSelectedEngine { engine: bobs.base.Engine }
+    Unload
+}
+
+pub fn WebState.engine(state: WebState) -> Option<bobs.base.Engine> {
+    match state {
+        .Unloaded => .None
+        .Loading { engine, .. } => .Some(engine)
+        .Ready { engine, .. } => .Some(engine)
+        .Crashed { engine, .. } => .Some(engine)
+        .GaveUp { engine } => .Some(engine)
+        .Suspended { engine } => .Some(engine)
+    }
+}
+
+pub fn WebPolicy.backoff_ns(policy: WebPolicy, restarts: u32) -> u64 {
+    let delay = policy.base_delay_ns
+    for _ in 1u32..restarts {
+        if delay >= policy.max_delay_ns {
+            break
+        }
+        delay *= 2u64
+    }
+    std.num.min(delay, policy.max_delay_ns)
+}
+
+priv fn crashed(engine: bobs.base.Engine, restarts: u32, now_ns: u64, policy: WebPolicy) -> WebState {
+    if restarts > policy.max_restarts {
+        WebState.GaveUp { engine }
+    } else {
+        WebState.Crashed { engine, restarts, retry_at_ns: now_ns + policy.backoff_ns(restarts) }
+    }
+}
+
+pub fn WebState.step(state: WebState, event: WebEvent, now_ns: u64, policy: WebPolicy) -> WebState {
+    if event is .Unload {
+        return WebState.Unloaded
+    }
+    if event is .UserSelectedEngine { engine: chosen } {
+        return match state {
+            .Unloaded => state
+            .Suspended { .. } => WebState.Suspended { engine: chosen }
+            _ => WebState.Loading { engine: chosen, restarts: 0u32 }
+        }
+    }
+    match state {
+        .Unloaded => if event is .Load { engine } { WebState.Loading { engine, restarts: 0u32 } } else { state }
+        .Loading { engine, restarts } => match event {
+            .Loaded => WebState.Ready { engine, restarts, since_ns: now_ns }
+            .Crash => crashed(engine, restarts + 1u32, now_ns, policy)
+            .Hide => WebState.Suspended { engine }
+            _ => state
+        }
+        .Ready { engine, restarts, since_ns } => match event {
+            .Crash => {
+                let stable = now_ns - since_ns >= policy.stable_after_ns
+                crashed(engine, if stable { 1u32 } else { restarts + 1u32 }, now_ns, policy)
+            }
+            .Hide => WebState.Suspended { engine }
+            .Reload => WebState.Loading { engine, restarts: 0u32 }
+            _ => state
+        }
+        .Crashed { engine, restarts, retry_at_ns } => match event {
+            .Hide => WebState.Suspended { engine }
+            .RetryDue => if now_ns >= retry_at_ns { WebState.Loading { engine, restarts } } else { state }
+            .Reload => WebState.Loading { engine, restarts: 0u32 }
+            _ => state
+        }
+        .GaveUp { engine } => if event is .Reload { WebState.Loading { engine, restarts: 0u32 } } else { state }
+        .Suspended { engine } => if event is .Show { WebState.Loading { engine, restarts: 0u32 } } else { state }
+    }
+}
+
+pub struct Renderer {
+    pub frames: Vec<bobs.hostabi.BhSourceFrame>
+    pub plan: bobs.compose.FramePlan
+    pub planner: bobs.compose.PlannerState
+}
+
+pub fn Renderer.with_capacity(capacity: bobs.compose.PlanCapacity) -> Renderer {
+    let frames = Vec.with_capacity<bobs.hostabi.BhSourceFrame>(MAX_LATCHED_SOURCES)
+    for _ in 0u64..MAX_LATCHED_SOURCES {
+        frames.push(bobs.hostabi.BhSourceFrame { source: 0u64, texture: 0u64, pts_ns: 0u64, seq: 0u64, width: 0u32, height: 0u32, format: 0u32, color: 0u32, flags: 0u32, rotation: 0u32 })
+    }
+    Renderer { frames, plan: bobs.compose.FramePlan.with_capacity(capacity), planner: bobs.compose.PlannerState.with_capacity(capacity) }
+}
+
+pub fn render_tick(snap: bobs.compose.SceneSnapshot, mut renderer: Renderer, tick: bobs.hostabi.BhTick) -> bobs.compose.PlanOutcome needs { bobs.port.Sources, bobs.port.Gfx } fails { bobs.port.HostError } {
+    let latched = std.num.min(bobs.port.Sources.latch(mut renderer.frames), renderer.frames.len())
+    let outcome = bobs.compose.plan_frame(snap, renderer.frames[0u64..latched], tick, mut renderer.planner, mut renderer.plan)
+    if outcome == bobs.compose.PlanOutcome.Render {
+        errdefer renderer.planner.damage.invalidate()
+        let _ = bobs.port.Gfx.submit(renderer.plan.head, renderer.plan.passes, renderer.plan.items, renderer.plan.uniforms)?
+    }
+    outcome
+}
+
+pub struct LoopControl {
+    pub stop: Atomic<bool>
+    pub ticks: Atomic<u64>
+    pub rendered: Atomic<u64>
+    pub skipped: Atomic<u64>
+    pub failed: Atomic<u64>
+    pub seen_rev: Atomic<u64>
+}
+
+pub fn LoopControl.new() -> LoopControl {
+    LoopControl { stop: Atomic.new(false), ticks: Atomic.new(0u64), rendered: Atomic.new(0u64), skipped: Atomic.new(0u64), failed: Atomic.new(0u64), seen_rev: Atomic.new(0u64) }
+}
+
+pub fn render_loop(link: SnapshotLink, control: LoopControl, capacity: bobs.compose.PlanCapacity) needs { bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx } fails { bobs.port.HostError } {
+    let current = link.reader_buffer()
+    let renderer = Renderer.with_capacity(capacity)
+    let rate = current.rate
+    let clock = bobs.port.Clock.open(rate)?
+    loop (running: bool = true) {
+        if !running {
+            break
+        }
+        let stopping = control.stop.load(.Acquire)
+        let tick = bobs.port.Clock.wait(clock)
+        let _ = latest_snapshot(link, mut current)
+        if current.rate != rate {
+            bobs.port.Clock.close(clock)
+            rate = current.rate
+            clock = bobs.port.Clock.open(rate)?
+        }
+        try {
+            match render_tick(current, mut renderer, tick)? {
+                .Render => {
+                    let _ = control.rendered.fetch_add(1u64, .Relaxed)
+                }
+                .SkipUnchanged => {
+                    let _ = control.skipped.fetch_add(1u64, .Relaxed)
+                }
+            }
+        } catch {
+            bobs.port.HostError { .. } => {
+                let _ = control.failed.fetch_add(1u64, .Relaxed)
+            }
+        }
+        let _ = control.ticks.fetch_add(1u64, .Relaxed)
+        control.seen_rev.store(current.rev, .Release)
+        continue(!stopping)
+    }
+    bobs.port.Clock.close(clock)
+}
