@@ -2,7 +2,7 @@ use super::devtools::FakeBrowser;
 use super::harness::ENGINE_IN_USE;
 use crate::abi::*;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -137,6 +137,115 @@ fn callbacks_closing_each_others_views_do_not_deadlock() {
     let (second, _second_fake) = engine.adopt_loaded_view();
     *views.lock().unwrap_or_else(PoisonError::into_inner) = [first, second];
     let ticked = [first, second].map(tick_in_background);
+    for finished in ticked {
+        finished.recv_timeout(WAIT_LIMIT).expect("no deadlock");
+    }
+}
+
+#[test]
+fn acyclic_callback_chain_waits_until_downstream_view_finishes() {
+    let all_inside = Barrier::new(3);
+    let views = Arc::new(Mutex::new([0u64; 3]));
+    let known = Arc::clone(&views);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (a_closing, a_is_closing) = mpsc::channel();
+    let (a_returned, a_has_returned) = mpsc::channel();
+    let (b_closing, b_is_closing) = mpsc::channel();
+    let (b_resumed, b_has_resumed) = mpsc::channel();
+    let (c_entered, c_has_entered) = mpsc::channel();
+    let (release_b, b_released) = mpsc::channel::<()>();
+    let (release_c, c_released) = mpsc::channel::<()>();
+    let b_released = Mutex::new(b_released);
+    let c_released = Mutex::new(c_released);
+    let b_finished = Arc::new(AtomicBool::new(false));
+    let b_done = Arc::clone(&b_finished);
+    let engine = HookedEngine::start(move |view| {
+        {
+            let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+            if seen.contains(&view) {
+                return;
+            }
+            seen.push(view);
+        }
+        all_inside.wait();
+        let [first, second, third] = *known.lock().unwrap_or_else(PoisonError::into_inner);
+        if view == first {
+            let _ignored = a_closing.send(());
+            unsafe { crate::close_view(second) };
+            let _ignored = a_returned.send(());
+        } else if view == second {
+            let _ignored = b_closing.send(());
+            unsafe { crate::close_view(third) };
+            let _ignored = b_resumed.send(());
+            let _released_by_drop = b_released
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(WAIT_LIMIT);
+            b_done.store(true, Ordering::SeqCst);
+        } else {
+            let _ignored = c_entered.send(());
+            let _released_by_drop = c_released
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv_timeout(WAIT_LIMIT);
+        }
+    });
+    let (first, _first_fake) = engine.adopt_loaded_view();
+    let (second, _second_fake) = engine.adopt_loaded_view();
+    let (third, _third_fake) = engine.adopt_loaded_view();
+    *views.lock().unwrap_or_else(PoisonError::into_inner) = [first, second, third];
+    let ticked = [first, second, third].map(tick_in_background);
+    a_is_closing.recv_timeout(WAIT_LIMIT).expect("a closing");
+    b_is_closing.recv_timeout(WAIT_LIMIT).expect("b closing");
+    c_has_entered.recv_timeout(WAIT_LIMIT).expect("c entered");
+    assert!(
+        a_has_returned.recv_timeout(BLOCKED_PROBE).is_err(),
+        "a returned while b was waiting on c"
+    );
+    drop(release_c);
+    b_has_resumed.recv_timeout(WAIT_LIMIT).expect("b resumed");
+    assert!(
+        a_has_returned.recv_timeout(BLOCKED_PROBE).is_err(),
+        "a returned before b finished its callback"
+    );
+    drop(release_b);
+    a_has_returned.recv_timeout(WAIT_LIMIT).expect("a returned");
+    assert!(b_finished.load(Ordering::SeqCst));
+    for finished in ticked {
+        finished.recv_timeout(WAIT_LIMIT).expect("tick returns");
+    }
+}
+
+#[test]
+fn three_way_callback_cycle_does_not_deadlock() {
+    let all_inside = Barrier::new(3);
+    let views = Arc::new(Mutex::new([0u64; 3]));
+    let known = Arc::clone(&views);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let engine = HookedEngine::start(move |view| {
+        {
+            let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+            if seen.contains(&view) {
+                return;
+            }
+            seen.push(view);
+        }
+        all_inside.wait();
+        let [first, second, third] = *known.lock().unwrap_or_else(PoisonError::into_inner);
+        let next = if view == first {
+            second
+        } else if view == second {
+            third
+        } else {
+            first
+        };
+        unsafe { crate::close_view(next) };
+    });
+    let (first, _first_fake) = engine.adopt_loaded_view();
+    let (second, _second_fake) = engine.adopt_loaded_view();
+    let (third, _third_fake) = engine.adopt_loaded_view();
+    *views.lock().unwrap_or_else(PoisonError::into_inner) = [first, second, third];
+    let ticked = [first, second, third].map(tick_in_background);
     for finished in ticked {
         finished.recv_timeout(WAIT_LIMIT).expect("no deadlock");
     }

@@ -19,11 +19,11 @@ const CALIBRATION_PAGE: &str = "data:text/html,<body style='margin:0'><div style
 const MAXIMUM_SIGNALS_PER_STEP: usize = 64;
 const SCREENCAST_FRAME: &str = "Page.screencastFrame";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum LoadState {
     Loading,
     Ready,
-    Failed,
+    Failed(String),
 }
 
 fn frame_image(params: &Value) -> Option<Rgba> {
@@ -160,10 +160,16 @@ impl<'worker> Session<'worker> {
                 Some(Signal::Protocol(generation, mut message))
                     if generation == self.worker.generation && message["id"] == id =>
                 {
-                    return Ok(match message["error"]["message"].as_str() {
-                        Some(reason) => Err(format!("{method} failed: {reason}")),
-                        None => Ok(message["result"].take()),
-                    });
+                    if let Some(reason) = message["error"]["message"].as_str() {
+                        return Ok(Err(format!("{method} failed: {reason}")));
+                    }
+                    if !message["error"].is_null() {
+                        return Ok(Err(format!("{method} failed: {}", message["error"])));
+                    }
+                    if !message["result"].is_object() {
+                        return Ok(Err(format!("{method} returned an invalid result")));
+                    }
+                    return Ok(Ok(message["result"].take()));
                 }
                 Some(signal) => self.defer(signal)?,
                 None => return Err(lost(format!("{method} timed out"))),
@@ -433,7 +439,7 @@ impl<'worker> Session<'worker> {
         if self.load != LoadState::Loading {
             return;
         }
-        self.load = LoadState::Failed;
+        self.load = LoadState::Failed(reason.to_owned());
         self.worker
             .report(abi::WEB_STATE_FAILED, reason.as_bytes().to_vec());
     }
@@ -452,10 +458,12 @@ impl<'worker> Session<'worker> {
             self.worker.report_address(abi::WEB_STATE_SUSPENDED);
         } else {
             self.start_screencast()?;
-            match self.load {
+            match &self.load {
                 LoadState::Loading => self.worker.report_address(abi::WEB_STATE_LOADING),
                 LoadState::Ready => self.worker.report_address(abi::WEB_STATE_READY),
-                LoadState::Failed => {}
+                LoadState::Failed(reason) => self
+                    .worker
+                    .report(abi::WEB_STATE_FAILED, reason.as_bytes().to_vec()),
             }
         }
         Ok(())

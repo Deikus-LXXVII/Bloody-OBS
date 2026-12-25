@@ -6,9 +6,14 @@ struct Delivery {
     thread: ThreadId,
 }
 
+struct Waiter {
+    thread: ThreadId,
+    target: Option<u64>,
+}
+
 struct Registry {
     active: Vec<Delivery>,
-    waiting_inside_a_callback: Vec<ThreadId>,
+    waiting_inside_a_callback: Vec<Waiter>,
 }
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
@@ -19,6 +24,32 @@ static REGISTRY_CHANGED: Condvar = Condvar::new();
 
 fn registry() -> MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn waits_on_caller(registry: &Registry, start: ThreadId, caller: ThreadId) -> bool {
+    let mut visited = vec![start];
+    let mut pending = vec![start];
+    while let Some(current) = pending.pop() {
+        for waiter in registry
+            .waiting_inside_a_callback
+            .iter()
+            .filter(|waiter| waiter.thread == current)
+        {
+            for delivery in registry.active.iter().filter(|delivery| {
+                delivery.thread != current
+                    && waiter.target.is_none_or(|target| delivery.view == target)
+            }) {
+                if delivery.thread == caller {
+                    return true;
+                }
+                if !visited.contains(&delivery.thread) {
+                    visited.push(delivery.thread);
+                    pending.push(delivery.thread);
+                }
+            }
+        }
+    }
+    false
 }
 
 pub struct InFlight {
@@ -58,18 +89,18 @@ pub fn wait_until_delivered(view: Option<u64>) {
         .iter()
         .any(|delivery| delivery.thread == caller);
     if reentrant {
-        registry.waiting_inside_a_callback.push(caller);
+        registry.waiting_inside_a_callback.push(Waiter {
+            thread: caller,
+            target: view,
+        });
         REGISTRY_CHANGED.notify_all();
     }
     let mut registry = REGISTRY_CHANGED
         .wait_while(registry, |registry| {
             registry.active.iter().any(|delivery| {
-                view.is_none_or(|view| delivery.view == view)
+                view.is_none_or(|target| delivery.view == target)
                     && delivery.thread != caller
-                    && !(reentrant
-                        && registry
-                            .waiting_inside_a_callback
-                            .contains(&delivery.thread))
+                    && !(reentrant && waits_on_caller(registry, delivery.thread, caller))
             })
         })
         .unwrap_or_else(PoisonError::into_inner);
@@ -77,7 +108,7 @@ pub fn wait_until_delivered(view: Option<u64>) {
         if let Some(position) = registry
             .waiting_inside_a_callback
             .iter()
-            .position(|thread| *thread == caller)
+            .position(|waiter| waiter.thread == caller && waiter.target == view)
         {
             registry.waiting_inside_a_callback.swap_remove(position);
         }

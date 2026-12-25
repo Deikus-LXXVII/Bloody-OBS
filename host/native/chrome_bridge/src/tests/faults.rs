@@ -4,7 +4,7 @@ use super::devtools::{
 };
 use super::harness::{read_surface, ENGINE_IN_USE};
 use crate::abi::*;
-use crate::surface::copy_rows;
+use crate::surface::{copy_rows, SharedSurface};
 use crate::view::{Request, State};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -230,7 +230,12 @@ fn resuming_reports_the_real_load_state() {
         ),
         (
             failed,
-            vec![WEB_STATE_LOADING, WEB_STATE_FAILED, WEB_STATE_SUSPENDED],
+            vec![
+                WEB_STATE_LOADING,
+                WEB_STATE_FAILED,
+                WEB_STATE_SUSPENDED,
+                WEB_STATE_FAILED,
+            ],
         ),
         (
             loaded,
@@ -260,7 +265,58 @@ fn resuming_reports_the_real_load_state() {
         fake.sync();
         let mut states = Vec::new();
         assert_eq!(drain_codes(&view, &mut states), expected);
+        if expected.last() == Some(&WEB_STATE_FAILED) {
+            assert_eq!(states[3].detail, b"net::ERR_FAILED");
+        }
     }
+}
+
+#[test]
+fn malformed_protocol_replies_fail_try_call() {
+    let _exclusive = exclusive();
+    for (reply, expected_substring) in [
+        (
+            json!({ "error": { "code": -32000 } }),
+            "Target.getTargets failed:",
+        ),
+        (json!({ "result": 42 }), "invalid result"),
+        (json!({}), "invalid result"),
+    ] {
+        let fake = FakeBrowser::start(move |peer, received| match received {
+            Received::Command(command) if command["method"] == "Target.getTargets" => {
+                let mut body = reply.clone();
+                body["id"] = command["id"].clone();
+                peer.send(&body);
+                true
+            }
+            _ => false,
+        });
+        let view = fake.open_view();
+        let mut states = Vec::new();
+        eventually("failure state", || {
+            let codes = drain_codes(&view, &mut states);
+            codes.contains(&WEB_STATE_FAILED).then_some(())
+        });
+        assert_eq!(
+            states.iter().map(|state| state.code).collect::<Vec<_>>(),
+            [WEB_STATE_LOADING, WEB_STATE_FAILED]
+        );
+        let detail = String::from_utf8_lossy(&states[1].detail);
+        assert!(
+            detail.contains(expected_substring),
+            "expected {expected_substring:?} in {detail:?}"
+        );
+    }
+}
+
+#[test]
+fn shared_surface_upload_validates_size_and_unlocks() {
+    let surface = SharedSurface::create(2, 2).expect("surface");
+    let pixels: Vec<u8> = (0u8..16).collect();
+    assert!(surface.upload(&pixels));
+    assert_eq!(read_surface(&surface.descriptor()), pixels);
+    assert!(!surface.upload(&pixels[..12]));
+    assert!(!surface.is_in_use());
 }
 
 #[test]

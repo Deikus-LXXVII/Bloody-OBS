@@ -8,6 +8,7 @@ const MAXIMUM_HEADER_BYTES: u64 = 16 * 1024;
 const ENDPOINT_PREFIX: &str = "DevTools listening on ws://127.0.0.1:";
 
 const FINAL_FRAGMENT: u8 = 0x80;
+const RESERVED_BITS: u8 = 0x70;
 const MASKED: u8 = 0x80;
 const OPCODE_CONTINUATION: u8 = 0x0;
 const OPCODE_TEXT: u8 = 0x1;
@@ -27,11 +28,15 @@ impl Endpoint {
     pub fn parse(line: &str) -> Option<Self> {
         let (_, address) = line.split_once(ENDPOINT_PREFIX)?;
         let (port, path) = address.trim_end().split_once('/')?;
-        if path.bytes().any(|byte| byte <= b' ' || byte == 0x7F) {
+        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let port: u16 = port.parse().ok()?;
+        if port == 0 || !path.bytes().all(|byte| (0x21..=0x7E).contains(&byte)) {
             return None;
         }
         Some(Self {
-            port: port.parse().ok()?,
+            port,
             path: format!("/{path}"),
         })
     }
@@ -70,16 +75,30 @@ impl<Source: Read> MessageReader<Source> {
     pub fn next_message(&mut self) -> io::Result<Incoming> {
         loop {
             let [first, second] = read_array(&mut self.source)?;
+            if first & RESERVED_BITS != 0 {
+                return Err(invalid("reserved frame bits must not be set"));
+            }
             if second & MASKED != 0 {
                 return Err(invalid("server frames must not be masked"));
+            }
+            let opcode = first & 0x0F;
+            let is_final = first & FINAL_FRAGMENT != 0;
+            if !matches!(
+                opcode,
+                OPCODE_CONTINUATION
+                    | OPCODE_TEXT
+                    | OPCODE_BINARY
+                    | OPCODE_CLOSE
+                    | OPCODE_PING
+                    | OPCODE_PONG
+            ) {
+                return Err(invalid("unknown opcode"));
             }
             let length = match second & 0x7F {
                 126 => u64::from(u16::from_be_bytes(read_array(&mut self.source)?)),
                 127 => u64::from_be_bytes(read_array(&mut self.source)?),
                 short => u64::from(short),
             };
-            let opcode = first & 0x0F;
-            let is_final = first & FINAL_FRAGMENT != 0;
             if matches!(opcode, OPCODE_CLOSE..=OPCODE_PONG)
                 && !(is_final && length <= MAXIMUM_CONTROL_PAYLOAD_BYTES)
             {
@@ -113,6 +132,9 @@ impl<Source: Read> MessageReader<Source> {
                 OPCODE_TEXT | OPCODE_BINARY => payload,
                 OPCODE_CONTINUATION => {
                     let mut message = self.partial.take().unwrap_or_default();
+                    message
+                        .try_reserve(payload.len())
+                        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
                     message.append(&mut payload);
                     message
                 }

@@ -65,24 +65,43 @@ fn server_frames_are_reassembled_around_interleaved_pings() {
 fn framing_violations_are_rejected() {
     let mut oversized_ping = vec![0x89, 126, 0, 126];
     oversized_ping.extend([0; 126]);
-    for (violation, stream) in [
-        ("orphan continuation", vec![0x80, 1, b'a']),
+    for (violation, stream, expected_reason) in [
+        ("orphan continuation", vec![0x80, 1, b'a'], "continuation"),
         (
             "text inside a fragmented message",
             vec![0x01, 1, b'a', 0x81, 1, b'b'],
+            "fragmented",
         ),
         (
             "binary inside a fragmented message",
             vec![0x01, 1, b'a', 0x82, 1, b'b'],
+            "fragmented",
         ),
-        ("fragmented ping", vec![0x09, 0]),
-        ("fragmented close", vec![0x08, 0]),
-        ("oversized ping", oversized_ping),
+        ("fragmented ping", vec![0x09, 0], "control"),
+        ("fragmented close", vec![0x08, 0], "control"),
+        ("oversized ping", oversized_ping, "control"),
+        (
+            "oversized reserved opcode",
+            vec![0x8B, 127, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00],
+            "unknown opcode",
+        ),
+        (
+            "reserved opcode without payload",
+            vec![0x8B, 126, 0x04, 0x00],
+            "unknown opcode",
+        ),
+        ("rsv1 bit set", vec![0xC1, 1, b'a'], "reserved"),
+        ("rsv2 bit set", vec![0xA1, 1, b'a'], "reserved"),
+        ("rsv3 bit set", vec![0x91, 1, b'a'], "reserved"),
     ] {
         let error = MessageReader::new(stream.as_slice())
             .next_message()
             .expect_err(violation);
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{violation}");
+        assert!(
+            error.to_string().contains(expected_reason),
+            "{violation}: {error}"
+        );
     }
     assert_eq!(
         MessageReader::new([0x01, 0, 0x80, 1, b'a'].as_slice())
@@ -93,10 +112,24 @@ fn framing_violations_are_rejected() {
 }
 
 #[test]
-fn devtools_paths_with_whitespace_or_control_bytes_are_rejected() {
-    for path in ["a b", "a\tb", "a\rb", "a\nb", "a\0b", "a\u{1}b", "a\u{7f}b"] {
+fn devtools_paths_and_ports_are_strictly_validated() {
+    for path in [
+        "a b",
+        "a\tb",
+        "a\rb",
+        "a\nb",
+        "a\0b",
+        "a\u{1}b",
+        "a\u{7f}b",
+        "a\u{80}b",
+        "café",
+    ] {
         let line = format!("DevTools listening on ws://127.0.0.1:1/{path}");
         assert_eq!(Endpoint::parse(&line), None, "{path:?}");
+    }
+    for port in ["", "0", "+9222", "65536", "92a2"] {
+        let line = format!("DevTools listening on ws://127.0.0.1:{port}/devtools/browser/id");
+        assert_eq!(Endpoint::parse(&line), None, "{port:?}");
     }
 }
 
@@ -112,13 +145,21 @@ fn discovery_skips_files_that_cannot_be_executed() {
         path
     };
     let plain = file("plain-candidate", 0o600);
+    let other_only = file("other-only-candidate", 0o001);
     let runnable = file("runnable-candidate", 0o700);
     assert_eq!(
-        crate::discovery::first_launchable([plain.clone(), runnable.clone()]),
+        crate::discovery::first_launchable([
+            plain.clone(),
+            other_only.clone(),
+            runnable.clone(),
+        ]),
         Some(runnable.clone())
     );
-    assert_eq!(crate::discovery::first_launchable([plain.clone()]), None);
-    for path in [plain, runnable] {
+    assert_eq!(
+        crate::discovery::first_launchable([plain.clone(), other_only.clone()]),
+        None
+    );
+    for path in [plain, other_only, runnable] {
         std::fs::remove_file(path).expect("cleanup");
     }
 }

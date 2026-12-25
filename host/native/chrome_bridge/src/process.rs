@@ -111,9 +111,16 @@ impl Drop for BrowserProcess {
         if let Some(group) = group {
             group::force_stop(group);
         }
-        if let Err(error) = self.child.kill().and_then(|()| self.child.wait()) {
+        if let Err(error) = self.child.kill() {
             eprintln!(
                 "bloody_chrome_bridge: could not stop browser {} using {}: {error}",
+                self.child.id(),
+                self.profile.path.display()
+            );
+        }
+        if let Err(error) = self.child.wait() {
+            eprintln!(
+                "bloody_chrome_bridge: could not wait for browser {} using {}: {error}",
                 self.child.id(),
                 self.profile.path.display()
             );

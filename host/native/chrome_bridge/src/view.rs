@@ -145,15 +145,17 @@ impl View {
     }
 
     pub fn request(&self, request: Request) -> bool {
-        if self.dead.load(Ordering::Acquire) {
-            if !request.restarts() {
-                return false;
-            }
-            self.dead.store(false, Ordering::Release);
+        let was_dead = self.dead.load(Ordering::Acquire);
+        if was_dead
+            && (!request.restarts() || self.worker.as_ref().is_none_or(JoinHandle::is_finished))
+        {
+            return false;
         }
         let delivered = self.inbox.send(Signal::Request(request)).is_ok();
         if !delivered {
             self.dead.store(true, Ordering::Release);
+        } else if was_dead {
+            self.dead.store(false, Ordering::Release);
         }
         delivered
     }
