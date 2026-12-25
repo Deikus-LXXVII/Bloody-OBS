@@ -226,7 +226,8 @@ test "the record pipeline muxes both tracks and drops the audio config packet" {
     let report = with_config.report
     assert report.ok
     assert report.video_packets == 60u64
-    assert report.audio_packets == 47u64
+    assert report.audio_packets == 49u64
+    assert report.audio_packets * bobs.mux.AAC_FRAME_SAMPLES >= audio_frames_through(1_000_000_000u64) + aac_priming_samples(.MacOs).to_u64()
     assert report.readback_bytes == 0u64
     let file = with_config.file.view_of()
     assert report.file_bytes == file.len()
@@ -234,7 +235,39 @@ test "the record pipeline muxes both tracks and drops the audio config packet" {
     assert occurrences(file, "avcC") == 1u64
     assert occurrences(file, "mp4a") == 1u64
     assert occurrences(file, "moof") == 2u64
+    assert occurrences(file, "elst") == 1u64
     assert same_bytes(file, without_config.file.view_of())
+}
+
+layer bobs.port.Encoders.Refusing(refuse_video: bool): bobs.port.Encoders needs { bobs.port.Encoders } {
+    fn open_video(desc: bobs.hostabi.BhVideoEncDesc) -> bobs.port.Handle fails { bobs.port.HostError } {
+        if refuse_video {
+            fail bobs.port.HostError { code: 7u32 }
+        }
+        bobs.port.Encoders.open_video(desc)?
+    }
+
+    fn open_audio(desc: bobs.hostabi.BhAudioEncDesc) -> bobs.port.Handle fails { bobs.port.HostError } {
+        if !refuse_video {
+            fail bobs.port.HostError { code: 7u32 }
+        }
+        bobs.port.Encoders.open_audio(desc)?
+    }
+    ..
+}
+
+priv fn refused_stage(refuse_video: bool) -> str {
+    provide { bobs.port.Clock.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim, bobs.port.Encoders.Scripted(1u64, false), bobs.port.Encoders.Refusing(refuse_video) } {
+        match try record(1u64, .MacOs) {
+            .Ok(_) => ""
+            .Err(refused) => refused.stage.clone()
+        }
+    }
+}
+
+test "a refused encoder names which encoder could not open" {
+    assert refused_stage(true).starts_with(VIDEO_ENCODER_OPEN_STAGE)
+    assert refused_stage(false).starts_with(AUDIO_ENCODER_OPEN_STAGE)
 }
 
 priv fn browser_source(doc: bobs.doc.Document) -> bobs.base.SourceId {
@@ -276,6 +309,56 @@ test "host sources follow the document" {
 
         set.close_all()
         assert set.open.is_empty()
+    }
+}
+
+priv fn synced_snapshot(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, mut current: bobs.compose.SceneSnapshot) needs { bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx } {
+    let _ = sync_stage(mut stage, mut state, link, ui.Size { w: WINDOW_W, h: WINDOW_H }, 2.0f32, 0u64, .MacOs)
+    assert bobs.engine.latest_snapshot(link, mut current)
+    assert current.rev == state.doc.rev
+}
+
+priv fn toggle_studio(mut state: bobs.shell.ShellState) {
+    let cmds = ui.Cmds.new<bobs.shell.ShellMsg>()
+    bobs.shell.update_shell(mut state, .ToggleStudioMode, mut cmds)
+}
+
+test "studio and transition canvases exist only once the document needs them" {
+    provide { bobs.port.Sources.Sim, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
+        let state = bobs.shell.ShellState.new()
+        let first_scene = state.doc.program_scene
+        let _ = state.doc.apply(bobs.doc.Cmd.AddScene { name: "Second" })?
+        let second_scene = bobs.base.SceneId { raw: state.doc.last_created }
+        let stage = Stage.open(state.doc)?
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+
+        synced_snapshot(mut stage, mut state, link, mut current)
+        assert current.targets.canvas != 0u64
+        assert current.targets.studio_canvas == 0u64
+        assert current.targets.transition_from == 0u64 && current.targets.transition_to == 0u64
+
+        let _ = state.doc.apply(bobs.doc.Cmd.SetProgram { scene: second_scene, kind: bobs.doc.TransitionKind.Cut, dur_ns: 300_000_000u64 })?
+        synced_snapshot(mut stage, mut state, link, mut current)
+        assert current.targets.transition_from == 0u64 && current.targets.transition_to == 0u64
+
+        toggle_studio(mut state)
+        synced_snapshot(mut stage, mut state, link, mut current)
+        assert current.targets.studio_canvas != 0u64
+        assert current.targets.studio_canvas != current.targets.canvas
+
+        let _ = state.doc.apply(bobs.doc.Cmd.SetProgram { scene: first_scene, kind: bobs.doc.TransitionKind.Fade, dur_ns: 300_000_000u64 })?
+        synced_snapshot(mut stage, mut state, link, mut current)
+        let from = current.targets.transition_from
+        let to = current.targets.transition_to
+        assert from != 0u64 && to != 0u64 && from != to
+
+        toggle_studio(mut state)
+        synced_snapshot(mut stage, mut state, link, mut current)
+        assert current.targets.studio_canvas == 0u64
+        assert current.targets.transition_from == from && current.targets.transition_to == to
+        assert stage.retired_targets.is_empty()
     }
 }
 
@@ -331,8 +414,9 @@ test "the headless shell and a hardware recording run on the real host" {
                     assert take.report.readback_bytes == 0u64
                     assert occurrences(take.file.view_of(), "avcC") == 1u64
                 }
-                .Err(_) => {
+                .Err(refused) => {
                     assert os == bobs.base.Os.Windows && !has_windows_desktop()
+                    assert refused.stage.starts_with(VIDEO_ENCODER_OPEN_STAGE)
                 }
             }
         }

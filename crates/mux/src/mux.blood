@@ -27,6 +27,8 @@ pub const RTMP_DEFAULT_CHUNK_SIZE: u64 = 128u64
 pub const RTMP_PUBLISH_CHUNK_SIZE: u64 = 4_096u64
 pub const RTMP_HANDSHAKE_BYTES: u64 = 1_536u64
 
+priv const AAC_ROLL_DISTANCE: u16 = 0xffffu16
+priv const FIRST_FRAGMENT_GROUP_INDEX: u32 = 0x1_0001u32
 priv const RTMP_VERSION: u8 = 3u8
 priv const RTMP_CONTROL_STREAM: u32 = 2u32
 priv const RTMP_COMMAND_STREAM: u32 = 3u32
@@ -88,6 +90,7 @@ pub struct AudioConfig {
     pub sample_rate: u32 = 48_000u32
     pub channels: u32 = 2u32
     pub bitrate_kbps: u32 = 160u32
+    pub priming_samples: u32 = 0u32
 }
 
 @derive(Copy)
@@ -504,9 +507,24 @@ priv fn push_elementary_stream_descriptor(mut out: std.bytes.Bytes, audio: Audio
     close_box(mut out, esds)
 }
 
+priv fn push_priming_edit(mut out: std.bytes.Bytes, priming_samples: u32) {
+    let edts = open_box(mut out, "edts")
+    let elst = open_full_box(mut out, "elst", 0u8, 0u32)
+    out.push_u32_be(1u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(priming_samples)
+    out.push_u16_be(1u16)
+    out.push_u16_be(0u16)
+    close_box(mut out, elst)
+    close_box(mut out, edts)
+}
+
 priv fn push_audio_track(mut out: std.bytes.Bytes, audio: AudioConfig) fails { MuxError } {
     let trak = open_box(mut out, "trak")
     push_track_header(mut out, AUDIO_TRACK_ID, 0x0100u16, 0u32, 0u32)
+    if audio.priming_samples > 0u32 {
+        push_priming_edit(mut out, audio.priming_samples)
+    }
     let mdia = open_box(mut out, "mdia")
     push_media_header(mut out, audio.sample_rate, "soun", "SoundHandler")
     let minf = open_box(mut out, "minf")
@@ -706,8 +724,27 @@ priv fn audio_duration_ticks(samples: Vec<AudioSample>, index: u64, origin: i64,
     gap.to_u64().to_u32()
 }
 
-priv fn push_audio_fragment(mut out: std.bytes.Bytes, muxer: Fmp4Muxer, first: u64, origin: i64, sample_rate: u32) -> u64 {
+priv fn push_roll_recovery_group(mut out: std.bytes.Bytes, sample_count: u64) {
+    let sgpd = open_full_box(mut out, "sgpd", 1u8, 0u32)
+    out.push_str("roll")
+    out.push_u32_be(2u32)
+    out.push_u32_be(1u32)
+    out.push_u16_be(AAC_ROLL_DISTANCE)
+    close_box(mut out, sgpd)
+    let sbgp = open_full_box(mut out, "sbgp", 0u8, 0u32)
+    out.push_str("roll")
+    out.push_u32_be(1u32)
+    out.push_u32_be(sample_count.to_u32())
+    out.push_u32_be(FIRST_FRAGMENT_GROUP_INDEX)
+    close_box(mut out, sbgp)
+}
+
+priv fn push_audio_fragment(mut out: std.bytes.Bytes, muxer: Fmp4Muxer, first: u64, origin: i64, audio: AudioConfig) -> u64 {
+    let sample_rate = audio.sample_rate
     let traf = open_track_fragment(mut out, AUDIO_TRACK_ID, scaled_ticks(muxer.audio_samples[first].pts_ns - origin, sample_rate))
+    if audio.priming_samples > 0u32 {
+        push_roll_recovery_group(mut out, muxer.audio_samples.len() - first)
+    }
     let trun = open_full_box(mut out, "trun", 0u8, 0x000301u32)
     out.push_u32_be((muxer.audio_samples.len() - first).to_u32())
     let data_offset_at = out.len()
@@ -770,8 +807,7 @@ priv fn write_fragment(mut muxer: Fmp4Muxer, mut out: std.bytes.Bytes, count: u6
     close_box(mut out, mfhd)
     let video_offset_at: u64 = if count > 0u64 { push_video_fragment(mut out, mut muxer, count, origin) } else { 0u64 }
     let audio_offset_at: u64 = if has_audio {
-        let sample_rate = (muxer.audio ?? AudioConfig {}).sample_rate
-        push_audio_fragment(mut out, muxer, audio_first, origin, sample_rate)
+        push_audio_fragment(mut out, muxer, audio_first, origin, muxer.audio ?? AudioConfig {})
     } else {
         0u64
     }
