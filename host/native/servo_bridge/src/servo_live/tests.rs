@@ -1,12 +1,9 @@
-use super::{
-    input_events, script_string_literal, survive_panics, Mailbox, PageEvents, ServoBackend,
-    ServoView, MAILBOX_STATE_CAPACITY,
-};
+use super::{input_events, script_string_literal, ServoBackend, ServoView};
 use crate::abi::*;
 use crate::backend::{BrowserView, Command, InputKind};
+use crate::page_state::{lock, Mailbox};
 use crate::test_harness::{CapturedFrame, Harness};
 use servo::{InputEvent, Key, NamedKey};
-use std::ops::ControlFlow;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -440,28 +437,6 @@ fn keys_of(event: &BhInput) -> Vec<Key> {
         .collect()
 }
 
-fn queued_codes(mailbox: &Mutex<Mailbox>) -> Vec<u32> {
-    let mailbox = super::lock(mailbox);
-    mailbox.states.iter().map(|state| state.0).collect()
-}
-
-#[test]
-fn a_full_mailbox_drops_the_oldest_ordinary_state_and_keeps_terminal_ones() {
-    let mut mailbox = Mailbox::default();
-    mailbox.push_state(WEB_STATE_CRASHED, Vec::new());
-    mailbox.push_state(WEB_STATE_FAILED, Vec::new());
-    for index in 0..200u32 {
-        mailbox.push_state(WEB_STATE_LOADING, index.to_ne_bytes().to_vec());
-    }
-    assert_eq!(mailbox.states.len(), MAILBOX_STATE_CAPACITY);
-    assert_eq!(mailbox.states[0].0, WEB_STATE_CRASHED);
-    assert_eq!(mailbox.states[1].0, WEB_STATE_FAILED);
-    assert_eq!(
-        mailbox.states.last().expect("newest").1,
-        199u32.to_ne_bytes()
-    );
-}
-
 #[test]
 fn a_restart_keeps_the_crash_flag_when_the_embedder_is_gone() {
     let (requests, inbox) = mpsc::channel();
@@ -477,7 +452,7 @@ fn a_restart_keeps_the_crash_flag_when_the_embedder_is_gone() {
     };
     drop(inbox);
     assert!(!view.apply(Command::Reload));
-    assert!(super::lock(&mailbox).crashed);
+    assert!(lock(&mailbox).crashed);
 }
 
 #[test]
@@ -497,43 +472,6 @@ fn a_suspended_view_does_not_wake_the_embedder_when_ticked() {
     assert!(view.apply(Command::SetSuspended(false)));
     assert!(view.tick(0, &mut outbox));
     assert_eq!(inbox.try_iter().count(), 2);
-}
-
-#[test]
-fn a_crash_raises_the_flag_and_queues_the_state_together() {
-    let mailbox = Arc::new(Mutex::new(Mailbox::default()));
-    let events = PageEvents::new(Arc::clone(&mailbox), "https://page.test/".to_owned());
-    events.begin_load();
-    events.record_crash();
-    events.record_crash();
-    assert!(super::lock(&mailbox).crashed);
-    assert!(super::lock(&mailbox).frame.is_none());
-    assert_eq!(
-        queued_codes(&mailbox),
-        [WEB_STATE_LOADING, WEB_STATE_CRASHED]
-    );
-}
-
-#[test]
-fn readiness_is_withheld_while_suspended_and_restated_on_resume() {
-    let mailbox = Arc::new(Mutex::new(Mailbox::default()));
-    let events = PageEvents::new(Arc::clone(&mailbox), "https://page.test/".to_owned());
-    events.begin_load();
-    events.suspend();
-    events.resume();
-    events.suspend();
-    events.complete_load();
-    events.resume();
-    assert_eq!(
-        queued_codes(&mailbox),
-        [
-            WEB_STATE_LOADING,
-            WEB_STATE_SUSPENDED,
-            WEB_STATE_LOADING,
-            WEB_STATE_SUSPENDED,
-            WEB_STATE_READY
-        ]
-    );
 }
 
 #[test]
@@ -574,21 +512,6 @@ fn printable_keys_carry_a_character_only_for_shortcuts_and_text() {
         ..text_input('a')
     };
     assert!(keys_of(&surrogate).is_empty());
-}
-
-#[test]
-fn the_embedder_loop_keeps_turning_after_a_panic() {
-    let mut turns = 0;
-    survive_panics(|| {
-        turns += 1;
-        assert!(turns != 1, "first turn panics on purpose");
-        if turns < 3 {
-            ControlFlow::Continue(())
-        } else {
-            ControlFlow::Break(())
-        }
-    });
-    assert_eq!(turns, 3);
 }
 
 #[test]

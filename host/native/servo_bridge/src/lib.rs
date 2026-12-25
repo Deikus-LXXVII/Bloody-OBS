@@ -827,6 +827,9 @@ mod deterministic {
     }
 }
 
+#[cfg(any(test, feature = "servo-live"))]
+mod page_state;
+
 #[cfg(feature = "servo-live")]
 mod servo_live;
 
