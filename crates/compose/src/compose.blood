@@ -474,6 +474,7 @@ pub struct DamageTracker {
     pub latched: Vec<SourceSeq>
     pub observed: Vec<SourceSeq>
     pub observed_animated: bool
+    pub observed_item_moving: bool = false
 }
 
 pub fn DamageTracker.with_capacity(drawn_sources: u64) -> DamageTracker {
@@ -495,6 +496,7 @@ pub fn DamageTracker.invalidate(mut damage: DamageTracker) {
 priv fn DamageTracker.begin(mut damage: DamageTracker) {
     damage.observed.clear()
     damage.observed_animated = false
+    damage.observed_item_moving = false
 }
 
 priv fn DamageTracker.observe_scene(mut damage: DamageTracker, snap: SceneSnapshot, motions: ItemTransitions, frames: [bobs.hostabi.BhSourceFrame], scene: bobs.base.SceneId) {
@@ -503,6 +505,9 @@ priv fn DamageTracker.observe_scene(mut damage: DamageTracker, snap: SceneSnapsh
     }
     for index in range.first_item..range.first_item + range.item_count {
         let item = snap.items[index.to_u64()]
+        if motions.motion(item.item).is_some() {
+            damage.observed_item_moving = true
+        }
         if !motions.draws(item) || item.solid {
             continue
         }
@@ -675,6 +680,19 @@ priv fn fingerprint_target(hash: u64, target: EncodeTarget) -> u64 {
     mix_fingerprint(with_size, view_key(target.view))
 }
 
+priv fn is_effective_binding(bindings: [EffectBinding], index: u64) -> bool {
+    let binding = bindings[index]
+    if binding.handle == 0u32 {
+        return false
+    }
+    for prior in 0u64..index {
+        if bindings[prior].code == binding.code && bindings[prior].handle != 0u32 {
+            return false
+        }
+    }
+    true
+}
+
 priv fn view_fingerprint(targets: RenderTargets) -> u64 {
     let hash: u64 = 14695981039346656037u64
     hash = mix_fingerprint(hash, targets.filter_scratch_a)
@@ -685,8 +703,11 @@ priv fn view_fingerprint(targets: RenderTargets) -> u64 {
     if targets.multiview is .Some(grid) {
         hash = fingerprint_target(mix_fingerprint(hash, 1u64), grid)
     }
-    for binding in targets.effect_handles {
-        hash = mix_fingerprint(hash, (binding.code.to_u64() << 32u32) | binding.handle.to_u64())
+    for index in 0u64..targets.effect_handles.len() {
+        if is_effective_binding(targets.effect_handles, index) {
+            let binding = targets.effect_handles[index]
+            hash = mix_fingerprint(hash, (binding.code.to_u64() << 32u32) | binding.handle.to_u64())
+        }
     }
     hash
 }
@@ -701,7 +722,7 @@ pub fn plan_frame(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], tic
     let can_show_studio = snap.targets.preview != 0u64 && snap.targets.studio_canvas != 0u64
     let studio: Option<bobs.base.SceneId> = if can_show_studio { snap.preview_scene } else { .None }
     let still_scene: u32 = 0u32
-    let items_moving = state.item_transitions.advance(snap, tick.target_ns)
+    state.item_transitions.advance(snap, tick.target_ns)
     state.damage.begin()
     match shot {
         .Still { scene } => {
@@ -717,6 +738,7 @@ pub fn plan_frame(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], tic
         state.damage.observe_scene(snap, state.item_transitions, frames, scene)
     }
     state.damage.observe_views(snap, state.item_transitions, frames)
+    let items_moving = state.damage.observed_item_moving
     let signature = TargetSignature { canvas_w: snap.canvas_w, canvas_h: snap.canvas_h, canvas: snap.targets.canvas, studio_canvas: snap.targets.studio_canvas, preview: snap.targets.preview, preview_w: snap.targets.preview_w, preview_h: snap.targets.preview_h, still_scene, views: view_fingerprint(snap.targets) }
     let damaged = !state.damage.primed || state.damage.rev != snap.rev || running || items_moving || state.damage.transition_active || state.damage.observed_animated || state.damage.signature != signature || !state.damage.matches_latched()
     if !damaged && snap.targets.encoders.is_empty() {
@@ -858,7 +880,7 @@ priv fn video_filter_chain(snap: SceneSnapshot, item: SnapItem) -> Option<Filter
 
 priv fn host_effect(targets: RenderTargets, code: u32) -> u32 {
     for binding in targets.effect_handles {
-        if binding.code == code {
+        if binding.code == code && binding.handle != 0u32 {
             return binding.handle
         }
     }
@@ -898,14 +920,17 @@ priv fn append_item_draw(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFram
         }
     }
     let placement = placement_of(item, size.w.to_f32(), motion)
-    draw.uv = placement.uv
     draw.opacity = placement.opacity
     let placed = affine_compose(view.place, placement.xform)
-    draw.xform = xform_lanes(if item.solid {
-        affine_compose(placed, affine_scale(snap.canvas_w.to_f32() / view.target_w.to_f32(), snap.canvas_h.to_f32() / view.target_h.to_f32()))
+    if item.solid {
+        let span_u = placement.uv[2] - placement.uv[0]
+        let span_v = placement.uv[3] - placement.uv[1]
+        draw.uv = FULL_UV
+        draw.xform = xform_lanes(affine_compose(placed, affine_scale(snap.canvas_w.to_f32() / view.target_w.to_f32() * span_u, snap.canvas_h.to_f32() / view.target_h.to_f32() * span_v)))
     } else {
-        placed
-    })
+        draw.uv = placement.uv
+        draw.xform = xform_lanes(placed)
+    }
     let .Some(chain) = video_filter_chain(snap, item) else {
         plan.items.push(draw)
         return
