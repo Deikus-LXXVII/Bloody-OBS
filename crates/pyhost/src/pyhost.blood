@@ -7,6 +7,8 @@ pub const MAX_CALL_TIMEOUT_MS: u64 = 600_000u64
 
 priv const NANOS_PER_MILLI: u64 = 1_000_000u64
 priv const WRITE_RETRY_NS: u64 = 1_000_000u64
+priv const REQUEST_WINDOW_BYTES: u64 = 32_768u64
+priv const WINDOW_RECEIPT: str = "+"
 priv const EXIT_GRACE_NS: u64 = 500_000_000u64
 priv const WATCHDOG_MARGIN_MS: u64 = 2_000u64
 priv const MAX_TICK_SECONDS: f64 = 3_600.0
@@ -34,6 +36,8 @@ MAX_NAME_BYTES = 1024
 MAX_TEXT_BYTES = 4096
 MAX_REQUEST_BYTES = 8388608
 MAX_REPLY_BYTES = 2097152
+REQUEST_WINDOW_BYTES = 32768
+WINDOW_RECEIPT = b"+\n"
 PROPERTY_HEADROOM_BYTES = 65536
 ARRAY_SETTING_PREFIX = "bobs-array:"
 STRING_ESCAPE_PREFIX = "bobs-str:"
@@ -852,6 +856,22 @@ def encode_reply(reply):
     return data
 
 
+def read_request():
+    windows = []
+    received = 0
+    while received < MAX_REQUEST_BYTES:
+        window = protocol_in.readline(REQUEST_WINDOW_BYTES)
+        windows.append(window)
+        if window.endswith(b"\n"):
+            return b"".join(windows)
+        if len(window) < REQUEST_WINDOW_BYTES:
+            return None
+        received += len(window)
+        protocol_out.write(WINDOW_RECEIPT)
+        protocol_out.flush()
+    return None
+
+
 def serve():
     signal_supported = hasattr(signal, "setitimer")
     if signal_supported:
@@ -859,8 +879,8 @@ def serve():
     sys.stdout = LineLogger(300)
     sys.stderr = LineLogger(200)
     while True:
-        line = protocol_in.readline(MAX_REQUEST_BYTES)
-        if not line.endswith(b"\n"):
+        line = read_request()
+        if line is None:
             return
         request = json.loads(line)
         if signal_supported:
@@ -1147,8 +1167,6 @@ priv fn timed_out(error: std.sys.IoError) -> bool {
     error.kind is .TimedOut
 }
 
-priv const WINDOWS_WRITE_CHUNK_BYTES: u64 = 4_096u64
-
 priv fn drain_stdout_ready(mut child: std.sys.IoChild, mut inbound: std.bytes.Bytes, deadline_ns: u64) needs { std.sys.Clock } fails { Severed } {
     loop {
         if std.sys.Clock.now() >= deadline_ns {
@@ -1174,16 +1192,11 @@ priv fn drain_stdout_ready(mut child: std.sys.IoChild, mut inbound: std.bytes.By
     }
 }
 
-priv fn send_line(mut child: std.sys.IoChild, mut inbound: std.bytes.Bytes, line: std.bytes.Bytes, deadline_ns: u64) needs { std.sys.Clock } fails { Severed } {
+priv fn write_window(mut child: std.sys.IoChild, mut inbound: std.bytes.Bytes, window: [u8], deadline_ns: u64) needs { std.sys.Clock } fails { Severed } {
     let sent: u64 = 0u64
-    while sent < line.len() {
+    while sent < window.len() {
         drain_stdout_ready(mut child, mut inbound, deadline_ns)?
-        let chunk_end = if std.os.target() == .Windows {
-            std.num.min(sent + WINDOWS_WRITE_CHUNK_BYTES, line.len())
-        } else {
-            line.len()
-        }
-        let written = try child.write_some(line.view_of()[sent..chunk_end])
+        let written = try child.write_some(window[sent..window.len()])
         match written {
             .Ok(count) => {
                 if count == 0u64 {
@@ -1212,6 +1225,22 @@ priv fn send_line(mut child: std.sys.IoChild, mut inbound: std.bytes.Bytes, line
                     fail .Oversized
                 }
             }
+        }
+    }
+}
+
+priv fn send_line(mut child: std.sys.IoChild, mut inbound: std.bytes.Bytes, line: std.bytes.Bytes, deadline_ns: u64) needs { std.sys.Clock } fails { Severed } {
+    let sent: u64 = 0u64
+    while sent < line.len() {
+        let window_end = std.num.min(sent + REQUEST_WINDOW_BYTES, line.len())
+        write_window(mut child, mut inbound, line.view_of()[sent..window_end], deadline_ns)?
+        sent = window_end
+        if sent < line.len() {
+            let receipt = receive_line(mut child, mut inbound, deadline_ns)?
+            if receipt != WINDOW_RECEIPT {
+                fail .Broken
+            }
+            inbound.clear()
         }
     }
 }
