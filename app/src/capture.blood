@@ -224,16 +224,18 @@ pub fn png_data_url(png: [u8]) -> str {
 }
 
 priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
-    let status: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    let status: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
     if status is .Some(found) { found.kind == std.sys.FileKind.File } else { false }
 }
 
 priv fn holds_png(path: str) -> bool needs { std.sys.Fs } {
-    let opened = try std.sys.Fs.open(path, .Read)
+    let opened = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
     match move opened {
         .Ok(fd) => {
             let head = std.bytes.Bytes.new()
-            let read: Option<u64> = try std.sys.Fs.read_at(fd, 0u64, 8u64, mut head)
+            let status: Option<std.sys.Stat> = try std.sys.Fs.stat_fd(fd)
+            let is_file = if status is .Some(found) { found.kind == std.sys.FileKind.File } else { false }
+            let read: Option<u64> = if is_file { try std.sys.Fs.read_at(fd, 0u64, 8u64, mut head) } else { .None }
             std.sys.Fs.close_quiet(move fd)
             let signature: [u8; 8] = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
             read == Option<u64>.Some(8u64) && std.bytes.find(head.view_of(), 0u64, 8u64, signature) == 0u64
@@ -242,16 +244,30 @@ priv fn holds_png(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn require_replaceable(path: str) needs { std.sys.Fs } fails { ShotError } {
+    let status = try std.sys.Fs.stat(path)
+    match status {
+        .Ok(found) => {
+            if found.kind == std.sys.FileKind.Dir {
+                fail shot_error("The screenshot path is a folder")
+            }
+            if found.kind != std.sys.FileKind.File {
+                fail shot_error("The screenshot path is not a regular file")
+            }
+            if !holds_png(path) {
+                fail shot_error("The screenshot path holds a file that is not a PNG image")
+            }
+        }
+        .Err(refused) => {
+            if refused.kind != std.sys.IoKind.NotFound {
+                fail shot_error("The screenshot path could not be inspected")
+            }
+        }
+    }
+}
+
 pub fn write_png(path: str, png: [u8]) needs { std.sys.Fs } fails { ShotError } {
-    if is_directory(path) {
-        fail shot_error("The screenshot path is a folder")
-    }
-    if path_exists(path) && !is_regular_file(path) {
-        fail shot_error("The screenshot path is not a regular file")
-    }
-    if path_exists(path) && !holds_png(path) {
-        fail shot_error("The screenshot path holds a file that is not a PNG image")
-    }
+    require_replaceable(path)?
     if (try std.sys.Fs.write_atomic(path, png)) is .Err(_) {
         fail shot_error("The screenshot could not be written")
     }
@@ -419,8 +435,40 @@ priv fn Stage.await_first_frames(stage: Stage, doc: bobs.doc.Document, control_l
     silent
 }
 
+priv fn view_shows(doc: bobs.doc.Document, view: bobs.compose.ProjectorView, source: bobs.base.SourceId) -> bool {
+    let scene = match view {
+        .Program => doc.program_scene
+        .Preview => doc.preview_scene ?? doc.program_scene
+        .Scene { scene } => scene
+        .Source { source: viewed } => {
+            if viewed == source {
+                return true
+            }
+            let .Some(inner) = shown_scene(doc, viewed) else {
+                return false
+            }
+            inner
+        }
+    }
+    scene_activates_source(doc, scene, source, bobs.compose.MAX_NEST_DEPTH)
+}
+
+priv fn Stage.unopened_sources(stage: Stage, doc: bobs.doc.Document, view: bobs.compose.ProjectorView) -> Vec<str> {
+    let unopened: Vec<str> = []
+    for live in stage.sources.open {
+        if live.handle.raw == 0u64 && view_shows(doc, view, live.source) {
+            unopened.push(source_name(doc, live.source))
+        }
+    }
+    unopened
+}
+
 priv fn capture_settled(mut stage: Stage, mut state: bobs.shell.ShellState, request: ShotRequest, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, desk: Shared<CaptureDesk>, os: bobs.base.Os, servo_installed: bool) -> SceneShot needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx, bobs.port.Snapshots, std.sys.Clock } fails { ShotError } {
     stage.publish_now(mut state, link, control_loop, os, servo_installed)?
+    let unopened = stage.unopened_sources(state.doc, request.view)
+    if !unopened.is_empty() {
+        fail ShotError { why: "The screenshot was not taken because these sources could not be opened: ${std.text.join(unopened, ", ")}" }
+    }
     let silent_sources = stage.await_first_frames(state.doc, control_loop, desk)
     let png = stage.shoot(mut state, request, link, control_loop, desk, os, servo_installed)?
     SceneShot { png, silent_sources }
