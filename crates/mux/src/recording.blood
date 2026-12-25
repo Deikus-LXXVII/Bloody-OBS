@@ -108,7 +108,8 @@ priv fn new_gate(video: VideoConfig, audio: Option<AudioConfig>) -> RecordingGat
         sets: ParameterSets {},
         access_unit: std.bytes.Bytes.new(),
         held: new_audio_queue(),
-        ready: new_audio_queue()
+        ready: new_audio_queue(),
+        audio_format: initial_audio_format(audio)
     }
 }
 
@@ -139,7 +140,7 @@ priv fn kept_video(timeline: RecordingTimeline, dts_ns: i64, pts_ns: i64) -> Opt
     Option<VideoTimes>.Some(VideoTimes { dts_ns: dts_ns - timeline.removed_ns, pts_ns: pts_ns - timeline.removed_ns })
 }
 
-priv fn timeline_video(mut timeline: RecordingTimeline, dts_ns: i64, pts_ns: i64, keyframe: bool) -> Option<VideoTimes> {
+priv fn timeline_video(mut timeline: RecordingTimeline, dts_ns: i64, pts_ns: i64, keyframe: bool, dts_floor_ns: Option<i64>) -> Option<VideoTimes> {
     let .Some(paused_at) = timeline.paused_at else { return kept_video(timeline, dts_ns, pts_ns) }
     if pts_ns < paused_at && !timeline.video_interrupted {
         return kept_video(timeline, dts_ns, pts_ns)
@@ -156,6 +157,10 @@ priv fn timeline_video(mut timeline: RecordingTimeline, dts_ns: i64, pts_ns: i64
         return Option<VideoTimes>.None
     }
     let gap_end = if timeline.video_interrupted { pts_ns } else { resume_at }
+    if dts_floor_ns is .Some(floor_ns) {
+        let removable = std.num.max(dts_ns - timeline.removed_ns - floor_ns, 0i64)
+        gap_end = std.num.min(gap_end, paused_at + removable)
+    }
     close_gap(mut timeline, paused_at, gap_end)
     kept_video(timeline, dts_ns, pts_ns)
 }
@@ -213,6 +218,7 @@ priv fn settle_held_audio(mut gate: RecordingGate) {
 
 priv fn gate_audio(mut gate: RecordingGate, frame: [u8], pts_ns: i64) fails { MuxError } {
     let .Some(audio) = gate.audio else { fail refusal(MuxErrorKind.MissingAudioTrack) }
+    require_audio_config(audio)?
     let samples = audio_frame_samples(audio, mut gate.audio_format, frame)?
     queue_audio(mut gate.held, frame, pts_ns, samples)
     settle_held_audio(mut gate)
@@ -221,6 +227,9 @@ priv fn gate_audio(mut gate: RecordingGate, frame: [u8], pts_ns: i64) fails { Mu
 priv fn gate_video(mut gate: RecordingGate, data: [u8], dts_ns: i64, pts_ns: i64) -> Option<AdmittedVideo> fails { MuxError } {
     if gate.source_dts_ns is .Some(previous) && dts_ns <= previous {
         fail refusal(MuxErrorKind.NonMonotonicTimestamp)
+    }
+    if gate.audio is .Some(audio) {
+        require_audio_config(audio)?
     }
     gate.access_unit.clear()
     let keyframe = append_access_unit(gate.video.codec, mut gate.sets, mut gate.access_unit, data, gate.frozen)?
@@ -231,7 +240,9 @@ priv fn gate_video(mut gate: RecordingGate, data: [u8], dts_ns: i64, pts_ns: i64
         require_parameter_sets(gate.video.codec, gate.sets)?
     }
     gate.source_dts_ns = Option<i64>.Some(dts_ns)
-    let .Some(times) = timeline_video(mut gate.timeline, dts_ns, pts_ns, keyframe) else { return Option<AdmittedVideo>.None }
+    let frame_step = std.num.max(frame_duration_ns(gate.video.frame_rate).to_i64(), MIN_DTS_STEP_NS)
+    let dts_floor: Option<i64> = if gate.frozen { Option<i64>.Some(gate.output_dts_ns + frame_step) } else { Option<i64>.None }
+    let .Some(times) = timeline_video(mut gate.timeline, dts_ns, pts_ns, keyframe, dts_floor) else { return Option<AdmittedVideo>.None }
     let output_dts = times.dts_ns
     if gate.frozen {
         output_dts = std.num.max(output_dts, gate.output_dts_ns + MIN_DTS_STEP_NS)
@@ -284,7 +295,7 @@ priv fn segment_chapters(gate: RecordingGate, end_ns: i64) -> Vec<Chapter> {
 priv fn continue_without_priming(mut gate: RecordingGate) -> i64 {
     let .Some(audio) = gate.audio else { return 0i64 }
     let priming = priming_of(audio)
-    if priming == 0u64 {
+    if priming == 0u64 || audio_timescale(audio) == 0u32 {
         return 0i64
     }
     let shift = priming.to_i64() * NANOS_PER_SECOND / audio_timescale(audio).to_u64().to_i64()
@@ -304,7 +315,8 @@ priv fn restart_segment(mut gate: RecordingGate, boundary_ns: i64, dts_ns: i64, 
     }
     gate.chapters = move later
     let shift = continue_without_priming(mut gate)
-    gate.origin_ns = Option<i64>.Some(dts_ns - gate.audio_shift_ns)
+    let base_ns = if gate.origin_at_presentation { boundary_ns } else { dts_ns }
+    gate.origin_ns = Option<i64>.Some(base_ns - gate.audio_shift_ns)
     gate.split_requested = false
     for queued in carried.frames {
         queue_audio(mut gate.ready, carried.data.view_of()[queued.offset..queued.offset + queued.size], queued.pts_ns - shift, queued.samples)

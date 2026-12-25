@@ -1,0 +1,593 @@
+namespace bobs.mux;
+
+priv const REMUX_CHUNK_SPAN_NS: i64 = 500_000_000i64
+priv const REMUX_MAX_SECONDS: i64 = 10_000_000i64
+priv const REMUX_FALLBACK_FRAME_TICKS: i64 = 3_000i64
+priv const NANOS_PER_MOVIE_TICK: i64 = 1_000_000i64
+priv const COMPACT_BOX_LIMIT: u64 = 0xffff_fff7u64
+priv const LARGE_BOX_MARKER: u32 = 1u32
+
+@derive(Copy, Eq, Show)
+pub enum RemuxSourceFormat {
+    Auto
+    Mkv
+    Fmp4
+    Flv
+}
+
+@derive(Copy)
+pub struct RemuxReport {
+    pub format: RemuxSourceFormat
+    pub video_codec: Option<VideoCodec>
+    pub audio_codec: Option<AudioCodec>
+    pub video_packets: u64
+    pub audio_packets: u64
+    pub duration_ns: i64
+    pub output_bytes: u64
+}
+
+pub struct RemuxOutput {
+    pub bytes: Vec<u8>
+    pub report: RemuxReport
+}
+
+@derive(Copy, Eq)
+enum TrackCodec {
+    Video(VideoCodec)
+    Audio(AudioCodec)
+}
+
+@derive(Copy)
+struct SourcePacket {
+    offset: u64
+    size: u64
+    dts: i64 = 0i64
+    pts: i64 = 0i64
+    duration: i64 = 0i64
+    keyframe: bool = true
+    padding_ns: i64 = 0i64
+}
+
+struct SourceTrack {
+    number: u64
+    codec: TrackCodec
+    timescale: u32
+    entry: std.bytes.Bytes
+    width: u32 = 0u32
+    height: u32 = 0u32
+    priming: u64 = 0u64
+    delay_ns: i64 = 0i64
+    skip_ticks: i64 = 0i64
+    packets: Vec<SourcePacket> = []
+}
+
+struct SourceMovie {
+    tracks: Vec<SourceTrack> = []
+    chapters: Vec<Chapter> = []
+}
+
+struct OutputTrack {
+    source: u64
+    index: TrackIndex
+    media_ticks: u64 = 0u64
+    media_time: u64 = 0u64
+    start_ns: i64 = 0i64
+    presented_ns: i64 = 0i64
+}
+
+priv fn malformed() -> MuxError {
+    refusal(MuxErrorKind.MalformedContainer)
+}
+
+priv fn unsupported() -> MuxError {
+    refusal(MuxErrorKind.UnsupportedContainer)
+}
+
+priv fn require_span(data: [u8], at: u64, length: u64) fails { MuxError } {
+    if at > data.len() || length > data.len() - at {
+        fail malformed()
+    }
+}
+
+priv fn read_unsigned(data: [u8], at: u64, width: u64) -> u64 fails { MuxError } {
+    if width > 8u64 {
+        fail malformed()
+    }
+    require_span(data, at, width)?
+    let value: u64 = 0u64
+    for index in 0u64..width {
+        value = (value << 8u64) | data[at + index].to_u64()
+    }
+    value
+}
+
+priv fn bounded_time(value: u64, timescale: u32) -> i64 fails { MuxError } {
+    if value > timescale.to_u64() * REMUX_MAX_SECONDS.to_u64() {
+        fail malformed()
+    }
+    value.to_i64()
+}
+
+priv fn require_timeline(value: i64, timescale: u32) fails { MuxError } {
+    let limit = timescale.to_u64().to_i64() * REMUX_MAX_SECONDS
+    if value > limit || value < -limit {
+        fail malformed()
+    }
+}
+
+priv fn ticks_to_ns(ticks: i64, timescale: u32) -> i64 {
+    let rate = timescale.to_u64().to_i64()
+    ticks / rate * NANOS_PER_SECOND + ticks % rate * NANOS_PER_SECOND / rate
+}
+
+priv fn video_source_entry(codec: VideoCodec, width: u32, height: u32, record: [u8]) -> std.bytes.Bytes fails { MuxError } {
+    if record.is_empty() {
+        fail refusal(MuxErrorKind.MissingParameterSets)
+    }
+    if width > 0xffffu32 || height > 0xffffu32 {
+        fail malformed()
+    }
+    let entry = std.bytes.Bytes.new()
+    push_visual_entry(mut entry, codec, width, height, record)
+    entry
+}
+
+priv fn require_source_audio(channels: u32, timescale: u32) fails { MuxError } {
+    if channels == 0u32 || channels > 8u32 || timescale == 0u32 || timescale > 655_350u32 {
+        fail refusal(MuxErrorKind.UnsupportedAudioConfig)
+    }
+}
+
+priv fn aac_source_entry(config: [u8], channels: u32, sample_rate: u32) -> std.bytes.Bytes fails { MuxError } {
+    require_source_audio(channels, sample_rate)?
+    if config.len() < 2u64 || config.len() > 64u64 {
+        fail refusal(MuxErrorKind.UnsupportedAudioConfig)
+    }
+    let out = std.bytes.Bytes.new()
+    let entry = open_sound_entry(mut out, "mp4a", channels, 16u32, sample_rate)
+    push_stream_descriptor(mut out, AUDIO_TRACK_ID, config, 0u32)
+    close_box(mut out, entry)
+    out
+}
+
+priv fn opus_source_entry(head: [u8]) -> std.bytes.Bytes fails { MuxError } {
+    if head.len() < 19u64 {
+        fail refusal(MuxErrorKind.UnsupportedAudioConfig)
+    }
+    let channels = head[9u64].to_u32()
+    require_source_audio(channels, OPUS_TIMESCALE)?
+    let out = std.bytes.Bytes.new()
+    let entry = open_sound_entry(mut out, "Opus", channels, 16u32, OPUS_TIMESCALE)
+    let dops = open_box(mut out, "dOps")
+    out.push_byte(0u8)
+    out.push_byte(head[9u64])
+    out.push_byte(head[11u64])
+    out.push_byte(head[10u64])
+    out.push_byte(head[15u64])
+    out.push_byte(head[14u64])
+    out.push_byte(head[13u64])
+    out.push_byte(head[12u64])
+    out.push_byte(head[17u64])
+    out.push_byte(head[16u64])
+    out.push_bytes(head[18u64..head.len()])
+    close_box(mut out, dops)
+    close_box(mut out, entry)
+    out
+}
+
+priv fn flac_source_entry(private: [u8], channels: u32, sample_rate: u32, bits: u32) -> std.bytes.Bytes fails { MuxError } {
+    require_source_audio(channels, sample_rate)?
+    if private.len() < 42u64 || private[0u64] != 'f' || private[1u64] != 'L' || private[2u64] != 'a' || private[3u64] != 'C' {
+        fail refusal(MuxErrorKind.UnsupportedAudioConfig)
+    }
+    let out = std.bytes.Bytes.new()
+    let entry = open_sound_entry(mut out, "fLaC", channels, bits, sample_rate)
+    let dfla = open_full_box(mut out, "dfLa", 0u8, 0u32)
+    out.push_bytes(private[4u64..private.len()])
+    close_box(mut out, dfla)
+    close_box(mut out, entry)
+    out
+}
+
+priv fn pcm_source_entry(channels: u32, sample_rate: u32) -> std.bytes.Bytes fails { MuxError } {
+    require_source_audio(channels, sample_rate)?
+    let audio = AudioConfig { sample_rate, channels, codec: AudioCodec.Pcm16 }
+    let out = std.bytes.Bytes.new()
+    push_audio_sample_entry(mut out, audio, AudioFormat {})?
+    out
+}
+
+priv fn source_frame_ticks(codec: AudioCodec, channels: u32, timescale: u32, frame: [u8]) -> i64 fails { MuxError } {
+    let audio = AudioConfig { sample_rate: timescale, channels, codec }
+    let format = AudioFormat {}
+    audio_frame_samples(audio, mut format, frame)?.to_u64().to_i64()
+}
+
+priv fn snap_audio(mut track: SourceTrack, tolerance: i64) {
+    let samples: Vec<IndexedSample> = Vec.with_capacity(track.packets.len())
+    for packet in track.packets {
+        samples.push(IndexedSample { ticks: packet.dts, size: 0u32, duration: std.num.clamp(packet.duration, 0i64, 0xffff_ffffi64).to_u64().to_u32() })
+    }
+    let timeline = audio_timeline(samples, tolerance)
+    let position = timeline.start_ticks
+    for index in 0u64..track.packets.len() {
+        let duration = timeline.durations[index].to_u64().to_i64()
+        track.packets[index].dts = position
+        track.packets[index].pts = position
+        track.packets[index].duration = duration
+        position += duration
+    }
+}
+
+priv fn reorder_decode_times(mut track: SourceTrack) {
+    let presented: Vec<i64> = Vec.with_capacity(track.packets.len())
+    for packet in track.packets {
+        presented.push(packet.pts)
+    }
+    presented.sort()
+    let delay = 0i64
+    for index in 0u64..track.packets.len() {
+        delay = std.num.max(delay, presented[index] - track.packets[index].pts)
+    }
+    for index in 0u64..track.packets.len() {
+        track.packets[index].dts = presented[index] - delay
+    }
+}
+
+priv fn settle_video_durations(mut track: SourceTrack, nominal_ticks: i64) {
+    let count = track.packets.len()
+    for index in 1u64..count {
+        let floor = track.packets[index - 1u64].dts + 1i64
+        if track.packets[index].dts < floor {
+            track.packets[index].dts = floor
+        }
+    }
+    for index in 0u64..count {
+        let duration: i64 = if index + 1u64 < count {
+            track.packets[index + 1u64].dts - track.packets[index].dts
+        } else if nominal_ticks > 0i64 {
+            nominal_ticks
+        } else if count > 1u64 {
+            track.packets[count - 2u64].duration
+        } else {
+            REMUX_FALLBACK_FRAME_TICKS
+        }
+        track.packets[index].duration = duration
+    }
+}
+
+priv fn earliest_presented(packets: Vec<SourcePacket>) -> i64 {
+    let earliest = packets[0u64].pts
+    for packet in packets {
+        earliest = std.num.min(earliest, packet.pts)
+    }
+    earliest
+}
+
+priv fn present_untrimmed(mut track: SourceTrack) {
+    if track.packets.is_empty() {
+        return
+    }
+    let earliest = earliest_presented(track.packets)
+    track.skip_ticks = earliest
+    track.delay_ns = ticks_to_ns(earliest, track.timescale)
+}
+
+priv fn output_track(track: SourceTrack, source: u64) -> OutputTrack fails { MuxError } {
+    let output = OutputTrack { source, index: TrackIndex {} }
+    let first_dts = track.packets[0u64].dts
+    let earliest = earliest_presented(track.packets)
+    let bias = std.num.max(first_dts - earliest, 0i64)
+    let shown_from = std.num.max(earliest, track.skip_ticks)
+    let latest = shown_from
+    for packet in track.packets {
+        require_timeline(packet.dts, track.timescale)?
+        require_timeline(packet.pts, track.timescale)?
+        let composition = packet.pts - packet.dts + bias
+        if packet.duration < 0i64 || packet.duration > 0xffff_ffffi64 || composition > 0x7fff_ffffi64 || composition < -0x7fff_ffffi64 || packet.size > 0xffff_ffffu64 {
+            fail malformed()
+        }
+        output.index.samples.push(IndexedSample {
+            ticks: packet.dts - first_dts,
+            size: packet.size.to_u32(),
+            duration: packet.duration.to_u64().to_u32(),
+            composition: composition.to_i32(),
+            keyframe: packet.keyframe
+        })
+        output.media_ticks += packet.duration.to_u64()
+        latest = std.num.max(latest, packet.pts + packet.duration)
+    }
+    output.media_time = std.num.max(shown_from - first_dts + bias, 0i64).to_u64()
+    output.start_ns = track.delay_ns + ticks_to_ns(shown_from - track.skip_ticks, track.timescale)
+    output.presented_ns = ticks_to_ns(latest - shown_from, track.timescale)
+    output
+}
+
+priv fn sample_time_ns(track: OutputTrack, timescale: u32, sample: u64) -> i64 {
+    track.start_ns + ticks_to_ns(track.index.samples[sample].ticks - track.media_time.to_i64(), timescale)
+}
+
+@derive(Copy)
+struct ChunkRun {
+    track: u64
+    first: u64
+    count: u64
+}
+
+priv fn interleave(movie: SourceMovie, mut tracks: Vec<OutputTrack>) -> Vec<ChunkRun> {
+    let runs: Vec<ChunkRun> = []
+    let cursors: Vec<u64> = []
+    for _ in 0u64..tracks.len() {
+        cursors.push(0u64)
+    }
+    let offset: u64 = 0u64
+    loop (more: bool = true) {
+        if !more {
+            break
+        }
+        let chosen: Option<u64> = Option<u64>.None
+        let chosen_at = 0i64
+        for index in 0u64..tracks.len() {
+            if cursors[index] >= tracks[index].index.samples.len() {
+                continue
+            }
+            let at = sample_time_ns(tracks[index], movie.tracks[tracks[index].source].timescale, cursors[index])
+            if chosen.is_none() || at < chosen_at {
+                chosen = Option<u64>.Some(index)
+                chosen_at = at
+            }
+        }
+        let .Some(track) = chosen else { continue(false) }
+        let timescale = movie.tracks[tracks[track].source].timescale
+        let first = cursors[track]
+        let at = first
+        let bytes: u64 = 0u64
+        while at < tracks[track].index.samples.len() && (at == first || sample_time_ns(tracks[track], timescale, at) - chosen_at < REMUX_CHUNK_SPAN_NS) {
+            bytes += tracks[track].index.samples[at].size.to_u64()
+            at += 1u64
+        }
+        cursors[track] = at
+        tracks[track].index.chunks.push(IndexedChunk { offset, samples: (at - first).to_u32() })
+        runs.push(ChunkRun { track, first, count: at - first })
+        offset += bytes
+        continue(true)
+    }
+    runs
+}
+
+priv fn movie_chapters(recorded: Vec<Chapter>, zero_ns: i64) -> Vec<Chapter> {
+    let ordered: Vec<Chapter> = []
+    for chapter in recorded {
+        ordered.push(Chapter { title: chapter.title.clone(), at_ns: std.num.max(chapter.at_ns - zero_ns, 0i64) })
+    }
+    ordered.sort_by_key { chapter => chapter.at_ns }
+    let chapters: Vec<Chapter> = []
+    for chapter in ordered {
+        if chapters.is_empty() && chapter.at_ns > 0i64 {
+            chapters.push(Chapter { title: START_CHAPTER_TITLE.clone(), at_ns: 0i64 })
+        }
+        if chapters.len() == CHAPTER_COUNT_LIMIT {
+            break
+        }
+        chapters.push(Chapter { title: chapter.title.clone(), at_ns: chapter.at_ns })
+    }
+    chapters
+}
+
+priv fn movie_ticks(nanos: i64) -> u64 {
+    ((std.num.max(nanos, 0i64) + NANOS_PER_MOVIE_TICK / 2i64) / NANOS_PER_MOVIE_TICK).to_u64()
+}
+
+priv fn push_remux_track(mut out: std.bytes.Bytes, source: SourceTrack, track: OutputTrack, id: u32, delay_ms: u64, chapter_track: Option<u32>, data_start: u64) {
+    let shown_ms = movie_ticks(track.presented_ns)
+    let video = source.codec is .Video(_)
+    let trak = open_box(mut out, "trak")
+    let volume: u16 = if video { 0u16 } else { 0x0100u16 }
+    push_track_header(mut out, id, 3u32, delay_ms + shown_ms, volume, source.width, source.height)
+    if chapter_track is .Some(chapter_id) && video {
+        let tref = open_box(mut out, "tref")
+        let chap = open_box(mut out, "chap")
+        out.push_u32_be(chapter_id)
+        close_box(mut out, chap)
+        close_box(mut out, tref)
+    }
+    if delay_ms > 0u64 || track.media_time > 0u64 {
+        push_edit_list(mut out, delay_ms, shown_ms, track.media_time)
+    }
+    let mdia = open_box(mut out, "mdia")
+    push_media_header(mut out, source.timescale, track.media_ticks, if video { "vide" } else { "soun" }, if video { "VideoHandler" } else { "SoundHandler" })
+    let minf = open_box(mut out, "minf")
+    if video {
+        let vmhd = open_full_box(mut out, "vmhd", 0u8, 1u32)
+        push_zeros(mut out, 8u64)
+        close_box(mut out, vmhd)
+    } else {
+        let smhd = open_full_box(mut out, "smhd", 0u8, 0u32)
+        push_zeros(mut out, 4u64)
+        close_box(mut out, smhd)
+    }
+    push_data_information(mut out)
+    let stbl = open_box(mut out, "stbl")
+    let stsd = open_full_box(mut out, "stsd", 0u8, 0u32)
+    out.push_u32_be(1u32)
+    out.push_bytes(source.entry.view_of())
+    close_box(mut out, stsd)
+    let index = TrackIndex {}
+    for sample in track.index.samples {
+        index.samples.push(sample)
+    }
+    for chunk in track.index.chunks {
+        index.chunks.push(IndexedChunk { offset: data_start + chunk.offset, samples: chunk.samples })
+    }
+    push_video_tables(mut out, index)
+    if source.codec is .Audio(codec) {
+        let audio = AudioConfig { codec, priming_samples: std.num.min(source.priming, 0xffff_ffffu64).to_u32() }
+        if roll_distance(audio, track.index.samples[0u64].duration) is .Some(distance) {
+            push_roll_recovery_group(mut out, track.index.samples.len(), distance, 1u32)
+        }
+    }
+    close_box(mut out, stbl)
+    close_box(mut out, minf)
+    close_box(mut out, mdia)
+    close_box(mut out, trak)
+}
+
+priv fn push_remux_movie(mut out: std.bytes.Bytes, mut chapter_data: std.bytes.Bytes, movie: SourceMovie, tracks: Vec<OutputTrack>, chapters: Vec<Chapter>, zero_ns: i64, data_start: u64, media_bytes: u64) {
+    let movie_ms = 0u64
+    for track in tracks {
+        movie_ms = std.num.max(movie_ms, movie_ticks(track.start_ns - zero_ns) + movie_ticks(track.presented_ns))
+    }
+    let chapter_id = (tracks.len() + 1u64).to_u32()
+    let chapter_track: Option<u32> = if chapters.is_empty() { Option<u32>.None } else { Option<u32>.Some(chapter_id) }
+    chapter_data.clear()
+    let chapter_samples = push_chapter_samples(mut chapter_data, chapters, data_start + media_bytes, 0u64)
+    let moov = open_box(mut out, "moov")
+    push_movie_header(mut out, movie_ms, if chapters.is_empty() { chapter_id } else { chapter_id + 1u32 })
+    for index in 0u64..tracks.len() {
+        push_remux_track(mut out, movie.tracks[tracks[index].source], tracks[index], (index + 1u64).to_u32(), movie_ticks(tracks[index].start_ns - zero_ns), chapter_track, data_start)
+    }
+    if !chapters.is_empty() {
+        push_chapter_track(mut out, chapter_id, chapters, chapter_samples, movie_ms)
+        push_chapter_index(mut out, chapters)
+    }
+    close_box(mut out, moov)
+}
+
+priv fn push_remux_file_type(mut out: std.bytes.Bytes, movie: SourceMovie) {
+    let ftyp = open_box(mut out, "ftyp")
+    out.push_str("isom")
+    out.push_u32_be(0x200u32)
+    out.push_str("isomiso2mp41")
+    for track in movie.tracks {
+        if track.codec is .Video(codec) {
+            out.push_str(match codec {
+                .H264 => "avc1"
+                .Hevc => "hvc1"
+                .Av1 => "av01"
+            })
+            break
+        }
+    }
+    close_box(mut out, ftyp)
+}
+
+priv fn write_remux(movie: SourceMovie, input: [u8], format: RemuxSourceFormat) -> RemuxOutput fails { MuxError } {
+    let report = RemuxReport {
+        format,
+        video_codec: Option<VideoCodec>.None,
+        audio_codec: Option<AudioCodec>.None,
+        video_packets: 0u64,
+        audio_packets: 0u64,
+        duration_ns: 0i64,
+        output_bytes: 0u64
+    }
+    let tracks: Vec<OutputTrack> = []
+    for wants_video in [true, false] {
+        for index in 0u64..movie.tracks.len() {
+            let codec = movie.tracks[index].codec
+            let video = codec is .Video(_)
+            if video != wants_video || movie.tracks[index].packets.is_empty() {
+                continue
+            }
+            tracks.push(output_track(movie.tracks[index], index)?)
+            let count = movie.tracks[index].packets.len()
+            match codec {
+                .Video(found) => {
+                    report.video_codec = Option<VideoCodec>.Some(report.video_codec ?? found)
+                    report.video_packets += count
+                }
+                .Audio(found) => {
+                    report.audio_codec = Option<AudioCodec>.Some(report.audio_codec ?? found)
+                    report.audio_packets += count
+                }
+            }
+        }
+    }
+    if tracks.is_empty() {
+        fail malformed()
+    }
+    let zero_ns = tracks[0u64].start_ns
+    for track in tracks {
+        zero_ns = std.num.min(zero_ns, track.start_ns)
+    }
+    for track in tracks {
+        report.duration_ns = std.num.max(report.duration_ns, track.start_ns - zero_ns + track.presented_ns)
+    }
+    let runs = interleave(movie, mut tracks)
+    let media_bytes: u64 = 0u64
+    for track in tracks {
+        for sample in track.index.samples {
+            media_bytes += sample.size.to_u64()
+        }
+    }
+    let chapters = movie_chapters(movie.chapters, zero_ns)
+    let chapter_data = std.bytes.Bytes.new()
+    let measured = std.bytes.Bytes.new()
+    push_remux_movie(mut measured, mut chapter_data, movie, tracks, chapters, zero_ns, 0u64, media_bytes)
+    let payload_bytes = media_bytes + chapter_data.len()
+    let large = payload_bytes > COMPACT_BOX_LIMIT
+    let header_bytes: u64 = if large { 16u64 } else { 8u64 }
+
+    let out = std.bytes.Bytes.new()
+    push_remux_file_type(mut out, movie)
+    let data_start = out.len() + measured.len() + header_bytes
+    push_remux_movie(mut out, mut chapter_data, movie, tracks, chapters, zero_ns, data_start, media_bytes)
+    if large {
+        out.push_u32_be(LARGE_BOX_MARKER)
+        out.push_str("mdat")
+        out.push_u64_be(payload_bytes + header_bytes)
+    } else {
+        out.push_u32_be((payload_bytes + header_bytes).to_u32())
+        out.push_str("mdat")
+    }
+    for run in runs {
+        let source = tracks[run.track].source
+        for index in run.first..run.first + run.count {
+            let packet = movie.tracks[source].packets[index]
+            out.push_bytes(input[packet.offset..packet.offset + packet.size])
+        }
+    }
+    out.push_bytes(chapter_data.view_of())
+    report.output_bytes = out.len()
+    RemuxOutput { bytes: std.bytes.Bytes.into_vec(move out), report }
+}
+
+priv fn has_prefix_at(data: [u8], at: u64, prefix: str) -> bool {
+    if at > data.len() || prefix.len() > data.len() - at {
+        return false
+    }
+    for index in 0u64..prefix.len() {
+        if data[at + index] != prefix.byte(index) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn detect_container(bytes: [u8]) -> Option<RemuxSourceFormat> {
+    if bytes.len() >= 4u64 && bytes[0u64] == 0x1au8 && bytes[1u64] == 0x45u8 && bytes[2u64] == 0xdfu8 && bytes[3u64] == 0xa3u8 {
+        return Option<RemuxSourceFormat>.Some(RemuxSourceFormat.Mkv)
+    }
+    if has_prefix_at(bytes, 0u64, "FLV") {
+        return Option<RemuxSourceFormat>.Some(RemuxSourceFormat.Flv)
+    }
+    if has_prefix_at(bytes, 4u64, "ftyp") || has_prefix_at(bytes, 4u64, "styp") || has_prefix_at(bytes, 4u64, "moov") || has_prefix_at(bytes, 4u64, "moof") {
+        return Option<RemuxSourceFormat>.Some(RemuxSourceFormat.Fmp4)
+    }
+    Option<RemuxSourceFormat>.None
+}
+
+priv fn demux_and_write(input: [u8], format: RemuxSourceFormat) -> RemuxOutput fails { MuxError } {
+    let resolved = if format == RemuxSourceFormat.Auto { detect_container(input) ?? RemuxSourceFormat.Auto } else { format }
+    let movie = match resolved {
+        .Mkv => demux_matroska(input)?
+        .Fmp4 => demux_mp4(input)?
+        .Flv => demux_flv(input)?
+        .Auto => fail unsupported()
+    }
+    write_remux(movie, input, resolved)?
+}
+
+pub fn remux_to_mp4(input: [u8], format: RemuxSourceFormat) -> Result<RemuxOutput, MuxError> {
+    try demux_and_write(input, format)
+}

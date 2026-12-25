@@ -1,0 +1,415 @@
+namespace bobs.mux;
+
+priv const EBML_BLOCK_GROUP: u32 = 0xA0u32
+priv const EBML_BLOCK: u32 = 0xA1u32
+priv const EBML_REFERENCE_BLOCK: u32 = 0xFBu32
+priv const EBML_DISCARD_PADDING: u32 = 0x75A2u32
+priv const EBML_CONTENT_ENCODINGS: u32 = 0x6D80u32
+priv const MKV_DEFAULT_TIMESTAMP_SCALE: u64 = 1_000_000u64
+priv const MKV_MAX_TIMESTAMP_NS: u64 = 10_000_000_000_000_000u64
+
+@derive(Copy)
+struct EbmlElement {
+    id: u64
+    body: u64
+    end: u64
+    complete: bool
+    unknown_size: bool
+}
+
+@derive(Copy)
+struct VintField {
+    value: u64
+    width: u64
+    all_ones: bool
+}
+
+priv fn read_vint(data: [u8], at: u64, limit: u64) -> Option<VintField> fails { MuxError } {
+    if at >= limit {
+        return Option<VintField>.None
+    }
+    let lead = data[at]
+    if lead == 0u8 {
+        fail malformed()
+    }
+    let width: u64 = 1u64
+    let marker: u8 = 0x80u8
+    while (lead & marker) == 0u8 {
+        width += 1u64
+        marker = marker >> 1u8
+    }
+    if width > limit - at {
+        return Option<VintField>.None
+    }
+    let value = (lead & (marker - 1u8)).to_u64()
+    let all_ones = value == (marker - 1u8).to_u64()
+    for index in 1u64..width {
+        value = (value << 8u64) | data[at + index].to_u64()
+        if data[at + index] != 0xffu8 {
+            all_ones = false
+        }
+    }
+    Option<VintField>.Some(VintField { value, width, all_ones })
+}
+
+priv fn read_element(data: [u8], at: u64, limit: u64) -> Option<EbmlElement> fails { MuxError } {
+    let .Some(name) = read_vint(data, at, limit)? else { return Option<EbmlElement>.None }
+    if name.width > 4u64 {
+        fail malformed()
+    }
+    let id = read_unsigned(data, at, name.width)?
+    let .Some(size) = read_vint(data, at + name.width, limit)? else { return Option<EbmlElement>.None }
+    let body = at + name.width + size.width
+    let complete = size.all_ones || size.value <= limit - body
+    let end = if size.all_ones || !complete { limit } else { body + size.value }
+    Option<EbmlElement>.Some(EbmlElement { id, body, end, complete, unknown_size: size.all_ones })
+}
+
+priv fn element_children(data: [u8], parent: EbmlElement) -> Vec<EbmlElement> fails { MuxError } {
+    let found: Vec<EbmlElement> = []
+    let at = parent.body
+    while at < parent.end {
+        let .Some(child) = read_element(data, at, parent.end)? else { break }
+        if !child.complete {
+            break
+        }
+        at = child.end
+        found.push(child)
+    }
+    found
+}
+
+priv fn element_uint(data: [u8], element: EbmlElement) -> u64 fails { MuxError } {
+    read_unsigned(data, element.body, element.end - element.body)?
+}
+
+priv fn element_float(data: [u8], element: EbmlElement) -> f64 fails { MuxError } {
+    let width = element.end - element.body
+    let raw = read_unsigned(data, element.body, width)?
+    if width == 8u64 {
+        std.f64.from_bits(raw)
+    } else if width == 4u64 {
+        std.f32.from_bits(raw.to_u32()).to_f64()
+    } else {
+        fail malformed()
+    }
+}
+
+struct MkvSourceTrack {
+    number: u64 = 0u64
+    kind: u64 = 0u64
+    codec_id: str = ""
+    private_start: u64 = 0u64
+    private_end: u64 = 0u64
+    frame_ns: u64 = 0u64
+    delay_ns: u64 = 0u64
+    width: u64 = 0u64
+    height: u64 = 0u64
+    sample_rate: f64 = 8_000.0
+    channels: u64 = 1u64
+    bit_depth: u64 = 16u64
+}
+
+priv fn read_track_entry(data: [u8], entry: EbmlElement) -> MkvSourceTrack fails { MuxError } {
+    let track = MkvSourceTrack {}
+    for child in element_children(data, entry)? {
+        if child.id == MKV_TRACK_NUMBER.to_u64() {
+            track.number = element_uint(data, child)?
+        } else if child.id == MKV_TRACK_TYPE.to_u64() {
+            track.kind = element_uint(data, child)?
+        } else if child.id == MKV_CODEC_ID.to_u64() {
+            track.codec_id = std.text.from_utf8_lossy(data[child.body..child.end])
+        } else if child.id == MKV_CODEC_PRIVATE.to_u64() {
+            track.private_start = child.body
+            track.private_end = child.end
+        } else if child.id == MKV_DEFAULT_DURATION.to_u64() {
+            track.frame_ns = element_uint(data, child)?
+        } else if child.id == MKV_CODEC_DELAY.to_u64() {
+            track.delay_ns = element_uint(data, child)?
+        } else if child.id == EBML_CONTENT_ENCODINGS.to_u64() {
+            fail unsupported()
+        } else if child.id == MKV_VIDEO.to_u64() {
+            for field in element_children(data, child)? {
+                if field.id == MKV_PIXEL_WIDTH.to_u64() {
+                    track.width = element_uint(data, field)?
+                } else if field.id == MKV_PIXEL_HEIGHT.to_u64() {
+                    track.height = element_uint(data, field)?
+                }
+            }
+        } else if child.id == MKV_AUDIO.to_u64() {
+            for field in element_children(data, child)? {
+                if field.id == MKV_SAMPLING_FREQUENCY.to_u64() {
+                    track.sample_rate = element_float(data, field)?
+                } else if field.id == MKV_CHANNELS.to_u64() {
+                    track.channels = element_uint(data, field)?
+                } else if field.id == MKV_BIT_DEPTH.to_u64() {
+                    track.bit_depth = element_uint(data, field)?
+                }
+            }
+        }
+    }
+    if track.width > 0xffffu64 || track.height > 0xffffu64 || track.channels > 8u64 || track.bit_depth > 32u64 || track.delay_ns > MKV_MAX_TIMESTAMP_NS || track.frame_ns > MKV_MAX_TIMESTAMP_NS || !(track.sample_rate >= 1.0 && track.sample_rate <= 655_350.0) {
+        fail malformed()
+    }
+    track
+}
+
+priv fn matroska_codec(codec_id: str) -> TrackCodec fails { MuxError } {
+    if codec_id == "V_MPEG4/ISO/AVC" {
+        TrackCodec.Video(VideoCodec.H264)
+    } else if codec_id == "V_MPEGH/ISO/HEVC" {
+        TrackCodec.Video(VideoCodec.Hevc)
+    } else if codec_id == "V_AV1" {
+        TrackCodec.Video(VideoCodec.Av1)
+    } else if codec_id.starts_with("A_AAC") {
+        TrackCodec.Audio(AudioCodec.Aac)
+    } else if codec_id == "A_OPUS" {
+        TrackCodec.Audio(AudioCodec.Opus)
+    } else if codec_id == "A_FLAC" {
+        TrackCodec.Audio(AudioCodec.Flac)
+    } else if codec_id == "A_PCM/INT/LIT" {
+        TrackCodec.Audio(AudioCodec.Pcm16)
+    } else {
+        fail unsupported()
+    }
+}
+
+priv fn matroska_track(data: [u8], info: MkvSourceTrack) -> SourceTrack fails { MuxError } {
+    let codec = matroska_codec(info.codec_id)?
+    let private = data[info.private_start..info.private_end]
+    let channels = info.channels.to_u32()
+    let sample_rate = info.sample_rate.to_u64().to_u32()
+    let width = info.width.to_u32()
+    let height = info.height.to_u32()
+    let timescale: u32 = match codec {
+        .Video(_) => VIDEO_TIMESCALE
+        .Audio(audio) => if audio == AudioCodec.Opus { OPUS_TIMESCALE } else { sample_rate }
+    }
+    let entry = match codec {
+        .Video(video) => video_source_entry(video, width, height, private)?
+        .Audio(audio) => match audio {
+            .Aac => aac_source_entry(private, channels, sample_rate)?
+            .Opus => opus_source_entry(private)?
+            .Flac => flac_source_entry(private, channels, sample_rate, info.bit_depth.to_u32())?
+            .Pcm16 => {
+                if info.bit_depth != 16u64 {
+                    fail unsupported()
+                }
+                pcm_source_entry(channels, sample_rate)?
+            }
+        }
+    }
+    let priming: u64 = if info.delay_ns > 0u64 {
+        scaled_ticks(info.delay_ns.to_i64(), timescale).to_u64()
+    } else if codec == TrackCodec.Audio(AudioCodec.Opus) && private.len() >= 12u64 {
+        private[10u64].to_u64() | (private[11u64].to_u64() << 8u64)
+    } else {
+        0u64
+    }
+    SourceTrack { number: info.number, codec, timescale, entry, width, height, priming }
+}
+
+@derive(Copy)
+struct MkvBlockNotes {
+    keyframe: Option<bool> = Option<bool>.None
+    padding_ns: i64 = 0i64
+}
+
+priv fn add_matroska_block(data: [u8], block: EbmlElement, mut movie: SourceMovie, cluster_ticks: i64, scale: u64, notes: MkvBlockNotes) fails { MuxError } {
+    let .Some(number) = read_vint(data, block.body, block.end)? else { fail malformed() }
+    let at = block.body + number.width
+    if block.end - at < 3u64 {
+        fail malformed()
+    }
+    let raw = read_unsigned(data, at, 2u64)?.to_i64()
+    let relative = if raw >= 0x8000i64 { raw - 0x1_0000i64 } else { raw }
+    let flags = data[at + 2u64]
+    if (flags & 0x06u8) != 0u8 {
+        fail unsupported()
+    }
+    let ticks = cluster_ticks + relative
+    let magnitude = if ticks < 0i64 { -ticks } else { ticks }
+    if magnitude.to_u64() > MKV_MAX_TIMESTAMP_NS / scale {
+        fail malformed()
+    }
+    for index in 0u64..movie.tracks.len() {
+        if movie.tracks[index].number == number.value {
+            movie.tracks[index].packets.push(SourcePacket {
+                offset: at + 3u64,
+                size: block.end - at - 3u64,
+                pts: ticks * scale.to_i64(),
+                keyframe: notes.keyframe ?? ((flags & 0x80u8) != 0u8),
+                padding_ns: notes.padding_ns
+            })
+            return
+        }
+    }
+    fail malformed()
+}
+
+priv fn is_segment_level(id: u64) -> bool {
+    id == MKV_CLUSTER.to_u64() || id == MKV_CUES.to_u64() || id == MKV_CHAPTERS.to_u64() || id == MKV_SEEK_HEAD.to_u64() || id == MKV_INFO.to_u64() || id == MKV_TRACKS.to_u64()
+}
+
+priv fn read_cluster(data: [u8], cluster: EbmlElement, mut movie: SourceMovie, scale: u64) -> u64 fails { MuxError } {
+    let at = cluster.body
+    let cluster_ticks = 0i64
+    while at < cluster.end {
+        let .Some(child) = read_element(data, at, cluster.end)? else { break }
+        if cluster.unknown_size && is_segment_level(child.id) {
+            return at
+        }
+        if !child.complete {
+            break
+        }
+        if child.id == MKV_CLUSTER_TIMESTAMP.to_u64() {
+            let value = element_uint(data, child)?
+            if value > MKV_MAX_TIMESTAMP_NS / scale {
+                fail malformed()
+            }
+            cluster_ticks = value.to_i64()
+        } else if child.id == MKV_SIMPLE_BLOCK.to_u64() {
+            add_matroska_block(data, child, mut movie, cluster_ticks, scale, MkvBlockNotes {})?
+        } else if child.id == EBML_BLOCK_GROUP.to_u64() {
+            let fields = element_children(data, child)?
+            let keyframe = true
+            let padding_ns = 0i64
+            for field in fields {
+                if field.id == EBML_REFERENCE_BLOCK.to_u64() {
+                    keyframe = false
+                } else if field.id == EBML_DISCARD_PADDING.to_u64() {
+                    let raw = element_uint(data, field)?
+                    if raw <= 1_000_000_000u64 {
+                        padding_ns = raw.to_i64()
+                    }
+                }
+            }
+            for field in fields {
+                if field.id == EBML_BLOCK.to_u64() {
+                    add_matroska_block(data, field, mut movie, cluster_ticks, scale, MkvBlockNotes { keyframe: Option<bool>.Some(keyframe), padding_ns })?
+                }
+            }
+        }
+        at = child.end
+    }
+    cluster.end
+}
+
+priv fn read_matroska_chapters(data: [u8], chapters: EbmlElement, mut movie: SourceMovie) fails { MuxError } {
+    for edition in element_children(data, chapters)? {
+        if edition.id != MKV_EDITION_ENTRY.to_u64() {
+            continue
+        }
+        for atom in element_children(data, edition)? {
+            if atom.id != MKV_CHAPTER_ATOM.to_u64() {
+                continue
+            }
+            let at_ns: u64 = 0u64
+            let title = ""
+            for field in element_children(data, atom)? {
+                if field.id == MKV_CHAPTER_TIME_START.to_u64() {
+                    at_ns = element_uint(data, field)?
+                } else if field.id == MKV_CHAPTER_DISPLAY.to_u64() {
+                    for label in element_children(data, field)? {
+                        if label.id == MKV_CHAPTER_STRING.to_u64() {
+                            title = std.text.from_utf8_lossy(data[label.body..label.end])
+                        }
+                    }
+                }
+            }
+            if at_ns > MKV_MAX_TIMESTAMP_NS {
+                fail malformed()
+            }
+            movie.chapters.push(Chapter { title: move title, at_ns: at_ns.to_i64() })
+        }
+        return
+    }
+}
+
+priv fn time_matroska_track(data: [u8], mut track: SourceTrack, frame_ns: u64) fails { MuxError } {
+    if track.packets.is_empty() {
+        return
+    }
+    let timescale = track.timescale
+    for index in 0u64..track.packets.len() {
+        let ticks = scaled_ticks(track.packets[index].pts, timescale)
+        require_timeline(ticks, timescale)?
+        track.packets[index].pts = ticks
+        track.packets[index].dts = ticks
+    }
+    match track.codec {
+        .Video(_) => {
+            reorder_decode_times(mut track)
+            settle_video_durations(mut track, scaled_ticks(frame_ns.to_i64(), timescale))
+            present_untrimmed(mut track)
+        }
+        .Audio(codec) => {
+            let channels = read_unsigned(track.entry.view_of(), 24u64, 2u64)?.to_u32()
+            for index in 0u64..track.packets.len() {
+                let packet = track.packets[index]
+                track.packets[index].duration = source_frame_ticks(codec, channels, timescale, data[packet.offset..packet.offset + packet.size])?
+            }
+            snap_audio(mut track, (timescale / 1_000u32 + 2u32).to_u64().to_i64())
+            let last = track.packets.len() - 1u64
+            let trimmed = scaled_ticks(track.packets[last].padding_ns, timescale)
+            track.packets[last].duration = std.num.max(track.packets[last].duration - trimmed, 1i64)
+            let first = track.packets[0u64].dts
+            track.delay_ns = ticks_to_ns(first, timescale)
+            track.skip_ticks = first + track.priming.to_i64()
+        }
+    }
+}
+
+priv fn demux_matroska(data: [u8]) -> SourceMovie fails { MuxError } {
+    let .Some(header) = read_element(data, 0u64, data.len())? else { fail malformed() }
+    if header.id != EBML_HEADER.to_u64() || !header.complete || header.unknown_size {
+        fail malformed()
+    }
+    let at = header.end
+    let segment = loop {
+        let .Some(element) = read_element(data, at, data.len())? else { fail malformed() }
+        if element.id == MKV_SEGMENT.to_u64() {
+            break element
+        }
+        at = element.end
+    }
+    let movie = SourceMovie {}
+    let frame_durations: Vec<u64> = []
+    let scale = MKV_DEFAULT_TIMESTAMP_SCALE
+    at = segment.body
+    while at < segment.end {
+        let .Some(element) = read_element(data, at, segment.end)? else { break }
+        if element.id == MKV_CLUSTER.to_u64() {
+            at = read_cluster(data, element, mut movie, scale)?
+            continue
+        }
+        if !element.complete || element.unknown_size {
+            break
+        }
+        if element.id == MKV_INFO.to_u64() {
+            for child in element_children(data, element)? {
+                if child.id == MKV_TIMESTAMP_SCALE.to_u64() {
+                    scale = element_uint(data, child)?
+                    if scale == 0u64 || scale > 1_000_000_000u64 {
+                        fail malformed()
+                    }
+                }
+            }
+        } else if element.id == MKV_TRACKS.to_u64() && movie.tracks.is_empty() {
+            for entry in element_children(data, element)? {
+                if entry.id == MKV_TRACK_ENTRY.to_u64() {
+                    let info = read_track_entry(data, entry)?
+                    frame_durations.push(info.frame_ns)
+                    movie.tracks.push(matroska_track(data, info)?)
+                }
+            }
+        } else if element.id == MKV_CHAPTERS.to_u64() {
+            read_matroska_chapters(data, element, mut movie)?
+        }
+        at = element.end
+    }
+    for index in 0u64..movie.tracks.len() {
+        time_matroska_track(data, mut movie.tracks[index], frame_durations[index])?
+    }
+    movie
+}
