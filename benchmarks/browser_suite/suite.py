@@ -287,9 +287,19 @@ class GateServer(socketserver.ThreadingTCPServer):
 
 
 def slugs_match(report_text):
+    report = None
     try:
         report = json.loads(report_text)
     except ValueError:
+        for line in reversed(report_text.splitlines()):
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    report = json.loads(line)
+                    break
+                except ValueError:
+                    continue
+    if report is None:
         return False
     if "results" not in report:
         return True

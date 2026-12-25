@@ -152,7 +152,7 @@ def windows_peak_working_set(process):
     counters = ProcessMemoryCounters()
     counters.cb = ctypes.sizeof(counters)
     query = ctypes.windll.kernel32.K32GetProcessMemoryInfo
-    query.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessMemoryCounters), wintypes.DWORD]
+    query.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
     if not query(int(process._handle), ctypes.byref(counters), counters.cb):
         raise ctypes.WinError()
     return counters.PeakWorkingSetSize
@@ -381,7 +381,9 @@ def windows_usage(process):
     handle = wintypes.HANDLE(int(process._handle))
     counters = ProcessMemoryCountersEx()
     counters.cb = ctypes.sizeof(counters)
-    if not ctypes.windll.kernel32.K32GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+    query = ctypes.windll.kernel32.K32GetProcessMemoryInfo
+    query.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+    if not query(handle, ctypes.byref(counters), counters.cb):
         raise ctypes.WinError()
     times = [wintypes.FILETIME() for _ in range(4)]
     if not ctypes.windll.kernel32.GetProcessTimes(handle, *[ctypes.byref(value) for value in times]):

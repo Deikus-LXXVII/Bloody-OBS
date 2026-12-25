@@ -353,6 +353,8 @@ typedef struct BhWv2View {
     bool suspended;
     bool closing;
     bool painted;
+    bool ready_pending;
+    ULONGLONG ready_after_ms;
     BhRegistrationToken navigation_token;
     BhRegistrationToken process_token;
     ID3D11Device *device;
@@ -493,8 +495,14 @@ static HRESULT STDMETHODCALLTYPE bh_wv2_navigated(BhWv2Handler *handler, void *s
     if (arguments != NULL) {
         ((BhMethodGetBool)bh_com_method(arguments, BH_SLOT_NAVIGATION_ARGS_GET_IS_SUCCESS))(arguments, &succeeded);
     }
-    bh_wv2_apply_css(handler->view);
-    bh_wv2_emit(handler->view, succeeded ? BH_WEB_STATE_READY : BH_WEB_STATE_FAILED);
+    if (succeeded) {
+        bh_wv2_apply_css(handler->view);
+        handler->view->ready_pending = true;
+        handler->view->ready_after_ms = GetTickCount64() + 300u;
+    } else {
+        handler->view->ready_pending = false;
+        bh_wv2_emit(handler->view, BH_WEB_STATE_FAILED);
+    }
     return S_OK;
 }
 
@@ -696,14 +704,14 @@ static bool bh_wv2_configure(BhWv2View *view) {
         RECT bounds = {0, 0, (LONG)view->width, (LONG)view->height};
         result = ((BhMethodRect)bh_com_method(view->controller, BH_SLOT_CONTROLLER_PUT_BOUNDS))(view->controller, bounds);
     }
-    if (SUCCEEDED(result)) {
-        result = ((BhMethodBool)bh_com_method(view->controller, BH_SLOT_CONTROLLER_PUT_IS_VISIBLE))(view->controller, TRUE);
-    }
     void *colored = NULL;
     if (SUCCEEDED(result) && SUCCEEDED(bh_com_query(view->controller, &bh_iid_controller2, &colored))) {
         BhColor transparent = {0};
         ((BhMethodColor)bh_com_method(colored, BH_SLOT_CONTROLLER2_PUT_DEFAULT_BACKGROUND))(colored, transparent);
         bh_com_release(&colored);
+    }
+    if (SUCCEEDED(result)) {
+        result = ((BhMethodBool)bh_com_method(view->controller, BH_SLOT_CONTROLLER_PUT_IS_VISIBLE))(view->controller, TRUE);
     }
     if (SUCCEEDED(result)) {
         result = ((BhMethodGet)bh_com_method(view->controller, BH_SLOT_CONTROLLER_GET_CORE_WEBVIEW))(view->controller,
@@ -910,9 +918,11 @@ static void bh_wv2_apply(BhWv2View *view, BhWv2Command *command) {
     void *mutable_view = NULL;
     switch (command->op) {
         case BH_WEB_CMD_RELOAD:
+            view->ready_pending = false;
             ((BhMethod)bh_com_method(view->webview, BH_SLOT_WEBVIEW_RELOAD))(view->webview);
             break;
         case BH_WEB_CMD_NAVIGATE:
+            view->ready_pending = false;
             ((BhMethodText)bh_com_method(view->webview, BH_SLOT_WEBVIEW_NAVIGATE))(view->webview, text);
             break;
         case BH_WEB_CMD_SET_CSS:
@@ -1116,6 +1126,10 @@ static unsigned __stdcall bh_wv2_thread(void *argument) {
         bh_wv2_pump();
         if (!view->suspended && GetTickCount64() >= next_frame) {
             bh_wv2_poll_frames(view);
+            if (view->ready_pending && !view->closing && GetTickCount64() >= view->ready_after_ms) {
+                view->ready_pending = false;
+                bh_wv2_emit(view, BH_WEB_STATE_READY);
+            }
             next_frame = GetTickCount64() + period_ms;
         }
     }
