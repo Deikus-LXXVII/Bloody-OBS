@@ -53,7 +53,7 @@ pub struct StripMeter {
 }
 
 @derive(Copy, Eq)
-pub enum ActivePanel { None, Transform, Filters, Settings, Stats }
+pub enum ActivePanel { None, Transform, Filters, Settings, Stats, Docks }
 
 @derive(Copy, Eq)
 pub enum SettingsTab { Video, Output, Stream, Audio, Profile }
@@ -89,6 +89,13 @@ pub struct ShellState {
     pub preview_zoom: f32 = 1.0f32
     pub advanced_audio: bool = false
     pub obs_import_draft: str = ""
+    pub preview_drag: Option<PreviewDrag> = .None
+    pub snap_guides: SnapGuides = SnapGuides {}
+    pub docks: DockLayout = DockLayout {}
+    pub custom_dock_title_draft: str = ""
+    pub custom_dock_url_draft: str = ""
+    pub context_menu_open: bool = false
+    pub ui_locale: UiLocale = UiLocale.EnUs
 }
 
 @derive(Eq)
@@ -173,6 +180,24 @@ pub enum ShellMsg {
     ImportObsDraft
     ImportObsCollection { json: str }
     SetTBarPosition { pos: f32 }
+    SelectCanvasPoint { canvas_x: f32, canvas_y: f32 }
+    PressCanvasPoint { canvas_x: f32, canvas_y: f32 }
+    DragSelectedBy { dx: f32, dy: f32, snap: bool }
+    DragSelectedTo { total_dx: f32, total_dy: f32, snap: bool }
+    ResizeSelectedHandle { handle: ResizeHandle, dx: f32, dy: f32, keep_aspect: bool }
+    ResizeSelectedTo { handle: ResizeHandle, total_dx: f32, total_dy: f32, keep_aspect: bool }
+    ClearSnapGuides
+    ToggleDocksLocked
+    ToggleDockVisible { dock: DockKind }
+    ToggleDockFloating { dock: DockKind }
+    ResetDocks
+    SetCustomDockDraft { title: str, url: str }
+    AddCustomDock
+    RemoveCustomDock { index: u64 }
+    ToggleCustomDockVisible { index: u64 }
+    ToggleItemMenu
+    CloseItemMenu
+    SetUiLocale { locale: UiLocale }
 }
 
 @derive(Copy, Eq)
@@ -278,8 +303,23 @@ pub fn ShellState.size_preview_target(s: ShellState, mut targets: bobs.compose.R
     targets.preview_h = s.preview_rect.h
 }
 
+priv fn continues_gesture(msg: ShellMsg) -> bool {
+    match msg {
+        .DragSelectedBy { .. } | .DragSelectedTo { .. } | .ResizeSelectedHandle { .. } | .ResizeSelectedTo { .. } => true
+        _ => false
+    }
+}
+
 pub fn update_shell(mut s: ShellState, move msg: ShellMsg, mut cmds: ui.Cmds<ShellMsg>) {
-    s.status_notice = ""
+    if !(msg is .ClearSnapGuides) {
+        s.status_notice = ""
+    }
+    if !continues_gesture(msg) {
+        s.preview_drag = .None
+        s.snap_guides = SnapGuides {}
+    }
+    let menu_was_open = s.context_menu_open
+    s.context_menu_open = false
     match move msg {
         .SelectScene { scene } => select_scene(mut s, scene)
         .AddScene => add_scene(mut s)
@@ -373,6 +413,27 @@ pub fn update_shell(mut s: ShellState, move msg: ShellMsg, mut cmds: ui.Cmds<She
         }
         .ImportObsCollection { json } => import_collection(mut s, json)
         .SetTBarPosition { pos } => set_tbar(mut s, pos)
+        .SelectCanvasPoint { canvas_x, canvas_y } => s.selected_item = hit_test_item(s.doc, s.selected_scene, canvas_x, canvas_y)
+        .PressCanvasPoint { canvas_x, canvas_y } => press_canvas_point(mut s, canvas_x, canvas_y)
+        .DragSelectedBy { dx, dy, snap } => drag_selected_by(mut s, dx, dy, snap)
+        .DragSelectedTo { total_dx, total_dy, snap } => move_selected_to(mut s, total_dx, total_dy, snap)
+        .ResizeSelectedHandle { handle, dx, dy, keep_aspect } => resize_selected_by(mut s, handle, dx, dy, keep_aspect)
+        .ResizeSelectedTo { handle, total_dx, total_dy, keep_aspect } => resize_selected_to(mut s, handle, total_dx, total_dy, keep_aspect)
+        .ClearSnapGuides => {}
+        .ToggleDocksLocked => s.docks.locked = !s.docks.locked
+        .ToggleDockVisible { dock } => toggle_dock_visible(mut s, dock)
+        .ToggleDockFloating { dock } => toggle_dock_floating(mut s, dock)
+        .ResetDocks => reset_docks(mut s)
+        .SetCustomDockDraft { title, url } => {
+            s.custom_dock_title_draft = title
+            s.custom_dock_url_draft = url
+        }
+        .AddCustomDock => add_custom_dock(mut s)
+        .RemoveCustomDock { index } => remove_custom_dock(mut s, index)
+        .ToggleCustomDockVisible { index } => toggle_custom_dock_visible(mut s, index)
+        .ToggleItemMenu => toggle_item_menu(mut s, menu_was_open)
+        .CloseItemMenu => {}
+        .SetUiLocale { locale } => s.ui_locale = locale
     }
     reconcile(mut s)
 }
@@ -402,6 +463,9 @@ priv fn reconcile(mut s: ShellState) {
         } else {
             s.selected_item = .None
         }
+    }
+    if s.selected_item.is_none() {
+        s.context_menu_open = false
     }
     s.streaming = output_is_on(s.doc, OutputRole.Stream)
     s.recording = output_is_on(s.doc, OutputRole.Record)
@@ -518,7 +582,7 @@ priv fn toggle_output(mut s: ShellState, role: OutputRole) {
         return
     }
     if role == OutputRole.Stream {
-        drop_outdated_stream_outputs(mut s)
+        retarget_primary_stream(mut s)
     }
     let existing = first_output(s.doc, role)
     let target = if existing.is_some() { existing } else { add_output(mut s, role) }
@@ -527,22 +591,19 @@ priv fn toggle_output(mut s: ShellState, role: OutputRole) {
     }
 }
 
-priv fn has_outdated_address(kind: bobs.doc.OutputKind, server: str) -> bool {
-    match kind {
-        .Stream { url } => !server.is_empty() && url != server
-        .Record { .. } | .ReplayBuffer { .. } | .VirtualCamera => false
+priv fn retarget_primary_stream(mut s: ShellState) {
+    let server: str = s.profile.stream.server.clone()
+    if server.is_empty() {
+        return
     }
-}
-
-priv fn drop_outdated_stream_outputs(mut s: ShellState) {
-    let outdated: Vec<bobs.base.OutputId> = []
-    for output in s.doc.outputs {
-        if has_outdated_address(output.kind, s.profile.stream.server) {
-            outdated.push(output.id)
+    for index in 0u64..s.doc.outputs.len() {
+        if s.doc.outputs[index].kind is .Stream { url } {
+            if url != server {
+                s.doc.outputs[index].kind = bobs.doc.OutputKind.Stream { url: server }
+                s.doc.rev += 1u64
+            }
+            return
         }
-    }
-    for output in outdated {
-        let _ = apply(mut s, bobs.doc.Cmd.RemoveOutput { output })
     }
 }
 
@@ -613,24 +674,31 @@ pub fn draw_shell(s: ShellState, mut v: ui.View<ShellMsg>) {
     v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true }, ShellMsg.Undo)
     v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, ShellMsg.Redo)
     v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods { cmd: true }, ShellMsg.Quit)
+    if s.context_menu_open {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ShellMsg.CloseItemMenu)
+    }
 }
 
 priv fn draw_header(s: ShellState, mut v: ui.View<ShellMsg>) {
     v.col("header", ui.Box { h: .Fixed { pt: HEADER_H }, style: v.style(ground_style(BASALT)) }) { mut v =>
         let left = if s.os == bobs.base.Os.MacOs { MAC_HEADER_INSET } else { SPACE_4 }
         v.row("bar", ui.Box { h: .Fixed { pt: HEADER_H - HAIR }, gap: SPACE_2, align: ui.Align.Center, style: v.style(ui.Style { pad: ui.Insets { top: 0.0f32, right: SPACE_4, bottom: 0.0f32, left } }) }) { mut v =>
-            draw_text(mut v, "title", "BLOODY OBS", MARBLE, title_font())
+            if s.docks.state(DockKind.Controls).visible {
+                draw_text(mut v, "title", "BLOODY OBS", MARBLE, title_font())
+            } else {
+                draw_button(mut v, "docks", tr(s.ui_locale, "Docks"), .Hug, secondary_button_style(), ShellMsg.OpenPanel { panel: ActivePanel.Docks })
+            }
             v.spacer("title_gap", .Fixed { pt: SPACE_2 }, .Fixed { pt: HAIR })
-            draw_telemetry(s.stats, mut v)
+            draw_telemetry(s.stats, s.ui_locale, mut v)
             v.spacer("push", .Fill, .Fixed { pt: HAIR })
             if !s.status_notice.is_empty() {
-                draw_text(mut v, "notice", s.status_notice, PORPHYRY_INK, small_font())
+                draw_text(mut v, "notice", tr(s.ui_locale, s.status_notice), PORPHYRY_INK, small_font())
             }
             if s.streaming {
-                draw_status(mut v, "live", "Live")
+                draw_status(mut v, "live", tr(s.ui_locale, "Live"))
             }
             if s.recording {
-                draw_status(mut v, "recording", "Recording")
+                draw_status(mut v, "recording", tr(s.ui_locale, "Recording"))
             }
         }
         draw_fill(mut v, "rule", .Fill, .Fixed { pt: HAIR }, ui.Style { bg: .Some(line_color(BASALT, LINE_ALPHA)) })
@@ -644,7 +712,7 @@ priv fn draw_status(mut v: ui.View<ShellMsg>, key: str, label: str) {
     }
 }
 
-priv fn draw_telemetry(stats: ShellStats, mut v: ui.View<ShellMsg>) {
+priv fn draw_telemetry(stats: ShellStats, locale: UiLocale, mut v: ui.View<ShellMsg>) {
     let frames = (positive(stats.fps) + 0.5f32).to_u64()
     draw_chip(mut v, "fps", "${frames} FPS", MUTE)
     draw_chip(mut v, "gpu", "${one_decimal(stats.gpu_ms)} ms GPU", MUTE)
@@ -652,7 +720,7 @@ priv fn draw_telemetry(stats: ShellStats, mut v: ui.View<ShellMsg>) {
     draw_chip(mut v, "readback", "${stats.readback_bytes}B readback", readback_ink)
     draw_chip(mut v, "memory", "${stats.rss_mb} MB RAM", MUTE)
     if stats.dropped_frames > 0u64 {
-        draw_chip(mut v, "dropped", "${stats.dropped_frames} dropped", PORPHYRY_INK)
+        draw_chip(mut v, "dropped", "${stats.dropped_frames} ${tr(locale, "dropped")}", PORPHYRY_INK)
     }
 }
 
@@ -668,7 +736,7 @@ priv fn draw_workspace(s: ShellState, mut v: ui.View<ShellMsg>, window: ui.Size)
     v.col("workspace", ui.Box { h: .Hug }) { mut v =>
         draw_fill(mut v, "above", .Fill, .Fixed { pt: SPACE_3 }, ground_style(BASALT))
         if s.studio_mode {
-            draw_studio_labels(mut v, stage.w)
+            draw_studio_labels(mut v, stage.w, s.ui_locale)
         }
         v.row("stage_row", ui.Box { h: .Fixed { pt: stage.h } }) { mut v =>
             draw_fill(mut v, "left", .Fixed { pt: SPACE_3 }, .Fill, ground_style(BASALT))
@@ -690,6 +758,7 @@ priv fn panel_title(panel: ActivePanel) -> str {
         .Filters => "Filters"
         .Settings => "Settings"
         .Stats => "Stats"
+        .Docks => "Docks"
     }
 }
 
@@ -698,9 +767,9 @@ priv fn draw_panel(s: ShellState, mut v: ui.View<ShellMsg>, height: f32) {
     let inner_w = PANEL_W - SPACE_3 * 2.0f32
     v.col("panel", ui.Box { w: .Fixed { pt: PANEL_W }, h: .Fixed { pt: height }, gap: SPACE_2, style: slab }) { mut v =>
         v.row("top", ui.Box { h: .Fixed { pt: CONTROL_H }, align: ui.Align.Center }) { mut v =>
-            draw_text(mut v, "title", panel_title(s.active_panel), MARBLE, heading_font())
+            draw_text(mut v, "title", tr(s.ui_locale, panel_title(s.active_panel)), MARBLE, heading_font())
             v.spacer("push", .Fill, .Fixed { pt: HAIR })
-            draw_button(mut v, "close", "Close", .Fixed { pt: CLOSE_W }, secondary_button_style(), ShellMsg.ClosePanel)
+            draw_button(mut v, "close", tr(s.ui_locale, "Close"), .Fixed { pt: CLOSE_W }, secondary_button_style(), ShellMsg.ClosePanel)
         }
         v.scroll("body", ui.Box { h: .Fill, gap: SPACE_2 }) { mut v =>
             match s.active_panel {
@@ -709,19 +778,20 @@ priv fn draw_panel(s: ShellState, mut v: ui.View<ShellMsg>, height: f32) {
                 .Filters => draw_filters_panel(s, mut v)
                 .Settings => draw_settings_panel(s, mut v, inner_w)
                 .Stats => draw_stats_panel(s, mut v)
+                .Docks => draw_docks_panel(s, mut v)
             }
         }
     }
 }
 
-priv fn draw_studio_labels(mut v: ui.View<ShellMsg>, stage_w: f32) {
+priv fn draw_studio_labels(mut v: ui.View<ShellMsg>, stage_w: f32, locale: UiLocale) {
     let ground = v.style(ui.Style { pad: ui.Insets.xy(SPACE_3, 0.0f32), bg: .Some(ink(BASALT)) })
     v.row("labels", ui.Box { h: .Fixed { pt: SPACE_6 }, style: ground }) { mut v =>
         v.col("preview_label", ui.Box { w: .Fixed { pt: stage_w * 0.5f32 } }) { mut v =>
-            draw_text(mut v, "text", "Preview", MUTE, heading_font())
+            draw_text(mut v, "text", tr(locale, "Preview"), MUTE, heading_font())
         }
         v.col("program_label", ui.Box { w: .Fixed { pt: stage_w * 0.5f32 } }) { mut v =>
-            draw_text(mut v, "text", "Program", MARBLE, heading_font())
+            draw_text(mut v, "text", tr(locale, "Program"), MARBLE, heading_font())
         }
     }
 }
@@ -749,6 +819,7 @@ priv fn draw_stage(s: ShellState, mut v: ui.View<ShellMsg>, stage: ui.Rect) {
                 draw_well(mut v, "program_well", .Fill, margin_y)
             }
         }
+        draw_preview_edit(s, mut v, stage)
     }
 }
 
@@ -775,32 +846,8 @@ priv fn draw_well(mut v: ui.View<ShellMsg>, key: str, width: ui.Sizing, margin_y
     }
 }
 
-priv fn draw_deck(s: ShellState, mut v: ui.View<ShellMsg>, window: ui.Size) {
-    let width = dock_width(window)
-    let wide = width * SOURCES_DOCK_SHARE
-    let seam = v.style(ground_style(BASALT))
-    let dock = v.style(ui.Style { radius: 0.0f32, ..slab_style() })
-    v.row("deck", ui.Box { h: .Fixed { pt: DECK_H }, gap: SEAM, style: seam }) { mut v =>
-        v.col("scenes", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: SPACE_2, style: dock }) { mut v =>
-            draw_scenes(s, mut v)
-        }
-        v.col("sources", ui.Box { w: .Fixed { pt: wide }, h: .Fill, gap: SPACE_2, style: dock }) { mut v =>
-            draw_sources(s, mut v, wide - SPACE_3 * 2.0f32)
-        }
-        v.col("mixer", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: SPACE_2, style: dock }) { mut v =>
-            draw_mixer(s, mut v, width - SPACE_3 * 2.0f32)
-        }
-        v.col("transitions", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: SPACE_2, style: dock }) { mut v =>
-            draw_transitions(s, mut v, width - SPACE_3 * 2.0f32)
-        }
-        v.col("controls", ui.Box { w: .Fill, h: .Fill, gap: SPACE_1, style: dock }) { mut v =>
-            draw_controls(s, mut v)
-        }
-    }
-}
-
 priv fn draw_scenes(s: ShellState, mut v: ui.View<ShellMsg>) {
-    draw_text(mut v, "heading", "Scenes", MARBLE, heading_font())
+    draw_text(mut v, "heading", tr(s.ui_locale, "Scenes"), MARBLE, heading_font())
     v.scroll("list", ui.Box { h: .Fill, gap: SEAM }) { mut v =>
         for index in 0u64..s.doc.scenes.len() {
             let id = s.doc.scenes[index].id
@@ -810,25 +857,25 @@ priv fn draw_scenes(s: ShellState, mut v: ui.View<ShellMsg>) {
         }
     }
     v.col("actions", ui.Box { gap: SPACE_2 }) { mut v =>
-        draw_button(mut v, "add", "Add scene", .Fill, secondary_button_style(), ShellMsg.AddScene)
-        draw_gated_button(mut v, "remove", "Remove scene", .Fill, s.doc.scenes.len() > 1u64, danger_button_style(), ShellMsg.RemoveScene)
+        draw_button(mut v, "add", tr(s.ui_locale, "Add scene"), .Fill, secondary_button_style(), ShellMsg.AddScene)
+        draw_gated_button(mut v, "remove", tr(s.ui_locale, "Remove scene"), .Fill, s.doc.scenes.len() > 1u64, danger_button_style(), ShellMsg.RemoveScene)
     }
 }
 
 priv fn draw_transitions(s: ShellState, mut v: ui.View<ShellMsg>, inner_w: f32) {
-    draw_text(mut v, "heading", "Transitions", MARBLE, heading_font())
-    draw_segmented(mut v, "kind", inner_w, WIDE_SEGMENT_MIN_W, KIND_KEYS, KIND_LABELS, position_of(KIND_CHOICES, s.transition_kind), |index: u64| -> ShellMsg { ShellMsg.SetTransitionKind { kind: KIND_CHOICES[index] } })
+    draw_text(mut v, "heading", tr(s.ui_locale, "Transitions"), MARBLE, heading_font())
+    draw_segmented(mut v, "kind", inner_w, WIDE_SEGMENT_MIN_W, KIND_KEYS, KIND_LABELS, s.ui_locale, position_of(KIND_CHOICES, s.transition_kind), |index: u64| -> ShellMsg { ShellMsg.SetTransitionKind { kind: KIND_CHOICES[index] } })
     v.row("duration", ui.Box { justify: ui.Justify.Center }) { mut v =>
         draw_text(mut v, "value", "${s.transition_ms} ms", MARBLE, control_font())
     }
     v.row("steps", ui.Box { gap: SPACE_2 }) { mut v =>
         let shorter = if s.transition_ms > MIN_TRANSITION_MS + TRANSITION_STEP_MS { s.transition_ms - TRANSITION_STEP_MS } else { MIN_TRANSITION_MS }
-        draw_button(mut v, "shorter", "Shorten", .Fill, secondary_button_style(), ShellMsg.SetTransitionMs { ms: shorter })
-        draw_button(mut v, "longer", "Lengthen", .Fill, secondary_button_style(), ShellMsg.SetTransitionMs { ms: s.transition_ms + TRANSITION_STEP_MS })
+        draw_button(mut v, "shorter", tr(s.ui_locale, "Shorten"), .Fill, secondary_button_style(), ShellMsg.SetTransitionMs { ms: shorter })
+        draw_button(mut v, "longer", tr(s.ui_locale, "Lengthen"), .Fill, secondary_button_style(), ShellMsg.SetTransitionMs { ms: s.transition_ms + TRANSITION_STEP_MS })
     }
     if s.studio_mode {
         draw_tbar(s.tbar_position, mut v, inner_w)
-        draw_button(mut v, "switch", "Switch program", .Fill, secondary_button_style(), ShellMsg.SwitchProgram)
+        draw_button(mut v, "switch", tr(s.ui_locale, "Switch program"), .Fill, secondary_button_style(), ShellMsg.SwitchProgram)
     }
 }
 
@@ -860,19 +907,24 @@ priv fn draw_tbar(position: f32, mut v: ui.View<ShellMsg>, inner_w: f32) {
 }
 
 priv fn draw_controls(s: ShellState, mut v: ui.View<ShellMsg>) {
-    draw_text(mut v, "heading", "Controls", MARBLE, heading_font())
-    draw_button(mut v, "stream", if s.streaming { "Stop streaming" } else { "Start streaming" }, .Fill, primary_button_style(), ShellMsg.ToggleStreaming)
-    draw_button(mut v, "record", if s.recording { "Stop recording" } else { "Start recording" }, .Fill, secondary_button_style(), ShellMsg.ToggleRecording)
-    draw_switch(mut v, "studio", "Studio mode", SwitchCaption.Shown, s.studio_mode, .Fill, ShellMsg.ToggleStudioMode)
-    draw_switch(mut v, "replay", "Replay buffer", SwitchCaption.Shown, s.replay_active, .Fill, ShellMsg.ToggleReplayBuffer)
-    draw_switch(mut v, "preview_lock", "Lock preview", SwitchCaption.Shown, s.preview_locked, .Fill, ShellMsg.TogglePreviewLocked)
-    draw_stepper(mut v, "zoom", "Zoom", "${(s.preview_zoom * 100.0f32 + 0.5f32).to_u32()}%", NARROW_STEP_VALUE_W + SPACE_2, ShellMsg.SetPreviewZoom { zoom: s.preview_zoom - ZOOM_STEP }, ShellMsg.SetPreviewZoom { zoom: s.preview_zoom + ZOOM_STEP })
+    let locale = s.ui_locale
+    v.row("top", ui.Box { h: .Fixed { pt: CHIP_H }, align: ui.Align.Center }) { mut v =>
+        draw_text(mut v, "heading", tr(locale, "Controls"), MARBLE, heading_font())
+        v.spacer("push", .Fill, .Fixed { pt: HAIR })
+        v.button_box("docks", tr(locale, "Docks"), .Hug, .Fixed { pt: CHIP_H }, v.style(chip_button_style()), ShellMsg.OpenPanel { panel: ActivePanel.Docks })
+    }
+    draw_button(mut v, "stream", tr(locale, if s.streaming { "Stop streaming" } else { "Start streaming" }), .Fill, primary_button_style(), ShellMsg.ToggleStreaming)
+    draw_button(mut v, "record", tr(locale, if s.recording { "Stop recording" } else { "Start recording" }), .Fill, secondary_button_style(), ShellMsg.ToggleRecording)
+    draw_switch(mut v, "studio", tr(locale, "Studio mode"), SwitchCaption.Shown, s.studio_mode, .Fill, ShellMsg.ToggleStudioMode)
+    draw_switch(mut v, "replay", tr(locale, "Replay buffer"), SwitchCaption.Shown, s.replay_active, .Fill, ShellMsg.ToggleReplayBuffer)
+    draw_switch(mut v, "preview_lock", tr(locale, "Lock preview"), SwitchCaption.Shown, s.preview_locked, .Fill, ShellMsg.TogglePreviewLocked)
+    draw_stepper(mut v, "zoom", tr(locale, "Zoom"), "${(s.preview_zoom * 100.0f32 + 0.5f32).to_u32()}%", NARROW_STEP_VALUE_W + SPACE_2, ShellMsg.SetPreviewZoom { zoom: s.preview_zoom - ZOOM_STEP }, ShellMsg.SetPreviewZoom { zoom: s.preview_zoom + ZOOM_STEP })
     v.row("history", ui.Box { gap: SPACE_2 }) { mut v =>
-        draw_gated_button(mut v, "undo", "Undo", .Fill, !s.doc.undo_stack.is_empty(), secondary_button_style(), ShellMsg.Undo)
-        draw_gated_button(mut v, "redo", "Redo", .Fill, !s.doc.redo_stack.is_empty(), secondary_button_style(), ShellMsg.Redo)
+        draw_gated_button(mut v, "undo", tr(locale, "Undo"), .Fill, !s.doc.undo_stack.is_empty(), secondary_button_style(), ShellMsg.Undo)
+        draw_gated_button(mut v, "redo", tr(locale, "Redo"), .Fill, !s.doc.redo_stack.is_empty(), secondary_button_style(), ShellMsg.Redo)
     }
     v.row("panels", ui.Box { gap: SPACE_2 }) { mut v =>
-        draw_button(mut v, "settings", "Settings", .Fill, secondary_button_style(), ShellMsg.OpenPanel { panel: ActivePanel.Settings })
-        draw_button(mut v, "stats", "Stats", .Fill, secondary_button_style(), ShellMsg.OpenPanel { panel: ActivePanel.Stats })
+        draw_button(mut v, "settings", tr(locale, "Settings"), .Fill, secondary_button_style(), ShellMsg.OpenPanel { panel: ActivePanel.Settings })
+        draw_button(mut v, "stats", tr(locale, "Stats"), .Fill, secondary_button_style(), ShellMsg.OpenPanel { panel: ActivePanel.Stats })
     }
 }
