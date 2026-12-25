@@ -8,6 +8,7 @@ struct HostBench {
     session: bobs.ctl.Session
     asked: Vec<OutputRequest> = []
     refuse_outputs: bool = false
+    shots: u64 = 0u64
 }
 
 fn HostBench.open(state_dir: str, move shell: bobs.shell.ShellState) -> HostBench needs { std.sys.Fs } {
@@ -21,7 +22,7 @@ fn HostBench.open(state_dir: str, move shell: bobs.shell.ShellState) -> HostBenc
     bench
 }
 
-fn answer_as_host(mut session: bobs.ctl.Session, mut mirror: bobs.ctl.State, mut desktop: Desktop, mut store: SettingsStore, rules: HostRules, mut asked: Vec<OutputRequest>, refuse: bool, text: str) -> str needs { std.sys.Fs } {
+fn answer_as_host(mut session: bobs.ctl.Session, mut mirror: bobs.ctl.State, mut desktop: Desktop, mut store: SettingsStore, rules: HostRules, mut asked: Vec<OutputRequest>, mut shots: u64, refuse: bool, text: str) -> str needs { std.sys.Fs } {
     let reply = session.receive_with(mut mirror, text, { mut shown, action =>
         try perform_action(
             mut shown,
@@ -33,8 +34,9 @@ fn answer_as_host(mut session: bobs.ctl.Session, mut mirror: bobs.ctl.State, mut
                 asked.push(request.clone())
                 if refuse { Result<OutputDone, OutputError>.Err(output_error("The encoder is busy")) } else { Result<OutputDone, OutputError>.Ok(OutputDone { path: "/takes/last.mp4" }) }
             },
-            { mut _, _, width, _ =>
-                if width == 13u32 { Result<Vec<u8>, ShotError>.Err(shot_error("The GPU refused to render the screenshot")) } else { Result<Vec<u8>, ShotError>.Ok(encode_rgba_png(1u32, 1u32, [1u8, 2u8, 3u8, 255u8])) }
+            { mut _, request =>
+                shots += 1u64
+                if request.width == 13u32 { Result<Vec<u8>, ShotError>.Err(shot_error("The GPU refused to render the screenshot")) } else { Result<Vec<u8>, ShotError>.Ok(encode_rgba_png(1u32, 1u32, [1u8, 2u8, 3u8, 255u8])) }
             }
         )
     })
@@ -43,7 +45,7 @@ fn answer_as_host(mut session: bobs.ctl.Session, mut mirror: bobs.ctl.State, mut
 
 fn HostBench.ask(mut bench: HostBench, request_type: str, data: str) -> str needs { std.sys.Fs } {
     let text = "{\"op\":6,\"d\":{\"requestType\":\"$request_type\",\"requestId\":\"r\",\"requestData\":$data}}"
-    answer_as_host(mut bench.session, mut bench.mirror, mut bench.desktop, mut bench.store, bench.rules, mut bench.asked, bench.refuse_outputs, text)
+    answer_as_host(mut bench.session, mut bench.mirror, mut bench.desktop, mut bench.store, bench.rules, mut bench.asked, mut bench.shots, bench.refuse_outputs, text)
 }
 
 fn HostBench.done(mut bench: HostBench, request_type: str, data: str) -> str needs { std.sys.Fs, std.test.Asserts } {
@@ -321,5 +323,93 @@ test "screenshot requests fail loudly when the picture or the file fails" {
         bench.refuses("SaveSourceScreenshot", "{\"sourceName\":\"Scene\",\"imageFormat\":\"png\",\"imageFilePath\":${std.json.encode(folder.join("absent/shot.png")?)}}", 701u64)
         bench.refuses("SaveSourceScreenshot", "{\"sourceName\":\"Scene\",\"imageFormat\":\"png\",\"imageFilePath\":${std.json.encode(folder.join("shot.sh")?)}}", 400u64)
         bench.refuses("GetSourceScreenshot", "{\"sourceName\":\"Scene\",\"imageFormat\":\"jpg\"}", 400u64)
+    }
+}
+
+test "a screenshot too large to send is refused before anything is captured" {
+    provide { std.sys.Host } {
+        let bench = HostBench.open("", bobs.shell.ShellState.new())
+        let _ = bench.done("CreateInput", "{\"sceneName\":\"Scene\",\"inputName\":\"Paint\",\"inputKind\":\"color_source_v3\"}")
+        bench.refuses("GetSourceScreenshot", "{\"sourceName\":\"Scene\",\"imageFormat\":\"png\",\"imageWidth\":4096,\"imageHeight\":4096}", 603u64)
+        bench.desktop.shell.doc.canvas_w = 4096u32
+        bench.desktop.shell.doc.canvas_h = 4096u32
+        bench.refuses("GetSourceScreenshot", "{\"sourceName\":\"Scene\",\"imageFormat\":\"png\"}", 603u64)
+        bench.refuses("GetSourceScreenshot", "{\"sourceName\":\"Paint\",\"imageFormat\":\"png\",\"imageWidth\":4096}", 603u64)
+        assert bench.shots == 0u64
+        let _ = bench.done("GetSourceScreenshot", "{\"sourceName\":\"Scene\",\"imageFormat\":\"png\",\"imageWidth\":1920,\"imageHeight\":1080}")
+        assert bench.shots == 1u64
+    }
+}
+
+test "a stream address with embedded secrets stays hidden next to a key variable" {
+    provide { std.sys.Host } {
+        let bench = HostBench.open("", bobs.shell.ShellState.new())
+        for server in ["srt://host:9000?streamid=secret", "rtmp://user:secret@live.example.test/app", "rtmp://live.example.test/app/secret", "rtmp://live.example.test/app#secret"] {
+            bench.desktop.shell.profile.stream = bobs.doc.StreamSettings { server: server.clone(), key_ref: "STREAM_KEY" }
+            let _ = bench.done("SetStudioModeEnabled", "{\"studioModeEnabled\":true}")
+            let shown = bench.done("GetStreamServiceSettings", "{}")
+            assert !shown.contains("secret") && shown.contains("STREAM_KEY")
+            let _ = bench.done("SetStreamServiceSettings", "{\"streamServiceType\":\"rtmp_custom\",\"streamServiceSettings\":{\"key_ref\":\"OTHER_KEY\"}}")
+            assert bench.desktop.shell.profile.stream.server == server && bench.desktop.shell.profile.stream.key_ref == "OTHER_KEY"
+        }
+    }
+}
+
+test "a stream key of any type but an empty string is refused" {
+    provide { std.sys.Host } {
+        let bench = HostBench.open("", bobs.shell.ShellState.new())
+        for key in ["12345", "true", "null", "[\"plain\"]", "{\"value\":\"plain\"}", "\"plain\""] {
+            bench.refuses("SetStreamServiceSettings", "{\"streamServiceType\":\"rtmp_custom\",\"streamServiceSettings\":{\"server\":\"rtmp://live.example.test/app\",\"key\":$key}}", 400u64)
+        }
+        assert bench.desktop.shell.profile.stream.server.is_empty()
+        let _ = bench.done("SetStreamServiceSettings", "{\"streamServiceType\":\"rtmp_custom\",\"streamServiceSettings\":{\"server\":\"rtmp://live.example.test/app\",\"key\":\"\"}}")
+        assert bench.desktop.shell.profile.stream.server == "rtmp://live.example.test/app"
+    }
+}
+
+test "the record event carries the path of the recording that just started" {
+    provide { std.sys.Host } {
+        let bench = HostBench.open("", bobs.shell.ShellState.new())
+        let _ = bench.done("StartRecord", "{}")
+        assert bench.mirror.record_path == "/takes/last.mp4"
+        for action in [bobs.ctl.Action.StartRecord, bobs.ctl.Action.StopRecord] {
+            let events = bobs.ctl.Event.all_after(bench.mirror, action)
+            assert events.len() == 1u64 && events[0u64].data.contains("/takes/last.mp4")
+        }
+    }
+}
+
+test "filter settings from a request undo and redo step by step" {
+    provide { std.sys.Host } {
+        let bench = HostBench.open("", bobs.shell.ShellState.new())
+        let _ = bench.done("CreateInput", "{\"sceneName\":\"Scene\",\"inputName\":\"Mic\",\"inputKind\":\"coreaudio_input_capture\"}")
+        let _ = bench.done("CreateSourceFilter", "{\"sourceName\":\"Mic\",\"filterName\":\"Gate\",\"filterKind\":\"noise_gate_filter\",\"filterSettings\":{\"open_threshold\":-20,\"close_threshold\":-30}}")
+        let created = bench.desktop.shell.doc.to_json()
+        assert filter_settings(bench.desktop.shell.doc.filters[0u64]) == "{\"open_threshold\":-20,\"close_threshold\":-30}"
+        let _ = bench.desktop.shell.doc.apply(.Undo)?
+        assert filter_name(bench.desktop.shell.doc.filters[0u64]) == "Gate"
+        assert filter_settings(bench.desktop.shell.doc.filters[0u64]) == "{\"open_threshold\":-20}"
+        for _ in 0u64..3u64 {
+            let _ = bench.desktop.shell.doc.apply(.Undo)?
+        }
+        assert bench.desktop.shell.doc.filters.is_empty() && bench.desktop.shell.doc.sources.len() == 1u64
+        for _ in 0u64..4u64 {
+            let _ = bench.desktop.shell.doc.apply(.Redo)?
+        }
+        assert bench.desktop.shell.doc.to_json() == created
+        let steps = bench.desktop.shell.doc.undo_stack.len()
+        let _ = bench.done("SetSourceFilterSettings", "{\"sourceName\":\"Mic\",\"filterName\":\"Gate\",\"filterSettings\":{\"open_threshold\":-20}}")
+        assert bench.desktop.shell.doc.undo_stack.len() == steps
+        let _ = bench.done("SetSourceFilterSettings", "{\"sourceName\":\"Mic\",\"filterName\":\"Gate\",\"overlay\":false,\"filterSettings\":{\"close_threshold\":-40}}")
+        let replaced = bench.desktop.shell.doc.to_json()
+        assert filter_settings(bench.desktop.shell.doc.filters[0u64]) == "{\"close_threshold\":-40}"
+        while bench.desktop.shell.doc.undo_stack.len() > steps {
+            let _ = bench.desktop.shell.doc.apply(.Undo)?
+        }
+        assert bench.desktop.shell.doc.to_json() == created
+        while !bench.desktop.shell.doc.redo_stack.is_empty() {
+            let _ = bench.desktop.shell.doc.apply(.Redo)?
+        }
+        assert bench.desktop.shell.doc.to_json() == replaced
     }
 }
