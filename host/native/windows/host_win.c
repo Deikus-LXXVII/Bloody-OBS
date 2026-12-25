@@ -254,7 +254,10 @@ void bh_shutdown(void) {
     uint32_t blocked = bh_workers_active();
     if (blocked != 0u) {
         char message[BH_ERROR_BUF_CAP];
-        snprintf(message, sizeof(message), "%u source threads are still blocked by another program", blocked);
+        snprintf(message, sizeof(message),
+                 blocked == 1u ? "%u worker thread is still blocked by another program"
+                               : "%u worker threads are still blocked by another program",
+                 blocked);
         bh_common_set_error(message);
     }
 }

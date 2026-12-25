@@ -229,13 +229,20 @@ static HRESULT bh_media_create_reader(BhMediaSession *session, const BhMediaSett
     return result;
 }
 
-static HRESULT bh_media_session_open(BhMediaSession *session, const BhMediaSettings *settings, uint64_t source) {
+static HRESULT bh_media_session_open(BhMediaSession *session, const BhMediaSettings *settings, BhPublisher *publisher,
+                                     const BhWorker *worker) {
     if (!bh_media_foundation_start()) {
         return E_FAIL;
+    }
+    if (bh_worker_stopping(worker)) {
+        return E_ABORT;
     }
     HRESULT result = bh_media_create_reader(session, settings);
     if (FAILED(result)) {
         return result;
+    }
+    if (bh_worker_stopping(worker)) {
+        return E_ABORT;
     }
     IMFSourceReader_SetStreamSelection(session->reader, (DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
     DWORD video = (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM;
@@ -262,9 +269,23 @@ static HRESULT bh_media_session_open(BhMediaSession *session, const BhMediaSetti
         return MF_E_INVALIDSTREAMNUMBER;
     }
     if (session->audio.present) {
-        session->audio_port = bh_audio_open_passive(BH_MEDIA_AUDIO_RATE, BH_MEDIA_AUDIO_CHANNELS);
-        if (session->audio_port != 0u) {
-            bh_win_event(BH_EV_WEB_AUDIO_PORT, 0u, source, session->audio_port);
+        if (bh_worker_stopping(worker)) {
+            return E_ABORT;
+        }
+        uint64_t port = bh_audio_open_passive(BH_MEDIA_AUDIO_RATE, BH_MEDIA_AUDIO_CHANNELS);
+        if (port != 0u) {
+            bool keep = false;
+            AcquireSRWLockExclusive(&publisher->lock);
+            if (!publisher->retired && !bh_worker_stopping(worker)) {
+                bh_win_event(BH_EV_WEB_AUDIO_PORT, 0u, publisher->handle, port);
+                keep = true;
+            }
+            ReleaseSRWLockExclusive(&publisher->lock);
+            if (!keep) {
+                bh_audio_close(port);
+                return E_ABORT;
+            }
+            session->audio_port = port;
         }
     }
     return S_OK;
@@ -640,11 +661,11 @@ static void bh_media_take_requests(BhMedia *media, BhMediaPlayer *player, BhMedi
     if (request.reopen) {
         bh_media_session_close(&media->session);
         bh_publisher_blank(&media->publisher);
+        AcquireSRWLockExclusive(&media->publisher.lock);
         media->publisher.reported_state = 0u;
+        ReleaseSRWLockExclusive(&media->publisher.lock);
         *player = (BhMediaPlayer){.timeline = {.speed = settings->speed}, .skip_hns = BH_MEDIA_NO_SKIP, .preview = true};
-        HRESULT result = bh_worker_stopping(&media->worker)
-                             ? E_ABORT
-                             : bh_media_session_open(&media->session, settings, media->publisher.handle);
+        HRESULT result = bh_media_session_open(&media->session, settings, &media->publisher, &media->worker);
         if (FAILED(result)) {
             bh_media_fail(media, player, result);
         }
@@ -659,6 +680,9 @@ static void bh_media_take_requests(BhMedia *media, BhMediaPlayer *player, BhMedi
 }
 
 static bool bh_media_step(BhMedia *media, BhMediaPlayer *player, const BhMediaSettings *settings) {
+    if (bh_worker_stopping(&media->worker)) {
+        return false;
+    }
     BhMediaSession *session = &media->session;
     bool active = atomic_load_explicit(&media->active, memory_order_acquire) != 0u;
     bool playing = active && !settings->paused && !player->finished && !player->failed;
@@ -849,7 +873,7 @@ static void *bh_media_open(const BhSourceDesc *desc, const uint8_t *bytes, size_
         return NULL;
     }
     media->request.reopen = false;
-    HRESULT result = bh_media_session_open(&media->session, &media->settings, handle);
+    HRESULT result = bh_media_session_open(&media->session, &media->settings, &media->publisher, &media->worker);
     if (FAILED(result)) {
         bh_media_destroy(media);
         bh_win_fail("media source open", result);

@@ -432,6 +432,9 @@ static void bh_window_identity(HWND window, uint8_t *out, size_t cap) {
     bh_process_executable(process, executable, sizeof(executable));
     size_t class_length = strlen((const char *)class_name);
     size_t executable_length = strlen((const char *)executable);
+    if (cap == 0u) {
+        return;
+    }
     memset(out, 0, cap);
     if (class_length == 0u) {
         memcpy(out, executable, bh_utf8_clip(executable, executable_length, cap - 1u));
