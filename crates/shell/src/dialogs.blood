@@ -22,6 +22,8 @@ priv fn scene_menu_lines(s: ShellState) -> Vec<MenuLine> {
         .Heading { label: s.doc.scenes[at].name.clone() },
         command("rename", tr(locale, "Rename Scene"), ShellMsg.OpenSceneRename { scene: s.selected_scene }),
         command("duplicate", tr(locale, "Duplicate Scene"), ShellMsg.DuplicateScene),
+        gated_command("move_up", tr(locale, "Move Up"), scene_destination(s.doc, s.selected_scene, ListDirection.Up).is_some(), ShellMsg.MoveSceneUp { scene: s.selected_scene }),
+        gated_command("move_down", tr(locale, "Move Down"), scene_destination(s.doc, s.selected_scene, ListDirection.Down).is_some(), ShellMsg.MoveSceneDown { scene: s.selected_scene }),
         .Separator,
         .Heading { label: tr(locale, "Transition Override") },
     ]
@@ -95,98 +97,36 @@ priv fn unused_scene_name(doc: bobs.doc.Document, stem: str) -> str {
     name
 }
 
-@derive(Copy)
-priv struct CopiedItem {
-    original: bobs.base.ItemId
-    copy: bobs.base.ItemId
-}
-
-priv fn scene_items(doc: bobs.doc.Document, scene: bobs.base.SceneId) -> Vec<bobs.base.ItemId> {
-    let found: Vec<bobs.base.ItemId> = []
-    for item in doc.items {
-        if item.scene == scene {
-            found.push(item.id)
-        }
-    }
-    found
-}
-
-priv fn copy_item(mut s: ShellState, scene: bobs.base.SceneId, original: bobs.base.ItemId, mut commands: u64) -> Option<bobs.base.ItemId> {
-    let .Some(at) = s.doc.item_index(original) else {
-        return .None
-    }
-    let source = s.doc.items[at].source
-    let transform = s.doc.items[at].transform
-    let blend = s.doc.items[at].blend
-    let opacity = s.doc.items[at].opacity
-    let scale = s.doc.items[at].scale
-    let visible = s.doc.items[at].visible
-    let show = s.doc.items[at].show_transition
-    let hide = s.doc.items[at].hide_transition
-    let size = item_source_size(s.doc, at)
-    if !apply(mut s, bobs.doc.Cmd.AddItem { scene, source }) {
-        return .None
-    }
-    commands += 1u64
-    let item = bobs.base.ItemId { raw: s.doc.last_created }
-    let settings: Vec<bobs.doc.Cmd> = [
-        bobs.doc.Cmd.SetItemTransform { item, transform, source_w: size.w, source_h: size.h },
-        bobs.doc.Cmd.SetItemBlend { item, blend, opacity },
-        bobs.doc.Cmd.SetItemScale { item, scale },
-        bobs.doc.Cmd.SetItemVisible { item, visible },
-        bobs.doc.Cmd.SetItemTransitions { item, show, hide },
-    ]
-    for setting in settings {
-        if apply(mut s, setting.clone()) {
-            commands += 1u64
-        }
-    }
-    .Some(item)
-}
-
-priv fn group_and_lock_copies(mut s: ShellState, copies: Vec<CopiedItem>, mut commands: u64) {
-    for pair in copies {
-        let .Some(at) = s.doc.item_index(pair.original) else {
-            continue
-        }
-        let locked = s.doc.items[at].locked
-        if s.doc.items[at].parent_group is .Some(parent) {
-            for other in copies {
-                if other.original == parent && apply(mut s, bobs.doc.Cmd.SetItemGroup { item: pair.copy, group: .Some(other.copy) }) {
-                    commands += 1u64
-                }
-            }
-        }
-        if locked && apply(mut s, bobs.doc.Cmd.SetItemLocked { item: pair.copy, locked: true }) {
-            commands += 1u64
-        }
-    }
-}
-
 priv fn duplicate_scene(mut s: ShellState) {
     let .Some(at) = s.doc.scene_index(s.selected_scene) else {
         return
     }
     let original = s.doc.scenes[at].id
-    let spec = s.doc.scenes[at].transition_override
     let name = unused_scene_name(s.doc, s.doc.scenes[at].name)
-    if !apply(mut s, bobs.doc.Cmd.AddScene { name }) {
+    if apply(mut s, bobs.doc.Cmd.DuplicateScene { scene: original, name }) {
+        select_scene(mut s, bobs.base.SceneId { raw: s.doc.last_created })
+    }
+}
+
+priv fn scene_destination(doc: bobs.doc.Document, scene: bobs.base.SceneId, direction: ListDirection) -> Option<u64> {
+    let .Some(at) = doc.scene_index(scene) else {
+        return .None
+    }
+    match direction {
+        .Up => if at > 0u64 { .Some(at - 1u64) } else { .None }
+        .Down => if at + 1u64 < doc.scenes.len() { .Some(at + 1u64) } else { .None }
+    }
+}
+
+priv fn move_listed_scene(mut s: ShellState, scene: bobs.base.SceneId, direction: ListDirection) {
+    let .Some(position) = scene_destination(s.doc, scene, direction) else {
         return
     }
-    let scene = bobs.base.SceneId { raw: s.doc.last_created }
-    let commands: u64 = 1u64
-    let copies: Vec<CopiedItem> = []
-    for item in scene_items(s.doc, original) {
-        if copy_item(mut s, scene, item, mut commands) is .Some(copy) {
-            copies.push(CopiedItem { original: item, copy })
-        }
-    }
-    group_and_lock_copies(mut s, copies, mut commands)
-    if spec.is_some() && apply(mut s, bobs.doc.Cmd.SetSceneTransitionOverride { scene, spec }) {
-        commands += 1u64
-    }
-    merge_history(mut s, commands - 1u64)
-    select_scene(mut s, scene)
+    let _ = apply(mut s, bobs.doc.Cmd.MoveScene { scene, position })
+}
+
+priv fn is_path_separator(byte: u8) -> bool {
+    byte == '/' || byte == '\\'
 }
 
 priv fn remux_target(input: str) -> str {
@@ -197,17 +137,19 @@ priv fn remux_target(input: str) -> str {
     for offset in 0u64..input.len() {
         let index = input.len() - 1u64 - offset
         let byte = input.byte(index)
-        if byte == '/' || byte == '\\' {
+        if is_path_separator(byte) {
             break
         }
         if byte == '.' {
-            stem_length = index
+            if index > 0u64 && !is_path_separator(input.byte(index - 1u64)) {
+                stem_length = index
+            }
             break
         }
     }
     let stem = input[0u64..stem_length]
     let target = "${stem}.mp4"
-    if target == input { "${stem}_remux.mp4" } else { target }
+    if std.text.eq_ignore_ascii_case(target, input) { "${stem}_remux.mp4" } else { target }
 }
 
 priv fn remux_output(s: ShellState) -> str {
@@ -217,7 +159,7 @@ priv fn remux_output(s: ShellState) -> str {
 priv fn remux_ready(s: ShellState) -> bool {
     let input: str = s.forms.remux_input.trim().clone()
     let output: str = remux_output(s).trim().clone()
-    !input.is_empty() && !output.is_empty() && input != output
+    !input.is_empty() && !output.is_empty() && !std.text.eq_ignore_ascii_case(input, output)
 }
 
 priv fn start_remux(mut s: ShellState) {
