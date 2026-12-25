@@ -1,0 +1,313 @@
+namespace bobs.app;
+
+priv const SIM_FRAME_NS: i64 = 16_666_667i64
+priv const AAC_PACKET_NS: u64 = 21_333_333u64
+priv const HIGH_SPS: [u8; 20] = [0x27u8, 0x64u8, 0x00u8, 0x20u8, 0xacu8, 0x13u8, 0x14u8, 0x60u8, 0x14u8, 0x01u8, 0x6eu8, 0x9au8, 0x80u8, 0x80u8, 0x80u8, 0x83u8, 0xc2u8, 0x01u8, 0x09u8, 0xa0u8]
+priv const HIGH_PPS: [u8; 4] = [0x28u8, 0xeeu8, 0x3cu8, 0xb0u8]
+
+priv fn append_unit(mut unit: Vec<u8>, payload: [u8]) {
+    unit.push(0u8)
+    unit.push(0u8)
+    unit.push(0u8)
+    unit.push(1u8)
+    for byte in payload {
+        unit.push(byte)
+    }
+}
+
+priv fn access_unit(keyframe: bool) -> Vec<u8> {
+    let unit: Vec<u8> = []
+    if keyframe {
+        append_unit(mut unit, HIGH_SPS)
+        append_unit(mut unit, HIGH_PPS)
+        let slice: [u8; 3] = [0x25u8, 0xb8u8, 0x80u8]
+        append_unit(mut unit, slice)
+    } else {
+        let slice: [u8; 3] = [0x21u8, 0xe0u8, 0x80u8]
+        append_unit(mut unit, slice)
+    }
+    unit
+}
+
+priv fn deliver(payload: [u8], head: bobs.hostabi.BhPacket, mut heads: [bobs.hostabi.BhPacket], mut bytes: [u8]) -> u64 {
+    for index in 0u64..payload.len() {
+        bytes[index] = payload[index]
+    }
+    heads[0u64] = head
+    1u64
+}
+
+priv fn packet(pts_ns: i64, size: u64, flags: u32) -> bobs.hostabi.BhPacket {
+    bobs.hostabi.BhPacket { encoder: 1u64, pts_ns, dts_ns: pts_ns, offset: 0u32, size: size.to_u32(), flags, track: 0u32 }
+}
+
+layer bobs.port.Encoders.Scripted(video_frames: u64, config_packet: bool): bobs.port.Encoders, bobs.port.Packets {
+    let pushed_samples: Atomic<u64> = Atomic.new(0u64)
+    let video_reads: Atomic<u64> = Atomic.new(0u64)
+    let audio_sent: Atomic<u64> = Atomic.new(0u64)
+    let config_sent: Atomic<u64> = Atomic.new(0u64)
+
+    fn open_video(desc: bobs.hostabi.BhVideoEncDesc) -> bobs.port.Handle fails { bobs.port.HostError } {
+        let _ = desc
+        bobs.port.Handle { raw: 1u64 }
+    }
+
+    fn video_target(encoder: bobs.port.Handle) -> bobs.port.Handle fails { bobs.port.HostError } {
+        bobs.port.Handle { raw: encoder.raw + 10u64 }
+    }
+
+    fn control_video(encoder: bobs.port.Handle, op: u32, value: u64) -> bool {
+        let _ = value
+        encoder.raw == 1u64 && op == ENCODER_FLUSH
+    }
+
+    fn open_audio(desc: bobs.hostabi.BhAudioEncDesc) -> bobs.port.Handle fails { bobs.port.HostError } {
+        let _ = desc
+        bobs.port.Handle { raw: 2u64 }
+    }
+
+    fn push_audio(encoder: bobs.port.Handle, pcm: [f32], pts_ns: u64) -> bool {
+        let _ = pts_ns
+        let _ = pushed_samples.fetch_add(pcm.len() / 2u64, .Relaxed)
+        encoder.raw == 2u64
+    }
+
+    fn close(encoder: bobs.port.Handle) {
+        let _ = encoder
+    }
+
+    fn read(queue: u32, mut heads: [bobs.hostabi.BhPacket], mut bytes: [u8]) -> u64 {
+        if queue == VIDEO_QUEUE {
+            let reads = video_reads.fetch_add(1u64, .Relaxed)
+            let frame = reads / 2u64
+            if reads % 2u64 != 0u64 || frame >= video_frames {
+                return 0u64
+            }
+            let keyframe = frame % 30u64 == 0u64
+            let unit = access_unit(keyframe)
+            let flags = if keyframe { PACKET_KEYFRAME } else { 0u32 }
+            return deliver(unit.view_of(), packet(frame.to_i64() * SIM_FRAME_NS, unit.len(), flags), mut heads, mut bytes)
+        }
+        if config_packet && config_sent.load(.Relaxed) == 0u64 {
+            config_sent.store(1u64, .Relaxed)
+            let config: [u8; 2] = [0x11u8, 0x90u8]
+            return deliver(config, packet(0i64, 2u64, PACKET_CONFIG), mut heads, mut bytes)
+        }
+        let index = audio_sent.load(.Relaxed)
+        if (index + 1u64) * bobs.mux.AAC_FRAME_SAMPLES > pushed_samples.load(.Relaxed) {
+            return 0u64
+        }
+        audio_sent.store(index + 1u64, .Relaxed)
+        let frame: [u8; 3] = [0x21u8, 0x10u8, 0x05u8]
+        deliver(frame, packet((index * AAC_PACKET_NS).to_i64(), 3u64, PACKET_KEYFRAME), mut heads, mut bytes)
+    }
+
+    fn wait(queue: u32, deadline_ns: u64) -> bool {
+        let _ = queue
+        let _ = deadline_ns
+        false
+    }
+}
+
+priv fn occurrences(data: [u8], tag: str) -> u64 {
+    let wanted = std.bytes.of_str(tag)
+    let found: u64 = 0u64
+    for start in 0u64..data.len() {
+        if start + wanted.len() <= data.len() && data[start..start + wanted.len()] == wanted {
+            found += 1u64
+        }
+    }
+    found
+}
+
+priv fn same_bytes(left: [u8], right: [u8]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for index in 0u64..left.len() {
+        if left[index] != right[index] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn scripted_take(frames: u64, config_packet: bool) -> Take fails { AppError } {
+    provide { bobs.port.Clock.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim, bobs.port.Encoders.Scripted(frames, config_packet) } {
+        let take = record(frames, .MacOs)?
+        assert bobs.port.GfxTape.submits() == frames
+        assert bobs.port.GfxTape.items() == frames * 3u64
+        take
+    }
+}
+
+test "arguments select the window, the UI check or a recording" {
+    let empty: Vec<str> = []
+    assert parse_arguments(empty.view_of())? == Mode.Window
+    assert parse_arguments(["--headless-ui-check"])? == Mode.HeadlessUiCheck
+    assert parse_arguments(["--record-test", "out.mp4"])? == Mode.RecordTest { path: "out.mp4", frames: DEFAULT_RECORD_FRAMES }
+    assert parse_arguments(["--record-test", "out.mp4", "--frames", "90"])? == Mode.RecordTest { path: "out.mp4", frames: 90u64 }
+}
+
+priv fn refused(args: [str]) -> bool {
+    try {
+        let _ = parse_arguments(args)?
+        false
+    } catch {
+        UsageError { .. } => true
+    }
+}
+
+test "malformed arguments are refused" {
+    assert refused(["--record-test"])
+    assert refused(["--record-test", "--frames"])
+    assert refused(["--record-test", "out.mp4", "--frames"])
+    assert refused(["--record-test", "out.mp4", "--frames", "0"])
+    assert refused(["--record-test", "out.mp4", "--frames", "ten"])
+    assert refused(["--record-test", "out.mp4", "--frames", "36001"])
+    assert refused(["--record-test", "out.mp4", "--speed", "2"])
+    assert refused(["--headless-ui-check", "now"])
+    assert refused(["--verbose"])
+}
+
+test "the test tone is a 440 Hz stereo sine that repeats exactly every second" {
+    let block = zeroed_pcm()
+    let later = zeroed_pcm()
+    let previous = 0.0f32
+    let rising: u64 = 0u64
+    for quantum in 0u64..100u64 {
+        fill_tone(mut block, quantum * bobs.mix.QUANTUM_FRAMES)
+        fill_tone(mut later, quantum * bobs.mix.QUANTUM_FRAMES + 7u64 * bobs.mix.SAMPLE_RATE_HZ.to_u64())
+        for frame in 0u64..bobs.mix.QUANTUM_FRAMES {
+            let left = block[frame * 2u64]
+            assert left == block[frame * 2u64 + 1u64]
+            assert left == later[frame * 2u64]
+            assert std.f32.abs(left) <= 0.25f32
+            if previous < 0.0f32 && left >= 0.0f32 {
+                rising += 1u64
+            }
+            previous = left
+        }
+    }
+    assert rising == 439u64
+}
+
+test "the tone reaches the mixer track one quantum at a time" {
+    let tone = ToneTrack.new()?
+    tone.mix_next()?
+    tone.mix_next()?
+    assert tone.mixed_frames == 2u64 * bobs.mix.QUANTUM_FRAMES
+    let expected = zeroed_pcm()
+    fill_tone(mut expected, bobs.mix.QUANTUM_FRAMES)
+    let output = tone.mixer.track_output(0u64)
+    for index in 0u64..bobs.mix.QUANTUM_SAMPLES {
+        assert std.f32.abs(output[index] - expected[index]) < 0.001f32
+    }
+}
+
+test "audio length follows the video length and rounds up to whole AAC blocks" {
+    assert audio_frames_through(2_000_000_000u64) == 96_000u64
+    assert audio_frames_through(16_666_666u64) == 800u64
+    assert aac_block_ceiling(96_000u64) == 96_256u64
+    assert aac_block_ceiling(1_024u64) == 1_024u64
+}
+
+test "the test card stays on the canvas and moves eight pixels each frame" {
+    for frame in 0u64..1_000u64 {
+        let here = card_offset_x(frame)
+        assert here >= 0.0f32 && here <= 1_024.0f32
+        assert std.f32.abs(card_offset_x(frame + 1u64) - here) == 8.0f32
+    }
+}
+
+test "the record pipeline muxes both tracks and drops the audio config packet" {
+    let with_config = scripted_take(60u64, true)?
+    let without_config = scripted_take(60u64, false)?
+    let report = with_config.report
+    assert report.ok
+    assert report.video_packets == 60u64
+    assert report.audio_packets == 47u64
+    assert report.readback_bytes == 0u64
+    let file = with_config.file.view_of()
+    assert report.file_bytes == file.len()
+    assert occurrences(file, "ftyp") == 1u64
+    assert occurrences(file, "avcC") == 1u64
+    assert occurrences(file, "mp4a") == 1u64
+    assert occurrences(file, "moof") == 2u64
+    assert same_bytes(file, without_config.file.view_of())
+}
+
+priv fn browser_source(doc: bobs.doc.Document) -> bobs.base.SourceId {
+    let found = bobs.base.SourceId { raw: 0u32 }
+    for source in doc.sources {
+        if source.kind is .Browser { .. } {
+            found = source.id
+        }
+    }
+    found
+}
+
+test "host sources follow the document" {
+    provide { bobs.port.Sources.Sim, bobs.port.Web.Sim } {
+        let shell = demo_shell()
+        let set = SourceSet { open: [] }
+        let bindings: Vec<bobs.compose.SourceBinding> = []
+
+        let first = set.reconcile(shell.doc, .MacOs, mut bindings)
+        assert first.changed && !first.refused
+        assert set.open.len() == 2u64 && bindings.len() == 2u64
+        let display_handle = bindings[0u64].handle
+        let browser_handle = bindings[1u64].handle
+
+        let unchanged = set.reconcile(shell.doc, .MacOs, mut bindings)
+        assert !unchanged.changed
+
+        let browser = browser_source(shell.doc)
+        let _ = shell.doc.apply(bobs.doc.Cmd.SetSourceKind { source: browser, kind: bobs.doc.SourceKind.Browser { url: "https://example.test/next", w: 800u32, h: 600u32, fps: 30u32, css: "", engine: .Auto, stop_when_hidden: false } })?
+        let changed = set.reconcile(shell.doc, .MacOs, mut bindings)
+        assert changed.changed
+        assert bindings[0u64].handle == display_handle
+        assert bindings[1u64].handle != browser_handle
+
+        let _ = shell.doc.apply(bobs.doc.Cmd.RemoveSource { source: browser })?
+        let removed = set.reconcile(shell.doc, .MacOs, mut bindings)
+        assert removed.changed
+        assert set.open.len() == 1u64 && bindings.len() == 1u64
+
+        set.close_all()
+        assert set.open.is_empty()
+    }
+}
+
+test "the window does not pretend to record or stream" {
+    let state = bobs.shell.ShellState.new()
+    let cmds = ui.Cmds.new<bobs.shell.ShellMsg>()
+    update_window(mut state, .ToggleRecording, mut cmds)
+    assert !state.recording
+    assert state.status_notice == "Recording is not connected yet"
+    update_window(mut state, .ToggleStreaming, mut cmds)
+    assert !state.streaming
+    update_window(mut state, .ToggleReplayBuffer, mut cmds)
+    assert !state.replay_active
+    update_window(mut state, .AddDisplaySource, mut cmds)
+    assert state.doc.sources.len() == 1u64
+}
+
+test "the headless shell and a hardware recording run on the real host" {
+    provide { bobs.host.Sys, ui.WindowHost } {
+        assert bobs.host.Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        defer bobs.host.Sys.shutdown()
+        let ui_report = headless_ui_check()
+        assert ui_report.ok
+        assert ui_report.sources == 2u64
+        assert ui_report.control_scenes == 1u64
+        provide { bobs.host.Live } {
+            let take = record(30u64, host_os())?
+            assert take.report.ok
+            assert take.report.video_packets == 30u64
+            assert take.report.audio_packets > 0u64
+            assert take.report.readback_bytes == 0u64
+            assert occurrences(take.file.view_of(), "avcC") == 1u64
+        }
+    }
+}
