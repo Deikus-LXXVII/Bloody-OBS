@@ -1,0 +1,101 @@
+namespace bobs.mux;
+
+priv const RTT_SPIKE_MARGIN_MS: u32 = 50u32
+priv const RTT_BASELINE_DRIFT: u32 = 64u32
+
+@derive(Copy)
+pub struct DynamicBitrateConfig {
+    pub min_kbps: u32
+    pub max_kbps: u32
+    pub congested_queue_ms: u32 = 700u32
+    pub clear_queue_ms: u32 = 200u32
+    pub rtt_spike_percent: u32 = 200u32
+    pub sustain_ns: i64 = 1_000_000_000i64
+    pub decrease_cooldown_ns: i64 = 3_000_000_000i64
+    pub recovery_ns: i64 = 10_000_000_000i64
+    pub decrease_percent: u32 = 20u32
+    pub recovery_step_kbps: u32 = 250u32
+}
+
+@derive(Copy)
+pub struct NetworkSample {
+    pub now_ns: i64
+    pub queued_ms: u32
+    pub rtt_ms: u32 = 0u32
+}
+
+pub struct DynamicBitrate {
+    priv config: DynamicBitrateConfig
+    priv current_kbps: u32
+    priv baseline_rtt_ms: u32 = 0u32
+    priv congested_since: Option<i64> = Option<i64>.None
+    priv clear_since: Option<i64> = Option<i64>.None
+    priv lowered_at: Option<i64> = Option<i64>.None
+}
+
+pub fn DynamicBitrate.new(config: DynamicBitrateConfig) -> DynamicBitrate {
+    let bounded = config
+    bounded.max_kbps = std.num.max(config.min_kbps, config.max_kbps)
+    bounded.decrease_percent = std.num.min(config.decrease_percent, 100u32)
+    DynamicBitrate { config: bounded, current_kbps: bounded.max_kbps }
+}
+
+pub fn DynamicBitrate.kbps(controller: DynamicBitrate) -> u32 {
+    controller.current_kbps
+}
+
+priv fn rtt_spiked(mut controller: DynamicBitrate, rtt_ms: u32) -> bool {
+    if rtt_ms == 0u32 {
+        return false
+    }
+    let baseline = controller.baseline_rtt_ms
+    if baseline == 0u32 || rtt_ms <= baseline {
+        controller.baseline_rtt_ms = rtt_ms
+        return false
+    }
+    controller.baseline_rtt_ms = baseline + (rtt_ms - baseline) / RTT_BASELINE_DRIFT
+    rtt_ms - baseline >= RTT_SPIKE_MARGIN_MS && rtt_ms.to_u64() * 100u64 >= baseline.to_u64() * controller.config.rtt_spike_percent.to_u64()
+}
+
+priv fn lower_bitrate(mut controller: DynamicBitrate, now_ns: i64) -> Option<u32> {
+    let since = controller.congested_since ?? now_ns
+    controller.congested_since = Option<i64>.Some(since)
+    let cooling = match controller.lowered_at {
+        .Some(at) => now_ns - at < controller.config.decrease_cooldown_ns
+        .None => false
+    }
+    if now_ns - since < controller.config.sustain_ns || cooling || controller.current_kbps <= controller.config.min_kbps {
+        return Option<u32>.None
+    }
+    let kept_percent = (100u32 - controller.config.decrease_percent).to_u64()
+    let lowered = (controller.current_kbps.to_u64() * kept_percent / 100u64).to_u32()
+    controller.current_kbps = std.num.max(lowered, controller.config.min_kbps)
+    controller.lowered_at = Option<i64>.Some(now_ns)
+    Option<u32>.Some(controller.current_kbps)
+}
+
+priv fn raise_bitrate(mut controller: DynamicBitrate, now_ns: i64) -> Option<u32> {
+    let since = controller.clear_since ?? now_ns
+    controller.clear_since = Option<i64>.Some(since)
+    if now_ns - since < controller.config.recovery_ns || controller.current_kbps >= controller.config.max_kbps {
+        return Option<u32>.None
+    }
+    let headroom = controller.config.max_kbps - controller.current_kbps
+    controller.current_kbps += std.num.min(controller.config.recovery_step_kbps, headroom)
+    controller.clear_since = Option<i64>.Some(now_ns)
+    Option<u32>.Some(controller.current_kbps)
+}
+
+pub fn DynamicBitrate.observe(mut controller: DynamicBitrate, sample: NetworkSample) -> Option<u32> {
+    let spiked = rtt_spiked(mut controller, sample.rtt_ms)
+    if sample.queued_ms >= controller.config.congested_queue_ms || spiked {
+        controller.clear_since = Option<i64>.None
+        return lower_bitrate(mut controller, sample.now_ns)
+    }
+    controller.congested_since = Option<i64>.None
+    if sample.queued_ms <= controller.config.clear_queue_ms {
+        return raise_bitrate(mut controller, sample.now_ns)
+    }
+    controller.clear_since = Option<i64>.None
+    Option<u32>.None
+}

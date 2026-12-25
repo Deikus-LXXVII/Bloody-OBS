@@ -1,0 +1,830 @@
+namespace bobs.mux;
+
+priv const HEVC_NAL_FIRST_RANDOM_ACCESS: u8 = 16u8
+priv const HEVC_NAL_LAST_RANDOM_ACCESS: u8 = 21u8
+priv const HEVC_NAL_VPS: u8 = 32u8
+priv const HEVC_NAL_SPS: u8 = 33u8
+priv const HEVC_NAL_PPS: u8 = 34u8
+priv const HEVC_NAL_ACCESS_UNIT_DELIMITER: u8 = 35u8
+priv const AV1_OBU_SEQUENCE_HEADER: u8 = 1u8
+priv const AV1_OBU_TEMPORAL_DELIMITER: u8 = 2u8
+priv const AV1_OBU_FRAME_HEADER: u8 = 3u8
+priv const AV1_OBU_FRAME: u8 = 6u8
+priv const AV1_OBU_TILE_LIST: u8 = 8u8
+priv const AV1_OBU_PADDING: u8 = 15u8
+priv const OPUS_TIMESCALE: u32 = 48_000u32
+priv const FLAC_STREAMINFO_BYTES: u32 = 34u32
+priv const FLAC_DEFAULT_BLOCK_SAMPLES: u32 = 4_096u32
+
+@derive(Copy, Eq, Show)
+pub enum VideoCodec {
+    H264
+    Hevc
+    Av1
+}
+
+@derive(Copy, Eq, Show)
+pub enum AudioCodec {
+    Aac
+    Opus
+    Flac
+    Pcm16
+}
+
+@derive(Copy)
+pub struct SequenceInfo {
+    pub profile: u8
+    pub compatibility: u8
+    pub level: u8
+    pub chroma_format: u8
+    pub bit_depth_luma: u8
+    pub bit_depth_chroma: u8
+}
+
+@derive(Copy)
+pub struct NalSpan {
+    pub start: u64
+    pub end: u64
+}
+
+struct ParameterSets {
+    video: Vec<u8> = []
+    sequence: Vec<u8> = []
+    picture: Vec<u8> = []
+}
+
+@derive(Copy)
+struct AudioFormat {
+    block_samples: u32 = 0u32
+    bits_per_sample: u32 = 16u32
+}
+
+priv fn start_code_at(data: [u8], from: u64) -> u64 {
+    let at = from
+    while at + 2u64 < data.len() {
+        if data[at] == 0u8 && data[at + 1u64] == 0u8 && data[at + 2u64] == 1u8 {
+            return at
+        }
+        at += 1u64
+    }
+    data.len()
+}
+
+pub fn annex_b_units(data: [u8]) -> Vec<NalSpan> {
+    let units: Vec<NalSpan> = []
+    let code = start_code_at(data, 0u64)
+    while code < data.len() {
+        let start = code + 3u64
+        let next = start_code_at(data, start)
+        let end = next
+        while end > start && data[end - 1u64] == 0u8 {
+            end -= 1u64
+        }
+        if end > start {
+            units.push(NalSpan { start, end })
+        }
+        code = next
+    }
+    units
+}
+
+struct BitReader {
+    data: Vec<u8>
+    position: u64 = 0u64
+}
+
+priv fn unescaped_payload(unit: [u8], header_bytes: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(unit.len())
+    let zeros: u64 = 0u64
+    for index in header_bytes..unit.len() {
+        let byte = unit[index]
+        if zeros >= 2u64 && byte == 3u8 {
+            zeros = 0u64
+        } else {
+            zeros = if byte == 0u8 { zeros + 1u64 } else { 0u64 }
+            out.push(byte)
+        }
+    }
+    out
+}
+
+priv fn read_bits(mut reader: BitReader, count: u64) -> u32 fails { MuxError } {
+    let value: u64 = 0u64
+    for _ in 0u64..count {
+        let byte = reader.position / 8u64
+        if byte >= reader.data.len() {
+            fail refusal(MuxErrorKind.MalformedParameterSets)
+        }
+        let bit = (reader.data[byte].to_u64() >> (7u64 - reader.position % 8u64)) & 1u64
+        value = (value << 1u64) | bit
+        reader.position += 1u64
+    }
+    value.to_u32()
+}
+
+priv fn read_flag(mut reader: BitReader) -> bool fails { MuxError } {
+    read_bits(mut reader, 1u64)? == 1u32
+}
+
+priv fn skip_bits(mut reader: BitReader, count: u64) {
+    reader.position += count
+}
+
+priv fn read_exp_golomb(mut reader: BitReader) -> u32 fails { MuxError } {
+    let zeros: u64 = 0u64
+    while read_bits(mut reader, 1u64)? == 0u32 {
+        zeros += 1u64
+        if zeros > 31u64 {
+            fail refusal(MuxErrorKind.MalformedParameterSets)
+        }
+    }
+    let suffix = read_bits(mut reader, zeros)?.to_u64()
+    ((1u64 << zeros) - 1u64 + suffix).to_u32()
+}
+
+priv fn profile_has_format_fields(profile: u8) -> bool {
+    profile == 100u8 || profile == 110u8 || profile == 122u8 || profile == 144u8
+}
+
+pub fn parse_sequence_info(unit: [u8]) -> SequenceInfo fails { MuxError } {
+    if unit.len() < 4u64 {
+        fail refusal(MuxErrorKind.MalformedParameterSets)
+    }
+    let info = SequenceInfo {
+        profile: unit[1u64],
+        compatibility: unit[2u64],
+        level: unit[3u64],
+        chroma_format: 1u8,
+        bit_depth_luma: 8u8,
+        bit_depth_chroma: 8u8
+    }
+    if !profile_has_format_fields(info.profile) {
+        return info
+    }
+    let reader = BitReader { data: unescaped_payload(unit, 1u64), position: 24u64 }
+    let _ = read_exp_golomb(mut reader)?
+    let chroma_format = read_exp_golomb(mut reader)?
+    if chroma_format == 3u32 {
+        let _ = read_bits(mut reader, 1u64)?
+    }
+    let luma_extra = read_exp_golomb(mut reader)?
+    let chroma_extra = read_exp_golomb(mut reader)?
+    if chroma_format > 3u32 || luma_extra > 6u32 || chroma_extra > 6u32 {
+        fail refusal(MuxErrorKind.MalformedParameterSets)
+    }
+    info.chroma_format = chroma_format.to_u8()
+    info.bit_depth_luma = luma_extra.to_u8() + 8u8
+    info.bit_depth_chroma = chroma_extra.to_u8() + 8u8
+    info
+}
+
+priv fn push_avc_configuration(mut out: std.bytes.Bytes, sets: ParameterSets) fails { MuxError } {
+    if sets.sequence.is_empty() || sets.picture.is_empty() {
+        fail refusal(MuxErrorKind.MissingParameterSets)
+    }
+    let info = parse_sequence_info(sets.sequence.view_of())?
+    out.push_byte(1u8)
+    out.push_byte(info.profile)
+    out.push_byte(info.compatibility)
+    out.push_byte(info.level)
+    out.push_byte(0xffu8)
+    out.push_byte(0xe1u8)
+    out.push_u16_be(sets.sequence.len().to_u16())
+    out.push_bytes(sets.sequence.view_of())
+    out.push_byte(1u8)
+    out.push_u16_be(sets.picture.len().to_u16())
+    out.push_bytes(sets.picture.view_of())
+    if profile_has_format_fields(info.profile) {
+        out.push_byte(0xfcu8 | info.chroma_format)
+        out.push_byte(0xf8u8 | (info.bit_depth_luma - 8u8))
+        out.push_byte(0xf8u8 | (info.bit_depth_chroma - 8u8))
+        out.push_byte(0u8)
+    }
+}
+
+struct HevcSequenceInfo {
+    profile_tier_level: Vec<u8>
+    sub_layers: u8 = 1u8
+    temporal_nesting: bool = false
+    chroma_format: u8 = 1u8
+    luma_extra: u8 = 0u8
+    chroma_extra: u8 = 0u8
+}
+
+priv fn skip_sub_layer_profiles(mut reader: BitReader, extra_layers: u32) fails { MuxError } {
+    if extra_layers == 0u32 {
+        return
+    }
+    let profile_present: Vec<bool> = []
+    let level_present: Vec<bool> = []
+    for _ in 0u32..extra_layers {
+        profile_present.push(read_flag(mut reader)?)
+        level_present.push(read_flag(mut reader)?)
+    }
+    skip_bits(mut reader, (8u32 - extra_layers).to_u64() * 2u64)
+    for layer in 0u64..extra_layers.to_u64() {
+        if profile_present[layer] {
+            skip_bits(mut reader, 88u64)
+        }
+        if level_present[layer] {
+            skip_bits(mut reader, 8u64)
+        }
+    }
+}
+
+priv fn parse_hevc_sequence_info(unit: [u8]) -> HevcSequenceInfo fails { MuxError } {
+    let reader = BitReader { data: unescaped_payload(unit, 2u64) }
+    skip_bits(mut reader, 4u64)
+    let extra_layers = read_bits(mut reader, 3u64)?
+    let temporal_nesting = read_flag(mut reader)?
+    let profile_tier_level: Vec<u8> = []
+    for _ in 0u64..12u64 {
+        profile_tier_level.push(read_bits(mut reader, 8u64)?.to_u8())
+    }
+    skip_sub_layer_profiles(mut reader, extra_layers)?
+    let _ = read_exp_golomb(mut reader)?
+    let chroma_format = read_exp_golomb(mut reader)?
+    if chroma_format == 3u32 {
+        skip_bits(mut reader, 1u64)
+    }
+    let _ = read_exp_golomb(mut reader)?
+    let _ = read_exp_golomb(mut reader)?
+    if read_flag(mut reader)? {
+        for _ in 0u64..4u64 {
+            let _ = read_exp_golomb(mut reader)?
+        }
+    }
+    let luma_extra = read_exp_golomb(mut reader)?
+    let chroma_extra = read_exp_golomb(mut reader)?
+    if chroma_format > 3u32 || luma_extra > 8u32 || chroma_extra > 8u32 {
+        fail refusal(MuxErrorKind.MalformedParameterSets)
+    }
+    HevcSequenceInfo {
+        profile_tier_level,
+        sub_layers: (extra_layers + 1u32).to_u8(),
+        temporal_nesting,
+        chroma_format: chroma_format.to_u8(),
+        luma_extra: luma_extra.to_u8(),
+        chroma_extra: chroma_extra.to_u8()
+    }
+}
+
+priv fn push_hevc_array(mut out: std.bytes.Bytes, nal_type: u8, unit: [u8]) {
+    out.push_byte(0x80u8 | nal_type)
+    out.push_u16_be(1u16)
+    out.push_u16_be(unit.len().to_u16())
+    out.push_bytes(unit)
+}
+
+priv fn push_hevc_configuration(mut out: std.bytes.Bytes, sets: ParameterSets) fails { MuxError } {
+    if sets.video.is_empty() || sets.sequence.is_empty() || sets.picture.is_empty() {
+        fail refusal(MuxErrorKind.MissingParameterSets)
+    }
+    let info = parse_hevc_sequence_info(sets.sequence.view_of())?
+    out.push_byte(1u8)
+    out.push_bytes(info.profile_tier_level.view_of())
+    out.push_u16_be(0xf000u16)
+    out.push_byte(0xfcu8)
+    out.push_byte(0xfcu8 | info.chroma_format)
+    out.push_byte(0xf8u8 | info.luma_extra)
+    out.push_byte(0xf8u8 | info.chroma_extra)
+    out.push_u16_be(0u16)
+    let nesting: u8 = if info.temporal_nesting { 1u8 } else { 0u8 }
+    out.push_byte((info.sub_layers << 3u8) | (nesting << 2u8) | 3u8)
+    out.push_byte(3u8)
+    push_hevc_array(mut out, HEVC_NAL_VPS, sets.video.view_of())
+    push_hevc_array(mut out, HEVC_NAL_SPS, sets.sequence.view_of())
+    push_hevc_array(mut out, HEVC_NAL_PPS, sets.picture.view_of())
+}
+
+@derive(Copy)
+struct ObuSpan {
+    kind: u8
+    start: u64
+    payload: u64
+    end: u64
+    sized: bool
+}
+
+priv fn read_leb128(data: [u8], mut at: u64) -> u64 fails { MuxError } {
+    let value: u64 = 0u64
+    for index in 0u64..8u64 {
+        if at >= data.len() {
+            break
+        }
+        let byte = data[at]
+        at += 1u64
+        value = value | ((byte & 0x7fu8).to_u64() << (7u64 * index))
+        if byte < 0x80u8 {
+            return value
+        }
+    }
+    fail refusal(MuxErrorKind.MalformedParameterSets)
+}
+
+priv fn push_leb128(mut out: std.bytes.Bytes, value: u64) {
+    let rest = value
+    while rest >= 0x80u64 {
+        out.push_byte((rest & 0x7fu64).to_u8() | 0x80u8)
+        rest = rest >> 7u64
+    }
+    out.push_byte(rest.to_u8())
+}
+
+priv fn read_obu(data: [u8], start: u64) -> ObuSpan fails { MuxError } {
+    let header = data[start]
+    if header >= 0x80u8 {
+        fail refusal(MuxErrorKind.MalformedParameterSets)
+    }
+    let at = start + 1u64
+    if (header & 0x04u8) != 0u8 {
+        at += 1u64
+    }
+    let sized = (header & 0x02u8) != 0u8
+    let size: u64 = if sized {
+        read_leb128(data, mut at)?
+    } else if at <= data.len() {
+        data.len() - at
+    } else {
+        0u64
+    }
+    if at > data.len() || size > data.len() - at {
+        fail refusal(MuxErrorKind.MalformedParameterSets)
+    }
+    ObuSpan { kind: (header >> 3u8) & 0x0fu8, start, payload: at, end: at + size, sized }
+}
+
+priv fn push_sized_obu(mut out: std.bytes.Bytes, data: [u8], obu: ObuSpan) {
+    if obu.sized {
+        out.push_bytes(data[obu.start..obu.end])
+        return
+    }
+    let header = data[obu.start]
+    out.push_byte(header | 0x02u8)
+    if (header & 0x04u8) != 0u8 {
+        out.push_byte(data[obu.start + 1u64])
+    }
+    push_leb128(mut out, obu.end - obu.payload)
+    out.push_bytes(data[obu.payload..obu.end])
+}
+
+@derive(Copy)
+struct Av1SequenceInfo {
+    profile: u8 = 0u8
+    level: u8 = 0u8
+    tier: u8 = 0u8
+    reduced_still_picture: bool = false
+    high_bitdepth: u8 = 0u8
+    twelve_bit: u8 = 0u8
+    monochrome: u8 = 0u8
+    subsampling_x: u8 = 1u8
+    subsampling_y: u8 = 1u8
+    sample_position: u8 = 0u8
+}
+
+priv fn skip_uvlc(mut reader: BitReader) fails { MuxError } {
+    let zeros: u64 = 0u64
+    while !read_flag(mut reader)? {
+        zeros += 1u64
+        if zeros >= 32u64 {
+            return
+        }
+    }
+    skip_bits(mut reader, zeros)
+}
+
+priv fn read_av1_operating_points(mut reader: BitReader, mut info: Av1SequenceInfo) fails { MuxError } {
+    let decoder_model = false
+    let buffer_delay_bits: u64 = 0u64
+    if read_flag(mut reader)? {
+        skip_bits(mut reader, 64u64)
+        if read_flag(mut reader)? {
+            skip_uvlc(mut reader)?
+        }
+        decoder_model = read_flag(mut reader)?
+        if decoder_model {
+            buffer_delay_bits = read_bits(mut reader, 5u64)?.to_u64() + 1u64
+            skip_bits(mut reader, 42u64)
+        }
+    }
+    let display_delay = read_flag(mut reader)?
+    let points = read_bits(mut reader, 5u64)? + 1u32
+    for point in 0u32..points {
+        skip_bits(mut reader, 12u64)
+        let level = read_bits(mut reader, 5u64)?.to_u8()
+        let tier: u8 = if level > 7u8 { read_bits(mut reader, 1u64)?.to_u8() } else { 0u8 }
+        if point == 0u32 {
+            info.level = level
+            info.tier = tier
+        }
+        if decoder_model && read_flag(mut reader)? {
+            skip_bits(mut reader, 2u64 * buffer_delay_bits + 1u64)
+        }
+        if display_delay && read_flag(mut reader)? {
+            skip_bits(mut reader, 4u64)
+        }
+    }
+}
+
+priv fn skip_av1_coding_tools(mut reader: BitReader, reduced: bool) fails { MuxError } {
+    skip_bits(mut reader, 3u64)
+    if !reduced {
+        skip_bits(mut reader, 4u64)
+        let order_hint = read_flag(mut reader)?
+        if order_hint {
+            skip_bits(mut reader, 2u64)
+        }
+        let screen_content_tools: u32 = if read_flag(mut reader)? { 2u32 } else { read_bits(mut reader, 1u64)? }
+        if screen_content_tools > 0u32 && !read_flag(mut reader)? {
+            skip_bits(mut reader, 1u64)
+        }
+        if order_hint {
+            skip_bits(mut reader, 3u64)
+        }
+    }
+    skip_bits(mut reader, 3u64)
+}
+
+priv fn read_av1_color(mut reader: BitReader, mut info: Av1SequenceInfo) fails { MuxError } {
+    info.high_bitdepth = read_bits(mut reader, 1u64)?.to_u8()
+    if info.profile == 2u8 && info.high_bitdepth == 1u8 {
+        info.twelve_bit = read_bits(mut reader, 1u64)?.to_u8()
+    }
+    if info.profile != 1u8 {
+        info.monochrome = read_bits(mut reader, 1u64)?.to_u8()
+    }
+    let primaries: u32 = 2u32
+    let transfer: u32 = 2u32
+    let matrix: u32 = 2u32
+    if read_flag(mut reader)? {
+        primaries = read_bits(mut reader, 8u64)?
+        transfer = read_bits(mut reader, 8u64)?
+        matrix = read_bits(mut reader, 8u64)?
+    }
+    if info.monochrome == 1u8 {
+        return
+    }
+    if primaries == 1u32 && transfer == 13u32 && matrix == 0u32 {
+        info.subsampling_x = 0u8
+        info.subsampling_y = 0u8
+        return
+    }
+    skip_bits(mut reader, 1u64)
+    if info.profile == 1u8 {
+        info.subsampling_x = 0u8
+        info.subsampling_y = 0u8
+    } else if info.profile == 2u8 {
+        if info.twelve_bit == 1u8 {
+            info.subsampling_x = read_bits(mut reader, 1u64)?.to_u8()
+            info.subsampling_y = if info.subsampling_x == 1u8 { read_bits(mut reader, 1u64)?.to_u8() } else { 0u8 }
+        } else {
+            info.subsampling_y = 0u8
+        }
+    }
+    if info.subsampling_x == 1u8 && info.subsampling_y == 1u8 {
+        info.sample_position = read_bits(mut reader, 2u64)?.to_u8()
+    }
+}
+
+priv fn parse_av1_sequence_info(obu_data: [u8]) -> Av1SequenceInfo fails { MuxError } {
+    if obu_data.is_empty() {
+        fail refusal(MuxErrorKind.MissingParameterSets)
+    }
+    let obu = read_obu(obu_data, 0u64)?
+    let payload: Vec<u8> = Vec.with_capacity(obu.end - obu.payload)
+    for byte in obu_data[obu.payload..obu.end] {
+        payload.push(byte)
+    }
+    let reader = BitReader { data: move payload }
+    let info = Av1SequenceInfo {}
+    info.profile = read_bits(mut reader, 3u64)?.to_u8()
+    skip_bits(mut reader, 1u64)
+    info.reduced_still_picture = read_flag(mut reader)?
+    if info.reduced_still_picture {
+        info.level = read_bits(mut reader, 5u64)?.to_u8()
+    } else {
+        read_av1_operating_points(mut reader, mut info)?
+    }
+    let width_bits = read_bits(mut reader, 4u64)?.to_u64() + 1u64
+    let height_bits = read_bits(mut reader, 4u64)?.to_u64() + 1u64
+    skip_bits(mut reader, width_bits + height_bits)
+    if !info.reduced_still_picture && read_flag(mut reader)? {
+        skip_bits(mut reader, 7u64)
+    }
+    skip_av1_coding_tools(mut reader, info.reduced_still_picture)?
+    read_av1_color(mut reader, mut info)?
+    info
+}
+
+priv fn push_av1_configuration(mut out: std.bytes.Bytes, sets: ParameterSets) fails { MuxError } {
+    let info = parse_av1_sequence_info(sets.sequence.view_of())?
+    out.push_byte(0x81u8)
+    out.push_byte((info.profile << 5u8) | info.level)
+    out.push_byte((info.tier << 7u8) | (info.high_bitdepth << 6u8) | (info.twelve_bit << 5u8) | (info.monochrome << 4u8) | (info.subsampling_x << 3u8) | (info.subsampling_y << 2u8) | info.sample_position)
+    out.push_byte(0u8)
+    out.push_bytes(sets.sequence.view_of())
+}
+
+priv fn push_video_configuration(mut out: std.bytes.Bytes, codec: VideoCodec, sets: ParameterSets) fails { MuxError } {
+    match codec {
+        .H264 => push_avc_configuration(mut out, sets)?
+        .Hevc => push_hevc_configuration(mut out, sets)?
+        .Av1 => push_av1_configuration(mut out, sets)?
+    }
+}
+
+priv fn require_parameter_sets(codec: VideoCodec, sets: ParameterSets) fails { MuxError } {
+    let complete = match codec {
+        .H264 => !sets.sequence.is_empty() && !sets.picture.is_empty()
+        .Hevc => !sets.video.is_empty() && !sets.sequence.is_empty() && !sets.picture.is_empty()
+        .Av1 => !sets.sequence.is_empty()
+    }
+    if !complete {
+        fail refusal(MuxErrorKind.MissingParameterSets)
+    }
+}
+
+priv fn copied(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for byte in data {
+        out.push(byte)
+    }
+    out
+}
+
+priv fn same_bytes(left: [u8], right: [u8]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for index in 0u64..left.len() {
+        if left[index] != right[index] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn adopt_parameter_set(mut stored: Vec<u8>, unit: [u8], frozen: bool) fails { MuxError } {
+    if unit.len() > 65_535u64 {
+        fail refusal(MuxErrorKind.MalformedParameterSets)
+    }
+    if same_bytes(stored.view_of(), unit) {
+        return
+    }
+    if frozen {
+        fail refusal(MuxErrorKind.ParameterSetsChanged)
+    }
+    stored = copied(unit)
+}
+
+priv fn push_length_prefixed(mut out: std.bytes.Bytes, unit: [u8]) {
+    out.push_u32_be(unit.len().to_u32())
+    out.push_bytes(unit)
+}
+
+priv fn append_avc_access_unit(mut sets: ParameterSets, mut out: std.bytes.Bytes, data: [u8], frozen: bool) -> bool fails { MuxError } {
+    let keyframe = false
+    for span in annex_b_units(data) {
+        let unit = data[span.start..span.end]
+        let kind = unit[0u64] & 0x1fu8
+        if kind == NAL_SPS {
+            adopt_parameter_set(mut sets.sequence, unit, frozen)?
+        } else if kind == NAL_PPS {
+            adopt_parameter_set(mut sets.picture, unit, frozen)?
+        } else if kind != NAL_ACCESS_UNIT_DELIMITER {
+            if kind == NAL_IDR {
+                keyframe = true
+            }
+            push_length_prefixed(mut out, unit)
+        }
+    }
+    keyframe
+}
+
+priv fn append_hevc_access_unit(mut sets: ParameterSets, mut out: std.bytes.Bytes, data: [u8], frozen: bool) -> bool fails { MuxError } {
+    let keyframe = false
+    for span in annex_b_units(data) {
+        let unit = data[span.start..span.end]
+        let kind = (unit[0u64] >> 1u8) & 0x3fu8
+        if kind == HEVC_NAL_VPS {
+            adopt_parameter_set(mut sets.video, unit, frozen)?
+        } else if kind == HEVC_NAL_SPS {
+            adopt_parameter_set(mut sets.sequence, unit, frozen)?
+        } else if kind == HEVC_NAL_PPS {
+            adopt_parameter_set(mut sets.picture, unit, frozen)?
+        } else if kind != HEVC_NAL_ACCESS_UNIT_DELIMITER {
+            if kind >= HEVC_NAL_FIRST_RANDOM_ACCESS && kind <= HEVC_NAL_LAST_RANDOM_ACCESS {
+                keyframe = true
+            }
+            push_length_prefixed(mut out, unit)
+        }
+    }
+    keyframe
+}
+
+priv fn append_av1_temporal_unit(mut sets: ParameterSets, mut out: std.bytes.Bytes, data: [u8], frozen: bool) -> bool fails { MuxError } {
+    let at: u64 = 0u64
+    let carries_sequence = false
+    let first_frame_seen = false
+    let shows_key_frame = false
+    let scratch = std.bytes.Bytes.new()
+    while at < data.len() {
+        let obu = read_obu(data, at)?
+        at = obu.end
+        if obu.kind == AV1_OBU_TEMPORAL_DELIMITER || obu.kind == AV1_OBU_TILE_LIST || obu.kind == AV1_OBU_PADDING {
+            continue
+        }
+        if obu.kind == AV1_OBU_SEQUENCE_HEADER {
+            scratch.clear()
+            push_sized_obu(mut scratch, data, obu)
+            adopt_parameter_set(mut sets.sequence, scratch.view_of(), frozen)?
+            carries_sequence = true
+        } else if (obu.kind == AV1_OBU_FRAME || obu.kind == AV1_OBU_FRAME_HEADER) && !first_frame_seen && obu.end > obu.payload {
+            first_frame_seen = true
+            let flags = data[obu.payload]
+            shows_key_frame = (flags & 0xf0u8) == 0x10u8
+        }
+        push_sized_obu(mut out, data, obu)
+    }
+    if !carries_sequence {
+        return false
+    }
+    if shows_key_frame {
+        return true
+    }
+    parse_av1_sequence_info(sets.sequence.view_of())?.reduced_still_picture
+}
+
+priv fn append_access_unit(codec: VideoCodec, mut sets: ParameterSets, mut out: std.bytes.Bytes, data: [u8], frozen: bool) -> bool fails { MuxError } {
+    let start = out.len()
+    let keyframe = match codec {
+        .H264 => append_avc_access_unit(mut sets, mut out, data, frozen)?
+        .Hevc => append_hevc_access_unit(mut sets, mut out, data, frozen)?
+        .Av1 => append_av1_temporal_unit(mut sets, mut out, data, frozen)?
+    }
+    if out.len() == start {
+        fail refusal(MuxErrorKind.EmptyAccessUnit)
+    }
+    keyframe
+}
+
+priv fn audio_frequency_index(sample_rate: u32) -> u8 fails { MuxError } {
+    if sample_rate == 96_000u32 { return 0u8 }
+    if sample_rate == 88_200u32 { return 1u8 }
+    if sample_rate == 64_000u32 { return 2u8 }
+    if sample_rate == 48_000u32 { return 3u8 }
+    if sample_rate == 44_100u32 { return 4u8 }
+    if sample_rate == 32_000u32 { return 5u8 }
+    fail refusal(MuxErrorKind.UnsupportedAudioConfig)
+}
+
+pub fn audio_specific_config(audio: AudioConfig) -> [u8; 2] fails { MuxError } {
+    if audio.codec != AudioCodec.Aac || audio.channels == 0u32 || audio.channels > 2u32 {
+        fail refusal(MuxErrorKind.UnsupportedAudioConfig)
+    }
+    let index = audio_frequency_index(audio.sample_rate)?
+    let first = (2u8 << 3u8) | (index >> 1u8)
+    let second = ((index & 1u8) << 7u8) | (audio.channels.to_u8() << 3u8)
+    [first, second]
+}
+
+priv fn require_audio_config(audio: AudioConfig) fails { MuxError } {
+    let channel_limit: u32 = match audio.codec {
+        .Aac => 2u32
+        .Opus => 2u32
+        .Flac => 8u32
+        .Pcm16 => 8u32
+    }
+    if audio.channels == 0u32 || audio.channels > channel_limit || audio.sample_rate == 0u32 || audio.sample_rate > 655_350u32 {
+        fail refusal(MuxErrorKind.UnsupportedAudioConfig)
+    }
+}
+
+priv fn audio_timescale(audio: AudioConfig) -> u32 {
+    if audio.codec == AudioCodec.Opus { OPUS_TIMESCALE } else { audio.sample_rate }
+}
+
+priv fn opus_packet_samples(packet: [u8]) -> u32 fails { MuxError } {
+    let toc = packet[0u64]
+    let shape = toc >> 3u8
+    let size_index = (shape & 3u8).to_u32()
+    let frame_samples: u32 = if shape >= 16u8 {
+        120u32 << size_index
+    } else if shape >= 12u8 {
+        480u32 << (size_index & 1u32)
+    } else if size_index == 3u32 {
+        2_880u32
+    } else {
+        480u32 << size_index
+    }
+    let code = toc & 3u8
+    let frames: u32 = if code == 0u8 {
+        1u32
+    } else if code != 3u8 {
+        2u32
+    } else if packet.len() > 1u64 {
+        (packet[1u64] & 0x3fu8).to_u32()
+    } else {
+        0u32
+    }
+    if frames == 0u32 {
+        fail refusal(MuxErrorKind.UnsupportedAudioConfig)
+    }
+    frame_samples * frames
+}
+
+priv fn flac_frame_format(frame: [u8]) -> AudioFormat fails { MuxError } {
+    if frame.len() < 6u64 || frame[0u64] != 0xffu8 || (frame[1u64] & 0xfeu8) != 0xf8u8 {
+        fail refusal(MuxErrorKind.UnsupportedAudioConfig)
+    }
+    let block_code = (frame[2u64] >> 4u8).to_u32()
+    let depth_code = (frame[3u64] >> 1u8) & 7u8
+    let number_bytes: u64 = 1u64
+    let lead = frame[4u64]
+    if lead >= 0xc0u8 {
+        number_bytes = 2u64
+        let mask: u8 = 0x20u8
+        while (lead & mask) != 0u8 {
+            number_bytes += 1u64
+            mask = mask >> 1u8
+        }
+    }
+    let at = 4u64 + number_bytes
+    let block_samples: u32 = if block_code == 1u32 {
+        192u32
+    } else if block_code >= 2u32 && block_code <= 5u32 {
+        576u32 << (block_code - 2u32)
+    } else if block_code == 6u32 && frame.len() > at {
+        frame[at].to_u32() + 1u32
+    } else if block_code == 7u32 && frame.len() > at + 1u64 {
+        (frame[at].to_u32() << 8u32) + frame[at + 1u64].to_u32() + 1u32
+    } else if block_code >= 8u32 {
+        256u32 << (block_code - 8u32)
+    } else {
+        0u32
+    }
+    if block_samples == 0u32 {
+        fail refusal(MuxErrorKind.UnsupportedAudioConfig)
+    }
+    let bits_per_sample: u32 = if depth_code == 1u8 {
+        8u32
+    } else if depth_code == 2u8 {
+        12u32
+    } else if depth_code == 5u8 {
+        20u32
+    } else if depth_code == 6u8 {
+        24u32
+    } else if depth_code == 7u8 {
+        32u32
+    } else {
+        16u32
+    }
+    AudioFormat { block_samples, bits_per_sample }
+}
+
+priv fn audio_frame_samples(audio: AudioConfig, mut format: AudioFormat, frame: [u8]) -> u32 fails { MuxError } {
+    if frame.is_empty() {
+        fail refusal(MuxErrorKind.EmptyAccessUnit)
+    }
+    match audio.codec {
+        .Aac => AAC_FRAME_SAMPLES.to_u32()
+        .Opus => opus_packet_samples(frame)?
+        .Flac => {
+            let found = flac_frame_format(frame)?
+            if format.block_samples == 0u32 {
+                format = found
+            }
+            found.block_samples
+        }
+        .Pcm16 => {
+            let block = 2u64 * audio.channels.to_u64()
+            if block == 0u64 || frame.len() % block != 0u64 {
+                fail refusal(MuxErrorKind.UnsupportedAudioConfig)
+            }
+            (frame.len() / block).to_u32()
+        }
+    }
+}
+
+priv fn push_flac_stream_info(mut out: std.bytes.Bytes, audio: AudioConfig, format: AudioFormat) {
+    let block_samples: u32 = if format.block_samples == 0u32 { FLAC_DEFAULT_BLOCK_SAMPLES } else { format.block_samples }
+    out.push_byte(0x80u8)
+    out.push_u24_be(FLAC_STREAMINFO_BYTES)
+    out.push_u16_be(block_samples.to_u16())
+    out.push_u16_be(block_samples.to_u16())
+    out.push_u24_be(0u32)
+    out.push_u24_be(0u32)
+    out.push_u64_be((audio.sample_rate.to_u64() << 44u64) | ((audio.channels.to_u64() - 1u64) << 41u64) | ((format.bits_per_sample.to_u64() - 1u64) << 36u64))
+    out.push_u64_be(0u64)
+    out.push_u64_be(0u64)
+}
+
+priv fn push_opus_head(mut out: std.bytes.Bytes, audio: AudioConfig) {
+    out.push_str("OpusHead")
+    out.push_byte(1u8)
+    out.push_byte(audio.channels.to_u8())
+    out.push_u16_le(audio.priming_samples.to_u16())
+    out.push_u32_le(audio.sample_rate)
+    out.push_u16_le(0u16)
+    out.push_byte(0u8)
+}

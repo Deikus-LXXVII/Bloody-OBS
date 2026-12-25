@@ -27,7 +27,6 @@ pub const RTMP_DEFAULT_CHUNK_SIZE: u64 = 128u64
 pub const RTMP_PUBLISH_CHUNK_SIZE: u64 = 4_096u64
 pub const RTMP_HANDSHAKE_BYTES: u64 = 1_536u64
 
-priv const AAC_ROLL_DISTANCE: u16 = 0xffffu16
 priv const FIRST_FRAGMENT_GROUP_INDEX: u32 = 0x1_0001u32
 priv const RTMP_VERSION: u8 = 3u8
 priv const RTMP_CONTROL_STREAM: u32 = 2u32
@@ -49,8 +48,6 @@ priv const AMF_STRICT_ARRAY: u8 = 10u8
 priv const AMF_DATE: u8 = 11u8
 priv const AMF_MAX_DEPTH: u64 = 8u64
 priv const NANOS_PER_SECOND: i64 = 1_000_000_000i64
-priv const VIDEO_TRACK_ID: u32 = 1u32
-priv const AUDIO_TRACK_ID: u32 = 2u32
 priv const SAMPLE_FLAGS_KEYFRAME: u32 = 0x0200_0000u32
 priv const SAMPLE_FLAGS_DEPENDENT: u32 = 0x0101_0000u32
 
@@ -83,6 +80,7 @@ pub struct VideoConfig {
     pub height: u32
     pub frame_rate: bobs.base.Rational
     pub bitrate_kbps: u32 = 6_000u32
+    pub codec: VideoCodec = VideoCodec.H264
 }
 
 @derive(Copy)
@@ -91,239 +89,7 @@ pub struct AudioConfig {
     pub channels: u32 = 2u32
     pub bitrate_kbps: u32 = 160u32
     pub priming_samples: u32 = 0u32
-}
-
-@derive(Copy)
-pub struct SequenceInfo {
-    pub profile: u8
-    pub compatibility: u8
-    pub level: u8
-    pub chroma_format: u8
-    pub bit_depth_luma: u8
-    pub bit_depth_chroma: u8
-}
-
-struct ParameterSets {
-    sequence: Vec<u8> = []
-    picture: Vec<u8> = []
-}
-
-@derive(Copy)
-pub struct NalSpan {
-    pub start: u64
-    pub end: u64
-}
-
-priv fn start_code_at(data: [u8], from: u64) -> u64 {
-    let at = from
-    while at + 2u64 < data.len() {
-        if data[at] == 0u8 && data[at + 1u64] == 0u8 && data[at + 2u64] == 1u8 {
-            return at
-        }
-        at += 1u64
-    }
-    data.len()
-}
-
-pub fn annex_b_units(data: [u8]) -> Vec<NalSpan> {
-    let units: Vec<NalSpan> = []
-    let code = start_code_at(data, 0u64)
-    while code < data.len() {
-        let start = code + 3u64
-        let next = start_code_at(data, start)
-        let end = next
-        while end > start && data[end - 1u64] == 0u8 {
-            end -= 1u64
-        }
-        if end > start {
-            units.push(NalSpan { start, end })
-        }
-        code = next
-    }
-    units
-}
-
-struct BitReader {
-    data: Vec<u8>
-    position: u64 = 0u64
-}
-
-priv fn unescaped_payload(unit: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(unit.len())
-    let zeros: u64 = 0u64
-    for index in 1u64..unit.len() {
-        let byte = unit[index]
-        if zeros >= 2u64 && byte == 3u8 {
-            zeros = 0u64
-        } else {
-            zeros = if byte == 0u8 { zeros + 1u64 } else { 0u64 }
-            out.push(byte)
-        }
-    }
-    out
-}
-
-priv fn read_bits(mut reader: BitReader, count: u64) -> u32 fails { MuxError } {
-    let value: u64 = 0u64
-    for _ in 0u64..count {
-        let byte = reader.position / 8u64
-        if byte >= reader.data.len() {
-            fail refusal(MuxErrorKind.MalformedParameterSets)
-        }
-        let bit = (reader.data[byte].to_u64() >> (7u64 - reader.position % 8u64)) & 1u64
-        value = (value << 1u64) | bit
-        reader.position += 1u64
-    }
-    value.to_u32()
-}
-
-priv fn read_exp_golomb(mut reader: BitReader) -> u32 fails { MuxError } {
-    let zeros: u64 = 0u64
-    while read_bits(mut reader, 1u64)? == 0u32 {
-        zeros += 1u64
-        if zeros > 31u64 {
-            fail refusal(MuxErrorKind.MalformedParameterSets)
-        }
-    }
-    let suffix = read_bits(mut reader, zeros)?.to_u64()
-    ((1u64 << zeros) - 1u64 + suffix).to_u32()
-}
-
-priv fn profile_has_format_fields(profile: u8) -> bool {
-    profile == 100u8 || profile == 110u8 || profile == 122u8 || profile == 144u8
-}
-
-pub fn parse_sequence_info(unit: [u8]) -> SequenceInfo fails { MuxError } {
-    if unit.len() < 4u64 {
-        fail refusal(MuxErrorKind.MalformedParameterSets)
-    }
-    let info = SequenceInfo {
-        profile: unit[1u64],
-        compatibility: unit[2u64],
-        level: unit[3u64],
-        chroma_format: 1u8,
-        bit_depth_luma: 8u8,
-        bit_depth_chroma: 8u8
-    }
-    if !profile_has_format_fields(info.profile) {
-        return info
-    }
-    let reader = BitReader { data: unescaped_payload(unit), position: 24u64 }
-    let _ = read_exp_golomb(mut reader)?
-    let chroma_format = read_exp_golomb(mut reader)?
-    if chroma_format == 3u32 {
-        let _ = read_bits(mut reader, 1u64)?
-    }
-    let luma_extra = read_exp_golomb(mut reader)?
-    let chroma_extra = read_exp_golomb(mut reader)?
-    if chroma_format > 3u32 || luma_extra > 6u32 || chroma_extra > 6u32 {
-        fail refusal(MuxErrorKind.MalformedParameterSets)
-    }
-    info.chroma_format = chroma_format.to_u8()
-    info.bit_depth_luma = luma_extra.to_u8() + 8u8
-    info.bit_depth_chroma = chroma_extra.to_u8() + 8u8
-    info
-}
-
-priv fn push_avc_configuration(mut out: std.bytes.Bytes, sets: ParameterSets) fails { MuxError } {
-    if sets.sequence.is_empty() || sets.picture.is_empty() {
-        fail refusal(MuxErrorKind.MissingParameterSets)
-    }
-    let info = parse_sequence_info(sets.sequence.view_of())?
-    out.push_byte(1u8)
-    out.push_byte(info.profile)
-    out.push_byte(info.compatibility)
-    out.push_byte(info.level)
-    out.push_byte(0xffu8)
-    out.push_byte(0xe1u8)
-    out.push_u16_be(sets.sequence.len().to_u16())
-    out.push_bytes(sets.sequence.view_of())
-    out.push_byte(1u8)
-    out.push_u16_be(sets.picture.len().to_u16())
-    out.push_bytes(sets.picture.view_of())
-    if profile_has_format_fields(info.profile) {
-        out.push_byte(0xfcu8 | info.chroma_format)
-        out.push_byte(0xf8u8 | (info.bit_depth_luma - 8u8))
-        out.push_byte(0xf8u8 | (info.bit_depth_chroma - 8u8))
-        out.push_byte(0u8)
-    }
-}
-
-priv fn copied(data: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(data.len())
-    for byte in data {
-        out.push(byte)
-    }
-    out
-}
-
-priv fn same_bytes(left: [u8], right: [u8]) -> bool {
-    if left.len() != right.len() {
-        return false
-    }
-    for index in 0u64..left.len() {
-        if left[index] != right[index] {
-            return false
-        }
-    }
-    true
-}
-
-priv fn adopt_parameter_set(mut stored: Vec<u8>, unit: [u8], frozen: bool) fails { MuxError } {
-    if unit.len() > 65_535u64 {
-        fail refusal(MuxErrorKind.MalformedParameterSets)
-    }
-    if same_bytes(stored.view_of(), unit) {
-        return
-    }
-    if frozen {
-        fail refusal(MuxErrorKind.ParameterSetsChanged)
-    }
-    stored = copied(unit)
-}
-
-priv fn append_access_unit(mut sets: ParameterSets, mut out: std.bytes.Bytes, data: [u8], frozen: bool) -> bool fails { MuxError } {
-    let start = out.len()
-    let keyframe = false
-    for span in annex_b_units(data) {
-        let unit = data[span.start..span.end]
-        let kind = unit[0u64] & 0x1fu8
-        if kind == NAL_SPS {
-            adopt_parameter_set(mut sets.sequence, unit, frozen)?
-        } else if kind == NAL_PPS {
-            adopt_parameter_set(mut sets.picture, unit, frozen)?
-        } else if kind != NAL_ACCESS_UNIT_DELIMITER {
-            if kind == NAL_IDR {
-                keyframe = true
-            }
-            out.push_u32_be(unit.len().to_u32())
-            out.push_bytes(unit)
-        }
-    }
-    if out.len() == start {
-        fail refusal(MuxErrorKind.EmptyAccessUnit)
-    }
-    keyframe
-}
-
-priv fn audio_frequency_index(sample_rate: u32) -> u8 fails { MuxError } {
-    if sample_rate == 96_000u32 { return 0u8 }
-    if sample_rate == 88_200u32 { return 1u8 }
-    if sample_rate == 64_000u32 { return 2u8 }
-    if sample_rate == 48_000u32 { return 3u8 }
-    if sample_rate == 44_100u32 { return 4u8 }
-    if sample_rate == 32_000u32 { return 5u8 }
-    fail refusal(MuxErrorKind.UnsupportedAudioConfig)
-}
-
-pub fn audio_specific_config(audio: AudioConfig) -> [u8; 2] fails { MuxError } {
-    if audio.channels == 0u32 || audio.channels > 2u32 {
-        fail refusal(MuxErrorKind.UnsupportedAudioConfig)
-    }
-    let index = audio_frequency_index(audio.sample_rate)?
-    let first = (2u8 << 3u8) | (index >> 1u8)
-    let second = ((index & 1u8) << 7u8) | (audio.channels.to_u8() << 3u8)
-    [first, second]
+    pub codec: AudioCodec = AudioCodec.Aac
 }
 
 priv fn scaled_ticks(nanos: i64, timescale: u32) -> i64 {
@@ -334,231 +100,24 @@ priv fn scaled_ticks(nanos: i64, timescale: u32) -> i64 {
     if negative { -ticks } else { ticks }
 }
 
-priv fn open_box(mut out: std.bytes.Bytes, kind: str) -> u64 {
-    let at = out.len()
-    out.push_u32_be(0u32)
-    out.push_str(kind)
-    at
+@derive(Copy)
+struct IndexedSample {
+    ticks: i64
+    size: u32
+    duration: u32 = 0u32
+    composition: i32 = 0i32
+    keyframe: bool = true
 }
 
-priv fn open_full_box(mut out: std.bytes.Bytes, kind: str, version: u8, flags: u32) -> u64 {
-    let at = open_box(mut out, kind)
-    out.push_byte(version)
-    out.push_u24_be(flags)
-    at
+@derive(Copy)
+struct IndexedChunk {
+    offset: u64
+    samples: u32
 }
 
-priv fn close_box(mut out: std.bytes.Bytes, at: u64) {
-    out.put_u32_be(at, (out.len() - at).to_u32())
-}
-
-priv fn push_zeros(mut out: std.bytes.Bytes, count: u64) {
-    for _ in 0u64..count {
-        out.push_byte(0u8)
-    }
-}
-
-priv fn push_identity_matrix(mut out: std.bytes.Bytes) {
-    out.push_u32_be(0x0001_0000u32)
-    push_zeros(mut out, 12u64)
-    out.push_u32_be(0x0001_0000u32)
-    push_zeros(mut out, 12u64)
-    out.push_u32_be(0x4000_0000u32)
-}
-
-priv fn push_file_type(mut out: std.bytes.Bytes) {
-    let ftyp = open_box(mut out, "ftyp")
-    out.push_str("iso6")
-    out.push_u32_be(0u32)
-    out.push_str("iso6isomavc1mp41")
-    close_box(mut out, ftyp)
-}
-
-priv fn push_movie_header(mut out: std.bytes.Bytes, next_track: u32) {
-    let mvhd = open_full_box(mut out, "mvhd", 0u8, 0u32)
-    push_zeros(mut out, 8u64)
-    out.push_u32_be(1_000u32)
-    out.push_u32_be(0u32)
-    out.push_u32_be(0x0001_0000u32)
-    out.push_u16_be(0x0100u16)
-    push_zeros(mut out, 10u64)
-    push_identity_matrix(mut out)
-    push_zeros(mut out, 24u64)
-    out.push_u32_be(next_track)
-    close_box(mut out, mvhd)
-}
-
-priv fn push_track_header(mut out: std.bytes.Bytes, track: u32, volume: u16, width: u32, height: u32) {
-    let tkhd = open_full_box(mut out, "tkhd", 0u8, 3u32)
-    push_zeros(mut out, 8u64)
-    out.push_u32_be(track)
-    push_zeros(mut out, 16u64)
-    push_zeros(mut out, 4u64)
-    out.push_u16_be(volume)
-    push_zeros(mut out, 2u64)
-    push_identity_matrix(mut out)
-    out.push_u32_be(width << 16u32)
-    out.push_u32_be(height << 16u32)
-    close_box(mut out, tkhd)
-}
-
-priv fn push_media_header(mut out: std.bytes.Bytes, timescale: u32, handler: str, name: str) {
-    let mdhd = open_full_box(mut out, "mdhd", 0u8, 0u32)
-    push_zeros(mut out, 8u64)
-    out.push_u32_be(timescale)
-    out.push_u32_be(0u32)
-    out.push_u16_be(0x55c4u16)
-    out.push_u16_be(0u16)
-    close_box(mut out, mdhd)
-    let hdlr = open_full_box(mut out, "hdlr", 0u8, 0u32)
-    out.push_u32_be(0u32)
-    out.push_str(handler)
-    push_zeros(mut out, 12u64)
-    out.push_str(name)
-    out.push_byte(0u8)
-    close_box(mut out, hdlr)
-}
-
-priv fn push_data_information(mut out: std.bytes.Bytes) {
-    let dinf = open_box(mut out, "dinf")
-    let dref = open_full_box(mut out, "dref", 0u8, 0u32)
-    out.push_u32_be(1u32)
-    let url = open_full_box(mut out, "url ", 0u8, 1u32)
-    close_box(mut out, url)
-    close_box(mut out, dref)
-    close_box(mut out, dinf)
-}
-
-priv fn push_empty_sample_tables(mut out: std.bytes.Bytes) {
-    let stts = open_full_box(mut out, "stts", 0u8, 0u32)
-    out.push_u32_be(0u32)
-    close_box(mut out, stts)
-    let stsc = open_full_box(mut out, "stsc", 0u8, 0u32)
-    out.push_u32_be(0u32)
-    close_box(mut out, stsc)
-    let stsz = open_full_box(mut out, "stsz", 0u8, 0u32)
-    out.push_u32_be(0u32)
-    out.push_u32_be(0u32)
-    close_box(mut out, stsz)
-    let stco = open_full_box(mut out, "stco", 0u8, 0u32)
-    out.push_u32_be(0u32)
-    close_box(mut out, stco)
-}
-
-priv fn push_video_track(mut out: std.bytes.Bytes, video: VideoConfig, sets: ParameterSets) fails { MuxError } {
-    let trak = open_box(mut out, "trak")
-    push_track_header(mut out, VIDEO_TRACK_ID, 0u16, video.width, video.height)
-    let mdia = open_box(mut out, "mdia")
-    push_media_header(mut out, VIDEO_TIMESCALE, "vide", "VideoHandler")
-    let minf = open_box(mut out, "minf")
-    let vmhd = open_full_box(mut out, "vmhd", 0u8, 1u32)
-    push_zeros(mut out, 8u64)
-    close_box(mut out, vmhd)
-    push_data_information(mut out)
-    let stbl = open_box(mut out, "stbl")
-    let stsd = open_full_box(mut out, "stsd", 0u8, 0u32)
-    out.push_u32_be(1u32)
-    let avc1 = open_box(mut out, "avc1")
-    push_zeros(mut out, 6u64)
-    out.push_u16_be(1u16)
-    push_zeros(mut out, 16u64)
-    out.push_u16_be(video.width.to_u16())
-    out.push_u16_be(video.height.to_u16())
-    out.push_u32_be(0x0048_0000u32)
-    out.push_u32_be(0x0048_0000u32)
-    out.push_u32_be(0u32)
-    out.push_u16_be(1u16)
-    push_zeros(mut out, 32u64)
-    out.push_u16_be(0x0018u16)
-    out.push_u16_be(0xffffu16)
-    let avcc = open_box(mut out, "avcC")
-    push_avc_configuration(mut out, sets)?
-    close_box(mut out, avcc)
-    close_box(mut out, avc1)
-    close_box(mut out, stsd)
-    push_empty_sample_tables(mut out)
-    close_box(mut out, stbl)
-    close_box(mut out, minf)
-    close_box(mut out, mdia)
-    close_box(mut out, trak)
-}
-
-priv fn push_elementary_stream_descriptor(mut out: std.bytes.Bytes, audio: AudioConfig) fails { MuxError } {
-    let config = audio_specific_config(audio)?
-    let esds = open_full_box(mut out, "esds", 0u8, 0u32)
-    out.push_byte(0x03u8)
-    out.push_byte(25u8)
-    out.push_u16_be(AUDIO_TRACK_ID.to_u16())
-    out.push_byte(0u8)
-    out.push_byte(0x04u8)
-    out.push_byte(17u8)
-    out.push_byte(0x40u8)
-    out.push_byte(0x15u8)
-    out.push_u24_be(0u32)
-    out.push_u32_be(audio.bitrate_kbps * 1_000u32)
-    out.push_u32_be(audio.bitrate_kbps * 1_000u32)
-    out.push_byte(0x05u8)
-    out.push_byte(2u8)
-    out.push_byte(config[0])
-    out.push_byte(config[1])
-    out.push_byte(0x06u8)
-    out.push_byte(1u8)
-    out.push_byte(0x02u8)
-    close_box(mut out, esds)
-}
-
-priv fn push_priming_edit(mut out: std.bytes.Bytes, priming_samples: u32) {
-    let edts = open_box(mut out, "edts")
-    let elst = open_full_box(mut out, "elst", 0u8, 0u32)
-    out.push_u32_be(1u32)
-    out.push_u32_be(0u32)
-    out.push_u32_be(priming_samples)
-    out.push_u16_be(1u16)
-    out.push_u16_be(0u16)
-    close_box(mut out, elst)
-    close_box(mut out, edts)
-}
-
-priv fn push_audio_track(mut out: std.bytes.Bytes, audio: AudioConfig) fails { MuxError } {
-    let trak = open_box(mut out, "trak")
-    push_track_header(mut out, AUDIO_TRACK_ID, 0x0100u16, 0u32, 0u32)
-    if audio.priming_samples > 0u32 {
-        push_priming_edit(mut out, audio.priming_samples)
-    }
-    let mdia = open_box(mut out, "mdia")
-    push_media_header(mut out, audio.sample_rate, "soun", "SoundHandler")
-    let minf = open_box(mut out, "minf")
-    let smhd = open_full_box(mut out, "smhd", 0u8, 0u32)
-    push_zeros(mut out, 4u64)
-    close_box(mut out, smhd)
-    push_data_information(mut out)
-    let stbl = open_box(mut out, "stbl")
-    let stsd = open_full_box(mut out, "stsd", 0u8, 0u32)
-    out.push_u32_be(1u32)
-    let mp4a = open_box(mut out, "mp4a")
-    push_zeros(mut out, 6u64)
-    out.push_u16_be(1u16)
-    push_zeros(mut out, 8u64)
-    out.push_u16_be(audio.channels.to_u16())
-    out.push_u16_be(16u16)
-    push_zeros(mut out, 4u64)
-    out.push_u32_be(audio.sample_rate << 16u32)
-    push_elementary_stream_descriptor(mut out, audio)?
-    close_box(mut out, mp4a)
-    close_box(mut out, stsd)
-    push_empty_sample_tables(mut out)
-    close_box(mut out, stbl)
-    close_box(mut out, minf)
-    close_box(mut out, mdia)
-    close_box(mut out, trak)
-}
-
-priv fn push_track_extends(mut out: std.bytes.Bytes, track: u32) {
-    let trex = open_full_box(mut out, "trex", 0u8, 0u32)
-    out.push_u32_be(track)
-    out.push_u32_be(1u32)
-    push_zeros(mut out, 12u64)
-    close_box(mut out, trex)
+struct TrackIndex {
+    samples: Vec<IndexedSample> = []
+    chunks: Vec<IndexedChunk> = []
 }
 
 @derive(Copy)
@@ -575,6 +134,7 @@ priv struct AudioSample {
     priv offset: u64
     priv size: u64
     priv pts_ns: i64
+    priv samples: u32
 }
 
 pub struct Fmp4Muxer {
@@ -586,11 +146,18 @@ pub struct Fmp4Muxer {
     priv spare_video_data: std.bytes.Bytes
     priv audio_data: std.bytes.Bytes
     priv audio_samples: Vec<AudioSample>
+    priv audio_format: AudioFormat = AudioFormat {}
     priv origin_ns: Option<i64> = Option<i64>.None
     priv last_dts_ns: i64 = 0i64
     priv last_duration_ticks: u32 = 0u32
     priv fragments: u32 = 0u32
     priv header_written: bool = false
+    priv keeps_index: bool = false
+    priv continuation: bool = false
+    priv emitted: u64 = 0u64
+    priv placeholder_at: u64 = 0u64
+    priv video_index: TrackIndex = TrackIndex {}
+    priv audio_index: TrackIndex = TrackIndex {}
 }
 
 pub fn Fmp4Muxer.new(video: VideoConfig, audio: Option<AudioConfig>) -> Fmp4Muxer {
@@ -611,7 +178,7 @@ pub fn Fmp4Muxer.push_video(mut muxer: Fmp4Muxer, data: [u8], dts_ns: i64, pts_n
         fail refusal(MuxErrorKind.NonMonotonicTimestamp)
     }
     let offset = muxer.video_data.len()
-    let appended = try append_access_unit(mut muxer.sets, mut muxer.video_data, data, muxer.header_written)
+    let appended = try append_access_unit(muxer.video.codec, mut muxer.sets, mut muxer.video_data, data, muxer.header_written)
     let keyframe = match appended {
         .Ok(found) => found
         .Err(refused) => {
@@ -624,9 +191,13 @@ pub fn Fmp4Muxer.push_video(mut muxer: Fmp4Muxer, data: [u8], dts_ns: i64, pts_n
             muxer.video_data.truncate(offset)
             fail refusal(MuxErrorKind.AwaitingKeyframe)
         }
-        if muxer.sets.sequence.is_empty() || muxer.sets.picture.is_empty() {
-            muxer.video_data.truncate(offset)
-            fail refusal(MuxErrorKind.MissingParameterSets)
+        let complete = try require_parameter_sets(muxer.video.codec, muxer.sets)
+        match complete {
+            .Ok(_) => {}
+            .Err(refused) => {
+                muxer.video_data.truncate(offset)
+                fail refusal(refused.kind)
+            }
         }
         muxer.origin_ns = Option<i64>.Some(dts_ns)
     }
@@ -635,24 +206,44 @@ pub fn Fmp4Muxer.push_video(mut muxer: Fmp4Muxer, data: [u8], dts_ns: i64, pts_n
 }
 
 pub fn Fmp4Muxer.push_audio(mut muxer: Fmp4Muxer, frame: [u8], pts_ns: i64) fails { MuxError } {
-    if muxer.audio.is_none() {
-        fail refusal(MuxErrorKind.MissingAudioTrack)
-    }
-    if frame.is_empty() {
-        fail refusal(MuxErrorKind.EmptyAccessUnit)
-    }
-    let offset = muxer.audio_data.len()
-    muxer.audio_data.push_bytes(frame)
-    muxer.audio_samples.push(AudioSample { offset, size: frame.len(), pts_ns })
+    let .Some(audio) = muxer.audio else { fail refusal(MuxErrorKind.MissingAudioTrack) }
+    let samples = audio_frame_samples(audio, mut muxer.audio_format, frame)?
+    append_audio_sample(mut muxer, frame, pts_ns, samples)
 }
 
-priv fn push_initialization(mut out: std.bytes.Bytes, muxer: Fmp4Muxer) fails { MuxError } {
-    push_file_type(mut out)
+priv fn append_audio_sample(mut muxer: Fmp4Muxer, frame: [u8], pts_ns: i64, samples: u32) {
+    let offset = muxer.audio_data.len()
+    muxer.audio_data.push_bytes(frame)
+    muxer.audio_samples.push(AudioSample { offset, size: frame.len(), pts_ns, samples })
+}
+
+priv fn drop_audio_from(mut muxer: Fmp4Muxer, cut_ns: i64) {
+    for index in 0u64..muxer.audio_samples.len() {
+        if muxer.audio_samples[index].pts_ns >= cut_ns {
+            muxer.audio_data.truncate(muxer.audio_samples[index].offset)
+            muxer.audio_samples.truncate(index)
+            return
+        }
+    }
+}
+
+priv fn push_initialization(mut out: std.bytes.Bytes, mut muxer: Fmp4Muxer, start: u64) fails { MuxError } {
+    push_file_type(mut out, muxer.video.codec)
+    if muxer.keeps_index {
+        muxer.placeholder_at = muxer.emitted + out.len() - start
+        let placeholder = open_box(mut out, "free")
+        push_zeros(mut out, 8u64)
+        close_box(mut out, placeholder)
+    }
     let moov = open_box(mut out, "moov")
-    push_movie_header(mut out, if muxer.audio.is_some() { AUDIO_TRACK_ID + 1u32 } else { VIDEO_TRACK_ID + 1u32 })
-    push_video_track(mut out, muxer.video, muxer.sets)?
+    push_movie_header(mut out, 0u64, if muxer.audio.is_some() { AUDIO_TRACK_ID + 1u32 } else { VIDEO_TRACK_ID + 1u32 })
+    let video_boxes = open_video_track(mut out, muxer.video, muxer.sets, 0u64, 0u64, 0u64, 0u64, false)?
+    push_empty_sample_tables(mut out)
+    close_track(mut out, video_boxes)
     if muxer.audio is .Some(audio) {
-        push_audio_track(mut out, audio)?
+        let audio_boxes = open_audio_track(mut out, audio, muxer.audio_format, 0u64, 0u64, 0u64, priming_of(audio))?
+        push_empty_sample_tables(mut out)
+        close_track(mut out, audio_boxes)
     }
     let mvex = open_box(mut out, "mvex")
     push_track_extends(mut out, VIDEO_TRACK_ID)
@@ -661,6 +252,16 @@ priv fn push_initialization(mut out: std.bytes.Bytes, muxer: Fmp4Muxer) fails { 
     }
     close_box(mut out, mvex)
     close_box(mut out, moov)
+    muxer.header_written = true
+}
+
+pub fn Fmp4Muxer.write_initialization(mut muxer: Fmp4Muxer, mut out: std.bytes.Bytes) fails { MuxError } {
+    if muxer.header_written {
+        return
+    }
+    let start = out.len()
+    push_initialization(mut out, mut muxer, start)?
+    muxer.emitted += out.len() - start
 }
 
 priv fn open_track_fragment(mut out: std.bytes.Bytes, track: u32, decode_time: i64) -> u64 {
@@ -699,11 +300,14 @@ priv fn push_video_fragment(mut out: std.bytes.Bytes, mut muxer: Fmp4Muxer, coun
             nominal_frame_ticks(muxer.video.frame_rate)
         }
         muxer.last_duration_ticks = duration
-        let composition = scaled_ticks(sample.pts_ns - origin, VIDEO_TIMESCALE) - decode_ticks
+        let composition = (scaled_ticks(sample.pts_ns - origin, VIDEO_TIMESCALE) - decode_ticks).to_i32()
         out.push_u32_be(duration)
         out.push_u32_be(sample.size.to_u32())
         out.push_u32_be(if sample.keyframe { SAMPLE_FLAGS_KEYFRAME } else { SAMPLE_FLAGS_DEPENDENT })
-        out.push_u32_be(composition.to_i32().to_u32())
+        out.push_u32_be(composition.to_u32())
+        if muxer.keeps_index {
+            muxer.video_index.samples.push(IndexedSample { ticks: decode_ticks, size: sample.size.to_u32(), duration, composition, keyframe: sample.keyframe })
+        }
     }
     close_box(mut out, trun)
     close_box(mut out, traf)
@@ -712,46 +316,36 @@ priv fn push_video_fragment(mut out: std.bytes.Bytes, mut muxer: Fmp4Muxer, coun
 
 priv fn audio_duration_ticks(samples: Vec<AudioSample>, index: u64, origin: i64, sample_rate: u32) -> u32 {
     if index + 1u64 >= samples.len() {
-        return AAC_FRAME_SAMPLES.to_u32()
+        return samples[index].samples
     }
     let here = scaled_ticks(samples[index].pts_ns - origin, sample_rate)
     let next = scaled_ticks(samples[index + 1u64].pts_ns - origin, sample_rate)
-    let nominal = AAC_FRAME_SAMPLES.to_i64()
+    let nominal = samples[index].samples.to_u64().to_i64()
     let gap = next - here
     if gap >= nominal - 2i64 && gap <= nominal + 2i64 || gap <= 0i64 {
-        return AAC_FRAME_SAMPLES.to_u32()
+        return samples[index].samples
     }
     gap.to_u64().to_u32()
 }
 
-priv fn push_roll_recovery_group(mut out: std.bytes.Bytes, sample_count: u64) {
-    let sgpd = open_full_box(mut out, "sgpd", 1u8, 0u32)
-    out.push_str("roll")
-    out.push_u32_be(2u32)
-    out.push_u32_be(1u32)
-    out.push_u16_be(AAC_ROLL_DISTANCE)
-    close_box(mut out, sgpd)
-    let sbgp = open_full_box(mut out, "sbgp", 0u8, 0u32)
-    out.push_str("roll")
-    out.push_u32_be(1u32)
-    out.push_u32_be(sample_count.to_u32())
-    out.push_u32_be(FIRST_FRAGMENT_GROUP_INDEX)
-    close_box(mut out, sbgp)
-}
-
-priv fn push_audio_fragment(mut out: std.bytes.Bytes, muxer: Fmp4Muxer, first: u64, origin: i64, audio: AudioConfig) -> u64 {
-    let sample_rate = audio.sample_rate
+priv fn push_audio_fragment(mut out: std.bytes.Bytes, mut muxer: Fmp4Muxer, first: u64, origin: i64, audio: AudioConfig) -> u64 {
+    let sample_rate = audio_timescale(audio)
     let traf = open_track_fragment(mut out, AUDIO_TRACK_ID, scaled_ticks(muxer.audio_samples[first].pts_ns - origin, sample_rate))
-    if audio.priming_samples > 0u32 {
-        push_roll_recovery_group(mut out, muxer.audio_samples.len() - first)
+    if roll_distance(audio, muxer.audio_samples[first].samples) is .Some(distance) {
+        push_roll_recovery_group(mut out, muxer.audio_samples.len() - first, distance, FIRST_FRAGMENT_GROUP_INDEX)
     }
     let trun = open_full_box(mut out, "trun", 0u8, 0x000301u32)
     out.push_u32_be((muxer.audio_samples.len() - first).to_u32())
     let data_offset_at = out.len()
     out.push_u32_be(0u32)
     for index in first..muxer.audio_samples.len() {
-        out.push_u32_be(audio_duration_ticks(muxer.audio_samples, index, origin, sample_rate))
+        let duration = audio_duration_ticks(muxer.audio_samples, index, origin, sample_rate)
+        out.push_u32_be(duration)
         out.push_u32_be(muxer.audio_samples[index].size.to_u32())
+        if muxer.keeps_index {
+            let ticks = scaled_ticks(muxer.audio_samples[index].pts_ns - origin, sample_rate)
+            muxer.audio_index.samples.push(IndexedSample { ticks, size: muxer.audio_samples[index].size.to_u32(), duration: muxer.audio_samples[index].samples })
+        }
     }
     close_box(mut out, trun)
     close_box(mut out, traf)
@@ -793,13 +387,14 @@ priv fn write_fragment(mut muxer: Fmp4Muxer, mut out: std.bytes.Bytes, count: u6
     if count == 0u64 && !has_audio {
         return
     }
+    let start = out.len()
     if !muxer.header_written {
-        push_initialization(mut out, muxer)?
-        muxer.header_written = true
+        push_initialization(mut out, mut muxer, start)?
     }
     muxer.fragments += 1u32
     let video_bytes: u64 = if count == 0u64 { 0u64 } else { muxer.video_samples[count - 1u64].offset + muxer.video_samples[count - 1u64].size }
     let audio_start: u64 = if has_audio { muxer.audio_samples[audio_first].offset } else { muxer.audio_data.len() }
+    let audio_count: u64 = muxer.audio_samples.len() - audio_first
 
     let moof = open_box(mut out, "moof")
     let mfhd = open_full_box(mut out, "mfhd", 0u8, 0u32)
@@ -807,7 +402,7 @@ priv fn write_fragment(mut muxer: Fmp4Muxer, mut out: std.bytes.Bytes, count: u6
     close_box(mut out, mfhd)
     let video_offset_at: u64 = if count > 0u64 { push_video_fragment(mut out, mut muxer, count, origin) } else { 0u64 }
     let audio_offset_at: u64 = if has_audio {
-        push_audio_fragment(mut out, muxer, audio_first, origin, muxer.audio ?? AudioConfig {})
+        push_audio_fragment(mut out, mut muxer, audio_first, origin, muxer.audio ?? AudioConfig {})
     } else {
         0u64
     }
@@ -821,9 +416,20 @@ priv fn write_fragment(mut muxer: Fmp4Muxer, mut out: std.bytes.Bytes, count: u6
         out.put_u32_be(audio_offset_at, (video_data_offset + video_bytes).to_u32())
     }
     let mdat = open_box(mut out, "mdat")
+    let payload_at = muxer.emitted + out.len() - start
     out.push_bytes(muxer.video_data.view_of()[0u64..video_bytes])
     out.push_bytes(muxer.audio_data.view_of()[audio_start..muxer.audio_data.len()])
     close_box(mut out, mdat)
+    muxer.emitted += out.len() - start
+
+    if muxer.keeps_index {
+        if count > 0u64 {
+            muxer.video_index.chunks.push(IndexedChunk { offset: payload_at, samples: count.to_u32() })
+        }
+        if has_audio {
+            muxer.audio_index.chunks.push(IndexedChunk { offset: payload_at + video_bytes, samples: audio_count.to_u32() })
+        }
+    }
 
     retain_video_from(mut muxer, count)
     muxer.audio_samples.clear()
@@ -868,6 +474,14 @@ priv fn push_amf_string_property(mut out: std.bytes.Bytes, name: str, value: str
     push_amf_string(mut out, value)
 }
 
+priv fn video_codec_id(codec: VideoCodec) -> f64 {
+    match codec {
+        .H264 => 7.0
+        .Hevc => enhanced_fourcc_value("hvc1").to_u64().to_f64()
+        .Av1 => enhanced_fourcc_value("av01").to_u64().to_f64()
+    }
+}
+
 priv fn push_amf_object_end(mut out: std.bytes.Bytes) {
     out.push_u16_be(0u16)
     out.push_byte(AMF_OBJECT_END)
@@ -881,7 +495,7 @@ pub fn push_metadata(mut out: std.bytes.Bytes, video: VideoConfig, audio: Option
     push_amf_number_property(mut out, "height", video.height.to_u64().to_f64())
     let frame_rate: f64 = if video.frame_rate.den == 0u32 { 0.0 } else { video.frame_rate.num.to_u64().to_f64() / video.frame_rate.den.to_u64().to_f64() }
     push_amf_number_property(mut out, "framerate", frame_rate)
-    push_amf_number_property(mut out, "videocodecid", 7.0)
+    push_amf_number_property(mut out, "videocodecid", video_codec_id(video.codec))
     push_amf_number_property(mut out, "videodatarate", video.bitrate_kbps.to_u64().to_f64())
     if audio is .Some(track) {
         push_amf_number_property(mut out, "audiocodecid", 10.0)
@@ -928,14 +542,12 @@ pub fn FlvPackager.video_body(mut packager: FlvPackager, data: [u8], dts_ns: i64
     }
     let opens_stream = packager.origin_ns.is_none()
     packager.access_unit.clear()
-    let keyframe = append_access_unit(mut packager.sets, mut packager.access_unit, data, !opens_stream)?
+    let keyframe = append_access_unit(packager.video.codec, mut packager.sets, mut packager.access_unit, data, !opens_stream)?
     if opens_stream {
         if !keyframe {
             fail refusal(MuxErrorKind.AwaitingKeyframe)
         }
-        if packager.sets.sequence.is_empty() || packager.sets.picture.is_empty() {
-            fail refusal(MuxErrorKind.MissingParameterSets)
-        }
+        require_parameter_sets(packager.video.codec, packager.sets)?
         packager.origin_ns = Option<i64>.Some(dts_ns)
     }
     packager.last_dts_ns = dts_ns
@@ -943,19 +555,15 @@ pub fn FlvPackager.video_body(mut packager: FlvPackager, data: [u8], dts_ns: i64
     let timestamp_ms = elapsed_ms(dts_ns - origin)
     let composition_ms = scaled_ticks(pts_ns - origin, 1_000u32) - scaled_ticks(dts_ns - origin, 1_000u32)
     body.clear()
-    body.push_byte(if keyframe { 0x17u8 } else { 0x27u8 })
-    body.push_byte(1u8)
-    body.push_u24_be(composition_ms.to_i32().to_u32() & 0xff_ffffu32)
+    push_coded_frame_header(mut body, packager.video.codec, keyframe, composition_ms.to_i32())
     body.push_bytes(packager.access_unit.view_of())
     VideoPacket { timestamp_ms, keyframe, opens_stream }
 }
 
 pub fn FlvPackager.video_sequence_header(packager: FlvPackager, mut body: std.bytes.Bytes) fails { MuxError } {
     body.clear()
-    body.push_byte(0x17u8)
-    body.push_byte(0u8)
-    body.push_u24_be(0u32)
-    push_avc_configuration(mut body, packager.sets)?
+    push_sequence_start_header(mut body, packager.video.codec)
+    push_video_configuration(mut body, packager.video.codec, packager.sets)?
 }
 
 pub fn FlvPackager.audio_sequence_header(packager: FlvPackager, mut body: std.bytes.Bytes) fails { MuxError } {

@@ -1,0 +1,424 @@
+namespace bobs.mux;
+
+priv const CHAPTER_TITLE_LIMIT: u64 = 255u64
+priv const CHAPTER_COUNT_LIMIT: u64 = 255u64
+priv const CHAPTER_TICK_NS: i64 = 100i64
+priv const NANOS_PER_CHAPTER_MS: i64 = 1_000_000i64
+priv const MDAT_LARGE_SIZE_MARKER: u32 = 1u32
+
+struct AudioTimeline {
+    durations: Vec<u32> = []
+    start_ticks: i64 = 0i64
+    total_ticks: u64 = 0u64
+}
+
+@derive(Copy)
+struct PresentationPlan {
+    video_media_ticks: u64 = 0u64
+    video_empty_ms: u64 = 0u64
+    audio_delay_ticks: u64 = 0u64
+    audio_skip_ticks: u64 = 0u64
+    chapter_shift_ns: i64 = 0i64
+}
+
+pub struct HybridMp4Muxer {
+    priv gate: RecordingGate
+    priv fragments: Fmp4Muxer
+}
+
+priv fn new_fragmenter(video: VideoConfig, audio: Option<AudioConfig>) -> Fmp4Muxer {
+    let fragments = Fmp4Muxer.new(video, audio)
+    fragments.keeps_index = true
+    fragments
+}
+
+priv fn milliseconds(ticks: u64, timescale: u32) -> u64 {
+    scaled_milliseconds(ticks, timescale.to_u64())
+}
+
+priv fn scaled_milliseconds(ticks: u64, rate: u64) -> u64 {
+    ticks / rate * 1_000u64 + (ticks % rate * 1_000u64 + rate / 2u64) / rate
+}
+
+priv fn audio_timeline(samples: Vec<IndexedSample>) -> AudioTimeline {
+    let timeline = AudioTimeline {}
+    if samples.is_empty() {
+        return timeline
+    }
+    let position = samples[0u64].ticks
+    timeline.start_ticks = position
+    for index in 0u64..samples.len() {
+        let nominal = samples[index].duration.to_u64().to_i64()
+        let end = position + nominal
+        if index + 1u64 < samples.len() {
+            let next = samples[index + 1u64].ticks
+            if next - end > 2i64 || end - next > 2i64 {
+                end = std.num.max(next, position)
+            }
+        }
+        let duration = (end - position).to_u64()
+        timeline.durations.push(duration.to_u32())
+        timeline.total_ticks += duration
+        position = end
+    }
+    timeline
+}
+
+priv fn push_run_table(mut out: std.bytes.Bytes, kind: str, version: u8, values: Vec<u32>) {
+    let table = open_full_box(mut out, kind, version, 0u32)
+    let count_at = out.len()
+    out.push_u32_be(0u32)
+    let entries: u32 = 0u32
+    let at: u64 = 0u64
+    while at < values.len() {
+        let run: u64 = 1u64
+        while at + run < values.len() && values[at + run] == values[at] {
+            run += 1u64
+        }
+        out.push_u32_be(run.to_u32())
+        out.push_u32_be(values[at])
+        entries += 1u32
+        at += run
+    }
+    out.put_u32_be(count_at, entries)
+    close_box(mut out, table)
+}
+
+priv fn push_sync_table(mut out: std.bytes.Bytes, samples: Vec<IndexedSample>) {
+    let keyframes: Vec<u32> = []
+    for index in 0u64..samples.len() {
+        if samples[index].keyframe {
+            keyframes.push((index + 1u64).to_u32())
+        }
+    }
+    if keyframes.len() == samples.len() {
+        return
+    }
+    let stss = open_full_box(mut out, "stss", 0u8, 0u32)
+    out.push_u32_be(keyframes.len().to_u32())
+    for number in keyframes {
+        out.push_u32_be(number)
+    }
+    close_box(mut out, stss)
+}
+
+priv fn push_chunk_tables(mut out: std.bytes.Bytes, samples: Vec<IndexedSample>, chunks: Vec<IndexedChunk>) {
+    let stsc = open_full_box(mut out, "stsc", 0u8, 0u32)
+    let count_at = out.len()
+    out.push_u32_be(0u32)
+    let entries: u32 = 0u32
+    for index in 0u64..chunks.len() {
+        if index == 0u64 || chunks[index].samples != chunks[index - 1u64].samples {
+            out.push_u32_be((index + 1u64).to_u32())
+            out.push_u32_be(chunks[index].samples)
+            out.push_u32_be(1u32)
+            entries += 1u32
+        }
+    }
+    out.put_u32_be(count_at, entries)
+    close_box(mut out, stsc)
+    let stsz = open_full_box(mut out, "stsz", 0u8, 0u32)
+    out.push_u32_be(0u32)
+    out.push_u32_be(samples.len().to_u32())
+    for sample in samples {
+        out.push_u32_be(sample.size)
+    }
+    close_box(mut out, stsz)
+    let co64 = open_full_box(mut out, "co64", 0u8, 0u32)
+    out.push_u32_be(chunks.len().to_u32())
+    for chunk in chunks {
+        out.push_u64_be(chunk.offset)
+    }
+    close_box(mut out, co64)
+}
+
+priv fn push_video_tables(mut out: std.bytes.Bytes, index: TrackIndex) {
+    let durations: Vec<u32> = Vec.with_capacity(index.samples.len())
+    let compositions: Vec<u32> = Vec.with_capacity(index.samples.len())
+    let reordered = false
+    for sample in index.samples {
+        durations.push(sample.duration)
+        compositions.push(sample.composition.to_u32())
+        if sample.composition != 0i32 {
+            reordered = true
+        }
+    }
+    push_run_table(mut out, "stts", 0u8, durations)
+    push_sync_table(mut out, index.samples)
+    if reordered {
+        push_run_table(mut out, "ctts", 1u8, compositions)
+    }
+    push_chunk_tables(mut out, index.samples, index.chunks)
+}
+
+priv fn push_chapter_samples(mut out: std.bytes.Bytes, chapters: Vec<Chapter>, base: u64, start: u64) -> Vec<IndexedSample> {
+    let samples: Vec<IndexedSample> = []
+    for chapter in chapters {
+        let at = out.len()
+        let text = chapter.title[0u64..chapter_title_bytes(chapter.title)]
+        out.push_u16_be(text.len().to_u16())
+        out.push_str(text)
+        let encoding = open_box(mut out, "encd")
+        out.push_u32_be(0x0100u32)
+        close_box(mut out, encoding)
+        samples.push(IndexedSample { ticks: (base + at - start).to_i64(), size: (out.len() - at).to_u32() })
+    }
+    samples
+}
+
+priv fn chapter_title_bytes(title: str) -> u64 {
+    if title.len() <= CHAPTER_TITLE_LIMIT { title.len() } else { title.floor_char_boundary(CHAPTER_TITLE_LIMIT) }
+}
+
+priv fn push_chapter_description(mut out: std.bytes.Bytes) {
+    let stsd = open_full_box(mut out, "stsd", 0u8, 0u32)
+    out.push_u32_be(1u32)
+    let entry = open_box(mut out, "text")
+    push_zeros(mut out, 6u64)
+    out.push_u16_be(1u16)
+    out.push_u32_be(1u32)
+    push_zeros(mut out, 18u64)
+    out.push_u16_be(1u16)
+    push_zeros(mut out, 6u64)
+    let fonts = open_box(mut out, "ftab")
+    out.push_u16_be(1u16)
+    out.push_u16_be(1u16)
+    out.push_byte(0u8)
+    close_box(mut out, fonts)
+    close_box(mut out, entry)
+    close_box(mut out, stsd)
+}
+
+priv fn push_chapter_track(mut out: std.bytes.Bytes, chapters: Vec<Chapter>, samples: Vec<IndexedSample>, movie_ms: u64) {
+    let durations: Vec<u32> = []
+    let offsets: Vec<IndexedChunk> = []
+    let total: u64 = 0u64
+    for index in 0u64..chapters.len() {
+        let here = (chapters[index].at_ns / NANOS_PER_CHAPTER_MS).to_u64()
+        let next: u64 = if index + 1u64 < chapters.len() { (chapters[index + 1u64].at_ns / NANOS_PER_CHAPTER_MS).to_u64() } else { movie_ms }
+        let duration: u64 = if next > here { next - here } else { 1u64 }
+        durations.push(duration.to_u32())
+        total += duration
+        offsets.push(IndexedChunk { offset: samples[index].ticks.to_u64(), samples: 1u32 })
+    }
+    let trak = open_box(mut out, "trak")
+    push_track_header(mut out, CHAPTER_TRACK_ID, 2u32, total, 0u16, 0u32, 0u32)
+    let mdia = open_box(mut out, "mdia")
+    push_media_header(mut out, MOVIE_TIMESCALE, total, "text", "ChapterHandler")
+    let minf = open_box(mut out, "minf")
+    let nmhd = open_full_box(mut out, "nmhd", 0u8, 0u32)
+    close_box(mut out, nmhd)
+    push_data_information(mut out)
+    let stbl = open_box(mut out, "stbl")
+    push_chapter_description(mut out)
+    push_run_table(mut out, "stts", 0u8, durations)
+    push_chunk_tables(mut out, samples, offsets)
+    close_box(mut out, stbl)
+    close_box(mut out, minf)
+    close_box(mut out, mdia)
+    close_box(mut out, trak)
+}
+
+priv fn push_chapter_index(mut out: std.bytes.Bytes, chapters: Vec<Chapter>) {
+    let udta = open_box(mut out, "udta")
+    let chpl = open_full_box(mut out, "chpl", 1u8, 0u32)
+    out.push_u32_be(0u32)
+    let count = std.num.min(chapters.len(), CHAPTER_COUNT_LIMIT)
+    out.push_byte(count.to_u8())
+    for index in 0u64..count {
+        let title = chapters[index].title[0u64..chapter_title_bytes(chapters[index].title)]
+        out.push_u64_be((chapters[index].at_ns / CHAPTER_TICK_NS).to_u64())
+        out.push_byte(title.len().to_u8())
+        out.push_str(title)
+    }
+    close_box(mut out, chpl)
+    close_box(mut out, udta)
+}
+
+priv fn presented_chapters(chapters: Vec<Chapter>, delay_ns: i64) -> Vec<Chapter> {
+    let shifted: Vec<Chapter> = []
+    for chapter in chapters {
+        shifted.push(Chapter { title: chapter.title.clone(), at_ns: std.num.max(chapter.at_ns - delay_ns, 0i64) })
+    }
+    shifted
+}
+
+priv fn presentation_plan(fragments: Fmp4Muxer, sound: AudioTimeline) -> PresentationPlan {
+    let plan = PresentationPlan {}
+    if fragments.video_index.samples.is_empty() {
+        return plan
+    }
+    let first = fragments.video_index.samples[0u64]
+    plan.video_media_ticks = std.num.max(first.composition, 0i32).to_u64()
+    let video_rate = VIDEO_TIMESCALE.to_u64().to_i64()
+    let audio = fragments.audio ?? AudioConfig {}
+    let audio_rate = audio_timescale(audio).to_u64().to_i64()
+    let reorder = plan.video_media_ticks.to_i64() * audio_rate / video_rate
+    let shift = reorder
+    if !sound.durations.is_empty() {
+        let offset = sound.start_ticks - first.ticks * audio_rate / video_rate
+        if fragments.continuation {
+            shift = std.num.min(reorder, offset)
+        }
+        let relative = offset - shift
+        let priming = priming_of(audio)
+        if relative >= 0i64 {
+            plan.audio_delay_ticks = relative.to_u64()
+            plan.audio_skip_ticks = priming
+        } else {
+            plan.audio_skip_ticks = priming + (-relative).to_u64()
+        }
+    }
+    plan.video_empty_ms = milliseconds((reorder - shift).to_u64(), audio_timescale(audio))
+    plan.chapter_shift_ns = first.ticks * NANOS_PER_SECOND / video_rate + shift * NANOS_PER_SECOND / audio_rate
+    plan
+}
+
+priv fn push_seekable_index(mut out: std.bytes.Bytes, mut fragments: Fmp4Muxer, recorded: Vec<Chapter>) -> FilePatch fails { MuxError } {
+    let start = out.len()
+    let audio = fragments.audio ?? AudioConfig {}
+    let sound = audio_timeline(fragments.audio_index.samples)
+    let has_audio = !sound.durations.is_empty()
+    let plan = presentation_plan(fragments, sound)
+    let chapters = presented_chapters(recorded, plan.chapter_shift_ns)
+    let chapter_samples = push_chapter_samples(mut out, chapters, fragments.emitted, start)
+    let moov_at = fragments.emitted + out.len() - start
+
+    let video_ticks: u64 = 0u64
+    for sample in fragments.video_index.samples {
+        video_ticks += sample.duration.to_u64()
+    }
+    let video_ms = milliseconds(video_ticks, VIDEO_TIMESCALE) + plan.video_empty_ms
+    let audio_end = plan.audio_delay_ticks + sound.total_ticks
+    let audio_ms: u64 = if has_audio && audio_end > plan.audio_skip_ticks { milliseconds(audio_end - plan.audio_skip_ticks, audio_timescale(audio)) } else { 0u64 }
+    let movie_ms = std.num.max(video_ms, audio_ms)
+
+    let moov = open_box(mut out, "moov")
+    let next_track: u32 = if chapters.is_empty() { AUDIO_TRACK_ID + 1u32 } else { CHAPTER_TRACK_ID + 1u32 }
+    push_movie_header(mut out, movie_ms, next_track)
+    let video_boxes = open_video_track(mut out, fragments.video, fragments.sets, video_ms, video_ticks, plan.video_empty_ms, plan.video_media_ticks, !chapters.is_empty())?
+    push_video_tables(mut out, fragments.video_index)
+    close_track(mut out, video_boxes)
+    if has_audio {
+        let audio_boxes = open_audio_track(mut out, audio, fragments.audio_format, audio_ms, sound.total_ticks, plan.audio_delay_ticks, plan.audio_skip_ticks)?
+        push_run_table(mut out, "stts", 0u8, sound.durations)
+        push_chunk_tables(mut out, fragments.audio_index.samples, fragments.audio_index.chunks)
+        if roll_distance(audio, fragments.audio_index.samples[0u64].duration) is .Some(distance) {
+            push_roll_recovery_group(mut out, fragments.audio_index.samples.len(), distance, 1u32)
+        }
+        close_track(mut out, audio_boxes)
+    }
+    if !chapters.is_empty() {
+        push_chapter_track(mut out, chapters, chapter_samples, movie_ms)
+        push_chapter_index(mut out, chapters)
+    }
+    close_box(mut out, moov)
+    fragments.emitted += out.len() - start
+
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(MDAT_LARGE_SIZE_MARKER)
+    header.push_str("mdat")
+    header.push_u64_be(moov_at - fragments.placeholder_at)
+    file_patch(fragments.placeholder_at, header)
+}
+
+priv fn absorb_fragment_audio(mut muxer: HybridMp4Muxer) {
+    if muxer.gate.ready.frames.is_empty() {
+        return
+    }
+    muxer.fragments.audio_format = muxer.gate.audio_format
+    for queued in muxer.gate.ready.frames {
+        append_audio_sample(mut muxer.fragments, muxer.gate.ready.data.view_of()[queued.offset..queued.offset + queued.size], queued.pts_ns, queued.samples)
+    }
+    clear_audio(mut muxer.gate.ready)
+}
+
+priv fn finish_hybrid_file(mut muxer: HybridMp4Muxer, end_ns: i64, mut out: std.bytes.Bytes) -> Vec<FilePatch> fails { MuxError } {
+    muxer.fragments.finish(mut out)?
+    let patches: Vec<FilePatch> = []
+    if muxer.fragments.header_written {
+        let chapters = segment_chapters(muxer.gate, end_ns)
+        patches.push(push_seekable_index(mut out, mut muxer.fragments, chapters)?)
+    }
+    muxer.fragments = new_fragmenter(muxer.gate.video, muxer.gate.audio)
+    patches
+}
+
+priv fn split_hybrid_file(mut muxer: HybridMp4Muxer, boundary_ns: i64, dts_ns: i64, mut out: std.bytes.Bytes) -> FinishedSegment fails { MuxError } {
+    let carried = new_audio_queue()
+    for sample in muxer.fragments.audio_samples {
+        if sample.pts_ns >= boundary_ns {
+            queue_audio(mut carried, muxer.fragments.audio_data.view_of()[sample.offset..sample.offset + sample.size], sample.pts_ns, sample.samples)
+        }
+    }
+    drop_audio_from(mut muxer.fragments, boundary_ns)
+    let patches = finish_hybrid_file(mut muxer, boundary_ns, mut out)?
+    restart_segment(mut muxer.gate, boundary_ns, dts_ns, carried)
+    muxer.fragments = new_fragmenter(muxer.gate.video, muxer.gate.audio)
+    muxer.fragments.continuation = true
+    FinishedSegment { patches }
+}
+
+priv fn begin_fragments(mut muxer: HybridMp4Muxer, origin_ns: i64) {
+    muxer.fragments.sets.video = copied(muxer.gate.sets.video.view_of())
+    muxer.fragments.sets.sequence = copied(muxer.gate.sets.sequence.view_of())
+    muxer.fragments.sets.picture = copied(muxer.gate.sets.picture.view_of())
+    muxer.fragments.origin_ns = Option<i64>.Some(origin_ns)
+}
+
+pub fn HybridMp4Muxer.new(video: VideoConfig, audio: Option<AudioConfig>) -> HybridMp4Muxer {
+    HybridMp4Muxer { gate: new_gate(video, audio), fragments: new_fragmenter(video, audio) }
+}
+
+pub fn HybridMp4Muxer.push_video(mut muxer: HybridMp4Muxer, data: [u8], dts_ns: i64, pts_ns: i64, mut out: std.bytes.Bytes) -> Option<FinishedSegment> fails { MuxError } {
+    let admitted = gate_video(mut muxer.gate, data, dts_ns, pts_ns)?
+    let .Some(video) = admitted else {
+        absorb_fragment_audio(mut muxer)
+        return Option<FinishedSegment>.None
+    }
+    let finished = Option<FinishedSegment>.None
+    if muxer.gate.split_requested && video.keyframe && muxer.fragments.origin_ns.is_some() {
+        absorb_fragment_audio(mut muxer)
+        finished = Option<FinishedSegment>.Some(split_hybrid_file(mut muxer, video.pts_ns, video.dts_ns, mut out)?)
+    }
+    if muxer.fragments.origin_ns.is_none() {
+        begin_fragments(mut muxer, muxer.gate.origin_ns ?? video.dts_ns)
+    }
+    let offset = muxer.fragments.video_data.len()
+    muxer.fragments.video_data.push_bytes(muxer.gate.access_unit.view_of())
+    muxer.fragments.last_dts_ns = video.dts_ns
+    muxer.fragments.video_samples.push(VideoSample { offset, size: muxer.gate.access_unit.len(), dts_ns: video.dts_ns, pts_ns: video.pts_ns, keyframe: video.keyframe })
+    absorb_fragment_audio(mut muxer)
+    finished
+}
+
+pub fn HybridMp4Muxer.push_audio(mut muxer: HybridMp4Muxer, frame: [u8], pts_ns: i64) fails { MuxError } {
+    gate_audio(mut muxer.gate, frame, pts_ns)?
+    absorb_fragment_audio(mut muxer)
+}
+
+pub fn HybridMp4Muxer.flush_fragment(mut muxer: HybridMp4Muxer, mut out: std.bytes.Bytes) fails { MuxError } {
+    muxer.fragments.flush_fragment(mut out)?
+}
+
+pub fn HybridMp4Muxer.pause(mut muxer: HybridMp4Muxer, pts_ns: i64) {
+    gate_pause(mut muxer.gate, pts_ns)
+    let cut = pause_cut_ns(muxer.gate, pts_ns)
+    drop_audio_from(mut muxer.fragments, cut)
+}
+
+pub fn HybridMp4Muxer.resume(mut muxer: HybridMp4Muxer, pts_ns: i64) {
+    gate_resume(mut muxer.gate, pts_ns)
+}
+
+pub fn HybridMp4Muxer.request_split(mut muxer: HybridMp4Muxer) {
+    muxer.gate.split_requested = true
+}
+
+pub fn HybridMp4Muxer.add_chapter(mut muxer: HybridMp4Muxer, move title: str, pts_ns: i64) {
+    gate_add_chapter(mut muxer.gate, title, pts_ns)
+}
+
+pub fn HybridMp4Muxer.finalize(mut muxer: HybridMp4Muxer, mut out: std.bytes.Bytes) -> Vec<FilePatch> fails { MuxError } {
+    finish_hybrid_file(mut muxer, std.i64.MAX, mut out)?
+}

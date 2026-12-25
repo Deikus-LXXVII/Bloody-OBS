@@ -1,0 +1,312 @@
+namespace bobs.mux;
+
+priv const HELD_AUDIO_LIMIT: u64 = 1_024u64
+priv const MIN_DTS_STEP_NS: i64 = 1_000_000i64
+priv const START_CHAPTER_TITLE: str = "Start"
+
+pub struct FilePatch {
+    pub offset: u64
+    pub bytes: Vec<u8>
+}
+
+pub struct FinishedSegment {
+    pub patches: Vec<FilePatch>
+}
+
+struct Chapter {
+    title: str
+    at_ns: i64
+}
+
+@derive(Copy)
+struct RecordingTimeline {
+    removed_ns: i64 = 0i64
+    paused_at: Option<i64> = Option<i64>.None
+    resume_at: Option<i64> = Option<i64>.None
+    video_interrupted: bool = false
+    gap_start_ns: i64 = 0i64
+    gap_end_ns: i64 = 0i64
+}
+
+@derive(Copy)
+struct VideoTimes {
+    dts_ns: i64
+    pts_ns: i64
+}
+
+@derive(Copy)
+struct AdmittedVideo {
+    dts_ns: i64
+    pts_ns: i64
+    keyframe: bool
+}
+
+@derive(Copy, Eq)
+enum AudioDecision {
+    Keep
+    Drop
+    Hold
+}
+
+@derive(Copy)
+struct AudioPlacement {
+    decision: AudioDecision
+    pts_ns: i64 = 0i64
+}
+
+@derive(Copy)
+struct QueuedAudio {
+    offset: u64
+    size: u64
+    pts_ns: i64
+    samples: u32
+}
+
+struct AudioQueue {
+    data: std.bytes.Bytes
+    frames: Vec<QueuedAudio> = []
+}
+
+struct RecordingGate {
+    video: VideoConfig
+    audio: Option<AudioConfig>
+    sets: ParameterSets
+    access_unit: std.bytes.Bytes
+    held: AudioQueue
+    ready: AudioQueue
+    audio_format: AudioFormat = AudioFormat {}
+    timeline: RecordingTimeline = RecordingTimeline {}
+    chapters: Vec<Chapter> = []
+    origin_ns: Option<i64> = Option<i64>.None
+    source_dts_ns: Option<i64> = Option<i64>.None
+    output_dts_ns: i64 = 0i64
+    frozen: bool = false
+    split_requested: bool = false
+    origin_at_presentation: bool = false
+    audio_shift_ns: i64 = 0i64
+}
+
+priv fn new_audio_queue() -> AudioQueue {
+    AudioQueue { data: std.bytes.Bytes.new() }
+}
+
+priv fn queue_audio(mut queue: AudioQueue, frame: [u8], pts_ns: i64, samples: u32) {
+    let offset = queue.data.len()
+    queue.data.push_bytes(frame)
+    queue.frames.push(QueuedAudio { offset, size: frame.len(), pts_ns, samples })
+}
+
+priv fn clear_audio(mut queue: AudioQueue) {
+    queue.data.clear()
+    queue.frames.clear()
+}
+
+priv fn new_gate(video: VideoConfig, audio: Option<AudioConfig>) -> RecordingGate {
+    RecordingGate {
+        video,
+        audio,
+        sets: ParameterSets {},
+        access_unit: std.bytes.Bytes.new(),
+        held: new_audio_queue(),
+        ready: new_audio_queue()
+    }
+}
+
+priv fn pause_timeline(mut timeline: RecordingTimeline, at_ns: i64) {
+    if timeline.paused_at.is_some() {
+        timeline.resume_at = Option<i64>.None
+        return
+    }
+    timeline.paused_at = Option<i64>.Some(at_ns)
+    timeline.video_interrupted = false
+}
+
+priv fn resume_timeline(mut timeline: RecordingTimeline, at_ns: i64) {
+    let .Some(paused_at) = timeline.paused_at else { return }
+    timeline.resume_at = Option<i64>.Some(std.num.max(at_ns, paused_at))
+}
+
+priv fn close_gap(mut timeline: RecordingTimeline, start_ns: i64, end_ns: i64) {
+    timeline.gap_start_ns = start_ns
+    timeline.gap_end_ns = end_ns
+    timeline.removed_ns += end_ns - start_ns
+    timeline.paused_at = Option<i64>.None
+    timeline.resume_at = Option<i64>.None
+    timeline.video_interrupted = false
+}
+
+priv fn kept_video(timeline: RecordingTimeline, dts_ns: i64, pts_ns: i64) -> Option<VideoTimes> {
+    Option<VideoTimes>.Some(VideoTimes { dts_ns: dts_ns - timeline.removed_ns, pts_ns: pts_ns - timeline.removed_ns })
+}
+
+priv fn timeline_video(mut timeline: RecordingTimeline, dts_ns: i64, pts_ns: i64, keyframe: bool) -> Option<VideoTimes> {
+    let .Some(paused_at) = timeline.paused_at else { return kept_video(timeline, dts_ns, pts_ns) }
+    if pts_ns < paused_at && !timeline.video_interrupted {
+        return kept_video(timeline, dts_ns, pts_ns)
+    }
+    let .Some(resume_at) = timeline.resume_at else {
+        timeline.video_interrupted = true
+        return Option<VideoTimes>.None
+    }
+    if pts_ns < resume_at {
+        timeline.video_interrupted = true
+        return Option<VideoTimes>.None
+    }
+    if timeline.video_interrupted && !keyframe {
+        return Option<VideoTimes>.None
+    }
+    let gap_end = if timeline.video_interrupted { pts_ns } else { resume_at }
+    close_gap(mut timeline, paused_at, gap_end)
+    kept_video(timeline, dts_ns, pts_ns)
+}
+
+priv fn timeline_audio(timeline: RecordingTimeline, pts_ns: i64) -> AudioPlacement {
+    let kept = AudioPlacement { decision: AudioDecision.Keep, pts_ns: pts_ns - timeline.removed_ns }
+    if timeline.paused_at is .Some(paused_at) {
+        if pts_ns < paused_at {
+            return kept
+        }
+        let waiting = match timeline.resume_at {
+            .Some(resume_at) => pts_ns >= resume_at
+            .None => false
+        }
+        return AudioPlacement { decision: if waiting { AudioDecision.Hold } else { AudioDecision.Drop } }
+    }
+    if pts_ns >= timeline.gap_end_ns {
+        return kept
+    }
+    if pts_ns >= timeline.gap_start_ns && timeline.gap_end_ns > timeline.gap_start_ns {
+        return AudioPlacement { decision: AudioDecision.Drop }
+    }
+    let gap = timeline.gap_end_ns - timeline.gap_start_ns
+    AudioPlacement { decision: AudioDecision.Keep, pts_ns: pts_ns - (timeline.removed_ns - gap) }
+}
+
+priv fn settle_held_audio(mut gate: RecordingGate) {
+    if gate.held.frames.is_empty() {
+        return
+    }
+    let waiting = new_audio_queue()
+    for index in 0u64..gate.held.frames.len() {
+        let queued = gate.held.frames[index]
+        let frame = gate.held.data.view_of()[queued.offset..queued.offset + queued.size]
+        let placement = timeline_audio(gate.timeline, queued.pts_ns)
+        if placement.decision == AudioDecision.Drop {
+            continue
+        }
+        if placement.decision == AudioDecision.Keep && gate.origin_ns is .Some(origin) {
+            if placement.pts_ns - gate.audio_shift_ns >= origin {
+                queue_audio(mut gate.ready, frame, placement.pts_ns - gate.audio_shift_ns, queued.samples)
+            }
+            continue
+        }
+        if gate.held.frames.len() - index <= HELD_AUDIO_LIMIT {
+            queue_audio(mut waiting, frame, queued.pts_ns, queued.samples)
+        }
+    }
+    if waiting.frames.is_empty() {
+        clear_audio(mut gate.held)
+    } else {
+        gate.held = move waiting
+    }
+}
+
+priv fn gate_audio(mut gate: RecordingGate, frame: [u8], pts_ns: i64) fails { MuxError } {
+    let .Some(audio) = gate.audio else { fail refusal(MuxErrorKind.MissingAudioTrack) }
+    let samples = audio_frame_samples(audio, mut gate.audio_format, frame)?
+    queue_audio(mut gate.held, frame, pts_ns, samples)
+    settle_held_audio(mut gate)
+}
+
+priv fn gate_video(mut gate: RecordingGate, data: [u8], dts_ns: i64, pts_ns: i64) -> Option<AdmittedVideo> fails { MuxError } {
+    if gate.source_dts_ns is .Some(previous) && dts_ns <= previous {
+        fail refusal(MuxErrorKind.NonMonotonicTimestamp)
+    }
+    gate.access_unit.clear()
+    let keyframe = append_access_unit(gate.video.codec, mut gate.sets, mut gate.access_unit, data, gate.frozen)?
+    if !gate.frozen {
+        if !keyframe {
+            fail refusal(MuxErrorKind.AwaitingKeyframe)
+        }
+        require_parameter_sets(gate.video.codec, gate.sets)?
+    }
+    gate.source_dts_ns = Option<i64>.Some(dts_ns)
+    let .Some(times) = timeline_video(mut gate.timeline, dts_ns, pts_ns, keyframe) else { return Option<AdmittedVideo>.None }
+    let output_dts = times.dts_ns
+    if gate.frozen {
+        output_dts = std.num.max(output_dts, gate.output_dts_ns + MIN_DTS_STEP_NS)
+    } else {
+        gate.origin_ns = Option<i64>.Some(if gate.origin_at_presentation { times.pts_ns } else { output_dts })
+        gate.frozen = true
+    }
+    gate.output_dts_ns = output_dts
+    settle_held_audio(mut gate)
+    Option<AdmittedVideo>.Some(AdmittedVideo { dts_ns: output_dts, pts_ns: times.pts_ns, keyframe })
+}
+
+priv fn gate_pause(mut gate: RecordingGate, pts_ns: i64) {
+    pause_timeline(mut gate.timeline, pts_ns)
+}
+
+priv fn gate_resume(mut gate: RecordingGate, pts_ns: i64) {
+    resume_timeline(mut gate.timeline, pts_ns)
+    settle_held_audio(mut gate)
+}
+
+priv fn pause_cut_ns(gate: RecordingGate, pts_ns: i64) -> i64 {
+    pts_ns - gate.timeline.removed_ns - gate.audio_shift_ns
+}
+
+priv fn gate_add_chapter(mut gate: RecordingGate, move title: str, pts_ns: i64) {
+    let source = match gate.timeline.paused_at {
+        .Some(paused_at) => std.num.min(pts_ns, paused_at)
+        .None => pts_ns
+    }
+    gate.chapters.push(Chapter { title, at_ns: source - gate.timeline.removed_ns })
+}
+
+priv fn segment_chapters(gate: RecordingGate, end_ns: i64) -> Vec<Chapter> {
+    let chapters: Vec<Chapter> = []
+    let origin = gate.origin_ns ?? 0i64
+    for chapter in gate.chapters {
+        if chapter.at_ns >= end_ns {
+            continue
+        }
+        let at = std.num.max(chapter.at_ns - origin, 0i64)
+        if chapters.is_empty() && at > 0i64 {
+            chapters.push(Chapter { title: START_CHAPTER_TITLE.clone(), at_ns: 0i64 })
+        }
+        chapters.push(Chapter { title: chapter.title.clone(), at_ns: at })
+    }
+    chapters
+}
+
+priv fn continue_without_priming(mut gate: RecordingGate) -> i64 {
+    let .Some(audio) = gate.audio else { return 0i64 }
+    let priming = priming_of(audio)
+    if priming == 0u64 {
+        return 0i64
+    }
+    let shift = priming.to_i64() * NANOS_PER_SECOND / audio_timescale(audio).to_u64().to_i64()
+    let continued = audio
+    continued.priming_samples = 0u32
+    gate.audio = Option<AudioConfig>.Some(continued)
+    gate.audio_shift_ns += shift
+    shift
+}
+
+priv fn restart_segment(mut gate: RecordingGate, boundary_ns: i64, dts_ns: i64, carried: AudioQueue) {
+    let later: Vec<Chapter> = []
+    for chapter in gate.chapters {
+        if chapter.at_ns >= boundary_ns {
+            later.push(Chapter { title: chapter.title.clone(), at_ns: chapter.at_ns })
+        }
+    }
+    gate.chapters = move later
+    let shift = continue_without_priming(mut gate)
+    gate.origin_ns = Option<i64>.Some(dts_ns - gate.audio_shift_ns)
+    gate.split_requested = false
+    for queued in carried.frames {
+        queue_audio(mut gate.ready, carried.data.view_of()[queued.offset..queued.offset + queued.size], queued.pts_ns - shift, queued.samples)
+    }
+}
