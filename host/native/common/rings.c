@@ -58,18 +58,15 @@ uint64_t bh_common_get_error(uint8_t *msg, size_t cap) {
 
 void bh_common_reset(void) {
     for (uint32_t i = 0; i < BH_MAX_SOURCES; ++i) {
-        atomic_store_explicit(&g_mailboxes[i].occupied, 0u, memory_order_relaxed);
-        atomic_store_explicit(&g_mailboxes[i].version, 0u, memory_order_relaxed);
-        for (size_t w = 0; w < BH_FRAME_WORDS; ++w) {
-            atomic_store_explicit(&g_mailboxes[i].frame_words[w], 0u, memory_order_relaxed);
+        bh_common_mailbox_clear(i);
+    }
+    bh_event_ring_ensure_init();
+    BhEvent discarded[64];
+    for (uint32_t round = 0; round < 16u; ++round) {
+        if (bh_common_event_poll(discarded, 64u) == 0u) {
+            break;
         }
     }
-    for (uint64_t i = 0; i < BH_EVENT_RING_CAP; ++i) {
-        atomic_store_explicit(&g_event_ring.entries[i].seq, i, memory_order_relaxed);
-    }
-    atomic_store_explicit(&g_event_ring.head, 0u, memory_order_relaxed);
-    atomic_store_explicit(&g_event_ring.tail, 0u, memory_order_relaxed);
-    atomic_store_explicit(&g_event_ring_ready, 2u, memory_order_release);
 }
 
 void bh_common_mailbox_publish(uint32_t slot_index, const BhSourceFrame *frame) {
