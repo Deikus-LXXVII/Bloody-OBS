@@ -5,12 +5,15 @@
 #include "win_internal.h"
 #include <combaseapi.h>
 
+#define BH_CLOCK_IDLE_WAIT_MS 200u
+
 typedef struct BhWinClock {
     uint32_t num;
     uint32_t den;
     uint64_t index;
     uint64_t start_ns;
     _Atomic uint32_t demand;
+    HANDLE wake;
 } BhWinClock;
 
 typedef struct BhHandleSlot {
@@ -234,6 +237,7 @@ uint32_t bh_caps(BhCaps *out) {
     out->os = 2u;
     out->gfx_api = 2u;
     out->encoders = bh_encoders_backend_mask();
+    out->features = bh_encoders_codec_mask();
     out->engines = bh_web_engines_mask();
     out->max_texture = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
     return 1u;
@@ -257,6 +261,10 @@ uint64_t bh_enum(uint32_t kind, BhDevice *out, size_t cap) {
     uint64_t count = 0u;
     if (kind == BH_SRC_DISPLAY) {
         bh_capture_enum_displays(out, cap, &count);
+    } else if (kind == BH_SRC_WINDOW) {
+        bh_capture_enum_windows(out, cap, &count);
+    } else if (kind == BH_SRC_CAMERA) {
+        bh_capture_enum_cameras(out, cap, &count);
     } else if (kind > BH_ENUM_AUDIO_BASE) {
         bh_audio_enum_endpoints(kind - BH_ENUM_AUDIO_BASE, out, cap, &count);
     }
@@ -281,6 +289,12 @@ uint64_t bh_clock_open(uint32_t num, uint32_t den) {
     clock->num = num;
     clock->den = den;
     clock->start_ns = bh_now_ns();
+    clock->wake = CreateEventW(NULL, TRUE, TRUE, NULL);
+    if (clock->wake == NULL) {
+        bh_win_fail("clock wake event", HRESULT_FROM_WIN32(GetLastError()));
+        free(clock);
+        return 0u;
+    }
     atomic_store_explicit(&clock->demand, 1u, memory_order_relaxed);
     return (uint64_t)(uintptr_t)clock;
 }
@@ -292,6 +306,11 @@ void bh_clock_wait(uint64_t clock_handle, BhTick *out) {
     BhWinClock *clock = (BhWinClock *)(uintptr_t)clock_handle;
     uint64_t index = clock->index;
     uint64_t step_ns = (uint64_t)clock->den * 1000000000ull / (uint64_t)clock->num;
+    if (atomic_load_explicit(&clock->demand, memory_order_acquire) == 0u) {
+        WaitForSingleObject(clock->wake, BH_CLOCK_IDLE_WAIT_MS);
+        uint64_t resumed = (bh_now_ns() - clock->start_ns + step_ns - 1u) / step_ns;
+        index = resumed > index ? resumed : index;
+    }
     uint64_t target = clock->start_ns + index * step_ns;
     uint64_t before = bh_now_ns();
     uint64_t missed = before > target + step_ns ? (before - target) / step_ns : 0u;
@@ -319,6 +338,11 @@ uint32_t bh_clock_demand(uint64_t clock_handle, uint32_t consumers) {
     }
     BhWinClock *clock = (BhWinClock *)(uintptr_t)clock_handle;
     atomic_store_explicit(&clock->demand, consumers, memory_order_release);
+    if (consumers == 0u) {
+        ResetEvent(clock->wake);
+    } else {
+        SetEvent(clock->wake);
+    }
     return 1u;
 }
 
@@ -326,7 +350,9 @@ void bh_clock_close(uint64_t clock_handle) {
     if (clock_handle == 0u) {
         return;
     }
-    free((void *)(uintptr_t)clock_handle);
+    BhWinClock *clock = (BhWinClock *)(uintptr_t)clock_handle;
+    CloseHandle(clock->wake);
+    free(clock);
 }
 
 uint64_t bh_vcam_open(const BhTargetDesc *desc) {

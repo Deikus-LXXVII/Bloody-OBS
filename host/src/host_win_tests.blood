@@ -8,6 +8,15 @@ priv const FRAME_COUNT: u64 = 60u64
 priv const AUDIO_CHUNKS: u64 = 50u64
 priv const AUDIO_CHUNK_FRAMES: u64 = 480u64
 priv const DRAIN_ENCODER: u32 = 3u32
+priv const SOURCE_POLL_TICKS: u64 = 300u64
+priv const WINDOW_CANDIDATES: u64 = 8u64
+priv const WINDOW_ON_SCREEN: u32 = 1u32
+
+priv extern service WinHost {
+    fn effect(desc: bobs.hostabi.BhEffectDesc, code: [u8]) -> u64 = "bh_gfx_effect";
+    fn enumerate(kind: u32, mut out: [bobs.hostabi.BhDevice]) -> u64 = "bh_enum";
+    fn last_error(mut message: [u8]) -> u64 = "bh_last_error";
+}
 
 priv fn win_caps() -> bobs.hostabi.BhCaps needs { Sys } {
     let caps = bobs.hostabi.BhCaps {
@@ -55,7 +64,7 @@ priv fn win_item(texture: u64, scale_x: f32, scale_y: f32, left: f32, top: f32, 
     }
 }
 
-priv fn win_solid_item(uniform_off: u32, opacity: f32) -> bobs.hostabi.BhDrawItem {
+priv fn win_solid_item(uniform_off: u32, opacity: f32, scale: f32, left: f32, top: f32) -> bobs.hostabi.BhDrawItem {
     bobs.hostabi.BhDrawItem {
         texture: 0u64,
         aux_texture: 0u64,
@@ -67,7 +76,7 @@ priv fn win_solid_item(uniform_off: u32, opacity: f32) -> bobs.hostabi.BhDrawIte
         flags: 0u32,
         opacity,
         reserved: 0u32,
-        xform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        xform: [scale, 0.0, 0.0, scale, left, top],
         uv: [0.0, 0.0, 1.0, 1.0],
         scissor: [0u32, 0u32, 0u32, 0u32]
     }
@@ -115,7 +124,28 @@ priv fn win_starts_with_parameter_set(bytes: [u8], size: u64) -> bool {
     false
 }
 
-priv fn win_collect(queue: u32, encoder: u64, mut total: WinEncoded) needs { bobs.port.Packets } {
+priv fn win_starts_with_sequence_header(bytes: [u8], size: u64) -> bool {
+    let at = 0u64
+    loop (scanning: bool = true) {
+        if !scanning || at + 2u64 > size {
+            return false
+        }
+        let header = bytes[at]
+        let kind = (header / 8u8) % 16u8
+        if kind == 1u8 {
+            return true
+        }
+        let payload = bytes[at + 1u64]
+        if kind != 2u8 || payload >= 128u8 {
+            return false
+        }
+        at = at + 2u64 + payload.to_u64()
+        continue(true)
+    }
+    false
+}
+
+priv fn win_collect(queue: u32, encoder: u64, codec: u32, mut total: WinEncoded) needs { bobs.port.Packets } {
     let empty = bobs.hostabi.BhPacket {
         encoder: 0u64,
         pts_ns: 0i64,
@@ -141,7 +171,13 @@ priv fn win_collect(queue: u32, encoder: u64, mut total: WinEncoded) needs { bob
             assert head.encoder == encoder
             assert head.size > 0u32
             if total.packets == 0u64 {
-                total.starts_with_parameters = win_starts_with_parameter_set(bytes, head.size.to_u64())
+                total.starts_with_parameters = if codec == bobs.hostabi.CODEC_AV1 {
+                    win_starts_with_sequence_header(bytes, head.size.to_u64())
+                } else if codec == bobs.hostabi.CODEC_H264 {
+                    win_starts_with_parameter_set(bytes, head.size.to_u64())
+                } else {
+                    true
+                }
             } else if head.pts_ns <= total.last_pts_ns {
                 total.ordered = false
             }
@@ -180,9 +216,9 @@ priv fn win_has_desktop() -> bool needs { bobs.port.Sources } {
     }
 }
 
-priv fn win_encoder_desc(nvenc_present: bool) -> bobs.hostabi.BhVideoEncDesc {
+priv fn win_encoder_desc(codec: u32, nvenc_present: bool) -> bobs.hostabi.BhVideoEncDesc {
     bobs.hostabi.BhVideoEncDesc {
-        codec: bobs.hostabi.CODEC_H264,
+        codec,
         backend: if nvenc_present { bobs.hostabi.BACKEND_NVENC } else { bobs.hostabi.BACKEND_AUTO },
         w: CANVAS_WIDTH,
         h: CANVAS_HEIGHT,
@@ -201,7 +237,7 @@ priv fn win_encoder_desc(nvenc_present: bool) -> bobs.hostabi.BhVideoEncDesc {
     }
 }
 
-priv fn win_video_pipeline(nvenc_present: bool, desktop: bool) needs { bobs.port.Clock, bobs.port.Gfx, bobs.port.Encoders, bobs.port.Packets } fails { bobs.port.HostError } {
+priv fn win_video_pipeline(codec: u32, nvenc_present: bool, desktop: bool) needs { bobs.port.Clock, bobs.port.Gfx, bobs.port.Encoders, bobs.port.Packets } fails { bobs.port.HostError } {
     let image = bobs.port.Gfx.create_image(
         bobs.hostabi.BhImageDesc { w: IMAGE_SIDE, h: IMAGE_SIDE, format: 0u32, flags: 0u32 },
         win_checker_pixels()
@@ -219,7 +255,7 @@ priv fn win_video_pipeline(nvenc_present: bool, desktop: bool) needs { bobs.port
     )?
     let encoder = bobs.port.Handle { raw: 0u64 }
     let encoder_target = bobs.port.Handle { raw: 0u64 }
-    match try bobs.port.Encoders.open_video(win_encoder_desc(nvenc_present)) {
+    match try bobs.port.Encoders.open_video(win_encoder_desc(codec, nvenc_present)) {
         .Ok(opened) => {
             encoder = opened
             encoder_target = bobs.port.Encoders.video_target(opened)?
@@ -236,8 +272,8 @@ priv fn win_video_pipeline(nvenc_present: bool, desktop: bool) needs { bobs.port
         let tick = bobs.port.Clock.wait(clock)
         let slide = frame.to_u32().to_f32() * 16.0
         let items: Vec<bobs.hostabi.BhDrawItem> = [
-            win_solid_item(0u32, 0.25),
             win_item(image.raw, 5.0, 2.8125, 0.0, 0.0, 1.0),
+            win_solid_item(0u32, 0.5, 0.25, 32.0, 32.0),
             win_item(image.raw, 0.78125, 0.78125, slide, 260.0, 0.75),
             win_item(canvas.raw, 1.0, 1.0, 0.0, 0.0, 1.0)
         ]
@@ -258,11 +294,11 @@ priv fn win_video_pipeline(nvenc_present: bool, desktop: bool) needs { bobs.port
         let uniforms: Vec<u8> = [155u8, 44u8, 63u8, 255u8]
         let fence = bobs.port.Gfx.submit(head, passes, items, uniforms)?
         assert fence.raw == before.frames + frame + 1u64
-        win_collect(0u32, encoder.raw, mut total)
+        win_collect(0u32, encoder.raw, codec, mut total)
     }
     if encoding {
         assert bobs.port.Encoders.control_video(encoder, DRAIN_ENCODER, 0u64)
-        win_collect(0u32, encoder.raw, mut total)
+        win_collect(0u32, encoder.raw, codec, mut total)
     }
     let stats = bobs.port.Gfx.stats()
     assert stats.frames - before.frames == FRAME_COUNT
@@ -298,7 +334,7 @@ priv fn win_audio_pipeline() needs { bobs.port.Encoders, bobs.port.Packets } fai
             pcm.push(level)
         }
         assert bobs.port.Encoders.push_audio(encoder, pcm, chunk * 10000000u64)
-        win_collect(1u32, encoder.raw, mut total)
+        win_collect(1u32, encoder.raw, bobs.hostabi.CODEC_AAC, mut total)
     }
     assert total.packets >= 20u64
     assert total.bytes > 0u64
@@ -326,9 +362,257 @@ test "windows composites on the GPU and encodes in hardware without readback" {
         let caps = win_caps()
         if caps.os == WINDOWS_OS {
             let nvenc_present = (caps.encoders / (1u64 << bobs.hostabi.BACKEND_NVENC.to_u64())) % 2u64 == 1u64
-            win_video_pipeline(nvenc_present, win_has_desktop())?
+            let desktop = win_has_desktop()
+            win_video_pipeline(bobs.hostabi.CODEC_H264, nvenc_present, desktop)?
+            if (caps.features / (1u64 << bobs.hostabi.CODEC_AV1.to_u64())) % 2u64 == 1u64 {
+                win_video_pipeline(bobs.hostabi.CODEC_AV1, nvenc_present, desktop)?
+            }
             win_audio_pipeline()?
             win_optional_devices()
+        }
+        Sys.shutdown()
+    }
+}
+
+priv fn win_f32_one(mut bytes: Vec<u8>) {
+    bytes.push(0u8)
+    bytes.push(0u8)
+    bytes.push(128u8)
+    bytes.push(63u8)
+}
+
+priv fn win_effect_frame(target: u64, image: u64, effect: u32) -> bool needs { bobs.port.Gfx } {
+    let item = win_item(image, 1.0, 1.0, 0.0, 0.0, 0.5)
+    item.effect = effect
+    item.uniform_len = 16u32
+    let items: Vec<bobs.hostabi.BhDrawItem> = [item]
+    let passes: Vec<bobs.hostabi.BhTargetPass> = [win_pass(target, 0u64, 0u32, 1u32, bobs.hostabi.CONVERT_NONE, 0u32)]
+    let uniforms: Vec<u8> = []
+    for _ in 0u64..4u64 {
+        win_f32_one(mut uniforms)
+    }
+    let head = bobs.hostabi.BhFramePlanHead {
+        abi: bobs.hostabi.ABI_VERSION,
+        pass_count: 1u32,
+        item_count: 1u32,
+        uniform_bytes: 16u32,
+        tick_index: 0u64,
+        deadline_ns: 0u64
+    }
+    match try bobs.port.Gfx.submit(head, passes, items, uniforms) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+test "windows compiles and runs a custom HLSL effect" {
+    provide { Sys, Live, WinHost } {
+        assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        if win_caps().os == WINDOWS_OS {
+            let description = bobs.hostabi.BhEffectDesc { format: 0u32, uniform_bytes: 16u32, textures: 1u32, flags: 0u32, source_hash: 1u64 }
+            let invert: Vec<u8> = []
+            invert.push_str(r"cbuffer Tint : register(b1) { float4 tint; };
+Texture2D source : register(t0);
+SamplerState source_sampler : register(s0);
+float4 effect_fs(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float4 color = source.Sample(source_sampler, uv);
+    return float4(lerp(color.rgb, 1.0 - color.rgb, tint.a) * tint.rgb, color.a);
+}
+")
+            let effect = WinHost.effect(description, invert)
+            assert effect >= bobs.hostabi.EFFECT_FX_BASE.to_u64()
+            let broken: Vec<u8> = []
+            broken.push_str("float4 effect_fs() : SV_Target { return missing_symbol; }")
+            assert WinHost.effect(description, broken) == 0u64
+            let message: Vec<u8> = []
+            message.resize_u8(256u64, 0u8)
+            assert WinHost.last_error(mut message) > 0u64
+            let image = bobs.port.Gfx.create_image(
+                bobs.hostabi.BhImageDesc { w: IMAGE_SIDE, h: IMAGE_SIDE, format: 0u32, flags: 0u32 },
+                win_checker_pixels()
+            )?
+            let target = bobs.port.Gfx.create_target(
+                bobs.hostabi.BhTargetDesc { kind: bobs.hostabi.TARGET_CANVAS, format: 0u32, w: IMAGE_SIDE, h: IMAGE_SIDE, color: 0u32, flags: 0u32, owner: 0u64 }
+            )?
+            assert win_effect_frame(target.raw, image.raw, effect.to_u32())
+            bobs.port.Gfx.release(bobs.port.Handle { raw: effect })
+            assert !win_effect_frame(target.raw, image.raw, effect.to_u32())
+            bobs.port.Gfx.release(target)
+            bobs.port.Gfx.release(image)
+            assert bobs.port.Gfx.stats().texture_bytes == 0u64
+        }
+        Sys.shutdown()
+    }
+}
+
+priv fn win_devices() -> Vec<bobs.hostabi.BhDevice> {
+    let empty = bobs.hostabi.BhDevice { id: 0u64, kind: 0u32, flags: 0u32, w: 0u32, h: 0u32, name: [0u8; 112], uid: [0u8; 128] }
+    let devices: Vec<bobs.hostabi.BhDevice> = []
+    for _ in 0u64..64u64 {
+        devices.push(empty)
+    }
+    devices
+}
+
+priv fn win_source_desc(kind: u32, device: u64) -> bobs.hostabi.BhSourceDesc {
+    bobs.hostabi.BhSourceDesc { kind, flags: 0u32, w: 0u32, h: 0u32, fps_num: 30u32, fps_den: 1u32, device }
+}
+
+priv fn win_first_frame(source: u64) -> bool needs { bobs.port.Sources, bobs.port.Clock } fails { bobs.port.HostError } {
+    let empty = bobs.hostabi.BhSourceFrame { source: 0u64, texture: 0u64, pts_ns: 0u64, seq: 0u64, width: 0u32, height: 0u32, format: 0u32, color: 0u32, flags: 0u32, rotation: 0u32 }
+    let frames: Vec<bobs.hostabi.BhSourceFrame> = []
+    for _ in 0u64..8u64 {
+        frames.push(empty)
+    }
+    let clock = bobs.port.Clock.open(bobs.base.Rational { num: 60u32, den: 1u32 })?
+    let arrived = false
+    for _ in 0u64..SOURCE_POLL_TICKS {
+        if !arrived {
+            let _ = bobs.port.Clock.wait(clock)
+            let count = bobs.port.Sources.latch(mut frames)
+            for i in 0u64..count {
+                if frames[i].source == source && frames[i].seq > 0u64 && frames[i].width > 0u32 && frames[i].texture != 0u64 {
+                    arrived = true
+                }
+            }
+        }
+    }
+    bobs.port.Clock.close(clock)
+    arrived
+}
+
+priv fn win_window_capture(desktop: bool) needs { WinHost, bobs.port.Sources, bobs.port.Clock } fails { bobs.port.HostError } {
+    let refused = try bobs.port.Sources.open(win_source_desc(bobs.hostabi.SRC_WINDOW, 0u64), [])
+    assert refused.is_err()
+    let devices = win_devices()
+    let found = std.num.min(WinHost.enumerate(bobs.hostabi.SRC_WINDOW, mut devices), devices.len())
+    let tried = 0u64
+    let captured = false
+    for i in 0u64..found {
+        let device = devices[i]
+        assert device.kind == bobs.hostabi.SRC_WINDOW
+        assert device.id != 0u64
+        if desktop && !captured && tried < WINDOW_CANDIDATES && device.flags == WINDOW_ON_SCREEN {
+            tried = tried + 1u64
+            match try bobs.port.Sources.open(win_source_desc(bobs.hostabi.SRC_WINDOW, device.id), []) {
+                .Ok(source) => {
+                    captured = win_first_frame(source.raw)?
+                    assert bobs.port.Sources.set_active(source, false)
+                    bobs.port.Sources.close(source)
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    assert tried == 0u64 || captured
+}
+
+priv fn win_camera_capture() needs { WinHost, bobs.port.Sources, bobs.port.Clock } fails { bobs.port.HostError } {
+    let devices = win_devices()
+    let found = std.num.min(WinHost.enumerate(bobs.hostabi.SRC_CAMERA, mut devices), devices.len())
+    let opened = try bobs.port.Sources.open(win_source_desc(bobs.hostabi.SRC_CAMERA, 0u64), [])
+    assert opened.is_ok() == (found > 0u64)
+    if opened is .Ok(source) {
+        bobs.port.Sources.close(source)
+    }
+}
+
+test "windows captures windows and cameras as GPU sources" {
+    provide { Sys, Live, WinHost } {
+        assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        if win_caps().os == WINDOWS_OS {
+            win_window_capture(win_has_desktop())?
+            win_camera_capture()?
+        }
+        Sys.shutdown()
+    }
+}
+
+test "windows monitors audio and taps a single application" {
+    provide { Sys, Live } {
+        assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        if win_caps().os == WINDOWS_OS {
+            let default_device: Vec<u8> = []
+            let silence: Vec<f32> = []
+            for _ in 0u64..AUDIO_CHUNK_FRAMES * 2u64 {
+                silence.push(0.0)
+            }
+            let render = bobs.hostabi.BhAudioDesc { kind: bobs.hostabi.AUDIO_RENDER, rate: 48000u32, channels: 2u32, quantum: 480u32, app: 0u64 }
+            match try bobs.port.AudioIo.open(render, default_device) {
+                .Ok(port) => {
+                    assert bobs.port.AudioIo.write(port, silence, 0u64) == silence.len()
+                    let pcm: Vec<f32> = []
+                    for _ in 0u64..64u64 {
+                        pcm.push(0.0)
+                    }
+                    let stamp = bobs.hostabi.BhAudioStamp { pts_ns: 0u64, frames_total: 0u64, rate: 0u32, dropped: 0u32 }
+                    assert bobs.port.AudioIo.read(port, mut pcm, mut stamp) == 0u64
+                    bobs.port.AudioIo.close(port)
+                    assert bobs.port.AudioIo.write(port, silence, 0u64) == 0u64
+                }
+                .Err(_) => {}
+            }
+            let nobody = bobs.hostabi.BhAudioDesc { kind: bobs.hostabi.AUDIO_APP_TAP, rate: 48000u32, channels: 2u32, quantum: 480u32, app: 0u64 }
+            let refused = try bobs.port.AudioIo.open(nobody, default_device)
+            assert refused.is_err()
+            let myself = bobs.hostabi.BhAudioDesc { kind: bobs.hostabi.AUDIO_APP_TAP, rate: 48000u32, channels: 2u32, quantum: 480u32, app: std.os.current_pid().to_u64() }
+            match try bobs.port.AudioIo.open(myself, default_device) {
+                .Ok(port) => {
+                    assert bobs.port.AudioIo.write(port, silence, 0u64) == 0u64
+                    bobs.port.AudioIo.close(port)
+                }
+                .Err(_) => {}
+            }
+        }
+        Sys.shutdown()
+    }
+}
+
+test "windows clock stops ticking at frame rate without consumers" {
+    provide { Sys, Live } {
+        assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        if win_caps().os == WINDOWS_OS {
+            let clock = bobs.port.Clock.open(bobs.base.Rational { num: 60u32, den: 1u32 })?
+            let first = bobs.port.Clock.wait(clock)
+            assert bobs.port.Clock.demand(clock, 0u32)
+            let parked_at = bobs.port.Clock.now_ns()
+            let parked = bobs.port.Clock.wait(clock)
+            assert bobs.port.Clock.now_ns() - parked_at >= 150_000_000u64
+            assert parked.index > first.index + 5u64
+            assert parked.missed == 0u32
+            assert bobs.port.Clock.demand(clock, 1u32)
+            let resumed_at = bobs.port.Clock.now_ns()
+            let resumed = bobs.port.Clock.wait(clock)
+            assert bobs.port.Clock.now_ns() - resumed_at < 100_000_000u64
+            assert resumed.index == parked.index + 1u64
+            bobs.port.Clock.close(clock)
+        }
+        Sys.shutdown()
+    }
+}
+
+test "windows hosts a WebView2 page as a GPU source when it advertises Chrome" {
+    provide { Sys, Live } {
+        assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        if win_caps().os == WINDOWS_OS {
+            let chrome_bit = 1u64 << bobs.hostabi.ENGINE_CHROME.to_u64()
+            assert (win_caps().engines / chrome_bit) % 2u64 == 0u64
+            let discovered: Vec<u8> = []
+            let loaded = bobs.port.Web.load_engine(bobs.hostabi.ENGINE_CHROME, discovered)
+            assert ((win_caps().engines / chrome_bit) % 2u64 == 1u64) == loaded
+            assert loaded || !win_has_desktop()
+            if loaded {
+                let url: Vec<u8> = []
+                url.push_str("data:text/html,<body style='margin:0;background:rgb(200,40,60)'>bobs</body>")
+                let page = bobs.port.Web.open(bobs.hostabi.BhWebDesc { engine: bobs.hostabi.ENGINE_CHROME, w: 320u32, h: 180u32, fps: 30u32, flags: 0u32, reserved: 0u32 }, url)?
+                assert win_first_frame(page.raw)?
+                let script: Vec<u8> = []
+                script.push_str("document.body.style.background='rgb(10,200,30)'")
+                assert bobs.port.Web.command(page, bobs.hostabi.WEB_CMD_EVAL_JS, script)
+                assert bobs.port.Web.input(page, bobs.hostabi.BhInput { kind: 1u32, mods: 0u32, x: 4.0, y: 4.0, dx: 0.0, dy: 0.0, key: 0u32, text_utf32: 0u32 })
+                bobs.port.Sources.close(page)
+                assert !bobs.port.Web.command(page, bobs.hostabi.WEB_CMD_RELOAD, [])
+            }
         }
         Sys.shutdown()
     }

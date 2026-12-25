@@ -21,6 +21,11 @@
 #define BH_VENDOR_NVIDIA 0x10deu
 #define BH_VENDOR_AMD 0x1002u
 #define BH_VENDOR_INTEL 0x8086u
+#define BH_AV1_OBU_SEQUENCE_HEADER 1u
+#define BH_AV1_OBU_FRAME_HEADER 3u
+#define BH_AV1_OBU_FRAME 6u
+#define BH_AV1_CONFIG_RECORD_MARKER 0x81u
+#define BH_AV1_CONFIG_RECORD_BYTES 4u
 
 typedef struct BhPacketQueue {
     BhPacket heads[BH_QUEUE_PACKETS];
@@ -231,7 +236,7 @@ void bh_packets_reset(void) {
     }
 }
 
-static bool bh_platform_start(void) {
+bool bh_media_foundation_start(void) {
     bh_win_prepare();
     AcquireSRWLockExclusive(&g_platform_lock);
     if (!g_media_foundation_started) {
@@ -296,7 +301,7 @@ static void bh_activates_free(IMFActivate **activates, uint32_t count) {
 }
 
 uint64_t bh_encoders_backend_mask(void) {
-    if (!bh_platform_start()) {
+    if (!bh_media_foundation_start()) {
         return 0u;
     }
     IMFActivate **activates = NULL;
@@ -314,6 +319,27 @@ uint64_t bh_encoders_backend_mask(void) {
         }
     }
     bh_activates_free(activates, count);
+    return mask;
+}
+
+static const GUID *bh_codec_subtype(uint32_t codec) {
+    return codec == BH_CODEC_HEVC ? &MFVideoFormat_HEVC : codec == BH_CODEC_AV1 ? &MFVideoFormat_AV1 : &MFVideoFormat_H264;
+}
+
+uint64_t bh_encoders_codec_mask(void) {
+    if (!bh_media_foundation_start()) {
+        return 0u;
+    }
+    static const uint32_t codecs[] = {BH_CODEC_H264, BH_CODEC_HEVC, BH_CODEC_AV1};
+    uint64_t mask = 0u;
+    for (uint32_t i = 0; i < 3u; ++i) {
+        IMFActivate **activates = NULL;
+        uint32_t count = bh_hardware_encoders(bh_codec_subtype(codecs[i]), &activates);
+        if (count > 0u) {
+            mask |= 1ull << codecs[i];
+        }
+        bh_activates_free(activates, count);
+    }
     return mask;
 }
 
@@ -442,8 +468,11 @@ static HRESULT bh_video_configure(BhVideoEncoder *encoder, IMFActivate *activate
     IMFMediaType_SetUINT32(output_type, &MF_MT_AVG_BITRATE, bitrate);
     uint32_t profile = desc->profile != 0u ? desc->profile
                        : desc->codec == BH_CODEC_HEVC ? (uint32_t)eAVEncH265VProfile_Main_420_8
-                                                      : (uint32_t)eAVEncH264VProfile_High;
-    IMFMediaType_SetUINT32(output_type, &MF_MT_MPEG2_PROFILE, profile);
+                       : desc->codec == BH_CODEC_AV1 ? 0u
+                                                     : (uint32_t)eAVEncH264VProfile_High;
+    if (profile != 0u) {
+        IMFMediaType_SetUINT32(output_type, &MF_MT_MPEG2_PROFILE, profile);
+    }
     result = IMFTransform_SetOutputType(encoder->transform, encoder->output_stream, output_type, 0);
     IMFMediaType_Release(output_type);
     if (FAILED(result)) {
@@ -504,7 +533,38 @@ static void bh_video_feed_locked(BhVideoEncoder *encoder) {
     }
 }
 
+static bool bh_has_sequence_header(const uint8_t *data, size_t size) {
+    size_t at = 0u;
+    while (at < size) {
+        uint8_t header = data[at++];
+        uint32_t type = (header >> 3) & 0x0fu;
+        if (type == BH_AV1_OBU_SEQUENCE_HEADER) {
+            return true;
+        }
+        if (type == BH_AV1_OBU_FRAME || type == BH_AV1_OBU_FRAME_HEADER || (header & 0x02u) == 0u) {
+            return false;
+        }
+        at += (header & 0x04u) != 0u ? 1u : 0u;
+        uint64_t payload = 0u;
+        for (uint32_t shift = 0u; shift < 56u && at < size; shift += 7u) {
+            uint8_t byte = data[at++];
+            payload |= (uint64_t)(byte & 0x7fu) << shift;
+            if ((byte & 0x80u) == 0u) {
+                break;
+            }
+        }
+        if (payload > size - at) {
+            return false;
+        }
+        at += (size_t)payload;
+    }
+    return false;
+}
+
 static bool bh_has_parameter_sets(const uint8_t *data, size_t size, uint32_t codec) {
+    if (codec == BH_CODEC_AV1) {
+        return bh_has_sequence_header(data, size);
+    }
     for (size_t i = 0; i + 3u < size; ++i) {
         if (data[i] != 0u || data[i + 1u] != 0u || data[i + 2u] != 1u) {
             continue;
@@ -556,7 +616,13 @@ static void bh_video_emit_locked(BhVideoEncoder *encoder, IMFSample *sample) {
         packet.pts_ns = time * 100;
         packet.dts_ns = (int64_t)decode_time * 100;
         packet.flags = clean_point ? BH_PACKET_FLAG_KEYFRAME : 0u;
-        if (!bh_queue_push(encoder->queue, packet, header, header_size, data, size)) {
+        const UINT8 *prefix = header;
+        size_t prefix_size = header_size;
+        if (encoder->codec == BH_CODEC_AV1 && prefix_size > BH_AV1_CONFIG_RECORD_BYTES && prefix[0] == BH_AV1_CONFIG_RECORD_MARKER) {
+            prefix += BH_AV1_CONFIG_RECORD_BYTES;
+            prefix_size -= BH_AV1_CONFIG_RECORD_BYTES;
+        }
+        if (!bh_queue_push(encoder->queue, packet, prefix, prefix_size, data, size)) {
             encoder->keyframe_requested = true;
             bh_video_error(encoder, HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW));
         }
@@ -719,15 +785,15 @@ uint64_t bh_venc_open(const BhVideoEncDesc *desc) {
         bh_common_set_error("video encoder needs even dimensions, a frame rate and a bitrate");
         return 0u;
     }
-    if (desc->codec != BH_CODEC_H264 && desc->codec != BH_CODEC_HEVC) {
-        bh_common_set_error("only H.264 and HEVC are implemented on windows");
+    if (desc->codec != BH_CODEC_H264 && desc->codec != BH_CODEC_HEVC && desc->codec != BH_CODEC_AV1) {
+        bh_common_set_error("only H.264, HEVC and AV1 are implemented on windows");
         return 0u;
     }
     if (desc->backend == BH_BACKEND_VIDEOTOOLBOX || desc->backend == BH_BACKEND_SOFTWARE) {
         bh_common_set_error("encoder backend is not available on windows");
         return 0u;
     }
-    if (!bh_gfx_ensure_device() || !bh_platform_start() || !bh_platform_device_manager() || !bh_queue_allocate(desc->queue)) {
+    if (!bh_gfx_ensure_device() || !bh_media_foundation_start() || !bh_platform_device_manager() || !bh_queue_allocate(desc->queue)) {
         return 0u;
     }
     uint32_t wanted_vendor = desc->backend == BH_BACKEND_NVENC ? BH_VENDOR_NVIDIA
@@ -750,7 +816,7 @@ uint64_t bh_venc_open(const BhVideoEncDesc *desc) {
     encoder->fps_den = desc->fps_den;
     encoder->last_time = -1;
 
-    const GUID *subtype = desc->codec == BH_CODEC_HEVC ? &MFVideoFormat_HEVC : &MFVideoFormat_H264;
+    const GUID *subtype = bh_codec_subtype(desc->codec);
     IMFActivate **activates = NULL;
     uint32_t count = bh_hardware_encoders(subtype, &activates);
     HRESULT result = MF_E_TOPO_CODEC_NOT_FOUND;
@@ -946,7 +1012,7 @@ uint64_t bh_aenc_open(const BhAudioEncDesc *desc) {
         bh_common_set_error("audio encoder supports AAC at 44100 or 48000 Hz, mono or stereo");
         return 0u;
     }
-    if (!bh_platform_start() || !bh_queue_allocate(desc->queue)) {
+    if (!bh_media_foundation_start() || !bh_queue_allocate(desc->queue)) {
         return 0u;
     }
     BhAudioEncoder *encoder = (BhAudioEncoder *)calloc(1, sizeof(BhAudioEncoder));

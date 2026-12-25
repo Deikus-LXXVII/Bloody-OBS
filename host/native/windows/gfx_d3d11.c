@@ -1,4 +1,5 @@
 #include <d3dcompiler.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "win_internal.h"
@@ -12,6 +13,30 @@
 #define BH_SHADER_OPAQUE 1u
 #define BH_SHADER_PREMULTIPLIED 2u
 #define BH_SHADER_SOLID 4u
+#define BH_EFFECT_SLOTS 64u
+#define BH_CUSTOM_EFFECT_BASE 0x40000000u
+#define BH_EFFECT_GENERATION_MASK 0x3fffffu
+#define BH_EFFECT_UNIFORM_LIMIT 65536u
+#define BH_EFFECT_TEXTURE_LIMIT 2u
+#define BH_SCRATCH_SLOTS 8u
+#define BH_SCRATCH_INPUT 0u
+#define BH_SCRATCH_OUTPUT 1u
+
+typedef struct BhEffect {
+    uint32_t id;
+    ID3D11PixelShader *shader;
+    ID3D11Buffer *uniforms;
+    uint32_t uniform_capacity;
+} BhEffect;
+
+typedef struct BhScratch {
+    uint32_t width;
+    uint32_t height;
+    uint64_t used_at;
+    ID3D11Texture2D *textures[2];
+    ID3D11ShaderResourceView *views[2];
+    ID3D11RenderTargetView *targets[2];
+} BhScratch;
 
 typedef struct BhOutputView {
     ID3D11Texture2D *texture;
@@ -70,6 +95,10 @@ typedef struct BhGfxState {
     uint64_t timing_count;
     BhSharedEntry shared[BH_SHARED_SLOTS];
     uint32_t next_shared;
+    BhEffect effects[BH_EFFECT_SLOTS];
+    uint32_t effect_generation;
+    BhScratch scratch[BH_SCRATCH_SLOTS];
+    uint64_t scratch_clock;
     uint32_t vendor;
     uint64_t frames;
     uint64_t skipped;
@@ -556,8 +585,56 @@ void bh_gfx_forget_shared(uint64_t shared_handle) {
     bh_gfx_unlock();
 }
 
+static void bh_gfx_scratch_destroy_locked(BhScratch *scratch) {
+    if (scratch->textures[BH_SCRATCH_INPUT] != NULL) {
+        g_gfx.texture_bytes -= (uint64_t)scratch->width * scratch->height * 8u;
+    }
+    for (uint32_t i = 0; i < 2u; ++i) {
+        BH_RELEASE(scratch->targets[i]);
+        BH_RELEASE(scratch->views[i]);
+        BH_RELEASE(scratch->textures[i]);
+    }
+    memset(scratch, 0, sizeof(*scratch));
+}
+
+static void bh_gfx_effect_destroy_locked(BhEffect *effect) {
+    BH_RELEASE(effect->uniforms);
+    BH_RELEASE(effect->shader);
+    memset(effect, 0, sizeof(*effect));
+}
+
+static BhEffect *bh_gfx_effect_find_locked(uint64_t id) {
+    if (id < BH_CUSTOM_EFFECT_BASE || id > 0xffffffffull) {
+        return NULL;
+    }
+    uint32_t slot = (uint32_t)(id - BH_CUSTOM_EFFECT_BASE) & 0xffu;
+    return slot < BH_EFFECT_SLOTS && g_gfx.effects[slot].id == (uint32_t)id ? &g_gfx.effects[slot] : NULL;
+}
+
+static void bh_gfx_effect_release_locked(uint64_t id) {
+    BhEffect *effect = bh_gfx_effect_find_locked(id);
+    if (effect == NULL) {
+        return;
+    }
+    bh_gfx_effect_destroy_locked(effect);
+    for (uint32_t i = 0; i < BH_EFFECT_SLOTS; ++i) {
+        if (g_gfx.effects[i].id != 0u) {
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < BH_SCRATCH_SLOTS; ++i) {
+        bh_gfx_scratch_destroy_locked(&g_gfx.scratch[i]);
+    }
+}
+
 void bh_gfx_release_all(void) {
     bh_gfx_lock();
+    for (uint32_t i = 0; i < BH_EFFECT_SLOTS; ++i) {
+        bh_gfx_effect_destroy_locked(&g_gfx.effects[i]);
+    }
+    for (uint32_t i = 0; i < BH_SCRATCH_SLOTS; ++i) {
+        bh_gfx_scratch_destroy_locked(&g_gfx.scratch[i]);
+    }
     for (uint32_t i = 0; i < BH_SHARED_SLOTS; ++i) {
         if (g_gfx.shared[i].shared_handle != 0u) {
             bh_gfx_shared_entry_drop_locked(&g_gfx.shared[i]);
@@ -582,11 +659,64 @@ void bh_gfx_shutdown(void) {
 }
 
 uint64_t bh_gfx_effect(const BhEffectDesc *desc, const uint8_t *code, size_t code_len) {
-    (void)desc;
-    (void)code;
-    (void)code_len;
-    bh_common_set_error("custom effects are not implemented on windows yet");
-    return 0u;
+    if (desc == NULL || code == NULL || code_len == 0u) {
+        bh_common_set_error("effect needs a descriptor and HLSL source");
+        return 0u;
+    }
+    if (desc->textures > BH_EFFECT_TEXTURE_LIMIT || desc->uniform_bytes > BH_EFFECT_UNIFORM_LIMIT) {
+        bh_common_set_error("effect asks for too many textures or uniform bytes");
+        return 0u;
+    }
+    if (!bh_gfx_ensure_device()) {
+        return 0u;
+    }
+    ID3DBlob *blob = NULL;
+    ID3DBlob *errors = NULL;
+    HRESULT result = D3DCompile(code, code_len, NULL, NULL, NULL, "effect_fs", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob,
+                                &errors);
+    if (FAILED(result)) {
+        char message[BH_ERROR_BUF_CAP];
+        snprintf(message, sizeof(message), "effect compile failed: %s",
+                 errors != NULL ? (const char *)ID3D10Blob_GetBufferPointer(errors) : "no compiler output");
+        bh_common_set_error(message);
+        BH_RELEASE(errors);
+        BH_RELEASE(blob);
+        return 0u;
+    }
+    BH_RELEASE(errors);
+    bh_gfx_lock();
+    uint32_t slot = 0u;
+    while (slot < BH_EFFECT_SLOTS && g_gfx.effects[slot].id != 0u) {
+        slot += 1u;
+    }
+    uint64_t id = 0u;
+    if (slot == BH_EFFECT_SLOTS) {
+        bh_common_set_error("effect table is full");
+    } else {
+        BhEffect *effect = &g_gfx.effects[slot];
+        result = ID3D11Device_CreatePixelShader(g_gfx.device, ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob), NULL,
+                                                &effect->shader);
+        if (SUCCEEDED(result) && desc->uniform_bytes != 0u) {
+            D3D11_BUFFER_DESC buffer = {0};
+            effect->uniform_capacity = (desc->uniform_bytes + 15u) & ~15u;
+            buffer.ByteWidth = effect->uniform_capacity;
+            buffer.Usage = D3D11_USAGE_DYNAMIC;
+            buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            buffer.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            result = ID3D11Device_CreateBuffer(g_gfx.device, &buffer, NULL, &effect->uniforms);
+        }
+        if (SUCCEEDED(result)) {
+            g_gfx.effect_generation = (g_gfx.effect_generation + 1u) & BH_EFFECT_GENERATION_MASK;
+            effect->id = BH_CUSTOM_EFFECT_BASE + (g_gfx.effect_generation << 8) + slot;
+            id = effect->id;
+        } else {
+            bh_win_fail("effect creation", result);
+            bh_gfx_effect_destroy_locked(effect);
+        }
+    }
+    bh_gfx_unlock();
+    BH_RELEASE(blob);
+    return id;
 }
 
 uint64_t bh_gfx_image(const BhImageDesc *desc, const uint8_t *pixels, size_t len) {
@@ -627,6 +757,7 @@ uint64_t bh_gfx_target(const BhTargetDesc *desc) {
 
 void bh_gfx_release(uint64_t object) {
     bh_gfx_lock();
+    bh_gfx_effect_release_locked(object);
     BhGfxObject *found = (BhGfxObject *)bh_handle_get(object, BH_HANDLE_GFX);
     if (found != NULL && (found->kind == BH_GFX_TEXTURE || found->kind == BH_GFX_TARGET)) {
         bh_gfx_object_destroy_locked((BhGfxObject *)bh_handle_take(object, BH_HANDLE_GFX));
@@ -811,6 +942,152 @@ static bool bh_gfx_draw_item_locked(const BhDrawItem *item, const BhGfxObject *s
     return true;
 }
 
+static BhScratch *bh_gfx_scratch_locked(uint32_t width, uint32_t height) {
+    BhScratch *chosen = &g_gfx.scratch[0];
+    for (uint32_t i = 0; i < BH_SCRATCH_SLOTS; ++i) {
+        BhScratch *candidate = &g_gfx.scratch[i];
+        if (candidate->width == width && candidate->height == height) {
+            candidate->used_at = ++g_gfx.scratch_clock;
+            return candidate;
+        }
+        if (candidate->used_at < chosen->used_at) {
+            chosen = candidate;
+        }
+    }
+    bh_gfx_scratch_destroy_locked(chosen);
+    D3D11_TEXTURE2D_DESC desc = {0};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    HRESULT result = S_OK;
+    for (uint32_t i = 0; i < 2u && SUCCEEDED(result); ++i) {
+        result = ID3D11Device_CreateTexture2D(g_gfx.device, &desc, NULL, &chosen->textures[i]);
+        if (SUCCEEDED(result)) {
+            result = ID3D11Device_CreateShaderResourceView(g_gfx.device, (ID3D11Resource *)chosen->textures[i], NULL,
+                                                           &chosen->views[i]);
+        }
+        if (SUCCEEDED(result)) {
+            result = ID3D11Device_CreateRenderTargetView(g_gfx.device, (ID3D11Resource *)chosen->textures[i], NULL,
+                                                         &chosen->targets[i]);
+        }
+    }
+    chosen->width = width;
+    chosen->height = height;
+    if (chosen->textures[BH_SCRATCH_INPUT] != NULL) {
+        g_gfx.texture_bytes += (uint64_t)width * height * 8u;
+    }
+    if (FAILED(result)) {
+        bh_win_fail("effect scratch texture", result);
+        bh_gfx_scratch_destroy_locked(chosen);
+        return NULL;
+    }
+    chosen->used_at = ++g_gfx.scratch_clock;
+    return chosen;
+}
+
+static bool bh_gfx_cover_target_locked(ID3D11RenderTargetView *view, uint32_t width, uint32_t height, uint32_t mode, bool flip) {
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (FAILED(ID3D11DeviceContext_Map(g_gfx.context, (ID3D11Resource *)g_gfx.constants, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        return false;
+    }
+    BhItemConstants *constants = (BhItemConstants *)mapped.pData;
+    memset(constants, 0, sizeof(*constants));
+    constants->row_x[0] = (float)width;
+    constants->row_y[1] = (float)height;
+    constants->target_width = (float)width;
+    constants->target_height = (float)height;
+    constants->opacity = 1.0f;
+    constants->mode = mode;
+    constants->uv[1] = flip ? 1.0f : 0.0f;
+    constants->uv[2] = 1.0f;
+    constants->uv[3] = flip ? 0.0f : 1.0f;
+    ID3D11DeviceContext_Unmap(g_gfx.context, (ID3D11Resource *)g_gfx.constants, 0);
+    D3D11_VIEWPORT viewport = {0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f};
+    D3D11_RECT scissor = {0, 0, (LONG)width, (LONG)height};
+    ID3D11ShaderResourceView *no_views[BH_EFFECT_TEXTURE_LIMIT] = {NULL, NULL};
+    ID3D11DeviceContext_PSSetShaderResources(g_gfx.context, 0, BH_EFFECT_TEXTURE_LIMIT, no_views);
+    ID3D11DeviceContext_OMSetRenderTargets(g_gfx.context, 1, &view, NULL);
+    ID3D11DeviceContext_RSSetViewports(g_gfx.context, 1, &viewport);
+    ID3D11DeviceContext_RSSetScissorRects(g_gfx.context, 1, &scissor);
+    ID3D11DeviceContext_OMSetBlendState(g_gfx.context, NULL, NULL, 0xffffffffu);
+    return true;
+}
+
+static bool bh_gfx_load_uniforms_locked(const BhEffect *effect, const BhDrawItem *item, const uint8_t *uniforms,
+                                        size_t n_uniforms) {
+    if (effect->uniforms == NULL) {
+        return true;
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (FAILED(ID3D11DeviceContext_Map(g_gfx.context, (ID3D11Resource *)effect->uniforms, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        return false;
+    }
+    memset(mapped.pData, 0, effect->uniform_capacity);
+    if (uniforms != NULL && (uint64_t)item->uniform_off + item->uniform_len <= n_uniforms) {
+        size_t wanted = item->uniform_len < effect->uniform_capacity ? item->uniform_len : effect->uniform_capacity;
+        memcpy(mapped.pData, uniforms + item->uniform_off, wanted);
+    }
+    ID3D11DeviceContext_Unmap(g_gfx.context, (ID3D11Resource *)effect->uniforms, 0);
+    return true;
+}
+
+static bool bh_gfx_draw_effect_locked(const BhEffect *effect, const BhDrawItem *item, const BhGfxObject *source,
+                                      const BhGfxObject *aux, ID3D11RenderTargetView *view, uint32_t width, uint32_t height,
+                                      const uint8_t *uniforms, size_t n_uniforms) {
+    uint32_t source_width = source != NULL ? source->width : width;
+    uint32_t source_height = source != NULL ? source->height : height;
+    uint32_t source_flags = source != NULL ? source->flags : 0u;
+    BhScratch *scratch = bh_gfx_scratch_locked(source_width, source_height);
+    if (scratch == NULL) {
+        return false;
+    }
+    ID3D11SamplerState *sampler = item->sampler == 0u ? g_gfx.point_sampler : g_gfx.linear_sampler;
+    ID3D11DeviceContext_PSSetSamplers(g_gfx.context, 0, 1, &sampler);
+    ID3D11ShaderResourceView *views[BH_EFFECT_TEXTURE_LIMIT] = {source != NULL ? source->shader_view : NULL,
+                                                                aux != NULL ? aux->shader_view : NULL};
+    if ((source_flags & (BH_TEXTURE_OPAQUE | BH_TEXTURE_FLIP_Y)) != 0u) {
+        uint32_t mode = (source_flags & BH_TEXTURE_OPAQUE) != 0u ? BH_SHADER_OPAQUE | BH_SHADER_PREMULTIPLIED
+                                                                 : BH_SHADER_PREMULTIPLIED;
+        if (!bh_gfx_cover_target_locked(scratch->targets[BH_SCRATCH_INPUT], source_width, source_height, mode,
+                                        (source_flags & BH_TEXTURE_FLIP_Y) != 0u)) {
+            return false;
+        }
+        ID3D11DeviceContext_PSSetShaderResources(g_gfx.context, 0, 1, &views[0]);
+        ID3D11DeviceContext_Draw(g_gfx.context, 4, 0);
+        views[0] = scratch->views[BH_SCRATCH_INPUT];
+    }
+    if (!bh_gfx_cover_target_locked(scratch->targets[BH_SCRATCH_OUTPUT], source_width, source_height, 0u, false) ||
+        !bh_gfx_load_uniforms_locked(effect, item, uniforms, n_uniforms)) {
+        return false;
+    }
+    ID3D11DeviceContext_PSSetShader(g_gfx.context, effect->shader, NULL, 0);
+    ID3D11DeviceContext_PSSetConstantBuffers(g_gfx.context, 1, 1, &effect->uniforms);
+    ID3D11DeviceContext_PSSetShaderResources(g_gfx.context, 0, BH_EFFECT_TEXTURE_LIMIT, views);
+    ID3D11DeviceContext_Draw(g_gfx.context, 4, 0);
+    ID3D11DeviceContext_PSSetShader(g_gfx.context, g_gfx.pixel_shader, NULL, 0);
+
+    ID3D11ShaderResourceView *no_views[BH_EFFECT_TEXTURE_LIMIT] = {NULL, NULL};
+    ID3D11DeviceContext_PSSetShaderResources(g_gfx.context, 0, BH_EFFECT_TEXTURE_LIMIT, no_views);
+    D3D11_VIEWPORT viewport = {0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f};
+    ID3D11DeviceContext_OMSetRenderTargets(g_gfx.context, 1, &view, NULL);
+    ID3D11DeviceContext_RSSetViewports(g_gfx.context, 1, &viewport);
+    BhGfxObject filtered = {0};
+    filtered.shader_view = scratch->views[BH_SCRATCH_OUTPUT];
+    filtered.width = source_width;
+    filtered.height = source_height;
+    filtered.flags = (source_flags & (BH_TEXTURE_PREMULTIPLIED | BH_TEXTURE_OPAQUE)) == BH_TEXTURE_PREMULTIPLIED
+                         ? BH_TEXTURE_PREMULTIPLIED
+                         : 0u;
+    BhDrawItem composite = *item;
+    composite.effect = BH_EFFECT_TEXTURE;
+    return bh_gfx_draw_item_locked(&composite, &filtered, width, height, uniforms, n_uniforms);
+}
+
 static void bh_gfx_unbind_locked(void) {
     ID3D11ShaderResourceView *no_view = NULL;
     ID3D11DeviceContext_PSSetShaderResources(g_gfx.context, 0, 1, &no_view);
@@ -869,7 +1146,15 @@ static bool bh_gfx_pass_locked(const BhTargetPass *pass, const BhDrawItem *items
                 ok = bh_gfx_draw_item_locked(item, source, width, height, uniforms, n_uniforms);
             }
         } else {
-            ok = bh_gfx_reject("custom effects are not implemented on windows yet");
+            const BhEffect *effect = bh_gfx_effect_find_locked(item->effect);
+            const BhGfxObject *source = (const BhGfxObject *)bh_handle_get(item->texture, BH_HANDLE_GFX);
+            const BhGfxObject *aux = (const BhGfxObject *)bh_handle_get(item->aux_texture, BH_HANDLE_GFX);
+            if (effect == NULL) {
+                ok = bh_gfx_reject("unknown effect");
+            } else if (item->texture == 0u || (source != NULL && source != target && source->shader_view != NULL)) {
+                ok = bh_gfx_draw_effect_locked(effect, item, source, aux != target ? aux : NULL, view, width, height, uniforms,
+                                               n_uniforms);
+            }
         }
     }
     bh_gfx_unbind_locked();
@@ -915,8 +1200,6 @@ uint64_t bh_gfx_submit(
     const uint8_t *uniforms,
     size_t n_uniforms
 ) {
-    (void)uniforms;
-    (void)n_uniforms;
     if (head == NULL || head->abi != BH_ABI_VERSION) {
         bh_common_set_error("invalid frame plan ABI");
         return 0u;

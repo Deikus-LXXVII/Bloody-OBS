@@ -98,6 +98,7 @@ uint64_t bh_gfx_add_texture(BhGfxKind kind, uint32_t width, uint32_t height, DXG
 ID3D11Texture2D *bh_gfx_texture_of(uint64_t handle);
 uint64_t bh_gfx_add_encoder_target(BhVideoEncoder *encoder, uint32_t width, uint32_t height);
 uint64_t bh_gfx_add_preview(BhPreview *preview);
+bool bh_media_foundation_start(void);
 void bh_gfx_remove_encoder_target(uint64_t handle);
 BhPreview *bh_gfx_preview_of(uint64_t handle);
 BhPreview *bh_gfx_take_preview(uint64_t handle);
@@ -115,14 +116,17 @@ uint32_t bh_venc_commit_surface(BhVideoEncoder *encoder, IMFSample *sample, uint
 void bh_venc_discard_surface(IMFSample *sample);
 void bh_encoders_close_all(void);
 uint64_t bh_encoders_backend_mask(void);
+uint64_t bh_encoders_codec_mask(void);
 void bh_packets_reset(void);
 
 void bh_sources_close_all(void);
 void bh_capture_enum_displays(BhDevice *out, size_t cap, uint64_t *count);
+void bh_capture_enum_windows(BhDevice *out, size_t cap, uint64_t *count);
+void bh_capture_enum_cameras(BhDevice *out, size_t cap, uint64_t *count);
 
 void bh_audio_enum_endpoints(uint32_t audio_kind, BhDevice *out, size_t cap, uint64_t *count);
 uint64_t bh_audio_open_passive(uint32_t rate, uint32_t channels);
-void bh_audio_feed_passive(uint64_t port, const float *pcm, size_t frames, uint64_t pts_ns);
+void bh_audio_feed_passive(uint64_t port, const float *pcm, size_t frames, uint32_t channels, uint64_t pts_ns);
 void bh_audio_close_all(void);
 
 uint64_t bh_source_add_web(void *view, uint32_t *slot_out);
