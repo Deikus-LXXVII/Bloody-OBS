@@ -412,7 +412,12 @@ static bool bh_media_upload_planes(BhMediaSession *session, const BhMediaPlanes 
     size_t row = (size_t)session->format.coded_width * (session->format.pixels == DXGI_FORMAT_P010 ? 2u : 1u);
     size_t height = session->format.coded_height;
     size_t chroma_rows = (height + 1u) / 2u;
-    if (planes->pitch < row || planes->pitch * (planes->surface_rows + chroma_rows - 1u) + row > planes->length) {
+    if (height == 0u || row == 0u || planes->pitch < row || planes->length < row ||
+        planes->surface_rows > SIZE_MAX - chroma_rows) {
+        return false;
+    }
+    size_t total_rows = planes->surface_rows + chroma_rows;
+    if (planes->pitch > (planes->length - row) / (total_rows - 1u)) {
         return false;
     }
     const BYTE *source = planes->data;
@@ -469,19 +474,33 @@ static bool bh_media_upload_surface(BhMediaSession *session, IMF2DBuffer *surfac
     }
     bool uploaded = false;
     if (SUCCEEDED(result)) {
-        if (pitch > 0) {
+        if (pitch > 0 && top != NULL) {
             size_t height = session->format.coded_height;
+            size_t chroma_rows = (height + 1u) / 2u;
             BhMediaPlanes planes = {top, (size_t)pitch, height, length};
-            if (start != NULL && top >= start) {
-                planes.length = capacity - (size_t)(top - start);
-                size_t rows = planes.length * 2u / 3u / (size_t)pitch;
-                planes.surface_rows = rows > height ? rows : height;
+            if (sized != NULL) {
+                if (start != NULL && top >= start && (size_t)(top - start) <= (size_t)capacity) {
+                    planes.length = (size_t)capacity - (size_t)(top - start);
+                    uploaded = bh_media_upload_planes(session, &planes);
+                }
             } else {
-                planes.length = (size_t)pitch * (height + (height + 1u) / 2u);
+                DWORD contiguous = 0u;
+                size_t limit = length;
+                if (SUCCEEDED(IMF2DBuffer_GetContiguousLength(surface, &contiguous)) && (size_t)contiguous < limit) {
+                    limit = (size_t)contiguous;
+                }
+                size_t total_rows = height + chroma_rows;
+                if (total_rows > 0u && (size_t)pitch <= SIZE_MAX / total_rows && (size_t)pitch * total_rows <= limit) {
+                    planes.length = limit;
+                    uploaded = bh_media_upload_planes(session, &planes);
+                }
             }
-            uploaded = bh_media_upload_planes(session, &planes);
         }
-        IMF2DBuffer_Unlock2D(surface);
+        if (sized != NULL) {
+            IMF2DBuffer2_Unlock2D(sized);
+        } else {
+            IMF2DBuffer_Unlock2D(surface);
+        }
     }
     BH_RELEASE(sized);
     return uploaded;
@@ -504,7 +523,8 @@ static bool bh_media_upload(BhMediaSession *session, IMFSample *sample) {
         size_t row = (size_t)session->format.coded_width * (session->format.pixels == DXGI_FORMAT_P010 ? 2u : 1u);
         size_t height = session->format.coded_height;
         size_t stride = session->format.stride;
-        bool padded = stride > row && stride * (height + (height + 1u) / 2u) <= length;
+        size_t total_rows = height + (height + 1u) / 2u;
+        bool padded = stride > row && total_rows > 0u && stride <= SIZE_MAX / total_rows && stride * total_rows <= length;
         BhMediaPlanes planes = {data, padded ? stride : row, height, length};
         uploaded = bh_media_upload_planes(session, &planes);
         IMFMediaBuffer_Unlock(buffer);

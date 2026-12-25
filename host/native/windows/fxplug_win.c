@@ -15,9 +15,18 @@ typedef enum BhFxLibraryState {
     BH_FX_UNLOADING = 3
 } BhFxLibraryState;
 
+typedef struct BhFxIdentity {
+    bool valid;
+    DWORD volume;
+    DWORD index_high;
+    DWORD index_low;
+} BhFxIdentity;
+
 typedef struct BhFxLibrary {
     struct BhFxLibrary *next;
     wchar_t *path;
+    wchar_t *normalized;
+    BhFxIdentity identity;
     HMODULE module;
     BobsPluginExport exported;
     uint32_t users;
@@ -49,19 +58,60 @@ static void bh_fx_log(void *context, uint32_t level, const char *message) {
 
 static const BobsPluginHost g_fx_host = {sizeof(BobsPluginHost), BOBS_PLUGIN_ABI_VERSION, NULL, bh_fx_log, bh_now_ns};
 
-static wchar_t *bh_fx_canonical_path(const uint8_t *path, size_t len) {
+static bool bh_fx_resolve(const uint8_t *path, size_t len, wchar_t **path_out, wchar_t **normalized_out,
+                          BhFxIdentity *identity_out, bool *out_of_memory) {
+    *path_out = NULL;
+    *normalized_out = NULL;
+    memset(identity_out, 0, sizeof(*identity_out));
+    *out_of_memory = false;
     if (path == NULL || len == 0u || len >= BH_FX_PATH_CAP || memchr(path, 0, len) != NULL) {
-        return NULL;
+        return false;
     }
     wchar_t wide[BH_FX_PATH_CAP];
     int written = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path, (int)len, wide, BH_FX_PATH_CAP - 1);
     if (written <= 0) {
-        return NULL;
+        return false;
     }
     wide[written] = L'\0';
     wchar_t full[BH_FX_PATH_CAP];
     DWORD length = GetFullPathNameW(wide, BH_FX_PATH_CAP, full, NULL);
-    return length != 0u && length < BH_FX_PATH_CAP ? _wcsdup(full) : NULL;
+    if (length == 0u || length >= BH_FX_PATH_CAP) {
+        return false;
+    }
+    wchar_t *normalized = NULL;
+    HANDLE file = CreateFileW(full, 0u, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION info;
+        if (GetFileInformationByHandle(file, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+            identity_out->valid = true;
+            identity_out->volume = info.dwVolumeSerialNumber;
+            identity_out->index_high = info.nFileIndexHigh;
+            identity_out->index_low = info.nFileIndexLow;
+        }
+        if (!identity_out->valid) {
+            wchar_t resolved[BH_FX_PATH_CAP];
+            DWORD resolved_len = GetFinalPathNameByHandleW(file, resolved, BH_FX_PATH_CAP, FILE_NAME_NORMALIZED);
+            if (resolved_len != 0u && resolved_len < BH_FX_PATH_CAP) {
+                normalized = _wcsdup(resolved);
+                if (normalized == NULL) {
+                    CloseHandle(file);
+                    *out_of_memory = true;
+                    return false;
+                }
+            }
+        }
+        CloseHandle(file);
+    }
+    wchar_t *copy = _wcsdup(full);
+    if (copy == NULL) {
+        free(normalized);
+        *out_of_memory = true;
+        return false;
+    }
+    *path_out = copy;
+    *normalized_out = normalized;
+    return true;
 }
 
 static void bh_fx_library_unload(BhFxLibrary *library) {
@@ -69,6 +119,7 @@ static void bh_fx_library_unload(BhFxLibrary *library) {
         library->exported.shutdown();
     }
     FreeLibrary(library->module);
+    library->module = NULL;
 }
 
 static bool bh_fx_library_load(BhFxLibrary *library) {
@@ -81,10 +132,17 @@ static bool bh_fx_library_load(BhFxLibrary *library) {
     library->exported.struct_size = sizeof(library->exported);
     if (entry == NULL || entry(&g_fx_host, &library->exported) == 0u) {
         FreeLibrary(library->module);
+        library->module = NULL;
+        return false;
+    }
+    if (library->exported.struct_size < sizeof(BobsPluginExport) ||
+        library->exported.manifest.abi_version != BOBS_PLUGIN_ABI_VERSION) {
+        FreeLibrary(library->module);
+        library->module = NULL;
         return false;
     }
     const BobsAudioFilterVtable *filter = library->exported.audio_filter;
-    if (library->exported.manifest.abi_version != BOBS_PLUGIN_ABI_VERSION || filter == NULL || filter->create == NULL ||
+    if ((library->exported.manifest.kind_mask & BOBS_PLUG_AUDIO_FILTER) == 0u || filter == NULL || filter->create == NULL ||
         filter->process_interleaved_f32 == NULL || filter->destroy == NULL) {
         bh_fx_library_unload(library);
         return false;
@@ -92,12 +150,21 @@ static bool bh_fx_library_load(BhFxLibrary *library) {
     return true;
 }
 
-static BhFxLibrary *bh_fx_library_find_locked(const wchar_t *path) {
+static BhFxLibrary *bh_fx_library_find_locked(const wchar_t *path, const wchar_t *normalized, const BhFxIdentity *identity) {
     BhFxLibrary *library = g_fx_libraries;
-    while (library != NULL && _wcsicmp(library->path, path) != 0) {
+    const wchar_t *lookup_path = normalized != NULL ? normalized : path;
+    while (library != NULL) {
+        bool same_identity = identity->valid && library->identity.valid && identity->volume == library->identity.volume &&
+                             identity->index_high == library->identity.index_high &&
+                             identity->index_low == library->identity.index_low;
+        const wchar_t *existing_path = library->normalized != NULL ? library->normalized : library->path;
+        bool same_path = (!identity->valid || !library->identity.valid) && _wcsicmp(existing_path, lookup_path) == 0;
+        if (same_identity || same_path) {
+            return library;
+        }
         library = library->next;
     }
-    return library;
+    return NULL;
 }
 
 static void bh_fx_library_unlink_locked(const BhFxLibrary *library) {
@@ -111,29 +178,37 @@ static void bh_fx_library_unlink_locked(const BhFxLibrary *library) {
 }
 
 static void bh_fx_library_free(BhFxLibrary *library) {
+    free(library->normalized);
     free(library->path);
     free(library);
 }
 
-static BhFxLibrary *bh_fx_library_retain(wchar_t *path) {
+static BhFxLibrary *bh_fx_library_retain(wchar_t *path, wchar_t *normalized, const BhFxIdentity *identity,
+                                         bool *out_of_memory) {
+    *out_of_memory = false;
     AcquireSRWLockExclusive(&g_fx_lock);
     BhFxLibrary *library = NULL;
-    while ((library = bh_fx_library_find_locked(path)) != NULL && library->state != BH_FX_READY) {
+    while ((library = bh_fx_library_find_locked(path, normalized, identity)) != NULL && library->state != BH_FX_READY) {
         SleepConditionVariableSRW(&g_fx_changed, &g_fx_lock, INFINITE, 0u);
     }
     if (library != NULL) {
         library->users += 1u;
         ReleaseSRWLockExclusive(&g_fx_lock);
+        free(normalized);
         free(path);
         return library;
     }
     library = (BhFxLibrary *)calloc(1, sizeof(BhFxLibrary));
     if (library == NULL) {
         ReleaseSRWLockExclusive(&g_fx_lock);
+        free(normalized);
         free(path);
+        *out_of_memory = true;
         return NULL;
     }
     library->path = path;
+    library->normalized = normalized;
+    library->identity = *identity;
     library->users = 1u;
     library->state = BH_FX_LOADING;
     library->next = g_fx_libraries;
@@ -202,19 +277,29 @@ uint64_t bh_win_fx_open_plugin(const uint8_t *path, size_t len, uint32_t rate, u
         bh_common_set_error("audio effects take 1 or 2 channels at 8 to 384 kHz");
         return 0u;
     }
-    wchar_t *canonical = bh_fx_canonical_path(path, len);
-    if (canonical == NULL) {
-        bh_common_set_error("plugin path is missing, too long or not UTF-8");
+    wchar_t *canonical = NULL;
+    wchar_t *normalized = NULL;
+    BhFxIdentity identity = {0};
+    bool out_of_memory = false;
+    if (!bh_fx_resolve(path, len, &canonical, &normalized, &identity, &out_of_memory)) {
+        bh_common_set_error(out_of_memory ? "out of memory resolving plugin path"
+                                          : "plugin path is missing, too long or not UTF-8");
         return 0u;
     }
     bh_win_prepare();
-    BhFxLibrary *library = bh_fx_library_retain(canonical);
+    BhFxLibrary *library = bh_fx_library_retain(canonical, normalized, &identity, &out_of_memory);
     if (library == NULL) {
-        bh_common_set_error("not a loadable Bloody-OBS audio filter plugin");
+        bh_common_set_error(out_of_memory ? "out of memory loading audio filter plugin"
+                                          : "not a loadable Bloody-OBS audio filter plugin");
         return 0u;
     }
     BhFxEffect *effect = (BhFxEffect *)calloc(1, sizeof(BhFxEffect));
-    void *filter = effect != NULL ? library->exported.audio_filter->create(rate, channels) : NULL;
+    if (effect == NULL) {
+        bh_fx_library_release(library);
+        bh_common_set_error("out of memory allocating audio filter effect");
+        return 0u;
+    }
+    void *filter = library->exported.audio_filter->create(rate, channels);
     if (filter == NULL) {
         free(effect);
         bh_fx_library_release(library);
@@ -261,7 +346,7 @@ uint64_t bh_win_fx_save_state(uint64_t handle, uint8_t *out, size_t cap) {
         return 0u;
     }
     const BobsAudioFilterVtable *table = effect->library->exported.audio_filter;
-    uint64_t size = table->save_state != NULL ? table->save_state(effect->filter, out, cap) : 0u;
+    uint64_t size = table->save_state != NULL ? table->save_state(effect->filter, out, out != NULL ? cap : 0u) : 0u;
     bh_fx_release(effect);
     return size;
 }

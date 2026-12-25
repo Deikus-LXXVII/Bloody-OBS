@@ -558,7 +558,7 @@ uint32_t bh_win_av1_has_sequence_header(const uint8_t *data, size_t size) {
             return 0u;
         }
         if (type == BH_AV1_OBU_SEQUENCE_HEADER) {
-            return !sized || payload > 0u ? 1u : 0u;
+            return (sized ? payload > 0u : at < size) ? 1u : 0u;
         }
         if (!sized || type != BH_AV1_OBU_TEMPORAL_DELIMITER) {
             return 0u;
