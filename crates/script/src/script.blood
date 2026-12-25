@@ -1,0 +1,1435 @@
+namespace bobs.script
+
+pub const MAX_SCRIPTS: u64 = 32u64
+pub const MAX_SOURCE_BYTES: u64 = 262_144u64
+pub const MAX_TIMERS_PER_SCRIPT: u64 = 16u64
+pub const MAX_HOTKEYS_PER_SCRIPT: u64 = 64u64
+pub const MAX_EFFECTS_PER_CALL: u64 = 256u64
+pub const MAX_PENDING_COMMANDS: u64 = 1024u64
+pub const MAX_LOG_LINES: u64 = 256u64
+pub const MAX_LOG_LINE_BYTES: u64 = 1024u64
+pub const MAX_NAME_BYTES: u64 = 1024u64
+
+priv const LIFECYCLE_STEPS: u64 = 2_000_000u64
+priv const FRAME_STEPS: u64 = 100_000u64
+priv const MAX_CALL_DEPTH: u64 = 120u64
+priv const MAX_TABLES: u64 = 16_384u64
+priv const MAX_MEMORY_BYTES: u64 = 8_388_608u64
+priv const HOST_FUNCTION: str = "__bobs_host"
+
+priv const OBSLUA_PRELUDE: str = r#"
+local host = __bobs_host
+__bobs_host = nil
+
+local type, pairs, tostring = type, pairs, tostring
+local floor, ceil = math.floor, math.ceil
+
+local function new_data()
+    return { values = {}, defaults = {} }
+end
+
+local settings = new_data()
+local timers, timer_ids, current_timer = {}, {}, nil
+local next_timer = 0
+local hotkeys = {}
+local buttons = {}
+local last_properties = nil
+
+local function resolve(callback)
+    if type(callback) == "string" then
+        return _G[callback]
+    end
+    return callback
+end
+
+local function name_of(handle)
+    if type(handle) == "table" then
+        return handle.source_name or handle.scene_name
+    end
+    if type(handle) == "string" then
+        return handle
+    end
+    return nil
+end
+
+local function source_handles(names)
+    local handles = {}
+    for index = 1, #names do
+        handles[index] = { source_name = names[index] }
+    end
+    return handles
+end
+
+local obs = {
+    LOG_ERROR = 100, LOG_WARNING = 200, LOG_INFO = 300, LOG_DEBUG = 400,
+    OBS_TEXT_DEFAULT = 0, OBS_TEXT_PASSWORD = 1, OBS_TEXT_MULTILINE = 2, OBS_TEXT_INFO = 3,
+    OBS_COMBO_TYPE_EDITABLE = 1, OBS_COMBO_TYPE_LIST = 2,
+    OBS_COMBO_FORMAT_INT = 1, OBS_COMBO_FORMAT_FLOAT = 2, OBS_COMBO_FORMAT_STRING = 3,
+    OBS_PATH_FILE = 0, OBS_PATH_FILE_SAVE = 1, OBS_PATH_DIRECTORY = 2,
+}
+
+function obs.script_log(level, message)
+    host("log", level, tostring(message))
+end
+obs.blog = obs.script_log
+
+function obs.timer_add(callback, interval_ms)
+    local id = timer_ids[callback]
+    if not id then
+        next_timer = next_timer + 1
+        id = next_timer
+    end
+    host("timer_add", id, interval_ms)
+    timer_ids[callback] = id
+    timers[id] = callback
+end
+
+function obs.timer_remove(callback)
+    local id = timer_ids[callback]
+    if id then
+        host("timer_remove", id)
+        timer_ids[callback] = nil
+        timers[id] = nil
+    end
+end
+
+function obs.remove_current_callback()
+    if current_timer and timers[current_timer] then
+        obs.timer_remove(timers[current_timer])
+    end
+end
+
+function obs.obs_hotkey_register_frontend(id, description, callback)
+    host("hotkey_register", id, description or id)
+    hotkeys[id] = callback
+    return id
+end
+function obs.obs_hotkey_save() return {} end
+function obs.obs_hotkey_load() end
+
+function obs.obs_frontend_get_scene_names() return host("scene_names") end
+function obs.obs_frontend_get_scenes() return source_handles(host("scene_names")) end
+function obs.obs_enum_sources() return source_handles(host("source_names")) end
+function obs.obs_frontend_get_current_scene()
+    local name = host("current_scene")
+    if name == "" then return nil end
+    return { source_name = name }
+end
+function obs.obs_frontend_set_current_scene(scene)
+    local name = name_of(scene)
+    if name then host("set_current_scene", name) end
+end
+function obs.obs_frontend_recording_active() return host("recording_active") end
+function obs.obs_frontend_streaming_active() return host("streaming_active") end
+function obs.obs_frontend_replay_buffer_active() return host("replay_buffer_active") end
+function obs.obs_frontend_recording_start() host("recording_start") end
+function obs.obs_frontend_recording_stop() host("recording_stop") end
+function obs.obs_frontend_streaming_start() host("streaming_start") end
+function obs.obs_frontend_streaming_stop() host("streaming_stop") end
+function obs.obs_frontend_replay_buffer_save() host("replay_buffer_save") end
+
+function obs.obs_get_source_by_name(name)
+    if type(name) == "string" and host("source_exists", name) then
+        return { source_name = name }
+    end
+    return nil
+end
+function obs.obs_source_get_name(source) return name_of(source) end
+function obs.obs_source_set_enabled(source, enabled)
+    local name = name_of(source)
+    if name then host("set_enabled", name, not not enabled) end
+end
+function obs.obs_source_enabled(source) return host("enabled", name_of(source) or "") end
+function obs.obs_source_set_muted(source, muted)
+    local name = name_of(source)
+    if name then host("set_muted", name, not not muted) end
+end
+function obs.obs_source_muted(source) return host("muted", name_of(source) or "") end
+function obs.obs_source_set_volume(source, volume)
+    local name = name_of(source)
+    if name then host("set_volume", name, volume) end
+end
+function obs.obs_source_get_volume(source) return host("volume", name_of(source) or "") end
+
+function obs.obs_scene_from_source(source)
+    local name = name_of(source)
+    if name and host("is_scene", name) then
+        return { scene_name = name }
+    end
+    return nil
+end
+function obs.obs_scene_find_source(scene, name)
+    local scene_name = name_of(scene)
+    if scene_name and type(name) == "string" and host("has_item", scene_name, name) then
+        return { scene_name = scene_name, item_name = name }
+    end
+    return nil
+end
+function obs.obs_sceneitem_set_visible(item, visible)
+    if item then host("set_item_visible", item.scene_name, item.item_name, not not visible) end
+end
+function obs.obs_sceneitem_visible(item)
+    if item then return host("item_visible", item.scene_name, item.item_name) end
+    return false
+end
+
+function obs.obs_source_release() end
+function obs.obs_scene_release() end
+function obs.obs_sceneitem_release() end
+function obs.source_list_release() end
+function obs.obs_data_release() end
+function obs.obs_data_array_release() end
+function obs.obs_data_get_array() return {} end
+function obs.obs_data_set_array() end
+obs.obs_data_create = new_data
+
+local function read(data, key)
+    if type(data) ~= "table" then return nil end
+    local value = data.values[key]
+    if value == nil then value = data.defaults[key] end
+    return value
+end
+
+function obs.obs_data_get_string(data, key)
+    local value = read(data, key)
+    if type(value) == "string" then return value end
+    return ""
+end
+function obs.obs_data_get_double(data, key)
+    local value = read(data, key)
+    if type(value) == "number" then return value end
+    return 0
+end
+function obs.obs_data_get_int(data, key)
+    local value = obs.obs_data_get_double(data, key)
+    if value < 0 then return ceil(value) end
+    return floor(value)
+end
+function obs.obs_data_get_bool(data, key)
+    return read(data, key) == true
+end
+
+local function set_value(data, key, value)
+    if data then data.values[key] = value end
+end
+local function set_default(data, key, value)
+    if data then data.defaults[key] = value end
+end
+obs.obs_data_set_string, obs.obs_data_set_int = set_value, set_value
+obs.obs_data_set_double, obs.obs_data_set_bool = set_value, set_value
+obs.obs_data_set_default_string, obs.obs_data_set_default_int = set_default, set_default
+obs.obs_data_set_default_double, obs.obs_data_set_default_bool = set_default, set_default
+
+local function add_property(properties, kind, name, label, property)
+    property = property or {}
+    property.kind, property.name, property.label = kind, name, label
+    if properties then properties.list[#properties.list + 1] = property end
+    return property
+end
+
+function obs.obs_properties_create() return { list = {} } end
+function obs.obs_properties_add_bool(properties, name, label)
+    return add_property(properties, "bool", name, label)
+end
+function obs.obs_properties_add_int(properties, name, label, minimum, maximum, step)
+    return add_property(properties, "int", name, label, { min = minimum, max = maximum, step = step })
+end
+obs.obs_properties_add_int_slider = obs.obs_properties_add_int
+function obs.obs_properties_add_float(properties, name, label, minimum, maximum, step)
+    return add_property(properties, "float", name, label, { min = minimum, max = maximum, step = step })
+end
+obs.obs_properties_add_float_slider = obs.obs_properties_add_float
+function obs.obs_properties_add_text(properties, name, label)
+    return add_property(properties, "text", name, label)
+end
+function obs.obs_properties_add_list(properties, name, label)
+    return add_property(properties, "list", name, label, { options = {} })
+end
+function obs.obs_properties_add_color(properties, name, label)
+    return add_property(properties, "color", name, label)
+end
+function obs.obs_properties_add_path(properties, name, label, path_type, filter)
+    return add_property(properties, "path", name, label, { filter = filter })
+end
+function obs.obs_properties_add_button(properties, name, label, callback)
+    buttons[name] = callback
+    return add_property(properties, "button", name, label)
+end
+local function add_option(property, label, value)
+    if property and property.options then
+        property.options[#property.options + 1] = { label = label, value = value }
+    end
+end
+obs.obs_property_list_add_string = add_option
+obs.obs_property_list_add_int = add_option
+obs.obs_property_list_add_float = add_option
+function obs.obs_property_list_clear(property)
+    if property and property.options then property.options = {} end
+end
+function obs.obs_property_set_long_description() end
+
+obslua = obs
+script_log = obs.script_log
+timer_add = obs.timer_add
+timer_remove = obs.timer_remove
+
+local function property_list()
+    if type(last_properties) == "table" then return last_properties.list end
+    return {}
+end
+
+local function scalars(source, into)
+    for key, value in pairs(source) do
+        local kind = type(value)
+        if kind == "boolean" or kind == "number" or kind == "string" then
+            into[key] = value
+        end
+    end
+    return into
+end
+
+function __bobs_run(hook)
+    local callback = _G[hook]
+    if type(callback) == "function" then callback(settings) end
+end
+function __bobs_description()
+    if type(script_description) == "function" then return script_description() end
+    return ""
+end
+function __bobs_properties()
+    if type(script_properties) == "function" then
+        buttons = {}
+        last_properties = script_properties()
+    end
+    return property_list()
+end
+function __bobs_press(name)
+    local callback = resolve(buttons[name])
+    if callback then
+        local pressed = nil
+        local list = property_list()
+        for index = 1, #list do
+            if list[index].name == name then pressed = list[index] end
+        end
+        callback(last_properties, pressed)
+    end
+    return property_list()
+end
+function __bobs_fire(id)
+    local callback = timers[id]
+    if callback then
+        current_timer = id
+        resolve(callback)()
+        current_timer = nil
+    end
+end
+function __bobs_hotkey(id)
+    local callback = resolve(hotkeys[id])
+    if callback then
+        callback(true)
+        callback(false)
+    end
+end
+function __bobs_apply(values)
+    scalars(values, settings.values)
+end
+function __bobs_values()
+    return scalars(settings.values, {})
+end
+function __bobs_settings()
+    return scalars(settings.values, scalars(settings.defaults, {}))
+end
+"#
+
+@derive(Eq, Show)
+pub struct SourceState {
+    pub name: str
+    pub enabled: bool
+    pub muted: bool
+    pub volume: f64
+}
+
+@derive(Eq, Show)
+pub struct SceneItemState {
+    pub source: str
+    pub visible: bool
+}
+
+pub struct SceneState {
+    pub name: str
+    pub items: Vec<SceneItemState>
+}
+
+pub struct EngineState {
+    pub scenes: Vec<SceneState>
+    pub sources: Vec<SourceState>
+    pub current_scene: str
+    pub recording: bool
+    pub streaming: bool
+    pub replay_buffer: bool
+}
+
+@derive(Eq, Show)
+pub enum ScriptCommand {
+    SetCurrentScene { scene: str },
+    StartRecording,
+    StopRecording,
+    StartStreaming,
+    StopStreaming,
+    SaveReplayBuffer,
+    SetSourceEnabled { source: str, enabled: bool },
+    SetSourceMuted { source: str, muted: bool },
+    SetSourceVolume { source: str, volume: f64 },
+    SetSceneItemVisible { scene: str, source: str, visible: bool },
+}
+
+@derive(Eq, Show)
+pub enum SettingValue {
+    Bool(bool),
+    Number(f64),
+    Text(str),
+}
+
+@derive(Eq, Show)
+pub struct Setting {
+    pub name: str
+    pub value: SettingValue
+}
+
+@derive(Eq, Show)
+pub struct ListOption {
+    pub label: str
+    pub value: SettingValue
+}
+
+pub enum PropertyKind {
+    Bool,
+    Int { min: i64, max: i64, step: i64 },
+    Float { min: f64, max: f64, step: f64 },
+    Text,
+    List { options: Vec<ListOption> },
+    Button,
+    Color,
+    Path { filter: str },
+}
+
+pub struct ScriptProperty {
+    pub name: str
+    pub label: str
+    pub kind: PropertyKind
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScriptErrorKind {
+    Syntax,
+    Runtime,
+    Limit,
+    Host,
+    UnknownScript,
+    Suspended,
+    Capacity,
+}
+
+@derive(Show)
+pub struct ScriptError {
+    pub kind: ScriptErrorKind
+    pub script: str
+    pub message: str
+}
+
+pub fn EngineState.empty() -> EngineState {
+    EngineState {
+        scenes: [],
+        sources: [],
+        current_scene: "",
+        recording: false,
+        streaming: false,
+        replay_buffer: false,
+    }
+}
+
+priv fn scene_index(engine: EngineState, name: str) -> Option<u64> {
+    for index in 0..engine.scenes.len() {
+        if engine.scenes[index].name == name {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn source_index(engine: EngineState, name: str) -> Option<u64> {
+    for index in 0..engine.sources.len() {
+        if engine.sources[index].name == name {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn item_visibility(engine: EngineState, scene: str, source: str) -> Option<bool> {
+    let .Some(found) = scene_index(engine, scene) else {
+        return .None
+    }
+    for index in 0..engine.scenes[found].items.len() {
+        if engine.scenes[found].items[index].source == source {
+            return .Some(engine.scenes[found].items[index].visible)
+        }
+    }
+    .None
+}
+
+priv fn predict(mut engine: EngineState, command: ScriptCommand) {
+    match command {
+        .SetCurrentScene { scene } => {
+            if scene_index(engine, scene).is_some() {
+                engine.current_scene = scene.clone()
+            }
+        },
+        .SetSourceEnabled { source, enabled } => {
+            if source_index(engine, source) is .Some(found) {
+                engine.sources[found].enabled = enabled
+            }
+        },
+        .SetSourceMuted { source, muted } => {
+            if source_index(engine, source) is .Some(found) {
+                engine.sources[found].muted = muted
+            }
+        },
+        .SetSourceVolume { source, volume } => {
+            if source_index(engine, source) is .Some(found) {
+                engine.sources[found].volume = volume
+            }
+        },
+        .SetSceneItemVisible { scene, source, visible } => {
+            if scene_index(engine, scene) is .Some(found) {
+                for index in 0..engine.scenes[found].items.len() {
+                    if engine.scenes[found].items[index].source == source {
+                        engine.scenes[found].items[index].visible = visible
+                    }
+                }
+            }
+        },
+        .StartRecording => {},
+        .StopRecording => {},
+        .StartStreaming => {},
+        .StopStreaming => {},
+        .SaveReplayBuffer => {},
+    }
+}
+
+priv enum ScriptEffect {
+    Command(ScriptCommand),
+    AddTimer { callback: i64, interval_ms: u64 },
+    RemoveTimer { callback: i64 },
+    RegisterHotkey { id: str, description: str },
+}
+
+priv struct Session {
+    pub script: str
+    pub engine: EngineState
+    pub logs: LogRing
+    pub effects: Vec<ScriptEffect>
+    pub timers: Vec<i64>
+    pub hotkeys: Vec<str>
+}
+
+priv fn Session.empty() -> Session {
+    Session {
+        script: "",
+        engine: EngineState.empty(),
+        logs: LogRing.empty(),
+        effects: [],
+        timers: [],
+        hotkeys: [],
+    }
+}
+
+priv fn Session.log(mut session: Session, level: i64, message: str) {
+    session.logs.push(session.script, level, message)
+}
+
+priv fn Session.record(mut session: Session, move effect: ScriptEffect) fails { lua.Error } {
+    if session.effects.len() >= MAX_EFFECTS_PER_CALL {
+        fail lua.Error { kind: .Limit, message: "script exceeded the host effect limit for one call" }
+    }
+    session.effects.push(move effect)
+}
+
+priv fn Session.command(mut session: Session, move command: ScriptCommand) fails { lua.Error } {
+    predict(mut session.engine, command)
+    session.record(.Command(move command))?
+}
+
+priv fn Session.add_timer(mut session: Session, callback: i64, interval_ms: u64) fails { lua.Error } {
+    if !session.timers.contains(callback) {
+        if session.timers.len() >= MAX_TIMERS_PER_SCRIPT {
+            fail lua.Error.host("obslua: too many timers")
+        }
+        session.timers.push(callback)
+    }
+    session.record(.AddTimer { callback, interval_ms })?
+}
+
+priv fn Session.remove_timer(mut session: Session, callback: i64) fails { lua.Error } {
+    let kept: Vec<i64> = []
+    for index in 0..session.timers.len() {
+        if session.timers[index] != callback {
+            kept.push(session.timers[index])
+        }
+    }
+    session.timers = move kept
+    session.record(.RemoveTimer { callback })?
+}
+
+priv fn Session.register_hotkey(mut session: Session, id: str, description: str) fails { lua.Error } {
+    let known = false
+    for index in 0..session.hotkeys.len() {
+        if session.hotkeys[index] == id {
+            known = true
+        }
+    }
+    if !known {
+        if session.hotkeys.len() >= MAX_HOTKEYS_PER_SCRIPT {
+            fail lua.Error.host("obslua: too many hotkeys")
+        }
+        session.hotkeys.push(id.clone())
+    }
+    session.record(.RegisterHotkey { id: id.clone(), description: description.clone() })?
+}
+
+priv fn text_argument(args: [lua.Value], position: u64) -> str fails { lua.Error } {
+    if position < args.len() {
+        if lua.Value.to_str(args[position]) is .Some(text) {
+            return text
+        }
+    }
+    fail lua.Error.host("obslua: expected a string argument")
+}
+
+priv fn name_argument(args: [lua.Value], position: u64) -> str fails { lua.Error } {
+    let name = text_argument(args, position)?
+    if name.len() > MAX_NAME_BYTES {
+        fail lua.Error.host("obslua: name is too long")
+    }
+    name
+}
+
+priv fn number_argument(args: [lua.Value], position: u64) -> f64 fails { lua.Error } {
+    if position < args.len() {
+        if lua.Value.as_num(args[position]) is .Some(number) {
+            if std.f64.is_finite(number) {
+                return number
+            }
+        }
+    }
+    fail lua.Error.host("obslua: expected a finite number argument")
+}
+
+priv fn integer_argument(args: [lua.Value], position: u64) -> i64 fails { lua.Error } {
+    std.num.clamp(number_argument(args, position)?, -9.0e18, 9.0e18).to_i64()
+}
+
+priv fn flag_argument(args: [lua.Value], position: u64) -> bool fails { lua.Error } {
+    if position < args.len() {
+        if lua.Value.as_bool(args[position]) is .Some(flag) {
+            return flag
+        }
+    }
+    fail lua.Error.host("obslua: expected a boolean argument")
+}
+
+priv fn name_list(names: Vec<str>) -> lua.Value {
+    let entries: Vec<lua.Entry> = []
+    for index in 0..names.len() {
+        entries.push(lua.Entry {
+            key: lua.Value.from_i64((index + 1).to_i64()),
+            value: lua.Value.from_str(names[index]),
+        })
+    }
+    .Table(move entries)
+}
+
+priv fn serve(mut session: Session, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    let operation = text_argument(args, 0)?
+    match operation {
+        "log" => {
+            let level = integer_argument(args, 1)?
+            let message = text_argument(args, 2)?
+            session.log(level, message)
+            []
+        },
+        "timer_add" => {
+            let callback = integer_argument(args, 1)?
+            let interval = std.num.clamp(number_argument(args, 2)?, 1.0, 86_400_000.0)
+            session.add_timer(callback, interval.to_u64())?
+            []
+        },
+        "timer_remove" => {
+            session.remove_timer(integer_argument(args, 1)?)?
+            []
+        },
+        "hotkey_register" => {
+            let id = name_argument(args, 1)?
+            let description = name_argument(args, 2)?
+            session.register_hotkey(id, description)?
+            []
+        },
+        "scene_names" => {
+            let names: Vec<str> = []
+            for index in 0..session.engine.scenes.len() {
+                names.push(session.engine.scenes[index].name.clone())
+            }
+            [name_list(names)]
+        },
+        "source_names" => {
+            let names: Vec<str> = []
+            for index in 0..session.engine.sources.len() {
+                names.push(session.engine.sources[index].name.clone())
+            }
+            [name_list(names)]
+        },
+        "current_scene" => [lua.Value.from_str(session.engine.current_scene)],
+        "recording_active" => [.Bool(session.engine.recording)],
+        "streaming_active" => [.Bool(session.engine.streaming)],
+        "replay_buffer_active" => [.Bool(session.engine.replay_buffer)],
+        "recording_start" => {
+            session.command(.StartRecording)?
+            []
+        },
+        "recording_stop" => {
+            session.command(.StopRecording)?
+            []
+        },
+        "streaming_start" => {
+            session.command(.StartStreaming)?
+            []
+        },
+        "streaming_stop" => {
+            session.command(.StopStreaming)?
+            []
+        },
+        "replay_buffer_save" => {
+            session.command(.SaveReplayBuffer)?
+            []
+        },
+        "set_current_scene" => {
+            let scene = name_argument(args, 1)?
+            session.command(.SetCurrentScene { scene: move scene })?
+            []
+        },
+        "source_exists" => {
+            let name = name_argument(args, 1)?
+            [.Bool(source_index(session.engine, name).is_some() || scene_index(session.engine, name).is_some())]
+        },
+        "is_scene" => {
+            let name = name_argument(args, 1)?
+            [.Bool(scene_index(session.engine, name).is_some())]
+        },
+        "set_enabled" => {
+            let source = name_argument(args, 1)?
+            let enabled = flag_argument(args, 2)?
+            session.command(.SetSourceEnabled { source: move source, enabled })?
+            []
+        },
+        "set_muted" => {
+            let source = name_argument(args, 1)?
+            let muted = flag_argument(args, 2)?
+            session.command(.SetSourceMuted { source: move source, muted })?
+            []
+        },
+        "set_volume" => {
+            let source = name_argument(args, 1)?
+            let volume = std.num.max(number_argument(args, 2)?, 0.0)
+            session.command(.SetSourceVolume { source: move source, volume })?
+            []
+        },
+        "enabled" => {
+            let found = source_index(session.engine, name_argument(args, 1)?)
+            [.Bool(if found is .Some(index) { session.engine.sources[index].enabled } else { false })]
+        },
+        "muted" => {
+            let found = source_index(session.engine, name_argument(args, 1)?)
+            [.Bool(if found is .Some(index) { session.engine.sources[index].muted } else { false })]
+        },
+        "volume" => {
+            let found = source_index(session.engine, name_argument(args, 1)?)
+            [.Num(if found is .Some(index) { session.engine.sources[index].volume } else { 0.0 })]
+        },
+        "has_item" => {
+            let scene = name_argument(args, 1)?
+            let source = name_argument(args, 2)?
+            [.Bool(item_visibility(session.engine, scene, source).is_some())]
+        },
+        "item_visible" => {
+            let scene = name_argument(args, 1)?
+            let source = name_argument(args, 2)?
+            [.Bool(item_visibility(session.engine, scene, source) ?? false)]
+        },
+        "set_item_visible" => {
+            let scene = name_argument(args, 1)?
+            let source = name_argument(args, 2)?
+            let visible = flag_argument(args, 3)?
+            session.command(.SetSceneItemVisible { scene: move scene, source: move source, visible })?
+            []
+        },
+        _ => fail lua.Error.host("obslua: unknown host operation"),
+    }
+}
+
+priv service SessionOutbox {
+    fn finish() -> Session
+}
+
+priv layer ScriptHost(move initial: Session): lua.Host, SessionOutbox {
+    let cell: std.sync.Mutex<Session> = std.sync.Mutex.new(move initial)
+
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        if name != HOST_FUNCTION {
+            fail lua.Error.host("obslua: unknown host function")
+        }
+        std.sync.Mutex.with(cell) { mut session => serve(mut session, args)? }
+    }
+    fn print(line: str) {
+        std.sync.Mutex.with(cell) { mut session => session.log(300, line) }
+    }
+    fn finish() -> Session {
+        std.sync.Mutex.with(cell) { mut session => std.mem.replace(mut session, Session.empty()) }
+    }
+}
+
+priv struct LogRing {
+    pub lines: Vec<str>
+    pub oldest: u64
+}
+
+priv fn LogRing.empty() -> LogRing {
+    LogRing { lines: [], oldest: 0 }
+}
+
+priv fn LogRing.push(mut ring: LogRing, script: str, level: i64, message: str) {
+    let label = if level <= 100 {
+        "error"
+    } else if level <= 200 {
+        "warning"
+    } else if level <= 300 {
+        "info"
+    } else {
+        "debug"
+    }
+    let line = "[$script] $label: $message"
+    if line.len() > MAX_LOG_LINE_BYTES {
+        let end = line.floor_char_boundary(MAX_LOG_LINE_BYTES)
+        line = line[0..end].clone()
+    }
+    if ring.lines.len() < MAX_LOG_LINES {
+        ring.lines.push(move line)
+    } else {
+        ring.lines[ring.oldest] = move line
+        ring.oldest = (ring.oldest + 1) % MAX_LOG_LINES
+    }
+}
+
+priv fn LogRing.drain(mut ring: LogRing) -> Vec<str> {
+    let drained: Vec<str> = []
+    let count = ring.lines.len()
+    for offset in 0..count {
+        drained.push(ring.lines[(ring.oldest + offset) % count].clone())
+    }
+    ring.lines.clear()
+    ring.oldest = 0
+    drained
+}
+
+priv struct Outbox {
+    pub commands: Vec<ScriptCommand>
+    pub logs: LogRing
+}
+
+@derive(Copy)
+priv struct Timer {
+    pub callback: i64
+    pub interval_ms: u64
+    pub elapsed_ms: u64
+}
+
+priv struct Hotkey {
+    pub id: str
+    pub description: str
+}
+
+pub struct ScriptInstance {
+    priv id: u64
+    priv name: str
+    priv vm: lua.Vm
+    priv description: str
+    priv properties: Vec<ScriptProperty>
+    priv timers: Vec<Timer>
+    priv hotkeys: Vec<Hotkey>
+    priv has_tick: bool
+    priv suspended: bool
+}
+
+pub struct ScriptManager {
+    priv engine: EngineState
+    priv outbox: Outbox
+    priv scripts: Vec<ScriptInstance>
+    priv prelude: lua.Chunk
+    priv next_id: u64
+}
+
+priv enum Target {
+    Chunk(lua.Chunk),
+    Function { name: str, args: Vec<lua.Value> },
+}
+
+priv fn sandbox_limits(max_steps: u64) -> lua.Limits {
+    lua.Limits {
+        max_steps,
+        max_depth: MAX_CALL_DEPTH,
+        max_tables: MAX_TABLES,
+        max_mem_bytes: MAX_MEMORY_BYTES,
+    }
+}
+
+priv fn lifecycle_limits() -> lua.Limits {
+    sandbox_limits(LIFECYCLE_STEPS)
+}
+
+priv fn frame_limits() -> lua.Limits {
+    sandbox_limits(FRAME_STEPS)
+}
+
+priv fn script_error(kind: ScriptErrorKind, script: str, message: str) -> ScriptError {
+    ScriptError { kind, script: script.clone(), message: message.clone() }
+}
+
+priv fn from_lua_error(script: str, error: lua.Error) -> ScriptError {
+    let kind: ScriptErrorKind = match error.kind {
+        .Syntax => .Syntax,
+        .Runtime => .Runtime,
+        .Limit => .Limit,
+        .Host => .Host,
+    }
+    script_error(kind, script, error.message)
+}
+
+priv fn call_target(name: str, move args: Vec<lua.Value>) -> Target {
+    .Function { name: name.clone(), args: move args }
+}
+
+priv fn hook_target(hook: str) -> Target {
+    call_target("__bobs_run", [lua.Value.from_str(hook)])
+}
+
+priv fn timer_index(timers: Vec<Timer>, callback: i64) -> Option<u64> {
+    for index in 0..timers.len() {
+        if timers[index].callback == callback {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn remove_timer(mut timers: Vec<Timer>, callback: i64) {
+    let kept: Vec<Timer> = []
+    for index in 0..timers.len() {
+        if timers[index].callback != callback {
+            kept.push(timers[index])
+        }
+    }
+    timers = move kept
+}
+
+priv fn has_hotkey(hotkeys: Vec<Hotkey>, id: str) -> bool {
+    for index in 0..hotkeys.len() {
+        if hotkeys[index].id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn timer_callbacks(timers: Vec<Timer>) -> Vec<i64> {
+    let callbacks: Vec<i64> = []
+    for index in 0..timers.len() {
+        callbacks.push(timers[index].callback)
+    }
+    callbacks
+}
+
+priv fn hotkey_ids(hotkeys: Vec<Hotkey>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for index in 0..hotkeys.len() {
+        ids.push(hotkeys[index].id.clone())
+    }
+    ids
+}
+
+priv fn settle(mut instance: ScriptInstance, mut outbox: Outbox, move effects: Vec<ScriptEffect>) {
+    for effect in move effects {
+        match effect {
+            .Command(command) => {
+                if outbox.commands.len() < MAX_PENDING_COMMANDS {
+                    outbox.commands.push(command)
+                } else {
+                    outbox.logs.push(instance.name, 200, "command queue full, command dropped")
+                }
+            },
+            .AddTimer { callback, interval_ms } => {
+                if timer_index(instance.timers, callback) is .Some(found) {
+                    instance.timers[found].interval_ms = interval_ms
+                    instance.timers[found].elapsed_ms = 0
+                } else {
+                    instance.timers.push(Timer { callback, interval_ms, elapsed_ms: 0 })
+                }
+            },
+            .RemoveTimer { callback } => remove_timer(mut instance.timers, callback),
+            .RegisterHotkey { id, description } => {
+                if !has_hotkey(instance.hotkeys, id) {
+                    instance.hotkeys.push(Hotkey { id: id.clone(), description: description.clone() })
+                }
+            },
+        }
+    }
+}
+
+priv fn invoke(
+    mut instance: ScriptInstance,
+    mut engine: EngineState,
+    mut outbox: Outbox,
+    target: Target,
+    limits: lua.Limits,
+) -> lua.Value fails { ScriptError } {
+    instance.vm.set_limits(limits)
+    let session = Session {
+        script: instance.name.clone(),
+        engine: std.mem.replace(mut engine, EngineState.empty()),
+        logs: std.mem.replace(mut outbox.logs, LogRing.empty()),
+        effects: [],
+        timers: timer_callbacks(instance.timers),
+        hotkeys: hotkey_ids(instance.hotkeys),
+    }
+    let result: Result<lua.Value, lua.Error> = provide { ScriptHost(move session) } {
+        let outcome: Result<lua.Value, lua.Error> = match target {
+            .Chunk(chunk) => try instance.vm.run_with_host(chunk),
+            .Function { name, args } => try instance.vm.call_with_host(name, args),
+        }
+        let finished = SessionOutbox.finish()
+        engine = std.mem.replace(mut finished.engine, EngineState.empty())
+        outbox.logs = std.mem.replace(mut finished.logs, LogRing.empty())
+        settle(mut instance, mut outbox, std.mem.take(mut finished.effects))
+        outcome
+    }
+    let _ = instance.vm.take_output()
+    instance.vm.collect()
+    match result {
+        .Ok(value) => value,
+        .Err(error) => {
+            if error.kind == .Limit {
+                instance.suspended = true
+            }
+            fail from_lua_error(instance.name, error)
+        },
+    }
+}
+
+priv fn invoke_logged(
+    mut instance: ScriptInstance,
+    mut engine: EngineState,
+    mut outbox: Outbox,
+    target: Target,
+    limits: lua.Limits,
+) {
+    let outcome: Result<lua.Value, ScriptError> = try invoke(mut instance, mut engine, mut outbox, target, limits)
+    if outcome is .Err(error) {
+        outbox.logs.push(instance.name, 100, error.message)
+        if instance.suspended {
+            outbox.logs.push(instance.name, 100, "script suspended until reload")
+        }
+    }
+}
+
+priv fn setting_value(value: lua.Value) -> Option<SettingValue> {
+    match value {
+        .Bool(flag) => .Some(.Bool(flag)),
+        .Num(number) => .Some(.Number(number)),
+        .Str(_) => {
+            let .Some(text) = lua.Value.to_str(value) else {
+                return .None
+            }
+            .Some(.Text(move text))
+        },
+        .Nil => .None,
+        .Table(_) => .None,
+        .Function => .None,
+    }
+}
+
+priv fn lua_value(value: SettingValue) -> lua.Value {
+    match value {
+        .Bool(flag) => .Bool(flag),
+        .Number(number) => .Num(number),
+        .Text(text) => lua.Value.from_str(text),
+    }
+}
+
+priv fn settings_table(settings: [Setting]) -> lua.Value {
+    let entries: Vec<lua.Entry> = []
+    for index in 0..settings.len() {
+        entries.push(lua.Entry {
+            key: lua.Value.from_str(settings[index].name),
+            value: lua_value(settings[index].value),
+        })
+    }
+    .Table(move entries)
+}
+
+priv fn parse_settings(table: lua.Value) -> Vec<Setting> {
+    let settings: Vec<Setting> = []
+    if table is .Table(entries) {
+        for index in 0..entries.len() {
+            let .Some(name) = lua.Value.to_str(entries[index].key) else {
+                continue
+            }
+            if setting_value(entries[index].value) is .Some(value) {
+                settings.push(Setting { name: move name, value: move value })
+            }
+        }
+    }
+    settings
+}
+
+priv fn text_field(table: lua.Value, key: str) -> str {
+    let .Some(field) = lua.Value.get_view(table, key) else {
+        return ""
+    }
+    lua.Value.to_str(field) ?? ""
+}
+
+priv fn number_field(table: lua.Value, key: str) -> f64 {
+    let .Some(field) = lua.Value.get_view(table, key) else {
+        return 0.0
+    }
+    let number = lua.Value.as_num(field) ?? 0.0
+    if std.f64.is_finite(number) { number } else { 0.0 }
+}
+
+priv fn integer_field(table: lua.Value, key: str) -> i64 {
+    std.num.clamp(number_field(table, key), -9.0e18, 9.0e18).to_i64()
+}
+
+priv fn parse_options(property: lua.Value) -> Vec<ListOption> {
+    let options: Vec<ListOption> = []
+    let .Some(table) = lua.Value.get_view(property, "options") else {
+        return options
+    }
+    if table is .Table(entries) {
+        for index in 0..entries.len() {
+            let .Some(value) = lua.Value.get_view(entries[index].value, "value") else {
+                continue
+            }
+            if setting_value(value) is .Some(parsed) {
+                options.push(ListOption { label: text_field(entries[index].value, "label"), value: move parsed })
+            }
+        }
+    }
+    options
+}
+
+priv fn parse_property_kind(property: lua.Value) -> Option<PropertyKind> {
+    let kind = text_field(property, "kind")
+    match kind {
+        "bool" => .Some(.Bool),
+        "int" => .Some(.Int {
+            min: integer_field(property, "min"),
+            max: integer_field(property, "max"),
+            step: integer_field(property, "step"),
+        }),
+        "float" => .Some(.Float {
+            min: number_field(property, "min"),
+            max: number_field(property, "max"),
+            step: number_field(property, "step"),
+        }),
+        "text" => .Some(.Text),
+        "list" => .Some(.List { options: parse_options(property) }),
+        "button" => .Some(.Button),
+        "color" => .Some(.Color),
+        "path" => .Some(.Path { filter: text_field(property, "filter") }),
+        _ => .None,
+    }
+}
+
+priv fn parse_properties(table: lua.Value) -> Vec<ScriptProperty> {
+    let properties: Vec<ScriptProperty> = []
+    if table is .Table(entries) {
+        for index in 0..entries.len() {
+            if parse_property_kind(entries[index].value) is .Some(kind) {
+                properties.push(ScriptProperty {
+                    name: text_field(entries[index].value, "name"),
+                    label: text_field(entries[index].value, "label"),
+                    kind: move kind,
+                })
+            }
+        }
+    }
+    properties
+}
+
+priv fn boot(
+    mut instance: ScriptInstance,
+    mut engine: EngineState,
+    mut outbox: Outbox,
+    prelude: lua.Chunk,
+    chunk: lua.Chunk,
+    user_values: [Setting],
+) fails { ScriptError } {
+    let limits = lifecycle_limits()
+    let registered: Result<(), lua.Error> = try instance.vm.register_fn(HOST_FUNCTION)
+    if registered is .Err(error) {
+        fail from_lua_error(instance.name, error)
+    }
+    let _ = invoke(mut instance, mut engine, mut outbox, .Chunk(prelude.clone()), limits)?
+    let _ = invoke(mut instance, mut engine, mut outbox, .Chunk(chunk.clone()), limits)?
+    let apply = call_target("__bobs_apply", [settings_table(user_values)])
+    let _ = invoke(mut instance, mut engine, mut outbox, apply, limits)?
+    let _ = invoke(mut instance, mut engine, mut outbox, hook_target("script_defaults"), limits)?
+    let described = invoke(mut instance, mut engine, mut outbox, call_target("__bobs_description", []), limits)?
+    instance.description = lua.Value.to_str(described) ?? ""
+    let declared = invoke(mut instance, mut engine, mut outbox, call_target("__bobs_properties", []), limits)?
+    instance.properties = parse_properties(declared)
+    let _ = invoke(mut instance, mut engine, mut outbox, hook_target("script_load"), limits)?
+    let _ = invoke(mut instance, mut engine, mut outbox, hook_target("script_update"), limits)?
+    let tick: Result<lua.Value, lua.Error> = try instance.vm.get_global("script_tick")
+    match tick {
+        .Ok(value) => instance.has_tick = value is .Function,
+        .Err(error) => fail from_lua_error(instance.name, error),
+    }
+}
+
+priv fn blank_instance(id: u64, name: str) -> ScriptInstance fails { ScriptError } {
+    let created: Result<lua.Vm, lua.Error> = try lua.Vm.with_limits(lifecycle_limits())
+    match created {
+        .Ok(vm) => ScriptInstance {
+            id,
+            name: name.clone(),
+            vm: move vm,
+            description: "",
+            properties: [],
+            timers: [],
+            hotkeys: [],
+            has_tick: false,
+            suspended: false,
+        },
+        .Err(error) => fail from_lua_error(name, error),
+    }
+}
+
+priv fn compile_script(name: str, source: str) -> lua.Chunk fails { ScriptError } {
+    if source.len() > MAX_SOURCE_BYTES {
+        fail script_error(.Capacity, name, "script source is too large")
+    }
+    let compiled: Result<lua.Chunk, lua.Error> = try lua.compile(source, lifecycle_limits())
+    match compiled {
+        .Ok(chunk) => chunk,
+        .Err(error) => fail from_lua_error(name, error),
+    }
+}
+
+pub fn ScriptManager.new() -> ScriptManager fails { ScriptError } {
+    let compiled: Result<lua.Chunk, lua.Error> = try lua.compile(OBSLUA_PRELUDE)
+    match compiled {
+        .Ok(prelude) => ScriptManager {
+            engine: EngineState.empty(),
+            outbox: Outbox { commands: [], logs: LogRing.empty() },
+            scripts: [],
+            prelude: move prelude,
+            next_id: 1,
+        },
+        .Err(error) => fail from_lua_error("obslua", error),
+    }
+}
+
+pub fn ScriptManager.set_engine_state(mut manager: ScriptManager, move state: EngineState) {
+    manager.engine = move state
+}
+
+priv fn ScriptManager.index_of(manager: ScriptManager, id: u64) -> u64 fails { ScriptError } {
+    for index in 0..manager.scripts.len() {
+        if manager.scripts[index].id == id {
+            return index
+        }
+    }
+    fail script_error(.UnknownScript, "", "no loaded script has this id")
+}
+
+priv fn ScriptManager.runnable_index(manager: ScriptManager, id: u64) -> u64 fails { ScriptError } {
+    let index = manager.index_of(id)?
+    if manager.scripts[index].suspended {
+        fail script_error(.Suspended, manager.scripts[index].name, "script is suspended until reload")
+    }
+    index
+}
+
+pub fn ScriptManager.load_script(mut manager: ScriptManager, name: str, source: str) -> u64 fails { ScriptError } {
+    if manager.scripts.len() >= MAX_SCRIPTS {
+        fail script_error(.Capacity, name, "too many scripts are loaded")
+    }
+    let chunk = compile_script(name, source)?
+    let id = manager.next_id
+    let instance = blank_instance(id, name)?
+    boot(mut instance, mut manager.engine, mut manager.outbox, manager.prelude, chunk, [])?
+    manager.next_id += 1
+    manager.scripts.push(move instance)
+    id
+}
+
+pub fn ScriptManager.unload_script(mut manager: ScriptManager, id: u64) fails { ScriptError } {
+    let index = manager.index_of(id)?
+    let removed = try manager.scripts.remove(index)
+    let .Ok(instance) = move removed else {
+        fail script_error(.UnknownScript, "", "no loaded script has this id")
+    }
+    if !instance.suspended {
+        invoke_logged(mut instance, mut manager.engine, mut manager.outbox, hook_target("script_unload"), lifecycle_limits())
+    }
+}
+
+pub fn ScriptManager.reload_script(mut manager: ScriptManager, id: u64, source: str) fails { ScriptError } {
+    let index = manager.index_of(id)?
+    let name = manager.scripts[index].name.clone()
+    let chunk = compile_script(name, source)?
+    let fresh = blank_instance(id, name)?
+    let old = std.mem.replace(mut manager.scripts[index], move fresh)
+    let exported: Result<lua.Value, ScriptError> = try invoke(
+        mut old,
+        mut manager.engine,
+        mut manager.outbox,
+        call_target("__bobs_values", []),
+        lifecycle_limits(),
+    )
+    let user_values: Vec<Setting> = match exported {
+        .Ok(table) => parse_settings(table),
+        .Err(error) => {
+            manager.outbox.logs.push(name, 200, "settings were lost on reload: ${error.message}")
+            []
+        },
+    }
+    if !old.suspended {
+        invoke_logged(mut old, mut manager.engine, mut manager.outbox, hook_target("script_unload"), lifecycle_limits())
+    }
+    let booted: Result<(), ScriptError> = try boot(
+        mut manager.scripts[index],
+        mut manager.engine,
+        mut manager.outbox,
+        manager.prelude,
+        chunk,
+        user_values,
+    )
+    if booted is .Err(error) {
+        manager.scripts[index].suspended = true
+        fail error
+    }
+}
+
+pub fn ScriptManager.apply_settings(mut manager: ScriptManager, id: u64, settings: [Setting]) fails { ScriptError } {
+    let index = manager.runnable_index(id)?
+    let apply = call_target("__bobs_apply", [settings_table(settings)])
+    let _ = invoke(mut manager.scripts[index], mut manager.engine, mut manager.outbox, apply, lifecycle_limits())?
+    let update = hook_target("script_update")
+    let _ = invoke(mut manager.scripts[index], mut manager.engine, mut manager.outbox, update, lifecycle_limits())?
+}
+
+pub fn ScriptManager.settings(mut manager: ScriptManager, id: u64) -> Vec<Setting> fails { ScriptError } {
+    let index = manager.runnable_index(id)?
+    let export = call_target("__bobs_settings", [])
+    let table = invoke(mut manager.scripts[index], mut manager.engine, mut manager.outbox, export, lifecycle_limits())?
+    parse_settings(table)
+}
+
+pub fn ScriptManager.press_button(mut manager: ScriptManager, id: u64, property: str) fails { ScriptError } {
+    let index = manager.runnable_index(id)?
+    let press = call_target("__bobs_press", [lua.Value.from_str(property)])
+    let table = invoke(mut manager.scripts[index], mut manager.engine, mut manager.outbox, press, lifecycle_limits())?
+    manager.scripts[index].properties = parse_properties(table)
+}
+
+priv fn tick_instance(mut instance: ScriptInstance, mut engine: EngineState, mut outbox: Outbox, elapsed_ms: u64) {
+    if instance.has_tick {
+        let seconds = elapsed_ms.to_f64() / 1000.0
+        let target = call_target("script_tick", [.Num(seconds)])
+        invoke_logged(mut instance, mut engine, mut outbox, target, frame_limits())
+    }
+    let due: Vec<i64> = []
+    for timer in mut instance.timers {
+        timer.elapsed_ms += elapsed_ms
+        if timer.elapsed_ms >= timer.interval_ms {
+            timer.elapsed_ms = 0
+            due.push(timer.callback)
+        }
+    }
+    for index in 0..due.len() {
+        if instance.suspended {
+            break
+        }
+        if timer_index(instance.timers, due[index]).is_some() {
+            let target = call_target("__bobs_fire", [lua.Value.from_i64(due[index])])
+            invoke_logged(mut instance, mut engine, mut outbox, target, frame_limits())
+        }
+    }
+}
+
+pub fn ScriptManager.tick(mut manager: ScriptManager, elapsed_ms: u64) {
+    for index in 0..manager.scripts.len() {
+        if !manager.scripts[index].suspended {
+            tick_instance(mut manager.scripts[index], mut manager.engine, mut manager.outbox, elapsed_ms)
+        }
+    }
+}
+
+pub fn ScriptManager.trigger_hotkey(mut manager: ScriptManager, hotkey: str) -> u64 {
+    let triggered: u64 = 0
+    for index in 0..manager.scripts.len() {
+        if !manager.scripts[index].suspended && has_hotkey(manager.scripts[index].hotkeys, hotkey) {
+            let target = call_target("__bobs_hotkey", [lua.Value.from_str(hotkey)])
+            invoke_logged(mut manager.scripts[index], mut manager.engine, mut manager.outbox, target, frame_limits())
+            triggered += 1
+        }
+    }
+    triggered
+}
+
+pub fn ScriptManager.drain_commands(mut manager: ScriptManager) -> Vec<ScriptCommand> {
+    std.mem.take(mut manager.outbox.commands)
+}
+
+pub fn ScriptManager.drain_logs(mut manager: ScriptManager) -> Vec<str> {
+    manager.outbox.logs.drain()
+}
+
+pub fn ScriptManager.script_count(manager: ScriptManager) -> u64 {
+    manager.scripts.len()
+}
+
+pub fn ScriptManager.is_suspended(manager: ScriptManager, id: u64) -> bool fails { ScriptError } {
+    manager.scripts[manager.index_of(id)?].suspended
+}
+
+pub fn ScriptManager.description(manager: ScriptManager, id: u64) -> str fails { ScriptError } {
+    manager.scripts[manager.index_of(id)?].description.clone()
+}
+
+pub fn ScriptManager.properties(manager: ScriptManager, id: u64) -> view Vec<ScriptProperty> fails { ScriptError } {
+    manager.scripts[manager.index_of(id)?].properties
+}
+
+pub fn ScriptManager.hotkey_descriptions(manager: ScriptManager) -> Vec<str> {
+    let descriptions: Vec<str> = []
+    for index in 0..manager.scripts.len() {
+        for hotkey in 0..manager.scripts[index].hotkeys.len() {
+            let id = manager.scripts[index].hotkeys[hotkey].id.clone()
+            let description = manager.scripts[index].hotkeys[hotkey].description.clone()
+            descriptions.push("$id: $description")
+        }
+    }
+    descriptions
+}
