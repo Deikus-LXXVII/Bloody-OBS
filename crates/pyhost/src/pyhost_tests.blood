@@ -723,6 +723,96 @@ priv fn refused_kind(mut manager: PyScriptManager, path: str) -> Option<bobs.scr
     }
 }
 
+priv const ESCAPED_STRINGS_AND_OVERWRITE: str = r#"
+import obspython as obs
+
+
+def script_load(settings):
+    obs.script_log(obs.LOG_INFO, "note=%s" % obs.obs_data_get_string(settings, "note"))
+    obs.script_log(obs.LOG_INFO, "prefixed=%s" % obs.obs_data_get_string(settings, "prefixed"))
+    note_array = obs.obs_data_get_array(settings, "note")
+    obs.script_log(obs.LOG_INFO, "note_count=%d" % obs.obs_data_array_count(note_array))
+    obs.obs_data_array_release(note_array)
+    overwritten = obs.obs_data_get_string(settings, "overwritten")
+    obs.script_log(obs.LOG_INFO, "overwritten=%s" % overwritten)
+
+
+def script_save(settings):
+    obs.obs_data_set_string(settings, "note", "bobs-array:[1,2,3]")
+    obs.obs_data_set_string(settings, "prefixed", "bobs-str:literal")
+    arr = obs.obs_data_get_array(settings, "overwritten")
+    arr.items.append({"key": "OBS_KEY_F2"})
+    obs.obs_data_set_array(settings, "overwritten", arr)
+    obs.obs_data_array_release(arr)
+    obs.obs_data_set_string(settings, "overwritten", "bobs-array:[4,5,6]")
+    obs.obs_data_set_string(settings, "flipped", "plain")
+    flipped = obs.obs_data_get_array(settings, "flipped")
+    flipped.items.append({"key": "OBS_KEY_F3"})
+    obs.obs_data_set_array(settings, "flipped", flipped)
+    obs.obs_data_array_release(flipped)
+"#
+
+priv const EXTREME_CONTROL_PROPERTIES: str = r#"
+import obspython as obs
+
+
+def script_properties():
+    for index in range(256):
+        obs.script_log(obs.LOG_DEBUG, "\x01" * 1024)
+    props = obs.obs_properties_create()
+    for prop_index in range(128):
+        chooser = obs.obs_properties_add_list(props, "p%d" % prop_index, "\x01" * 1024, obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_STRING)
+        for opt_index in range(256):
+            obs.obs_property_list_add_string(chooser, "\x01" * 1024, "\x01" * 4096)
+    return props
+"#
+
+priv fn extreme_properties_stay_bounded(mut manager: PyScriptManager) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let started = std.sys.Clock.now()
+    let id = manager.load("extreme.py", EXTREME_CONTROL_PROPERTIES, [])?
+    let properties = manager.properties(id)?
+    let elapsed = std.sys.Clock.now() - started
+    assert properties.len() == 128u64
+    assert elapsed < 10_000_000_000u64
+    manager.unload(id)?
+}
+
+priv fn strings_with_prefixes_and_overwrites_round_trip(mut manager: PyScriptManager) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let first = manager.load("prefixes.py", ESCAPED_STRINGS_AND_OVERWRITE, [])?
+    let _ = manager.drain_logs()
+    let saved = manager.save(first)?
+    assert saved_text(saved.view_of(), "note") == "bobs-str:bobs-array:[1,2,3]"
+    assert saved_text(saved.view_of(), "prefixed") == "bobs-str:bobs-str:literal"
+    assert saved_text(saved.view_of(), "overwritten") == "bobs-str:bobs-array:[4,5,6]"
+    assert saved_text(saved.view_of(), "flipped") == "bobs-array:[{\"key\":\"OBS_KEY_F3\"}]"
+    manager.unload(first)?
+    let reloaded = manager.load("prefixes.py", ESCAPED_STRINGS_AND_OVERWRITE, saved.view_of())?
+    let logs = manager.drain_logs()
+    assert has_log(logs.view_of(), 300i64, "note=bobs-array:[1,2,3]")
+    assert has_log(logs.view_of(), 300i64, "prefixed=bobs-str:literal")
+    assert has_log(logs.view_of(), 300i64, "note_count=0")
+    assert has_log(logs.view_of(), 300i64, "overwritten=bobs-array:[4,5,6]")
+    manager.unload(reloaded)?
+}
+
+test "extreme control-escaped properties and logs stay bounded and fast" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(5_000u64, 5_000u64)?
+        let outcome = try extreme_properties_stay_bounded(mut manager)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+test "prefixed strings and overwritten arrays round trip without collision" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try strings_with_prefixes_and_overwrites_round_trip(mut manager)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
 priv fn unreadable_sources_are_refused(directory: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.test.Asserts } fails { bobs.script.ScriptError } {
     let manager = manager_with(2_000u64, 10_000u64)?
     let oversized = "$directory/oversized.py"
@@ -732,7 +822,7 @@ priv fn unreadable_sources_are_refused(directory: str) needs { std.sys.Process, 
     }
     let written = try std.sys.Fs.write(oversized, std.bytes.Bytes.into_vec(move filler))
     let pipe = "$directory/pipe.py"
-    let piped = make_named_pipe(pipe)
+    let piped = if std.os.windows() { false } else { make_named_pipe(pipe) }
     let long_path = "$directory/"
     for _ in 0u64..bobs.script.MAX_NAME_BYTES {
         long_path.push("p")
@@ -740,15 +830,24 @@ priv fn unreadable_sources_are_refused(directory: str) needs { std.sys.Process, 
     let device = refused_kind(mut manager, "/dev/zero")
     let folder = refused_kind(mut manager, directory)
     let huge = refused_kind(mut manager, oversized)
-    let fifo = if piped { refused_kind(mut manager, pipe) } else { Option<bobs.script.ScriptErrorKind>.Some(.Limit) }
+    let fifo = if !std.os.windows() {
+        refused_kind(mut manager, pipe)
+    } else {
+        Option<bobs.script.ScriptErrorKind>.None
+    }
     let overlong = refused_kind(mut manager, long_path)
     let count = manager.len()
     let errors = manager.close()
     assert written.is_ok() && errors.is_empty() && count == 0u64
-    assert device.is_some()
-    assert folder.is_some()
+    if !std.os.windows() {
+        assert piped
+        assert device is .Some(.Limit)
+        assert fifo is .Some(.Limit)
+    } else {
+        assert device.is_some()
+    }
+    assert folder is .Some(.Limit)
     assert huge is .Some(.Limit)
-    assert fifo is .Some(.Limit)
     assert overlong is .Some(.Limit)
 }
 

@@ -34,7 +34,9 @@ MAX_NAME_BYTES = 1024
 MAX_TEXT_BYTES = 4096
 MAX_REQUEST_BYTES = 8388608
 MAX_REPLY_BYTES = 2097152
+PROPERTY_HEADROOM_BYTES = 65536
 ARRAY_SETTING_PREFIX = "bobs-array:"
+STRING_ESCAPE_PREFIX = "bobs-str:"
 MAX_VOLUME = 20.0
 
 protocol_in = os.fdopen(os.dup(0), "rb")
@@ -64,6 +66,19 @@ def parse_array_setting(text):
     return items if isinstance(items, list) else None
 
 
+def json_size(value):
+    return len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8", "replace"))
+
+
+def encode_string_setting(value):
+    text = clean_text(value)
+    if text.startswith(ARRAY_SETTING_PREFIX) or text.startswith(STRING_ESCAPE_PREFIX):
+        text = STRING_ESCAPE_PREFIX + text
+        if len(text.encode("utf-8", "replace")) > MAX_TEXT_BYTES:
+            raise HostLimit("an escaped string setting is larger than 4096 bytes")
+    return text
+
+
 def finite(value, fallback=0.0):
     try:
         number = float(value)
@@ -80,11 +95,16 @@ def whole(value):
 class Outbox:
     def __init__(self):
         self.logs = []
+        self.log_bytes = 0
         self.commands = []
 
     def log(self, level, message):
-        if len(self.logs) < MAX_LOGS:
-            self.logs.append({"level": whole(level), "message": clean_text(message, MAX_LOG_BYTES)})
+        if len(self.logs) < MAX_LOGS and self.log_bytes < MAX_REPLY_BYTES:
+            entry = {"level": whole(level), "message": clean_text(message, MAX_LOG_BYTES)}
+            size = json_size(entry) + 2
+            if self.log_bytes + size <= MAX_REPLY_BYTES:
+                self.logs.append(entry)
+                self.log_bytes += size
 
     def command(self, kind, name="", scene="", value=0.0, flag=False):
         if len(self.commands) >= MAX_COMMANDS:
@@ -135,6 +155,10 @@ class Data:
             raise HostLimit("setting names must be 1 to 128 bytes")
         if key not in table and len(table) >= MAX_SETTINGS:
             raise HostLimit("too many settings")
+        if table is self.values:
+            self.arrays.pop(key, None)
+        elif table is self.arrays:
+            self.values.pop(key, None)
         table[key] = value
 
     def look(self, name, fallback):
@@ -477,9 +501,12 @@ class Property:
         self.step = finite(step)
         self.path_filter = clean_text(path_filter, MAX_NAME_BYTES)
         self.callback = callback
+        self.owner = None
         self.options = []
+        self.option_sizes = []
+        self.option_calls = 0
 
-    def export(self):
+    def export_head(self):
         return {
             "name": self.name,
             "label": self.label,
@@ -488,19 +515,42 @@ class Property:
             "max": self.maximum,
             "step": self.step,
             "filter": self.path_filter,
-            "options": list(self.options),
+            "options": [],
         }
+
+    def export(self):
+        exported = self.export_head()
+        exported["options"] = list(self.options)
+        return exported
 
 
 class Properties:
     def __init__(self):
         self.entries = []
+        self.meta_bytes = 0
+        self.option_bytes = 0
 
     def add(self, entry):
         if len(self.entries) >= MAX_PROPERTIES:
             raise HostLimit("too many properties")
+        entry.owner = self
+        self.meta_bytes += json_size(entry.export_head()) + 2
         self.entries.append(entry)
         return entry
+
+    def option_budget(self):
+        return max(MAX_REPLY_BYTES - self.meta_bytes - PROPERTY_HEADROOM_BYTES, 0)
+
+    def shrink_options(self):
+        shrunk = False
+        for entry in self.entries:
+            cut = len(entry.options) // 2
+            if cut < len(entry.options):
+                self.option_bytes -= sum(entry.option_sizes[cut:])
+                del entry.options[cut:]
+                del entry.option_sizes[cut:]
+                shrunk = True
+        return shrunk
 
     def find(self, name):
         return next((entry for entry in self.entries if entry.name == name), None)
@@ -551,9 +601,20 @@ def obs_properties_add_button(properties, name, text, callback):
 
 
 def add_option(entry, label, kind, text="", number=0.0, flag=False):
-    if len(entry.options) >= MAX_OPTIONS:
+    if entry.option_calls >= MAX_OPTIONS or len(entry.options) >= MAX_OPTIONS:
         raise HostLimit("too many list options")
-    entry.options.append({"label": clean_text(label, MAX_NAME_BYTES), "kind": kind, "text": text, "number": number, "flag": flag})
+    entry.option_calls += 1
+    option = {"label": clean_text(label, MAX_NAME_BYTES), "kind": kind, "text": text, "number": number, "flag": flag}
+    size = json_size(option) + 2
+    owner = entry.owner
+    if owner is not None:
+        budget = owner.option_budget()
+        while owner.option_bytes + size > budget:
+            if not owner.shrink_options():
+                return max(len(entry.options) - 1, 0)
+        owner.option_bytes += size
+    entry.options.append(option)
+    entry.option_sizes.append(size)
     return len(entry.options) - 1
 
 
@@ -629,20 +690,22 @@ class Script:
     def apply(self, entries):
         for entry in entries:
             kind = entry["kind"]
-            items = parse_array_setting(entry["text"]) if kind == "string" else None
-            if items is not None:
-                self.settings.values.pop(entry["name"], None)
-                self.settings.store(self.settings.arrays, entry["name"], items)
-                continue
-            self.settings.arrays.pop(entry["name"], None)
             if kind == "string":
-                value = entry["text"]
+                text = entry["text"]
+                if text.startswith(STRING_ESCAPE_PREFIX):
+                    self.settings.store(self.settings.values, entry["name"], clean_text(text[len(STRING_ESCAPE_PREFIX):]))
+                    continue
+                items = parse_array_setting(text)
+                if items is not None:
+                    self.settings.store(self.settings.arrays, entry["name"], items)
+                    continue
+                self.settings.store(self.settings.values, entry["name"], text)
             elif kind == "bool":
-                value = entry["flag"]
+                self.settings.store(self.settings.values, entry["name"], entry["flag"])
             else:
                 number = entry["number"]
                 value = int(number) if float(number).is_integer() else number
-            self.settings.store(self.settings.values, entry["name"], value)
+                self.settings.store(self.settings.values, entry["name"], value)
 
     def export_settings(self):
         exported = []
@@ -655,7 +718,7 @@ class Script:
                 item["flag"] = value
             elif isinstance(value, str):
                 item["kind"] = "string"
-                item["text"] = clean_text(value)
+                item["text"] = encode_string_setting(value)
             else:
                 item["number"] = finite(value)
             exported.append(item)
@@ -670,7 +733,35 @@ class Script:
         build = self.hook("script_properties")
         built = build() if build else None
         self.properties = built if isinstance(built, Properties) else Properties()
-        return [entry.export() for entry in self.properties.entries]
+        exported = []
+        option_sizes = []
+        used_meta = 0
+        for entry in self.properties.entries:
+            head = entry.export_head()
+            used_meta += json_size(head) + 2
+            exported.append(head)
+            option_sizes.append([])
+        budget = max(MAX_REPLY_BYTES - used_meta - PROPERTY_HEADROOM_BYTES, 0)
+        used_options = 0
+        for index, entry in enumerate(self.properties.entries):
+            for option in entry.options[:MAX_OPTIONS]:
+                size = json_size(option) + 2
+                while used_options + size > budget:
+                    shrunk = False
+                    for slot in range(len(exported)):
+                        cut = len(exported[slot]["options"]) // 2
+                        if cut < len(exported[slot]["options"]):
+                            used_options -= sum(option_sizes[slot][cut:])
+                            del exported[slot]["options"][cut:]
+                            del option_sizes[slot][cut:]
+                            shrunk = True
+                    if not shrunk:
+                        break
+                if used_options + size <= budget:
+                    exported[index]["options"].append(option)
+                    option_sizes[index].append(size)
+                    used_options += size
+        return exported
 
 
 script = Script()
@@ -787,6 +878,7 @@ def serve():
         reply["commands"] = outbox.commands
         reply["hotkeys"] = [{"name": entry["name"], "description": entry["description"]} for entry in hotkeys.entries.values()]
         outbox.logs = []
+        outbox.log_bytes = 0
         outbox.commands = []
         protocol_out.write(encode_reply(reply) + b"\n")
         protocol_out.flush()
