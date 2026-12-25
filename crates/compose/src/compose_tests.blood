@@ -1555,3 +1555,87 @@ test "an imported window capture stretches the whole live frame into its bounds"
     let draw = capture_draw(imported_capture(r#""bounds_type":1"#)?, 2560u32, 1400u32)
     assert placed_at(draw, 0.75f32, 1080.0f32 / 1400.0f32, 0.0f32, 0.0f32)
 }
+
+priv fn draws_unevenly(draw: bobs.hostabi.BhDrawItem, width: f32, height: f32) -> bool {
+    placed_at(draw, 1920.0f32 / width, 1080.0f32 / height, 0.0f32, 0.0f32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plan_resized(snap: SceneSnapshot, mut frames: Vec<bobs.hostabi.BhSourceFrame>, width: u32, height: u32, seq: u64, mut state: PlannerState, mut plan: FramePlan) -> PlanOutcome {
+    frames[0].width = width
+    frames[0].height = height
+    frames[0].seq = seq
+    plan_frame(snap, frames, tick_at(seq, seq * 16u64), mut state, mut plan)
+}
+
+test "a live window resize moves and recrops the capture without allocating" {
+    let snap = capture_snapshot(imported_capture(r#""bounds_type":1,"crop_left":128"#)?)
+    let state = planner()
+    let plan = empty_plan()
+    let frames = sized_frames(1280u32, 720u32)
+    assert plan_resized(snap, mut frames, 1280u32, 720u32, 1u64, mut state, mut plan) == PlanOutcome.Render
+    assert plan_resized(snap, mut frames, 2560u32, 1400u32, 2u64, mut state, mut plan) == PlanOutcome.Render
+    let before = std.perf.heap_allocs()
+    let small = plan_resized(snap, mut frames, 1280u32, 720u32, 3u64, mut state, mut plan)
+    let small_draw = item_in_pass(plan, 0u64, 0u64)
+    let large = plan_resized(snap, mut frames, 2560u32, 1400u32, 4u64, mut state, mut plan)
+    let large_draw = item_in_pass(plan, 0u64, 0u64)
+    let repeated = plan_resized(snap, mut frames, 2560u32, 1400u32, 4u64, mut state, mut plan)
+    assert std.perf.heap_allocs() - before == 0u64
+    assert small == PlanOutcome.Render && large == PlanOutcome.Render && repeated == PlanOutcome.SkipUnchanged
+    assert draws_unevenly(small_draw, 1152.0f32, 720.0f32) && near_uv(small_draw.uv, 0.1f32, 0.0f32, 1.0f32, 1.0f32)
+    assert draws_unevenly(large_draw, 2432.0f32, 1400.0f32) && near_uv(large_draw.uv, 0.05f32, 0.0f32, 1.0f32, 1.0f32)
+}
+
+test "a raw affine is drawn untouched at any live frame size" {
+    let doc = imported_capture(r#""bounds_type":2,"crop_left":128"#)?
+    let skewed = bobs.base.Affine { a: 0.5f32, b: 0.125f32, c: 0.25f32, d: 0.75f32, tx: 11.0f32, ty: 13.0f32 }
+    let _ = apply(mut doc, bobs.doc.Cmd.SetItemXform { item: doc.items[0u64].id, xform: skewed })?
+    let draw = capture_draw(doc, 5120u32, 1440u32)
+    assert draw.xform[0] == 0.5f32 && draw.xform[1] == 0.125f32 && draw.xform[2] == 0.25f32
+    assert draw.xform[3] == 0.75f32 && draw.xform[4] == 11.0f32 && draw.xform[5] == 13.0f32
+    let loaded = bobs.doc.Document.from_json(doc.to_json())?
+    assert capture_draw(loaded, 5120u32, 1440u32).xform[2] == 0.25f32
+}
+
+test "a fraction crop on a capture of unknown size is laid out at the live size" {
+    let doc = imported_capture(r#""bounds_type":2"#)?
+    let _ = apply(mut doc, bobs.doc.Cmd.SetItemCrop { item: doc.items[0u64].id, crop: bobs.doc.Crop { left: 0.5f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 } })?
+    let draw = capture_draw(doc, 5120u32, 1440u32)
+    assert placed_at(draw, 0.75f32, 0.75f32, 0.0f32, 0.0f32)
+    assert near_uv(draw.uv, 0.5f32, 0.0f32, 1.0f32, 1.0f32)
+}
+
+test "a center aligned capture stays centered on its position at any live size" {
+    let doc = imported_capture(r#""align":0,"pos":{"x":960,"y":540}"#)?
+    assert placed_at(capture_draw(doc, 1280u32, 720u32), 1.0f32, 1.0f32, 320.0f32, 180.0f32)
+    assert placed_at(capture_draw(doc, 2560u32, 1440u32), 1.0f32, 1.0f32, -320.0f32, -180.0f32)
+}
+
+test "a capture without a frame size keeps its stored layout" {
+    let doc = imported_capture(r#""bounds_type":2"#)?
+    assert placed_at(capture_draw(doc, 0u32, 0u32), 1.0f32, 1.0f32, 0.0f32, 0.0f32)
+}
+
+test "a capture inside a group and a nested scene composes both frames with the live layout" {
+    let doc = imported_capture(r#""bounds_type":2"#)?
+    let inner = doc.scenes[0u64].id
+    let capture = doc.items[0u64].id
+    let folder = add_source(mut doc, "Folder", bobs.doc.SourceKind.Group)?
+    let group = add_item(mut doc, inner, folder)?
+    let halved = bobs.doc.Transform { pos_x: 100.0f32, pos_y: 200.0f32, scale_x: 0.5f32, scale_y: 0.5f32 }
+    let _ = apply(mut doc, bobs.doc.Cmd.SetItemTransform { item: group, transform: halved, source_w: 1920.0f32, source_h: 1080.0f32 })?
+    let _ = apply(mut doc, bobs.doc.Cmd.SetItemGroup { item: capture, group: .Some(group) })?
+    assert placed_at(capture_draw(doc, 5120u32, 1440u32), 0.375f32, 0.375f32, 0.0f32, 270.0f32)
+    let moved = halved
+    moved.pos_x = 160.0f32
+    let _ = apply(mut doc, bobs.doc.Cmd.SetItemTransform { item: group, transform: moved, source_w: 1920.0f32, source_h: 1080.0f32 })?
+    assert placed_at(capture_draw(doc, 5120u32, 1440u32), 0.375f32, 0.375f32, 60.0f32, 270.0f32)
+
+    let outer = bobs.base.SceneId { raw: apply(mut doc, bobs.doc.Cmd.AddScene { name: "Outer" })? }
+    let nest = add_source(mut doc, "Nest", bobs.doc.SourceKind.Nested { scene: inner })?
+    let nest_item = add_item(mut doc, outer, nest)?
+    let _ = apply(mut doc, bobs.doc.Cmd.SetItemXform { item: nest_item, xform: bobs.base.Affine { a: 0.5f32, b: 0.0f32, c: 0.0f32, d: 0.5f32, tx: 10.0f32, ty: 20.0f32 } })?
+    let _ = apply(mut doc, bobs.doc.Cmd.SetProgram { scene: outer, kind: bobs.doc.TransitionKind.Cut, dur_ns: 0u64 })?
+    assert placed_at(capture_draw(doc, 5120u32, 1440u32), 0.1875f32, 0.1875f32, 40.0f32, 155.0f32)
+}
