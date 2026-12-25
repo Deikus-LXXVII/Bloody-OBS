@@ -1,0 +1,360 @@
+namespace bobs.app;
+
+pub const GLOBAL_STRIP_BASE: u32 = 0xffff_ff00u32
+
+priv const AUDIO_PORT_CHANNELS: u32 = 2u32
+priv const REPORT_QUANTA: u64 = 5u64
+priv const MAX_AUDIO_BEHIND_QUANTA: u64 = 50u64
+priv const SYNC_STEP_FRAMES: u64 = 48_000u64
+priv const SIGNED_NANOS_PER_SECOND: i64 = 1_000_000_000i64
+priv const PLAN_QUEUE: u64 = 16u64
+priv const IDLE_AUDIO_WAIT_NS: u64 = 100_000_000u64
+priv const REPORT_QUEUE: u64 = 4u64
+
+pub struct StripRequest {
+    pub source: bobs.base.SourceId
+    pub kind: u32
+    pub uid: str
+    pub app: u64
+    pub controls: bobs.mix.StripControls
+}
+
+pub struct AudioPlan {
+    pub strips: Vec<StripRequest>
+    pub encoder: u64
+}
+
+priv struct OpenStrip {
+    source: bobs.base.SourceId
+    kind: u32
+    uid: str
+    app: u64
+    port: u64
+}
+
+pub struct AudioRuntime {
+    ports: Vec<OpenStrip>
+    monitor: u64
+    monitor_refused: bool
+    mixer: Vec<bobs.mix.Mixer>
+    meters: bobs.mix.MeterBank
+    sync_capacity: u64
+    scratch: bobs.engine.AudioScratch
+    control: bobs.engine.AudioControl
+    graph: bobs.engine.AudioGraph
+    pub refused: u64
+}
+
+priv fn mix_monitor(mode: bobs.doc.MonitorMode) -> bobs.mix.MonitorMode {
+    match mode {
+        .Off => bobs.mix.MonitorMode.Off
+        .MonitorOnly => bobs.mix.MonitorMode.MonitorOnly
+        .MonitorAndOutput => bobs.mix.MonitorMode.MonitorAndOutput
+    }
+}
+
+priv fn strip_controls(doc: bobs.doc.Document, source: bobs.base.SourceId) -> bobs.mix.StripControls {
+    let .Some(index) = doc.strip_index(source) else {
+        return bobs.mix.StripControls {}
+    }
+    bobs.mix.StripControls {
+        gain_db: doc.audio_strips[index].gain_db
+        muted: doc.audio_strips[index].muted
+        mono_downmix: doc.audio_strips[index].mono
+        balance: doc.audio_strips[index].balance
+        sync_offset_signed_frames: doc.audio_strips[index].sync_ns * bobs.mix.SAMPLE_RATE_HZ.to_i64() / SIGNED_NANOS_PER_SECOND
+        track_mask: doc.audio_strips[index].tracks
+        monitor_mode: mix_monitor(doc.audio_strips[index].monitor)
+    }
+}
+
+priv fn process_id(app: str) -> u64 {
+    let parsed: Option<u64> = try std.num.parse_u64(app)
+    parsed ?? 0u64
+}
+
+priv fn push_request(mut strips: Vec<StripRequest>, doc: bobs.doc.Document, source: bobs.base.SourceId, kind: u32, uid: str, app: u64) {
+    strips.push(StripRequest { source, kind, uid: uid.clone(), app, controls: strip_controls(doc, source) })
+}
+
+priv fn push_device(mut strips: Vec<StripRequest>, doc: bobs.doc.Document, device: Option<str>, kind: u32, slot: u32) {
+    if device is .Some(uid) {
+        let source = bobs.base.SourceId { raw: GLOBAL_STRIP_BASE + slot }
+        push_request(mut strips, doc, source, kind, uid, 0u64)
+    }
+}
+
+pub fn audio_plan(doc: bobs.doc.Document, profile: bobs.doc.Profile, encoder: u64) -> AudioPlan {
+    let strips: Vec<StripRequest> = []
+    for source in doc.sources {
+        match source.kind {
+            .AudioInput { device } => push_request(mut strips, doc, source.id, bobs.hostabi.AUDIO_CAPTURE, device, 0u64)
+            .AudioOutput { device } => push_request(mut strips, doc, source.id, bobs.hostabi.AUDIO_LOOPBACK, device, 0u64)
+            .AppAudio { app } => push_request(mut strips, doc, source.id, bobs.hostabi.AUDIO_APP_TAP, app, process_id(app))
+            _ => {}
+        }
+    }
+    push_device(mut strips, doc, profile.devices.desktop_1, bobs.hostabi.AUDIO_LOOPBACK, 1u32)
+    push_device(mut strips, doc, profile.devices.desktop_2, bobs.hostabi.AUDIO_LOOPBACK, 2u32)
+    push_device(mut strips, doc, profile.devices.mic_1, bobs.hostabi.AUDIO_CAPTURE, 3u32)
+    push_device(mut strips, doc, profile.devices.mic_2, bobs.hostabi.AUDIO_CAPTURE, 4u32)
+    push_device(mut strips, doc, profile.devices.mic_3, bobs.hostabi.AUDIO_CAPTURE, 5u32)
+    push_device(mut strips, doc, profile.devices.mic_4, bobs.hostabi.AUDIO_CAPTURE, 6u32)
+    AudioPlan { strips, encoder }
+}
+
+pub fn AudioRuntime.new() -> AudioRuntime fails { bobs.mix.MixError } {
+    let mixer: Vec<bobs.mix.Mixer> = []
+    mixer.push(bobs.mix.Mixer.new(1u64, SYNC_STEP_FRAMES, bobs.mix.JitterPolicy {})?)
+    AudioRuntime {
+        ports: []
+        monitor: 0u64
+        monitor_refused: false
+        mixer
+        meters: bobs.mix.MeterBank.new(1u64)
+        sync_capacity: SYNC_STEP_FRAMES
+        scratch: bobs.engine.AudioScratch.with_capacity(1u64)
+        control: bobs.engine.AudioControl.new()
+        graph: bobs.engine.AudioGraph { strips: [], encoders: [], monitor: .None }
+        refused: 0u64
+    }
+}
+
+priv fn same_port(open: OpenStrip, request: StripRequest) -> bool {
+    open.source == request.source && open.kind == request.kind && open.uid == request.uid && open.app == request.app
+}
+
+priv fn AudioRuntime.same_layout(runtime: AudioRuntime, plan: AudioPlan) -> bool {
+    if runtime.ports.len() != plan.strips.len() {
+        return false
+    }
+    for index in 0u64..plan.strips.len() {
+        if !same_port(runtime.ports[index], plan.strips[index]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn open_port(kind: u32, uid: str, app: u64) -> u64 needs { bobs.port.AudioIo } {
+    let desc = bobs.hostabi.BhAudioDesc { kind, rate: bobs.mix.SAMPLE_RATE_HZ, channels: AUDIO_PORT_CHANNELS, quantum: bobs.mix.QUANTUM_FRAMES.to_u32(), app }
+    try {
+        bobs.port.AudioIo.open(desc, std.bytes.of_str(uid))?.raw
+    } catch {
+        bobs.port.HostError { .. } => 0u64
+    }
+}
+
+priv fn AudioRuntime.reopen(mut runtime: AudioRuntime, plan: AudioPlan) needs { bobs.port.AudioIo } {
+    let next: Vec<OpenStrip> = []
+    for request in plan.strips {
+        let port: u64 = 0u64
+        let kept = false
+        for open in runtime.ports {
+            if same_port(open, request) && open.port != 0u64 {
+                port = open.port
+                kept = true
+            }
+        }
+        if !kept {
+            port = open_port(request.kind, request.uid, request.app)
+        }
+        next.push(OpenStrip { source: request.source, kind: request.kind, uid: request.uid.clone(), app: request.app, port })
+    }
+    for open in runtime.ports {
+        if open.port == 0u64 {
+            continue
+        }
+        let survives = false
+        for kept in next {
+            if kept.port == open.port {
+                survives = true
+            }
+        }
+        if !survives {
+            bobs.port.AudioIo.close(bobs.port.Handle { raw: open.port })
+        }
+    }
+    runtime.ports = move next
+}
+
+priv fn needed_sync_frames(plan: AudioPlan) -> u64 {
+    let widest: u64 = 0u64
+    for request in plan.strips {
+        let offset = request.controls.sync_offset_signed_frames
+        let magnitude = if offset < 0i64 { (0i64 - offset).to_u64() } else { offset.to_u64() }
+        widest = std.num.max(widest, magnitude)
+    }
+    (widest / SYNC_STEP_FRAMES + 1u64) * SYNC_STEP_FRAMES
+}
+
+priv fn AudioRuntime.fit_monitor(mut runtime: AudioRuntime, plan: AudioPlan) needs { bobs.port.AudioIo } {
+    let wanted = false
+    for request in plan.strips {
+        if request.controls.monitor_mode != bobs.mix.MonitorMode.Off {
+            wanted = true
+        }
+    }
+    if wanted && runtime.monitor == 0u64 && !runtime.monitor_refused {
+        runtime.monitor = open_port(bobs.hostabi.AUDIO_RENDER, "", 0u64)
+        runtime.monitor_refused = runtime.monitor == 0u64
+    }
+    if !wanted {
+        if runtime.monitor != 0u64 {
+            bobs.port.AudioIo.close(bobs.port.Handle { raw: runtime.monitor })
+            runtime.monitor = 0u64
+        }
+        runtime.monitor_refused = false
+    }
+}
+
+pub fn AudioRuntime.reconcile(mut runtime: AudioRuntime, plan: AudioPlan) needs { bobs.port.AudioIo } fails { bobs.mix.MixError } {
+    let layout_changed = !runtime.same_layout(plan)
+    let sync_frames = needed_sync_frames(plan)
+    if layout_changed {
+        runtime.reopen(plan)
+    }
+    let count = std.num.max(plan.strips.len(), 1u64)
+    if layout_changed || sync_frames > runtime.sync_capacity {
+        runtime.mixer[0u64] = bobs.mix.Mixer.new(count, sync_frames, bobs.mix.JitterPolicy {})?
+        runtime.meters = bobs.mix.MeterBank.new(count)
+        runtime.scratch = bobs.engine.AudioScratch.with_capacity(count)
+        runtime.sync_capacity = sync_frames
+    }
+    for index in 0u64..plan.strips.len() {
+        runtime.mixer[0u64].set_controls(index, plan.strips[index].controls)?
+    }
+    runtime.fit_monitor(plan)
+    runtime.graph.strips.clear()
+    runtime.refused = 0u64
+    for index in 0u64..runtime.ports.len() {
+        if runtime.ports[index].port == 0u64 {
+            runtime.refused += 1u64
+        } else {
+            runtime.graph.strips.push(bobs.engine.AudioStripBinding { port: bobs.port.Handle { raw: runtime.ports[index].port }, strip: index, channels: AUDIO_PORT_CHANNELS })
+        }
+    }
+    runtime.graph.encoders.clear()
+    if plan.encoder != 0u64 {
+        runtime.graph.encoders.push(bobs.engine.AudioEncoderBinding { encoder: bobs.port.Handle { raw: plan.encoder }, track: 0u64 })
+    }
+    runtime.graph.monitor = if runtime.monitor == 0u64 {
+        .None
+    } else {
+        .Some(bobs.engine.AudioMonitorBinding { port: bobs.port.Handle { raw: runtime.monitor }, track: 0u64 })
+    }
+}
+
+pub fn AudioRuntime.tick(mut runtime: AudioRuntime, pts_ns: u64) needs { bobs.port.AudioIo, bobs.port.Encoders } fails { bobs.mix.MixError, bobs.engine.AudioGraphError } {
+    bobs.engine.audio_tick(runtime.graph, mut runtime.mixer[0u64], runtime.meters, mut runtime.scratch, runtime.control, pts_ns)?
+}
+
+pub fn AudioRuntime.readings(runtime: AudioRuntime) -> Vec<bobs.shell.StripMeter> {
+    let readings: Vec<bobs.shell.StripMeter> = []
+    for index in 0u64..runtime.ports.len() {
+        let reading = runtime.meters.strip(index)
+        readings.push(bobs.shell.StripMeter {
+            source: runtime.ports[index].source
+            peak_db: reading.peak_db
+            rms_db: reading.rms_db
+            peak_hold_db: reading.peak_hold_db
+            magnitude_db: reading.magnitude_db
+            clipped: reading.clipped
+        })
+    }
+    readings
+}
+
+pub fn AudioRuntime.close(mut runtime: AudioRuntime) needs { bobs.port.AudioIo } {
+    for open in runtime.ports {
+        if open.port != 0u64 {
+            bobs.port.AudioIo.close(bobs.port.Handle { raw: open.port })
+        }
+    }
+    runtime.ports.clear()
+    runtime.graph.strips.clear()
+    runtime.graph.encoders.clear()
+    runtime.graph.monitor = .None
+    if runtime.monitor != 0u64 {
+        bobs.port.AudioIo.close(bobs.port.Handle { raw: runtime.monitor })
+        runtime.monitor = 0u64
+    }
+}
+
+pub struct AudioLink {
+    pub plans: std.sync.Channel<AudioPlan>
+    pub reports: std.sync.Channel<Vec<bobs.shell.StripMeter>>
+    pub stop: Atomic<bool>
+}
+
+pub fn AudioLink.new() -> AudioLink {
+    AudioLink { plans: std.sync.Channel.new(PLAN_QUEUE), reports: std.sync.Channel.new(REPORT_QUEUE), stop: Atomic.new(false) }
+}
+
+pub fn AudioLink.close(move link: AudioLink) {
+    let AudioLink { plans, reports, .. } = link
+    plans.release()
+    reports.release()
+}
+
+priv fn latest_plan(link: AudioLink) -> Option<AudioPlan> {
+    let latest = Option<AudioPlan>.None
+    loop {
+        match link.plans.try_recv() {
+            .Ok(plan) => latest = .Some(plan)
+            .Err(_) => break
+        }
+    }
+    latest
+}
+
+priv fn AudioRuntime.is_idle(runtime: AudioRuntime) -> bool {
+    runtime.ports.is_empty() && runtime.graph.encoders.is_empty()
+}
+
+pub fn audio_thread(link: AudioLink) -> bool needs { bobs.port.Clock, bobs.port.AudioIo, bobs.port.Encoders } {
+    let runtime = try {
+        AudioRuntime.new()?
+    } catch {
+        bobs.mix.MixError { .. } => return false
+    }
+    let healthy = true
+    let origin_ns = bobs.port.Clock.now_ns()
+    let quantum: u64 = 0u64
+    while !link.stop.load(.Acquire) {
+        if latest_plan(link) is .Some(plan) {
+            try {
+                runtime.reconcile(plan)?
+            } catch {
+                bobs.mix.MixError { .. } => healthy = false
+            }
+        }
+        if runtime.is_idle() {
+            let _ = bobs.port.AudioIo.wait(bobs.port.Clock.now_ns() + IDLE_AUDIO_WAIT_NS)
+            origin_ns = bobs.port.Clock.now_ns()
+            quantum = 0u64
+            continue
+        }
+        let due_ns = origin_ns + (quantum + 1u64) * bobs.engine.AUDIO_QUANTUM_NS
+        let now_ns = bobs.port.Clock.now_ns()
+        if now_ns < due_ns {
+            let _ = bobs.port.AudioIo.wait(due_ns)
+            continue
+        }
+        let behind = (now_ns - due_ns) / bobs.engine.AUDIO_QUANTUM_NS
+        if behind > MAX_AUDIO_BEHIND_QUANTA {
+            quantum += behind
+            continue
+        }
+        let ticked: Option<()> = try runtime.tick(origin_ns + quantum * bobs.engine.AUDIO_QUANTUM_NS)
+        if ticked.is_none() {
+            healthy = false
+        }
+        quantum += 1u64
+        if quantum % REPORT_QUANTA == 0u64 {
+            let _ = link.reports.try_send(runtime.readings())
+        }
+    }
+    runtime.close()
+    healthy
+}
