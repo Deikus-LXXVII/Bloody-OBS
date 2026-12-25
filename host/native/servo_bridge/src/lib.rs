@@ -1,5 +1,3 @@
-#![cfg_attr(feature = "servo-live", allow(dead_code))]
-
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -11,6 +9,9 @@ pub mod abi {
     pub const BH_ABI_VERSION: u32 = 1;
     pub const BH_ENGINE_SERVO: u32 = 2;
     pub const BH_SURFACE_IOSURFACE: u32 = 1;
+    pub const BH_SURFACE_DXGI_NT_HANDLE: u32 = 3;
+    pub const BH_IMAGE_RGBA8: u32 = 0;
+    pub const BH_IMAGE_BGRA8: u32 = 1;
     pub const BH_EV_WEB_STATE: u32 = 5;
 
     pub const WEB_STATE_LOADING: u32 = 1;
@@ -275,6 +276,25 @@ mod surface {
             }
         }
 
+        #[cfg(feature = "servo-live")]
+        pub fn upload_rgba(&self, rgba: &[u8]) -> bool {
+            let row_bytes = self.width as usize * BYTES_PER_PIXEL;
+            if rgba.len() != row_bytes * self.height as usize {
+                return false;
+            }
+            self.write(|pixels, stride| {
+                let rows = pixels.chunks_exact_mut(stride);
+                for (target, source) in rows.zip(rgba.chunks_exact(row_bytes)) {
+                    let pairs = target
+                        .chunks_exact_mut(BYTES_PER_PIXEL)
+                        .zip(source.chunks_exact(BYTES_PER_PIXEL));
+                    for (bgra, rgba) in pairs {
+                        bgra.copy_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
+                    }
+                }
+            })
+        }
+
         pub fn descriptor(&self) -> BhSurface {
             BhSurface {
                 kind: BH_SURFACE_IOSURFACE,
@@ -295,7 +315,15 @@ mod surface {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(target_os = "windows", feature = "servo-live"))]
+mod surface {
+    pub use crate::servo_live::dxgi::SharedSurface;
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "windows", feature = "servo-live")
+)))]
 mod surface {
     use crate::abi::BhSurface;
 
@@ -306,7 +334,13 @@ mod surface {
             None
         }
 
+        #[cfg(not(feature = "servo-live"))]
         pub fn write(&self, _paint: impl FnOnce(&mut [u8], usize)) -> bool {
+            match *self {}
+        }
+
+        #[cfg(feature = "servo-live")]
+        pub fn upload_rgba(&self, _rgba: &[u8]) -> bool {
             match *self {}
         }
 
@@ -320,6 +354,69 @@ mod backend {
     use crate::abi::{self, BhInput};
     use crate::surface::SharedSurface;
     use std::sync::Arc;
+
+    const SURFACE_RING_LENGTH: usize = 3;
+    const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
+
+    pub struct FramePacer {
+        period_ns: u64,
+        next_due_ns: Option<u64>,
+    }
+
+    impl FramePacer {
+        pub fn new(frames_per_second: u32) -> Self {
+            Self {
+                period_ns: NANOSECONDS_PER_SECOND / u64::from(frames_per_second),
+                next_due_ns: None,
+            }
+        }
+
+        pub fn reset(&mut self) {
+            self.next_due_ns = None;
+        }
+
+        pub fn is_due(&mut self, target_ns: u64) -> bool {
+            let due = self.next_due_ns.unwrap_or(target_ns);
+            if target_ns.saturating_add(self.period_ns / 8) < due {
+                return false;
+            }
+            let following = due.saturating_add(self.period_ns);
+            self.next_due_ns = Some(if following <= target_ns {
+                target_ns.saturating_add(self.period_ns)
+            } else {
+                following
+            });
+            true
+        }
+    }
+
+    pub struct SurfaceRing {
+        width: u32,
+        height: u32,
+        surfaces: Vec<Arc<SharedSurface>>,
+        cursor: usize,
+    }
+
+    impl SurfaceRing {
+        pub fn new(width: u32, height: u32) -> Self {
+            Self {
+                width,
+                height,
+                surfaces: Vec::new(),
+                cursor: 0,
+            }
+        }
+
+        pub fn advance(&mut self) -> Option<Arc<SharedSurface>> {
+            let slot = self.cursor % SURFACE_RING_LENGTH;
+            if slot == self.surfaces.len() {
+                self.surfaces
+                    .push(Arc::new(SharedSurface::create(self.width, self.height)?));
+            }
+            self.cursor += 1;
+            self.surfaces.get(slot).cloned()
+        }
+    }
 
     pub struct ViewSpec<'url> {
         pub width: u32,
@@ -335,6 +432,7 @@ mod backend {
         EvaluateScript(&'arg str),
         SetMuted(bool),
         SetSuspended(bool),
+        ProbeAlpha,
     }
 
     impl<'arg> Command<'arg> {
@@ -352,6 +450,7 @@ mod backend {
                 abi::WEB_CMD_EVAL_JS => text().map(Self::EvaluateScript),
                 abi::WEB_CMD_SET_MUTED => switch().map(Self::SetMuted),
                 abi::WEB_CMD_SET_SUSPENDED => switch().map(Self::SetSuspended),
+                abi::WEB_CMD_PROBE_ALPHA => Some(Self::ProbeAlpha),
                 _ => None,
             }
         }
@@ -386,12 +485,13 @@ mod backend {
     pub enum Emission {
         State {
             code: u32,
-            detail: String,
+            detail: Vec<u8>,
         },
         Frame {
             surface: Arc<SharedSurface>,
             pts_ns: u64,
         },
+        #[cfg_attr(feature = "servo-live", allow(dead_code))]
         Audio {
             samples: Vec<f32>,
             channels: u32,
@@ -414,14 +514,14 @@ mod backend {
 #[cfg(not(feature = "servo-live"))]
 mod deterministic {
     use crate::abi::{self, BhInput};
-    use crate::backend::{Backend, BrowserView, Command, Emission, InputKind, ViewSpec};
+    use crate::backend::{
+        Backend, BrowserView, Command, Emission, FramePacer, InputKind, SurfaceRing, ViewSpec,
+    };
     use crate::surface::SharedSurface;
     use std::sync::Arc;
 
     pub const CRASH_URL_PREFIX: &str = "bloody:crash-after/";
     pub const TONE_URL: &str = "bloody:tone";
-    const SURFACE_RING_LENGTH: usize = 3;
-    const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
     const AUDIO_RATE: u32 = 48_000;
     const AUDIO_CHANNELS: u32 = 2;
     const TONE_PERIOD_FRAMES: u64 = 96;
@@ -444,10 +544,10 @@ mod deterministic {
                 suspended: false,
                 crashed: false,
                 pointer: None,
-                surfaces: Vec::new(),
+                surfaces: SurfaceRing::new(spec.width, spec.height),
                 painted_frames: 0,
                 audio_frames: 0,
-                next_due_ns: None,
+                pacer: FramePacer::new(spec.frames_per_second),
                 pending_states: Vec::new(),
             };
             view.begin_load();
@@ -473,10 +573,10 @@ mod deterministic {
         suspended: bool,
         crashed: bool,
         pointer: Option<Pointer>,
-        surfaces: Vec<Arc<SharedSurface>>,
+        surfaces: SurfaceRing,
         painted_frames: u64,
         audio_frames: u64,
-        next_due_ns: Option<u64>,
+        pacer: FramePacer,
         pending_states: Vec<u32>,
     }
 
@@ -485,7 +585,7 @@ mod deterministic {
             self.crashed = false;
             self.scripts.clear();
             self.painted_frames = 0;
-            self.next_due_ns = None;
+            self.pacer.reset();
             self.pending_states
                 .extend([abi::WEB_STATE_LOADING, abi::WEB_STATE_READY]);
         }
@@ -505,28 +605,8 @@ mod deterministic {
             })
         }
 
-        fn frame_is_due(&mut self, target_ns: u64) -> bool {
-            let period = NANOSECONDS_PER_SECOND / u64::from(self.frames_per_second);
-            let due = self.next_due_ns.unwrap_or(target_ns);
-            if target_ns.saturating_add(period / 8) < due {
-                return false;
-            }
-            let following = due.saturating_add(period);
-            self.next_due_ns = Some(if following <= target_ns {
-                target_ns.saturating_add(period)
-            } else {
-                following
-            });
-            true
-        }
-
         fn paint_next_surface(&mut self) -> Option<Arc<SharedSurface>> {
-            let slot = (self.painted_frames % SURFACE_RING_LENGTH as u64) as usize;
-            if slot == self.surfaces.len() {
-                self.surfaces
-                    .push(Arc::new(SharedSurface::create(self.width, self.height)?));
-            }
-            let surface = Arc::clone(self.surfaces.get(slot)?);
+            let surface = self.surfaces.advance()?;
             let scene = Scene {
                 width: self.width as usize,
                 height: self.height as usize,
@@ -608,13 +688,14 @@ mod deterministic {
                     self.begin_load();
                 }
                 _ if self.crashed => return false,
+                Command::ProbeAlpha => return false,
                 Command::SetCss(css) => css.clone_into(&mut self.css),
                 Command::EvaluateScript(script) => self.scripts.push(script.to_owned()),
                 Command::SetMuted(muted) => self.muted = muted,
                 Command::SetSuspended(suspended) => {
                     if suspended != self.suspended {
                         self.suspended = suspended;
-                        self.next_due_ns = None;
+                        self.pacer.reset();
                         self.pending_states.push(if suspended {
                             abi::WEB_STATE_SUSPENDED
                         } else {
@@ -650,12 +731,12 @@ mod deterministic {
         fn tick(&mut self, target_ns: u64, outbox: &mut Vec<Emission>) -> bool {
             outbox.extend(self.pending_states.drain(..).map(|code| Emission::State {
                 code,
-                detail: self.url.clone(),
+                detail: self.url.clone().into_bytes(),
             }));
             if self.crashed {
                 return false;
             }
-            if self.suspended || !self.frame_is_due(target_ns) {
+            if self.suspended || !self.pacer.is_due(target_ns) {
                 return true;
             }
             if self
@@ -665,7 +746,7 @@ mod deterministic {
                 self.crashed = true;
                 outbox.push(Emission::State {
                     code: abi::WEB_STATE_CRASHED,
-                    detail: self.url.clone(),
+                    detail: self.url.clone().into_bytes(),
                 });
                 return false;
             }
@@ -686,17 +767,7 @@ mod deterministic {
 }
 
 #[cfg(feature = "servo-live")]
-mod servo_live {
-    use crate::backend::{Backend, BrowserView, ViewSpec};
-
-    pub struct ServoBackend;
-
-    impl Backend for ServoBackend {
-        fn create_view(&mut self, _spec: &ViewSpec<'_>) -> Option<Box<dyn BrowserView>> {
-            None
-        }
-    }
-}
+mod servo_live;
 
 #[cfg(not(feature = "servo-live"))]
 fn selected_backend() -> Box<dyn backend::Backend> {
@@ -998,6 +1069,9 @@ mod layout_tests {
                 format!("BH_ABI_VERSION == {BH_ABI_VERSION}"),
                 format!("BH_ENGINE_SERVO == {BH_ENGINE_SERVO}"),
                 format!("BH_SURFACE_IOSURFACE == {BH_SURFACE_IOSURFACE}"),
+                format!("BH_SURFACE_DXGI_NT_HANDLE == {BH_SURFACE_DXGI_NT_HANDLE}"),
+                format!("BH_IMAGE_RGBA8 == {BH_IMAGE_RGBA8}"),
+                format!("BH_IMAGE_BGRA8 == {BH_IMAGE_BGRA8}"),
                 format!("BH_EV_WEB_STATE == {BH_EV_WEB_STATE}"),
                 format!("BH_WEB_STATE_LOADING == {WEB_STATE_LOADING}"),
                 format!("BH_WEB_STATE_READY == {WEB_STATE_READY}"),
@@ -1054,265 +1128,26 @@ mod layout_tests {
     }
 }
 
-#[cfg(all(test, feature = "servo-live"))]
-mod servo_live_tests {
-    use crate::abi::*;
-    use crate::bh_web_engine_entry;
-
-    #[test]
-    fn unbound_servo_backend_refuses_to_open_views() {
-        let host = BhWebHost {
-            abi: BH_ABI_VERSION,
-            reserved: 0,
-            ctx: std::ptr::null_mut(),
-            frame: None,
-            audio: None,
-            event: None,
-            now_ns: None,
-        };
-        let mut engine = std::mem::MaybeUninit::<BhWebEngine>::uninit();
-        assert_eq!(bh_web_engine_entry(&host, engine.as_mut_ptr()), 1);
-        let engine = unsafe { engine.assume_init() };
-        let desc = BhWebDesc {
-            engine: BH_ENGINE_SERVO,
-            w: 64,
-            h: 64,
-            fps: 60,
-            flags: 0,
-            reserved: 0,
-        };
-        let url = b"https://example.test/";
-        let open = engine.open.expect("open");
-        assert_eq!(unsafe { open(&desc, url.as_ptr(), url.len()) }, 0);
-        unsafe { engine.shutdown.expect("shutdown")() }
-    }
-}
+#[cfg(test)]
+mod test_harness;
 
 #[cfg(all(test, not(feature = "servo-live")))]
 mod engine_tests {
     use crate::abi::*;
     use crate::bh_web_engine_entry;
-    use std::ffi::c_void;
+    use crate::test_harness::{CapturedFrame, Harness, ENGINE_IN_USE, TICK_NS};
     use std::mem::MaybeUninit;
-    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::sync::PoisonError;
 
-    const TICK_NS: u64 = 16_666_667;
     const WIDTH: u32 = 128;
     const HEIGHT: u32 = 64;
 
-    static ENGINE_IN_USE: Mutex<()> = Mutex::new(());
-
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    struct CapturedFrame {
-        view: u64,
-        surface: BhSurface,
-        pts_ns: u64,
-        pixels: Vec<u8>,
-    }
-
-    #[derive(Default)]
-    struct Recording {
-        states: Vec<(u64, u32, String)>,
-        frames: Vec<CapturedFrame>,
-        audio: Vec<(u64, usize, u32, u32, f32)>,
-        close_on_frame: Option<unsafe extern "C" fn(u64)>,
-    }
-
-    #[cfg(target_os = "macos")]
-    fn read_surface(surface: &BhSurface) -> Vec<u8> {
-        use std::ffi::c_void;
-
-        #[link(name = "CoreFoundation", kind = "framework")]
-        extern "C" {
-            fn CFRelease(object: *const c_void);
-        }
-        #[link(name = "IOSurface", kind = "framework")]
-        extern "C" {
-            fn IOSurfaceLookup(id: u32) -> *mut c_void;
-            fn IOSurfaceLock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
-            fn IOSurfaceUnlock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
-            fn IOSurfaceGetBaseAddress(surface: *mut c_void) -> *mut c_void;
-            fn IOSurfaceGetBytesPerRow(surface: *mut c_void) -> usize;
-        }
-        const READ_ONLY: u32 = 1;
-        unsafe {
-            let found = IOSurfaceLookup(surface.handle as u32);
-            assert!(!found.is_null(), "surface id does not resolve");
-            assert_eq!(IOSurfaceLock(found, READ_ONLY, std::ptr::null_mut()), 0);
-            let stride = IOSurfaceGetBytesPerRow(found);
-            let base = IOSurfaceGetBaseAddress(found).cast::<u8>().cast_const();
-            let mut pixels = Vec::new();
-            for row in 0..surface.h as usize {
-                pixels.extend_from_slice(std::slice::from_raw_parts(
-                    base.add(row * stride),
-                    surface.w as usize * 4,
-                ));
-            }
-            IOSurfaceUnlock(found, READ_ONLY, std::ptr::null_mut());
-            CFRelease(found);
-            pixels
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn read_surface(_surface: &BhSurface) -> Vec<u8> {
-        Vec::new()
-    }
-
-    unsafe fn recording<'host>(ctx: *mut c_void) -> MutexGuard<'host, Recording> {
-        (*ctx.cast::<Mutex<Recording>>())
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    unsafe extern "C" fn on_frame(
-        ctx: *mut c_void,
-        view: u64,
-        surface: *const BhSurface,
-        pts_ns: u64,
-    ) {
-        let surface = *surface;
-        let pixels = read_surface(&surface);
-        let close = {
-            let mut log = recording(ctx);
-            log.frames.push(CapturedFrame {
-                view,
-                surface,
-                pts_ns,
-                pixels,
-            });
-            log.close_on_frame
-        };
-        if let Some(close) = close {
-            close(view);
-        }
-    }
-
-    unsafe extern "C" fn on_audio(
-        ctx: *mut c_void,
-        view: u64,
-        pcm: *const f32,
-        frames: usize,
-        channels: u32,
-        rate: u32,
-        _pts_ns: u64,
-    ) {
-        let samples = std::slice::from_raw_parts(pcm, frames * channels as usize);
-        let peak = samples
-            .iter()
-            .fold(0.0f32, |peak, value| peak.max(value.abs()));
-        recording(ctx)
-            .audio
-            .push((view, frames, channels, rate, peak));
-    }
-
-    unsafe extern "C" fn on_event(
-        ctx: *mut c_void,
-        view: u64,
-        kind: u32,
-        code: u32,
-        text: *const u8,
-        len: usize,
-    ) {
-        assert_eq!(kind, BH_EV_WEB_STATE);
-        let detail = String::from_utf8_lossy(std::slice::from_raw_parts(text, len)).into_owned();
-        recording(ctx).states.push((view, code, detail));
-    }
-
-    struct Harness {
-        engine: BhWebEngine,
-        log: Box<Mutex<Recording>>,
-        ticks: u64,
-        _exclusive: MutexGuard<'static, ()>,
-    }
-
-    impl Harness {
-        fn start() -> Self {
-            let exclusive = ENGINE_IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
-            let log = Box::new(Mutex::new(Recording::default()));
-            let host = BhWebHost {
-                abi: BH_ABI_VERSION,
-                reserved: 0,
-                ctx: std::ptr::from_ref::<Mutex<Recording>>(&log)
-                    .cast_mut()
-                    .cast(),
-                frame: Some(on_frame),
-                audio: Some(on_audio),
-                event: Some(on_event),
-                now_ns: None,
-            };
-            let mut engine = MaybeUninit::<BhWebEngine>::uninit();
-            assert_eq!(bh_web_engine_entry(&host, engine.as_mut_ptr()), 1);
-            Self {
-                engine: unsafe { engine.assume_init() },
-                log,
-                ticks: 0,
-                _exclusive: exclusive,
-            }
-        }
-
-        fn log(&self) -> MutexGuard<'_, Recording> {
-            self.log.lock().unwrap_or_else(PoisonError::into_inner)
-        }
-
-        fn open_described(&self, desc: &BhWebDesc, url: &[u8]) -> u64 {
-            unsafe { self.engine.open.expect("open")(desc, url.as_ptr(), url.len()) }
-        }
-
-        fn open(&self, url: &str, fps: u32) -> u64 {
-            let view = self.open_described(&description(fps), url.as_bytes());
-            assert_ne!(view, 0);
-            view
-        }
-
-        fn command(&self, view: u64, op: u32, arg: &[u8]) -> u32 {
-            unsafe { self.engine.command.expect("command")(view, op, arg.as_ptr(), arg.len()) }
-        }
-
-        fn input(&self, view: u64, kind: u32, x: f32, y: f32) -> u32 {
-            let event = BhInput {
-                kind,
-                mods: 0,
-                x,
-                y,
-                dx: 0.0,
-                dy: 0.0,
-                key: 0,
-                text_utf32: 0,
-            };
-            unsafe { self.engine.input.expect("input")(view, &event) }
-        }
-
-        fn tick(&mut self, view: u64) -> u32 {
-            let target = self.ticks * TICK_NS;
-            self.ticks += 1;
-            unsafe { self.engine.tick.expect("tick")(view, target) }
-        }
-
-        fn close(&self, view: u64) {
-            unsafe { self.engine.close.expect("close")(view) }
-        }
-
-        fn state_codes(&self) -> Vec<u32> {
-            self.log().states.iter().map(|state| state.1).collect()
-        }
-    }
-
-    impl Drop for Harness {
-        fn drop(&mut self) {
-            unsafe { self.engine.shutdown.expect("shutdown")() }
-        }
-    }
-
     fn description(fps: u32) -> BhWebDesc {
-        BhWebDesc {
-            engine: BH_ENGINE_SERVO,
-            w: WIDTH,
-            h: HEIGHT,
-            fps,
-            flags: 0,
-            reserved: 0,
-        }
+        crate::test_harness::description(WIDTH, HEIGHT, fps)
+    }
+
+    fn start() -> Harness {
+        Harness::start(WIDTH, HEIGHT)
     }
 
     #[cfg(target_os = "macos")]
@@ -1347,7 +1182,7 @@ mod engine_tests {
 
     #[test]
     fn entry_publishes_a_complete_servo_vtable() {
-        let harness = Harness::start();
+        let harness = start();
         let engine = &harness.engine;
         assert_eq!(engine.abi, BH_ABI_VERSION);
         assert_eq!(engine.engine, BH_ENGINE_SERVO);
@@ -1357,7 +1192,7 @@ mod engine_tests {
 
     #[test]
     fn open_rejects_invalid_descriptions_and_urls() {
-        let harness = Harness::start();
+        let harness = start();
         let url = b"https://example.test/";
         let valid = description(60);
         let wrong_engine = BhWebDesc { engine: 1, ..valid };
@@ -1377,7 +1212,7 @@ mod engine_tests {
 
     #[test]
     fn callbacks_arrive_only_from_tick_in_lifecycle_order() {
-        let mut harness = Harness::start();
+        let mut harness = start();
         let view = harness.open("https://example.test/", 60);
         assert!(harness.log().states.is_empty() && harness.log().frames.is_empty());
         assert_eq!(harness.tick(view), 1);
@@ -1392,7 +1227,7 @@ mod engine_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn frames_are_readable_animated_transparent_iosurfaces() {
-        let mut harness = Harness::start();
+        let mut harness = start();
         let view = harness.open("https://example.test/", 60);
         for _ in 0..4 {
             harness.tick(view);
@@ -1422,7 +1257,7 @@ mod engine_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn frame_rate_follows_the_description() {
-        let mut harness = Harness::start();
+        let mut harness = start();
         let view = harness.open("https://example.test/", 30);
         for _ in 0..60 {
             assert_eq!(harness.tick(view), 1);
@@ -1432,7 +1267,7 @@ mod engine_tests {
 
     #[test]
     fn navigate_and_reload_restart_the_load_cycle() {
-        let mut harness = Harness::start();
+        let mut harness = start();
         let view = harness.open("https://one.test/", 60);
         harness.tick(view);
         assert_eq!(
@@ -1451,7 +1286,7 @@ mod engine_tests {
 
     #[test]
     fn malformed_commands_inputs_and_unknown_views_fail() {
-        let harness = Harness::start();
+        let harness = start();
         let view = harness.open("https://example.test/", 60);
         assert_eq!(harness.command(view, 99, b""), 0);
         assert_eq!(harness.command(view, WEB_CMD_NAVIGATE, b""), 0);
@@ -1471,7 +1306,7 @@ mod engine_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn css_scripts_and_pointer_input_change_the_pixels() {
-        let mut harness = Harness::start();
+        let mut harness = start();
         let view = harness.open("https://example.test/", 60);
         harness.tick(view);
         assert_eq!(
@@ -1497,7 +1332,7 @@ mod engine_tests {
 
     #[test]
     fn suspend_stops_output_until_resumed() {
-        let mut harness = Harness::start();
+        let mut harness = start();
         let view = harness.open(crate::deterministic::TONE_URL, 60);
         harness.tick(view);
         assert_eq!(harness.command(view, WEB_CMD_SET_SUSPENDED, &[1]), 1);
@@ -1524,7 +1359,7 @@ mod engine_tests {
 
     #[test]
     fn mute_silences_the_audio_callback() {
-        let mut harness = Harness::start();
+        let mut harness = start();
         let view = harness.open(crate::deterministic::TONE_URL, 60);
         harness.tick(view);
         {
@@ -1543,7 +1378,7 @@ mod engine_tests {
 
     #[test]
     fn a_crashed_view_reports_once_and_recovers_on_reload() {
-        let mut harness = Harness::start();
+        let mut harness = start();
         let url = format!("{}2", crate::deterministic::CRASH_URL_PREFIX);
         let view = harness.open(&url, 60);
         let healthy = harness.open("https://example.test/", 60);
@@ -1567,7 +1402,7 @@ mod engine_tests {
 
     #[test]
     fn closed_views_and_shut_down_engines_stay_silent() {
-        let mut harness = Harness::start();
+        let mut harness = start();
         let first = harness.open("https://one.test/", 60);
         let second = harness.open("https://two.test/", 60);
         assert_ne!(first, second);
@@ -1588,7 +1423,7 @@ mod engine_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_host_may_close_the_view_from_inside_a_callback() {
-        let mut harness = Harness::start();
+        let mut harness = start();
         let view = harness.open("https://example.test/", 60);
         harness.log().close_on_frame = harness.engine.close;
         assert_eq!(harness.tick(view), 1);
