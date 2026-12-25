@@ -1,0 +1,178 @@
+namespace bobs.ctl;
+
+pub enum FilterChange {
+    Create { name: str, kind: str, settings: str },
+    Remove { name: str },
+    Rename { old_name: str, new_name: str },
+    Reindex { name: str, index: u64 },
+    SetSettings { name: str, settings: str },
+    SetEnabled { name: str, enabled: bool },
+}
+
+pub struct FilterAction {
+    pub owner: SourceOwner
+    pub change: FilterChange
+}
+
+priv fn filters_of(state: State, owner: SourceOwner) -> Vec<Filter> {
+    match owner {
+        .Scene(id) => {
+            if scene_index_by_id(state, id) is .Some(index) {
+                return state.scenes[index].filters.clone()
+            }
+        }
+        .Input(id) => {
+            if input_index_by_id(state, id) is .Some(index) {
+                return state.inputs[index].filters.clone()
+            }
+        }
+    }
+    []
+}
+
+priv fn filter_entry(filter: Filter, position: u64) -> JsonObject {
+    let entry = JsonObject.new()
+    entry.flag("filterEnabled", filter.enabled)
+    entry.integer("filterIndex", position)
+    entry.text("filterKind", filter.kind)
+    entry.raw("filterSettings", filter.settings)
+    entry
+}
+
+priv fn filter_list_json(filters: [Filter]) -> str {
+    let entries: Vec<str> = []
+    for position in 0u64..filters.len() {
+        let entry = filter_entry(filters[position], position)
+        entry.text("filterName", filters[position].name)
+        entries.push(entry.finish())
+    }
+    json_array(entries)
+}
+
+priv fn requested_filter(state: State, owner: SourceOwner, data: std.json.Value) -> u64 fails { Rejection } {
+    let name = required_text(data, "filterName")?
+    let .Some(position) = filter_position(filters_of(state, owner), name) else {
+        fail rejection(.ResourceNotFound, "No filter was found in the source with that name.")
+    }
+    position
+}
+
+priv fn require_free_filter_name(state: State, owner: SourceOwner, name: str) fails { Rejection } {
+    if filter_position(filters_of(state, owner), name).is_some() {
+        fail rejection(.ResourceAlreadyExists, "A filter already exists by that name.")
+    }
+}
+
+priv fn change_filters(owner: SourceOwner, move change: FilterChange) -> Outcome {
+    act(Action.Filter(FilterAction { owner, change }))
+}
+
+priv fn create_filter(state: State, owner: SourceOwner, data: std.json.Value) -> Outcome fails { Rejection } {
+    let name = required_text(data, "filterName")?
+    let kind = required_text(data, "filterKind")?
+    require_free_filter_name(state, owner, name)?
+    if !state.filter_kinds.contains(kind) {
+        fail rejection(.InvalidFilterKind, "Your specified filter kind is not supported.")
+    }
+    let settings = if has_field(data, "filterSettings") { object_field(data, "filterSettings", .Allowed)? } else { "{}" }
+    change_filters(owner, FilterChange.Create { name, kind, settings })
+}
+
+priv fn change_existing_filter(state: State, owner: SourceOwner, request_type: str, data: std.json.Value) -> Outcome fails { Rejection } {
+    let position = requested_filter(state, owner, data)?
+    let name = filters_of(state, owner)[position].name.clone()
+    match request_type {
+        "RemoveSourceFilter" => change_filters(owner, FilterChange.Remove { name })
+        "SetSourceFilterName" => {
+            let new_name = required_text(data, "newFilterName")?
+            require_free_filter_name(state, owner, new_name)?
+            change_filters(owner, FilterChange.Rename { old_name: name, new_name })
+        }
+        "GetSourceFilter" => {
+            let filters = filters_of(state, owner)
+            let entry = filter_entry(filters[position], position)
+            reply_with(entry.finish())
+        }
+        "SetSourceFilterIndex" => {
+            let index = unsigned_between(data, "filterIndex", 0.0, 8192.0)?
+            change_filters(owner, FilterChange.Reindex { name, index })
+        }
+        "SetSourceFilterSettings" => {
+            let requested = object_field(data, "filterSettings", .Allowed)?
+            let filters = filters_of(state, owner)
+            let settings = if flag_or(data, "overlay", true)? { overlaid_object(filters[position].settings, requested) } else { requested }
+            change_filters(owner, FilterChange.SetSettings { name, settings })
+        }
+        "SetSourceFilterEnabled" => change_filters(owner, FilterChange.SetEnabled { name, enabled: required_flag(data, "filterEnabled")? })
+        _ => fail unknown_request(request_type)
+    }
+}
+
+priv fn handle_filters(state: State, request_type: str, data: std.json.Value) -> Outcome fails { Rejection } {
+    let owner = requested_source(state, data)?
+    match request_type {
+        "GetSourceFilterList" => reply_with(single_field("filters", filter_list_json(filters_of(state, owner))))
+        "CreateSourceFilter" => create_filter(state, owner, data)?
+        _ => change_existing_filter(state, owner, request_type, data)?
+    }
+}
+
+priv fn change_filter_list(mut filters: Vec<Filter>, change: FilterChange) {
+    match change {
+        .Create { name, kind, settings } => {
+            filters.push(Filter { name: name.clone(), kind: kind.clone(), settings: settings.clone() })
+        }
+        .Remove { name } => {
+            filters.retain { filter => filter.name != name }
+        }
+        .Rename { old_name, new_name } => {
+            if filter_position(filters, old_name) is .Some(position) {
+                filters[position].name = new_name.clone()
+            }
+        }
+        .Reindex { name, index } => {
+            if filter_position(filters, name) is .Some(position) {
+                move_within(mut filters, position, index)
+            }
+        }
+        .SetSettings { name, settings } => {
+            if filter_position(filters, name) is .Some(position) {
+                filters[position].settings = settings.clone()
+            }
+        }
+        .SetEnabled { name, enabled } => {
+            if filter_position(filters, name) is .Some(position) {
+                filters[position].enabled = enabled
+            }
+        }
+    }
+}
+
+priv fn move_within<T>(mut values: Vec<T>, from: u64, to: u64) {
+    let last = values.len() - 1u64
+    let target = std.num.min(to, last)
+    let position = from
+    while position < target {
+        values.swap(position, position + 1u64)
+        position += 1u64
+    }
+    while position > target {
+        values.swap(position, position - 1u64)
+        position -= 1u64
+    }
+}
+
+priv fn apply_filter(mut state: State, action: FilterAction) {
+    match action.owner {
+        .Scene(id) => {
+            if scene_index_by_id(state, id) is .Some(index) {
+                change_filter_list(mut state.scenes[index].filters, action.change)
+            }
+        }
+        .Input(id) => {
+            if input_index_by_id(state, id) is .Some(index) {
+                change_filter_list(mut state.inputs[index].filters, action.change)
+            }
+        }
+    }
+}

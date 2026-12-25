@@ -1,0 +1,153 @@
+namespace bobs.ctl;
+
+@derive(Copy)
+pub enum MediaAction {
+    SetCursor { input: bobs.base.SourceId, cursor_ms: u64 },
+    Trigger { input: bobs.base.SourceId, command: MediaCommand },
+}
+
+const MEDIA_CURSOR_LIMIT: f64 = 9_007_199_254_740_992.0
+
+priv fn media_state_name(state: MediaState) -> str {
+    match state {
+        .Unavailable => "OBS_MEDIA_STATE_NONE"
+        .Playing => "OBS_MEDIA_STATE_PLAYING"
+        .Opening => "OBS_MEDIA_STATE_OPENING"
+        .Buffering => "OBS_MEDIA_STATE_BUFFERING"
+        .Paused => "OBS_MEDIA_STATE_PAUSED"
+        .Stopped => "OBS_MEDIA_STATE_STOPPED"
+        .Ended => "OBS_MEDIA_STATE_ENDED"
+        .Errored => "OBS_MEDIA_STATE_ERROR"
+    }
+}
+
+priv fn media_command_name(command: MediaCommand) -> str {
+    match command {
+        .Play => "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PLAY"
+        .Pause => "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PAUSE"
+        .Stop => "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_STOP"
+        .Restart => "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART"
+        .Next => "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_NEXT"
+        .Previous => "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_PREVIOUS"
+    }
+}
+
+priv fn media_command_from_name(name: str) -> Option<MediaCommand> {
+    let every: Vec<MediaCommand> = [.Play, .Pause, .Stop, .Restart, .Next, .Previous]
+    for command in every {
+        if media_command_name(command) == name {
+            return Option.Some(command)
+        }
+    }
+    .None
+}
+
+priv fn seekable_media(media: Option<Media>) -> Option<Media> {
+    let .Some(playback) = media else { return Option.None }
+    if playback.state == .Playing || playback.state == .Paused {
+        Option.Some(playback)
+    } else {
+        Option.None
+    }
+}
+
+priv fn require_seekable(media: Option<Media>) -> Media fails { Rejection } {
+    let .Some(playback) = seekable_media(media) else {
+        fail rejection(.InvalidResourceState, "The media input must be playing or paused in order to set the cursor position.")
+    }
+    playback
+}
+
+priv fn media_status_data(media: Option<Media>) -> str {
+    let data = JsonObject.new()
+    let state = if media is .Some(playback) { playback.state } else { MediaState.Unavailable }
+    data.text("mediaState", media_state_name(state))
+    if seekable_media(media) is .Some(playback) {
+        data.integer("mediaDuration", playback.duration_ms)
+        data.integer("mediaCursor", playback.cursor_ms)
+    } else {
+        data.null("mediaDuration")
+        data.null("mediaCursor")
+    }
+    data.finish()
+}
+
+priv fn move_cursor(input: bobs.base.SourceId, cursor_ms: u64) -> Outcome {
+    act(Action.Media(MediaAction.SetCursor { input, cursor_ms }))
+}
+
+priv fn handle_media(state: State, request_type: str, data: std.json.Value) -> Outcome fails { Rejection } {
+    let index = requested_input(state, data)?
+    let id = state.inputs[index].id
+    let media = state.inputs[index].media
+    match request_type {
+        "GetMediaInputStatus" => reply_with(media_status_data(media))
+        "SetMediaInputCursor" => {
+            let cursor = unsigned_between(data, "mediaCursor", 0.0, MEDIA_CURSOR_LIMIT)?
+            let _ = require_seekable(media)?
+            move_cursor(id, cursor)
+        }
+        "OffsetMediaInputCursor" => {
+            let offset = signed_between(data, "mediaCursorOffset", -MEDIA_CURSOR_LIMIT, MEDIA_CURSOR_LIMIT)?
+            let playback = require_seekable(media)?
+            let target = if offset < 0i64 {
+                let back = (0i64 - offset).to_u64()
+                if back > playback.cursor_ms { 0u64 } else { playback.cursor_ms - back }
+            } else {
+                playback.cursor_ms + offset.to_u64()
+            }
+            move_cursor(id, target)
+        }
+        "TriggerMediaInputAction" => {
+            let name = required_text(data, "mediaAction")?
+            let .Some(command) = media_command_from_name(name) else {
+                fail rejection(.InvalidRequestField, "You have specified an invalid media input action.")
+            }
+            act(Action.Media(MediaAction.Trigger { input: id, command }))
+        }
+        _ => fail unknown_request(request_type)
+    }
+}
+
+priv fn commanded(media: Media, command: MediaCommand) -> Media {
+    let next = media
+    match command {
+        .Play => {
+            next.state = .Playing
+        }
+        .Pause => {
+            next.state = .Paused
+        }
+        .Stop => {
+            next.state = .Stopped
+            next.cursor_ms = 0u64
+        }
+        .Restart => {
+            next.state = .Playing
+            next.cursor_ms = 0u64
+        }
+        .Next | .Previous => {}
+    }
+    next
+}
+
+priv fn apply_media(mut state: State, action: MediaAction) {
+    match action {
+        .SetCursor { input, cursor_ms } => {
+            if input_index_by_id(state, input) is .Some(index) {
+                if state.inputs[index].media is .Some(playback) {
+                    let moved = playback
+                    moved.cursor_ms = cursor_ms
+                    state.inputs[index].media = .Some(moved)
+                }
+            }
+        }
+        .Trigger { input, command } => {
+            if input_index_by_id(state, input) is .Some(index) {
+                if state.inputs[index].media is .Some(playback) {
+                    state.inputs[index].media = .Some(commanded(playback, command))
+                }
+            }
+        }
+    }
+}
