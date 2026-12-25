@@ -1,0 +1,338 @@
+namespace bobs.ctl;
+
+@derive(Copy)
+pub struct ItemRemoval {
+    pub scene: bobs.base.SceneId
+    pub item: bobs.base.ItemId
+}
+
+pub enum InputAction {
+    Create { input: bobs.base.SourceId, uuid: str, name: str, kind: str, has_audio: bool, settings: str, scene: bobs.base.SceneId, item: bobs.base.ItemId, enabled: bool },
+    Remove { input: bobs.base.SourceId, uuid: str, name: str, placements: Vec<ItemRemoval> },
+    Rename { input: bobs.base.SourceId, old_name: str, new_name: str },
+    SetSettings { input: bobs.base.SourceId, settings: str },
+    SetBalance { input: bobs.base.SourceId, balance: f64 },
+    SetSyncOffset { input: bobs.base.SourceId, offset_ms: i64 },
+    SetMonitor { input: bobs.base.SourceId, monitor: MonitorType },
+    SetTracks { input: bobs.base.SourceId, tracks: u32 },
+    PressButton { input: bobs.base.SourceId, property: str },
+}
+
+const AUDIO_TRACK_COUNT: u64 = 6u64
+
+priv fn monitor_name(monitor: MonitorType) -> str {
+    match monitor {
+        .Disabled => "OBS_MONITORING_TYPE_NONE"
+        .MonitorOnly => "OBS_MONITORING_TYPE_MONITOR_ONLY"
+        .MonitorAndOutput => "OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT"
+    }
+}
+
+priv fn monitor_from_name(name: str) -> Option<MonitorType> {
+    match name {
+        "OBS_MONITORING_TYPE_NONE" => Option.Some(MonitorType.Disabled)
+        "OBS_MONITORING_TYPE_MONITOR_ONLY" => .Some(.MonitorOnly)
+        "OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT" => .Some(.MonitorAndOutput)
+        _ => .None
+    }
+}
+
+priv fn unversioned_kind(kind: str) -> str {
+    let parts = kind.split("_v")
+    let count = parts.len()
+    if count < 2u64 {
+        return kind.clone()
+    }
+    let suffix = parts[count - 1u64].clone()
+    let parsed: Option<u64> = try std.num.parse_u64(suffix)
+    if parsed is .Some(_) {
+        let keep = kind.len() - suffix.len() - 2u64
+        let stem: view str = kind[0u64..keep]
+        return stem.to_owned()
+    }
+    kind.clone()
+}
+
+priv fn kind_position(state: State, kind: str) -> Option<u64> {
+    for position in 0u64..state.input_kinds.len() {
+        if state.input_kinds[position].id == kind {
+            return Option.Some(position)
+        }
+    }
+    .None
+}
+
+priv fn capability_flags(state: State, input_index: u64) -> u64 {
+    let has_video = if kind_position(state, state.inputs[input_index].kind) is .Some(position) { state.input_kinds[position].has_video } else { true }
+    let video_flag = if has_video { 1u64 } else { 0u64 }
+    let audio_flag = if state.inputs[input_index].has_audio { 2u64 } else { 0u64 }
+    video_flag + audio_flag
+}
+
+priv fn input_list_data(state: State, wanted_kind: Option<str>) -> str {
+    let entries: Vec<str> = []
+    for index in 0u64..state.inputs.len() {
+        if wanted_kind is .Some(wanted) {
+            if state.inputs[index].kind != wanted {
+                continue
+            }
+        }
+        let entry = JsonObject.new()
+        entry.text("inputName", state.inputs[index].name)
+        entry.text("inputUuid", state.inputs[index].uuid)
+        entry.text("inputKind", state.inputs[index].kind)
+        entry.text("unversionedInputKind", unversioned_kind(state.inputs[index].kind))
+        entry.integer("inputKindCaps", capability_flags(state, index))
+        entries.push(entry.finish())
+    }
+    single_field("inputs", json_array(entries))
+}
+
+priv fn input_kind_list_data(state: State, unversioned: bool) -> str {
+    let kinds: Vec<str> = []
+    for kind in state.input_kinds {
+        let id = if unversioned { unversioned_kind(kind.id) } else { kind.id.clone() }
+        if !kinds.contains(id) {
+            kinds.push(id)
+        }
+    }
+    single_field("inputKinds", json_strings(kinds))
+}
+
+priv fn special_input_data(state: State) -> str {
+    let data = JsonObject.new()
+    let channels: Vec<SpecialChannel> = [.Desktop1, .Desktop2, .Mic1, .Mic2, .Mic3, .Mic4]
+    let names = "desktop1 desktop2 mic1 mic2 mic3 mic4".split(" ")
+    for position in 0u64..channels.len() {
+        let assigned: Option<str> = .None
+        for input in state.inputs {
+            if input.special == Option.Some(channels[position]) {
+                assigned = .Some(input.name.clone())
+            }
+        }
+        data.optional_text(names[position], assigned)
+    }
+    data.finish()
+}
+
+priv fn create_input(state: State, data: std.json.Value) -> Outcome fails { Rejection } {
+    let scene = find_ungrouped_scene(state, reference(data, "sceneName", "sceneUuid")?)?
+    let name = required_text(data, "inputName")?
+    let kind = required_text(data, "inputKind")?
+    require_free_source_name(state, name)?
+    let .Some(position) = kind_position(state, kind) else {
+        fail rejection(.InvalidInputKind, "Your specified input kind is not supported.")
+    }
+    let settings = if has_field(data, "inputSettings") { object_field(data, "inputSettings", .Allowed)? } else { "{}" }
+    let enabled = flag_or(data, "sceneItemEnabled", true)?
+    let raw = next_source_id(state)
+    let item = next_item_id(state)
+    let uuid = "input-$raw"
+    let response = JsonObject.new()
+    response.text("inputUuid", uuid)
+    response.integer("sceneItemId", item.to_u64())
+    let creation = Action.Input(InputAction.Create {
+        input: bobs.base.SourceId { raw },
+        uuid,
+        name,
+        kind,
+        has_audio: state.input_kinds[position].has_audio,
+        settings,
+        scene: state.scenes[scene].id,
+        item: bobs.base.ItemId { raw: item },
+        enabled,
+    })
+    act_and_reply(move creation, response.finish())
+}
+
+priv fn remove_input(state: State, data: std.json.Value) -> Outcome fails { Rejection } {
+    let index = requested_input(state, data)?
+    let id = state.inputs[index].id
+    let placements: Vec<ItemRemoval> = []
+    for scene in state.scenes {
+        for item in scene.items {
+            if item.input == id {
+                placements.push(ItemRemoval { scene: scene.id, item: item.id })
+            }
+        }
+    }
+    act(Action.Input(InputAction.Remove { input: id, uuid: state.inputs[index].uuid.clone(), name: state.inputs[index].name.clone(), placements }))
+}
+
+priv fn tracks_data(tracks: u32) -> str {
+    let data = JsonObject.new()
+    for bit in 0u64..AUDIO_TRACK_COUNT {
+        let track = bit + 1u64
+        data.flag("$track", (tracks & (1u32 << bit.to_u32())) != 0u32)
+    }
+    data.finish()
+}
+
+priv fn set_tracks(state: State, data: std.json.Value) -> Outcome fails { Rejection } {
+    let index = requested_input(state, data)?
+    let _ = object_field(data, "inputAudioTracks", .Forbidden)?
+    require_audio(state, index)?
+    let tracks = state.inputs[index].tracks
+    if data.get_view("inputAudioTracks") is .Some(requested) {
+        for bit in 0u64..AUDIO_TRACK_COUNT {
+            let track = bit + 1u64
+            if requested.get_view("$track") is .Some(value) {
+                let .Some(enabled) = value.as_bool() else {
+                    fail rejection(.InvalidRequestFieldType, "The value of one of your tracks is not a boolean.")
+                }
+                let mask = 1u32 << bit.to_u32()
+                tracks = if enabled { tracks | mask } else { tracks & (63u32 ^ mask) }
+            }
+        }
+    }
+    act(Action.Input(InputAction.SetTracks { input: state.inputs[index].id, tracks }))
+}
+
+priv fn set_monitor(state: State, data: std.json.Value) -> Outcome fails { Rejection } {
+    let index = requested_input(state, data)?
+    let name = required_text(data, "monitorType")?
+    require_audio(state, index)?
+    let .Some(monitor) = monitor_from_name(name) else {
+        fail rejection(.InvalidRequestField, "Unknown monitor type: $name")
+    }
+    act(Action.Input(InputAction.SetMonitor { input: state.inputs[index].id, monitor }))
+}
+
+priv fn press_button(state: State, data: std.json.Value) -> Outcome fails { Rejection } {
+    let index = requested_input(state, data)?
+    let property = required_text(data, "propertyName")?
+    if !state.inputs[index].buttons.contains(property) {
+        fail rejection(.ResourceNotFound, "Unable to find a property by that name.")
+    }
+    act(Action.Input(InputAction.PressButton { input: state.inputs[index].id, property }))
+}
+
+priv fn handle_inputs(state: State, request_type: str, data: std.json.Value) -> Outcome fails { Rejection } {
+    match request_type {
+        "GetInputList" => reply_with(input_list_data(state, optional_text(data, "inputKind")?))
+        "GetInputKindList" => reply_with(input_kind_list_data(state, flag_or(data, "unversioned", false)?))
+        "GetSpecialInputs" => reply_with(special_input_data(state))
+        "CreateInput" => create_input(state, data)?
+        "RemoveInput" => remove_input(state, data)?
+        "SetInputName" => {
+            let index = requested_input(state, data)?
+            let new_name = required_text(data, "newInputName")?
+            require_free_source_name(state, new_name)?
+            act(Action.Input(InputAction.Rename { input: state.inputs[index].id, old_name: state.inputs[index].name.clone(), new_name }))
+        }
+        "GetInputSettings" => {
+            let index = requested_input(state, data)?
+            let response = JsonObject.new()
+            response.raw("inputSettings", state.inputs[index].settings)
+            response.text("inputKind", state.inputs[index].kind)
+            reply_with(response.finish())
+        }
+        "SetInputSettings" => {
+            let index = requested_input(state, data)?
+            let requested = object_field(data, "inputSettings", .Allowed)?
+            let settings = if flag_or(data, "overlay", true)? { overlaid_object(state.inputs[index].settings, requested) } else { requested }
+            act(Action.Input(InputAction.SetSettings { input: state.inputs[index].id, settings }))
+        }
+        "ToggleInputMute" => {
+            let index = requested_audio_input(state, data)?
+            let muted = !state.inputs[index].muted
+            act_and_reply(Action.SetInputMute { input: state.inputs[index].id, muted }, flag_data("inputMuted", muted))
+        }
+        "GetInputVolume" => {
+            let index = requested_audio_input(state, data)?
+            let response = JsonObject.new()
+            response.decimal("inputVolumeMul", state.inputs[index].volume_mul)
+            response.decimal("inputVolumeDb", decibels_from_multiplier(state.inputs[index].volume_mul))
+            reply_with(response.finish())
+        }
+        "GetInputAudioBalance" => {
+            let index = requested_audio_input(state, data)?
+            let response = JsonObject.new()
+            response.decimal("inputAudioBalance", state.inputs[index].balance)
+            reply_with(response.finish())
+        }
+        "SetInputAudioBalance" => {
+            let index = requested_input(state, data)?
+            let balance = number_between(data, "inputAudioBalance", 0.0, 1.0)?
+            require_audio(state, index)?
+            act(Action.Input(InputAction.SetBalance { input: state.inputs[index].id, balance }))
+        }
+        "GetInputAudioSyncOffset" => {
+            let index = requested_audio_input(state, data)?
+            let response = JsonObject.new()
+            response.signed("inputAudioSyncOffset", state.inputs[index].sync_offset_ms)
+            reply_with(response.finish())
+        }
+        "SetInputAudioSyncOffset" => {
+            let index = requested_input(state, data)?
+            let offset_ms = signed_between(data, "inputAudioSyncOffset", -950.0, 20_000.0)?
+            require_audio(state, index)?
+            act(Action.Input(InputAction.SetSyncOffset { input: state.inputs[index].id, offset_ms }))
+        }
+        "GetInputAudioMonitorType" => {
+            let index = requested_audio_input(state, data)?
+            reply_with(text_data("monitorType", monitor_name(state.inputs[index].monitor)))
+        }
+        "SetInputAudioMonitorType" => set_monitor(state, data)?
+        "GetInputAudioTracks" => {
+            let index = requested_audio_input(state, data)?
+            reply_with(single_field("inputAudioTracks", tracks_data(state.inputs[index].tracks)))
+        }
+        "SetInputAudioTracks" => set_tracks(state, data)?
+        "PressInputPropertiesButton" => press_button(state, data)?
+        _ => fail unknown_request(request_type)
+    }
+}
+
+priv fn apply_input(mut state: State, action: InputAction) {
+    match action {
+        .Create { input, uuid, name, kind, has_audio, settings, scene, item, enabled } => {
+            state.issued.source = std.num.max(state.issued.source, input.raw)
+            state.issued.item = std.num.max(state.issued.item, item.raw)
+            state.inputs.push(Input { id: input, uuid: uuid.clone(), name: name.clone(), kind: kind.clone(), has_audio, muted: false, volume_mul: 1.0, settings: settings.clone() })
+            if scene_index_by_id(state, scene) is .Some(index) {
+                state.scenes[index].items.push(SceneItem { id: item, input, enabled })
+            }
+        }
+        .Remove { input, placements, .. } => {
+            for placement in placements {
+                if scene_index_by_id(state, placement.scene) is .Some(index) {
+                    remove_placed_item(mut state, index, placement.item)
+                }
+            }
+            state.issued.source = std.num.max(state.issued.source, input.raw)
+            state.inputs.retain { known => known.id != input }
+        }
+        .Rename { input, new_name, .. } => {
+            if input_index_by_id(state, input) is .Some(index) {
+                state.inputs[index].name = new_name.clone()
+            }
+        }
+        .SetSettings { input, settings } => {
+            if input_index_by_id(state, input) is .Some(index) {
+                state.inputs[index].settings = settings.clone()
+            }
+        }
+        .SetBalance { input, balance } => {
+            if input_index_by_id(state, input) is .Some(index) {
+                state.inputs[index].balance = balance
+            }
+        }
+        .SetSyncOffset { input, offset_ms } => {
+            if input_index_by_id(state, input) is .Some(index) {
+                state.inputs[index].sync_offset_ms = offset_ms
+            }
+        }
+        .SetMonitor { input, monitor } => {
+            if input_index_by_id(state, input) is .Some(index) {
+                state.inputs[index].monitor = monitor
+            }
+        }
+        .SetTracks { input, tracks } => {
+            if input_index_by_id(state, input) is .Some(index) {
+                state.inputs[index].tracks = tracks
+            }
+        }
+        .PressButton { .. } => {}
+    }
+}

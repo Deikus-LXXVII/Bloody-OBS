@@ -1,0 +1,179 @@
+namespace bobs.ctl;
+
+pub enum OutputAction {
+    StartVirtualCam,
+    StopVirtualCam,
+    StartReplayBuffer,
+    StopReplayBuffer,
+    ReplaySaved { path: str },
+    PauseRecord,
+    ResumeRecord,
+    SplitRecordFile,
+    CreateRecordChapter { name: Option<str> },
+    SendStreamCaption { text: str },
+}
+
+priv fn record_status_data(record: Output) -> str {
+    let data = JsonObject.new()
+    data.flag("outputActive", record.active)
+    data.flag("outputPaused", record.paused)
+    data.text("outputTimecode", timecode(record.duration_ms))
+    data.integer("outputDuration", record.duration_ms)
+    data.integer("outputBytes", record.bytes)
+    data.finish()
+}
+
+priv fn stream_status_data(stream: Output) -> str {
+    let data = JsonObject.new()
+    data.flag("outputActive", stream.active)
+    data.flag("outputReconnecting", stream.reconnecting)
+    data.text("outputTimecode", timecode(stream.duration_ms))
+    data.integer("outputDuration", stream.duration_ms)
+    data.decimal("outputCongestion", stream.congestion)
+    data.integer("outputBytes", stream.bytes)
+    data.integer("outputSkippedFrames", stream.skipped_frames)
+    data.integer("outputTotalFrames", stream.total_frames)
+    data.finish()
+}
+
+priv fn require_virtual_cam(state: State) fails { Rejection } {
+    if !state.virtual_cam_available {
+        fail rejection(.InvalidResourceState, "VirtualCam is not available.")
+    }
+}
+
+priv fn start_output(move action: OutputAction) -> Outcome {
+    act(Action.Output(move action))
+}
+
+priv fn toggle(active: bool, move start: Action, move stop: Action) -> Outcome {
+    let response = flag_data("outputActive", !active)
+    if active {
+        act_and_reply(move stop, response)
+    } else {
+        act_and_reply(move start, response)
+    }
+}
+
+priv fn handle_virtual_cam(state: State, request_type: str) -> Outcome fails { Rejection } {
+    require_virtual_cam(state)?
+    let active = state.virtual_cam_active
+    match request_type {
+        "GetVirtualCamStatus" => reply_with(flag_data("outputActive", active))
+        "ToggleVirtualCam" => toggle(active, Action.Output(OutputAction.StartVirtualCam), Action.Output(OutputAction.StopVirtualCam))
+        "StartVirtualCam" => {
+            require_stopped(active)?
+            start_output(.StartVirtualCam)
+        }
+        "StopVirtualCam" => {
+            require_running(active)?
+            start_output(.StopVirtualCam)
+        }
+        _ => fail unknown_request(request_type)
+    }
+}
+
+priv fn handle_replay_buffer(state: State, request_type: str) -> Outcome fails { Rejection } {
+    require_replay_buffer(state)?
+    let active = state.replay_buffer_active
+    match request_type {
+        "GetReplayBufferStatus" => reply_with(flag_data("outputActive", active))
+        "ToggleReplayBuffer" => toggle(active, Action.Output(OutputAction.StartReplayBuffer), Action.Output(OutputAction.StopReplayBuffer))
+        "StartReplayBuffer" => {
+            require_stopped(active)?
+            start_output(.StartReplayBuffer)
+        }
+        "StopReplayBuffer" => {
+            require_running(active)?
+            start_output(.StopReplayBuffer)
+        }
+        "GetLastReplayBufferReplay" => {
+            require_running(active)?
+            reply_with(text_data("savedReplayPath", state.last_replay_path))
+        }
+        _ => fail unknown_request(request_type)
+    }
+}
+
+priv fn toggle_record_pause(state: State) -> Outcome {
+    if !state.record.active {
+        return reply_with(flag_data("outputPaused", false))
+    }
+    let paused = !state.record.paused
+    let change = if paused { OutputAction.PauseRecord } else { OutputAction.ResumeRecord }
+    act_and_reply(Action.Output(move change), flag_data("outputPaused", paused))
+}
+
+priv fn split_record(state: State) -> Outcome fails { Rejection } {
+    require_running(state.record.active)?
+    if !state.record_file_splitting {
+        fail rejection(.RequestProcessingFailed, "Verify that file splitting is enabled in the output settings.")
+    }
+    start_output(.SplitRecordFile)
+}
+
+priv fn record_chapter(state: State, data: std.json.Value) -> Outcome fails { Rejection } {
+    let name = optional_text(data, "chapterName")?
+    require_running(state.record.active)?
+    if !state.record_chapters {
+        fail rejection(.RequestProcessingFailed, "Verify that the output being used supports chapter markers.")
+    }
+    start_output(OutputAction.CreateRecordChapter { name })
+}
+
+priv fn handle_outputs(state: State, request_type: str, data: std.json.Value) -> Outcome fails { Rejection } {
+    match request_type {
+        "GetVirtualCamStatus" | "ToggleVirtualCam" | "StartVirtualCam" | "StopVirtualCam" => handle_virtual_cam(state, request_type)?
+        "GetReplayBufferStatus" | "ToggleReplayBuffer" | "StartReplayBuffer" | "StopReplayBuffer" | "GetLastReplayBufferReplay" => handle_replay_buffer(state, request_type)?
+        "ToggleStream" => toggle(state.stream.active, Action.StartStream, Action.StopStream)
+        "SendStreamCaption" => {
+            let text = string_field(data, "captionText")?
+            require_running(state.stream.active)?
+            start_output(OutputAction.SendStreamCaption { text })
+        }
+        "ToggleRecord" => toggle(state.record.active, Action.StartRecord, Action.StopRecord)
+        "ToggleRecordPause" => toggle_record_pause(state)
+        "PauseRecord" => {
+            if state.record.paused {
+                fail rejection(.OutputPaused, "")
+            }
+            if state.record.active { start_output(.PauseRecord) } else { done() }
+        }
+        "ResumeRecord" => {
+            if !state.record.paused {
+                fail rejection(.OutputNotPaused, "")
+            }
+            start_output(.ResumeRecord)
+        }
+        "SplitRecordFile" => split_record(state)?
+        "CreateRecordChapter" => record_chapter(state, data)?
+        _ => fail unknown_request(request_type)
+    }
+}
+
+priv fn apply_output(mut state: State, action: OutputAction) {
+    match action {
+        .StartVirtualCam => {
+            state.virtual_cam_active = true
+        }
+        .StopVirtualCam => {
+            state.virtual_cam_active = false
+        }
+        .StartReplayBuffer => {
+            state.replay_buffer_active = true
+        }
+        .StopReplayBuffer => {
+            state.replay_buffer_active = false
+        }
+        .ReplaySaved { path } => {
+            state.last_replay_path = path.clone()
+        }
+        .PauseRecord => {
+            state.record.paused = true
+        }
+        .ResumeRecord => {
+            state.record.paused = false
+        }
+        .SplitRecordFile | .CreateRecordChapter { .. } | .SendStreamCaption { .. } => {}
+    }
+}

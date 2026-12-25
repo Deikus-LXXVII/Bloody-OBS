@@ -1,0 +1,158 @@
+namespace bobs.ctl;
+
+const TBAR_PRECISION: f64 = 1024.0
+const TBAR_CLAMP: f64 = 102.0
+
+@derive(Copy, Eq, Show)
+pub enum TBarOutcome { Held, Completed, Cancelled }
+
+pub enum TransitionAction {
+    SetCurrent { name: str, uuid: str },
+    SetDuration { duration_ms: u64 },
+    SetSettings { settings: str },
+    SetTBar { position: f64, outcome: TBarOutcome },
+}
+
+priv fn current_transition(state: State) -> u64 fails { Rejection } {
+    let .Some(position) = transition_position(state.transitions, state.transitions.current) else {
+        fail rejection(.InvalidResourceState, "There is no current scene transition.")
+    }
+    position
+}
+
+priv fn transition_list_data(state: State) -> str {
+    let entries: Vec<str> = []
+    for transition in state.transitions.transitions {
+        let entry = JsonObject.new()
+        entry.text("transitionName", transition.name)
+        entry.text("transitionUuid", transition.uuid)
+        entry.text("transitionKind", transition.kind)
+        entry.flag("transitionFixed", transition.fixed)
+        entry.flag("transitionConfigurable", transition.configurable)
+        entries.push(entry.finish())
+    }
+    let data = JsonObject.new()
+    if transition_position(state.transitions, state.transitions.current) is .Some(position) {
+        data.text("currentSceneTransitionName", state.transitions.transitions[position].name)
+        data.text("currentSceneTransitionUuid", state.transitions.transitions[position].uuid)
+        data.text("currentSceneTransitionKind", state.transitions.transitions[position].kind)
+    } else {
+        data.null("currentSceneTransitionName")
+        data.null("currentSceneTransitionUuid")
+        data.null("currentSceneTransitionKind")
+    }
+    data.raw("transitions", json_array(entries))
+    data.finish()
+}
+
+priv fn current_transition_data(state: State, position: u64) -> str {
+    let data = JsonObject.new()
+    data.text("transitionName", state.transitions.transitions[position].name)
+    data.text("transitionUuid", state.transitions.transitions[position].uuid)
+    data.text("transitionKind", state.transitions.transitions[position].kind)
+    let fixed = state.transitions.transitions[position].fixed
+    data.flag("transitionFixed", fixed)
+    if fixed {
+        data.null("transitionDuration")
+    } else {
+        data.integer("transitionDuration", state.transitions.duration_ms)
+    }
+    let configurable = state.transitions.transitions[position].configurable
+    data.flag("transitionConfigurable", configurable)
+    if configurable {
+        data.raw("transitionSettings", state.transitions.transitions[position].settings)
+    } else {
+        data.null("transitionSettings")
+    }
+    data.finish()
+}
+
+priv fn set_transition_settings(state: State, data: std.json.Value) -> Outcome fails { Rejection } {
+    let requested = object_field(data, "transitionSettings", .Allowed)?
+    let position = current_transition(state)?
+    if !state.transitions.transitions[position].configurable {
+        fail rejection(.ResourceNotConfigurable, "The current transition does not support custom settings.")
+    }
+    let settings = if flag_or(data, "overlay", true)? { overlaid_object(state.transitions.transitions[position].settings, requested) } else { requested }
+    act(Action.Transition(TransitionAction.SetSettings { settings }))
+}
+
+priv fn set_tbar(state: State, data: std.json.Value) -> Outcome fails { Rejection } {
+    require_studio_mode(state)?
+    let position = number_between(data, "position", 0.0, 1.0)?
+    let release = flag_or(data, "release", true)?
+    let units = std.f64.round(position * TBAR_PRECISION)
+    let outcome = if !release {
+        TBarOutcome.Held
+    } else if TBAR_PRECISION - units <= TBAR_CLAMP {
+        TBarOutcome.Completed
+    } else if units <= TBAR_CLAMP {
+        TBarOutcome.Cancelled
+    } else {
+        TBarOutcome.Held
+    }
+    act(Action.Transition(TransitionAction.SetTBar { position, outcome }))
+}
+
+priv fn handle_transitions(state: State, request_type: str, data: std.json.Value) -> Outcome fails { Rejection } {
+    match request_type {
+        "GetTransitionKindList" => reply_with(single_field("transitionKinds", json_strings(state.transition_kinds)))
+        "GetSceneTransitionList" => reply_with(transition_list_data(state))
+        "GetCurrentSceneTransition" => reply_with(current_transition_data(state, current_transition(state)?))
+        "SetCurrentSceneTransition" => {
+            let name = required_text(data, "transitionName")?
+            let .Some(position) = transition_position(state.transitions, name) else {
+                fail rejection(.ResourceNotFound, "No scene transition was found by that name.")
+            }
+            act(Action.Transition(TransitionAction.SetCurrent { name, uuid: state.transitions.transitions[position].uuid.clone() }))
+        }
+        "SetCurrentSceneTransitionDuration" => act(Action.Transition(TransitionAction.SetDuration { duration_ms: unsigned_between(data, "transitionDuration", 50.0, 20_000.0)? }))
+        "SetCurrentSceneTransitionSettings" => set_transition_settings(state, data)?
+        "GetCurrentSceneTransitionCursor" => {
+            let response = JsonObject.new()
+            response.decimal("transitionCursor", state.transitions.cursor)
+            reply_with(response.finish())
+        }
+        "SetTBarPosition" => set_tbar(state, data)?
+        _ => fail unknown_request(request_type)
+    }
+}
+
+priv fn swap_program_and_preview(mut state: State) {
+    let outgoing = state.program
+    state.program = state.preview
+    state.preview = outgoing
+}
+
+priv fn apply_transition(mut state: State, action: TransitionAction) {
+    match action {
+        .SetCurrent { name, .. } => {
+            state.transitions.current = name.clone()
+        }
+        .SetDuration { duration_ms } => {
+            state.transitions.duration_ms = duration_ms
+        }
+        .SetSettings { settings } => {
+            if transition_position(state.transitions, state.transitions.current) is .Some(position) {
+                state.transitions.transitions[position].settings = settings.clone()
+            }
+        }
+        .SetTBar { position, outcome } => {
+            match outcome {
+                .Held => {
+                    state.transitions.tbar = position
+                    state.transitions.cursor = position
+                }
+                .Completed => {
+                    state.transitions.tbar = 0.0
+                    state.transitions.cursor = 1.0
+                    swap_program_and_preview(mut state)
+                }
+                .Cancelled => {
+                    state.transitions.tbar = 0.0
+                    state.transitions.cursor = 0.0
+                }
+            }
+        }
+    }
+}

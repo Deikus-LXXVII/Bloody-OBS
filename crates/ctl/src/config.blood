@@ -1,0 +1,150 @@
+namespace bobs.ctl;
+
+pub enum ConfigAction {
+    SetVideo { video: VideoSettings },
+    SetStreamService { kind: str, settings: str },
+    SetRecordDirectory { directory: str },
+    SetPersistentData { profile: Option<str>, name: str, value: str },
+}
+
+priv fn video_data(video: VideoSettings) -> str {
+    let data = JsonObject.new()
+    data.integer("fpsNumerator", video.fps_numerator)
+    data.integer("fpsDenominator", video.fps_denominator)
+    data.integer("baseWidth", video.base_width)
+    data.integer("baseHeight", video.base_height)
+    data.integer("outputWidth", video.output_width)
+    data.integer("outputHeight", video.output_height)
+    data.finish()
+}
+
+@derive(Copy)
+priv struct Pair {
+    first: u64
+    second: u64
+}
+
+priv fn requested_pair(data: std.json.Value, first_key: str, second_key: str, lowest: f64, highest: f64) -> Option<Pair> fails { Rejection } {
+    if !has_field(data, first_key) || !has_field(data, second_key) {
+        return Option.None
+    }
+    let first = unsigned_between(data, first_key, lowest, highest)?
+    let second = unsigned_between(data, second_key, lowest, highest)?
+    Option.Some(Pair { first, second })
+}
+
+priv fn any_output_active(state: State) -> bool {
+    state.record.active || state.stream.active || state.replay_buffer_active || state.virtual_cam_active
+}
+
+priv fn set_video(state: State, data: std.json.Value) -> Outcome fails { Rejection } {
+    if any_output_active(state) {
+        fail rejection(.OutputRunning, "Video settings cannot be changed while an output is active.")
+    }
+    let rate = requested_pair(data, "fpsNumerator", "fpsDenominator", 1.0, 4_294_967_295.0)?
+    let base = requested_pair(data, "baseWidth", "baseHeight", 8.0, 4096.0)?
+    let output = requested_pair(data, "outputWidth", "outputHeight", 8.0, 4096.0)?
+    if rate.is_none() && base.is_none() && output.is_none() {
+        fail rejection(.MissingRequestField, "You must specify at least one video-changing pair.")
+    }
+    let video = state.video
+    if rate is .Some(pair) {
+        video.fps_numerator = pair.first
+        video.fps_denominator = pair.second
+    }
+    if base is .Some(pair) {
+        video.base_width = pair.first
+        video.base_height = pair.second
+    }
+    if output is .Some(pair) {
+        video.output_width = pair.first
+        video.output_height = pair.second
+    }
+    act(Action.Config(ConfigAction.SetVideo { video }))
+}
+
+priv fn set_stream_service(state: State, data: std.json.Value) -> Outcome fails { Rejection } {
+    if state.stream.active {
+        fail rejection(.OutputRunning, "You cannot change stream service settings while streaming.")
+    }
+    let kind = required_text(data, "streamServiceType")?
+    let requested = object_field(data, "streamServiceSettings", .Forbidden)?
+    let settings = if kind == state.stream_service.kind { overlaid_object(state.stream_service.settings, requested) } else { requested }
+    act(Action.Config(ConfigAction.SetStreamService { kind, settings }))
+}
+
+priv fn data_realm(state: State, data: std.json.Value) -> Option<str> fails { Rejection } {
+    let realm = required_text(data, "realm")?
+    match realm {
+        "OBS_WEBSOCKET_DATA_REALM_GLOBAL" => Option.None
+        "OBS_WEBSOCKET_DATA_REALM_PROFILE" => Option.Some(state.profiles.current.clone())
+        _ => fail rejection(.ResourceNotFound, "You have specified an invalid persistent data realm.")
+    }
+}
+
+priv fn persistent_position(state: State, profile: Option<str>, name: str) -> Option<u64> {
+    for position in 0u64..state.persistent.len() {
+        if state.persistent[position].name == name && state.persistent[position].profile == profile {
+            return Option.Some(position)
+        }
+    }
+    .None
+}
+
+priv fn get_persistent(state: State, data: std.json.Value) -> Outcome fails { Rejection } {
+    let profile = data_realm(state, data)?
+    let name = required_text(data, "slotName")?
+    let value = if persistent_position(state, profile, name) is .Some(position) { state.persistent[position].value.clone() } else { "null" }
+    reply_with(single_field("slotValue", value))
+}
+
+priv fn set_persistent(state: State, data: std.json.Value) -> Outcome fails { Rejection } {
+    let name = required_text(data, "slotName")?
+    require_field(data, "slotValue")?
+    let profile = data_realm(state, data)?
+    let value = if data.get_view("slotValue") is .Some(found) { found.encode() } else { "null" }
+    act(Action.Config(ConfigAction.SetPersistentData { profile, name, value }))
+}
+
+priv fn handle_config(state: State, request_type: str, data: std.json.Value) -> Outcome fails { Rejection } {
+    match request_type {
+        "GetVideoSettings" => reply_with(video_data(state.video))
+        "SetVideoSettings" => set_video(state, data)?
+        "GetStreamServiceSettings" => {
+            let response = JsonObject.new()
+            response.text("streamServiceType", state.stream_service.kind)
+            response.raw("streamServiceSettings", state.stream_service.settings)
+            reply_with(response.finish())
+        }
+        "SetStreamServiceSettings" => set_stream_service(state, data)?
+        "GetRecordDirectory" => reply_with(text_data("recordDirectory", state.record_directory))
+        "SetRecordDirectory" => {
+            require_stopped(state.record.active)?
+            act(Action.Config(ConfigAction.SetRecordDirectory { directory: required_text(data, "recordDirectory")? }))
+        }
+        "GetPersistentData" => get_persistent(state, data)?
+        "SetPersistentData" => set_persistent(state, data)?
+        _ => fail unknown_request(request_type)
+    }
+}
+
+priv fn apply_config(mut state: State, action: ConfigAction) {
+    match action {
+        .SetVideo { video } => {
+            state.video = video
+        }
+        .SetStreamService { kind, settings } => {
+            state.stream_service = StreamService { kind: kind.clone(), settings: settings.clone() }
+        }
+        .SetRecordDirectory { directory } => {
+            state.record_directory = directory.clone()
+        }
+        .SetPersistentData { profile, name, value } => {
+            if persistent_position(state, profile, name) is .Some(position) {
+                state.persistent[position].value = value.clone()
+            } else {
+                state.persistent.push(PersistentSlot { profile: profile.clone(), name: name.clone(), value: value.clone() })
+            }
+        }
+    }
+}

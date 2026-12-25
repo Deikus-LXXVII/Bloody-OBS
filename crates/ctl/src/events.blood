@@ -1,0 +1,440 @@
+namespace bobs.ctl;
+
+pub struct Event {
+    pub kind: str
+    pub intent: u64
+    pub data: str
+}
+
+priv fn raised(kind: str, intent: u64, data: str) -> Event {
+    Event { kind: kind.clone(), intent, data: data.clone() }
+}
+
+priv fn scene_event(state: State, kind: str, id: bobs.base.SceneId) -> Event {
+    let data = JsonObject.new()
+    scene_fields(mut data, state, id, "sceneName", "sceneUuid")
+    raised(kind, SUBSCRIPTION_SCENES, data.finish())
+}
+
+priv fn scene_identity_event(kind: str, uuid: str, name: str, is_group: bool) -> Event {
+    let data = JsonObject.new()
+    data.text("sceneName", name)
+    data.text("sceneUuid", uuid)
+    data.flag("isGroup", is_group)
+    raised(kind, SUBSCRIPTION_SCENES, data.finish())
+}
+
+priv fn scene_list_event(state: State) -> Event {
+    raised("SceneListChanged", SUBSCRIPTION_SCENES, single_field("scenes", scene_entries(state)))
+}
+
+priv fn input_identity(mut data: JsonObject, state: State, input: bobs.base.SourceId) {
+    if input_index_by_id(state, input) is .Some(index) {
+        data.text("inputName", state.inputs[index].name)
+        data.text("inputUuid", state.inputs[index].uuid)
+    }
+}
+
+priv fn input_event(state: State, kind: str, input: bobs.base.SourceId, key: str, json: str) -> Event {
+    let data = JsonObject.new()
+    input_identity(mut data, state, input)
+    data.raw(key, json)
+    raised(kind, SUBSCRIPTION_INPUTS, data.finish())
+}
+
+priv fn item_fields(mut data: JsonObject, state: State, scene: bobs.base.SceneId, item: bobs.base.ItemId) {
+    scene_fields(mut data, state, scene, "sceneName", "sceneUuid")
+    data.integer("sceneItemId", item.raw.to_u64())
+}
+
+priv fn item_created_event(state: State, scene: bobs.base.SceneId, item: bobs.base.ItemId) -> Option<Event> {
+    let .Some(scene_index) = scene_index_by_id(state, scene) else { return Option.None }
+    let .Some(position) = item_position_by_id(state.scenes[scene_index], item) else { return Option.None }
+    let data = JsonObject.new()
+    item_fields(mut data, state, scene, item)
+    if input_index_by_id(state, state.scenes[scene_index].items[position].input) is .Some(input) {
+        data.text("sourceName", state.inputs[input].name)
+        data.text("sourceUuid", state.inputs[input].uuid)
+    }
+    data.integer("sceneItemIndex", position)
+    Option.Some(raised("SceneItemCreated", SUBSCRIPTION_SCENE_ITEMS, data.finish()))
+}
+
+priv fn item_removed_event(state: State, scene: bobs.base.SceneId, item: bobs.base.ItemId, source_uuid: str, source_label: str) -> Event {
+    let data = JsonObject.new()
+    item_fields(mut data, state, scene, item)
+    data.text("sourceName", source_label)
+    data.text("sourceUuid", source_uuid)
+    raised("SceneItemRemoved", SUBSCRIPTION_SCENE_ITEMS, data.finish())
+}
+
+priv fn output_event(kind: str, active: bool, output_state: str) -> JsonObject {
+    let data = JsonObject.new()
+    data.flag("outputActive", active)
+    data.text("outputState", output_state)
+    data
+}
+
+priv fn switched_output_event(kind: str, active: bool) -> Event {
+    let data = output_event(kind, active, if active { "OBS_WEBSOCKET_OUTPUT_STARTED" } else { "OBS_WEBSOCKET_OUTPUT_STOPPED" })
+    raised(kind, SUBSCRIPTION_OUTPUTS, data.finish())
+}
+
+priv fn record_event(state: State) -> Event {
+    let data = output_event("RecordStateChanged", state.record.active, if state.record.active { "OBS_WEBSOCKET_OUTPUT_STARTED" } else { "OBS_WEBSOCKET_OUTPUT_STOPPED" })
+    data.text("outputPath", state.record_path)
+    raised("RecordStateChanged", SUBSCRIPTION_OUTPUTS, data.finish())
+}
+
+priv fn record_pause_event(paused: bool) -> Event {
+    let data = output_event("RecordStateChanged", !paused, if paused { "OBS_WEBSOCKET_OUTPUT_PAUSED" } else { "OBS_WEBSOCKET_OUTPUT_RESUMED" })
+    data.null("outputPath")
+    raised("RecordStateChanged", SUBSCRIPTION_OUTPUTS, data.finish())
+}
+
+priv fn config_event(kind: str, key: str, json: str) -> Event {
+    raised(kind, SUBSCRIPTION_CONFIG, single_field(key, json))
+}
+
+priv fn scene_change_events(state: State, change: SceneAction) -> Vec<Event> {
+    let events: Vec<Event> = []
+    match change {
+        .SetPreview { scene } => {
+            events.push(scene_event(state, "CurrentPreviewSceneChanged", scene))
+        }
+        .Create { uuid, name, .. } => {
+            events.push(scene_identity_event("SceneCreated", uuid, name, false))
+            events.push(scene_list_event(state))
+        }
+        .Remove { uuid, name, is_group, next_program, next_preview, .. } => {
+            events.push(scene_identity_event("SceneRemoved", uuid, name, is_group))
+            events.push(scene_list_event(state))
+            if next_program is .Some(program) {
+                events.push(scene_event(state, "CurrentProgramSceneChanged", program))
+            }
+            if next_preview is .Some(preview) {
+                if state.studio_mode {
+                    events.push(scene_event(state, "CurrentPreviewSceneChanged", preview))
+                }
+            }
+        }
+        .Rename { scene, old_name, new_name } => {
+            let data = JsonObject.new()
+            if scene_index_by_id(state, scene) is .Some(index) {
+                data.text("sceneUuid", state.scenes[index].uuid)
+            }
+            data.text("oldSceneName", old_name)
+            data.text("sceneName", new_name)
+            events.push(raised("SceneNameChanged", SUBSCRIPTION_SCENES, data.finish()))
+            events.push(scene_list_event(state))
+        }
+        .SetTransitionOverride { .. } => {}
+    }
+    events
+}
+
+priv fn input_created_event(state: State, input: bobs.base.SourceId) -> Option<Event> {
+    let .Some(index) = input_index_by_id(state, input) else { return Option.None }
+    let data = JsonObject.new()
+    input_identity(mut data, state, input)
+    data.text("inputKind", state.inputs[index].kind)
+    data.text("unversionedInputKind", unversioned_kind(state.inputs[index].kind))
+    data.integer("inputKindCaps", capability_flags(state, index))
+    data.raw("inputSettings", state.inputs[index].settings)
+    data.raw("defaultInputSettings", "{}")
+    Option.Some(raised("InputCreated", SUBSCRIPTION_INPUTS, data.finish()))
+}
+
+priv fn input_change_events(state: State, change: InputAction) -> Vec<Event> {
+    let events: Vec<Event> = []
+    match change {
+        .Create { input, scene, item, .. } => {
+            if input_created_event(state, input) is .Some(created) {
+                events.push(created.clone())
+            }
+            if item_created_event(state, scene, item) is .Some(placed) {
+                events.push(placed.clone())
+            }
+        }
+        .Remove { uuid, name, placements, .. } => {
+            let data = JsonObject.new()
+            data.text("inputName", name)
+            data.text("inputUuid", uuid)
+            events.push(raised("InputRemoved", SUBSCRIPTION_INPUTS, data.finish()))
+            for placement in placements {
+                events.push(item_removed_event(state, placement.scene, placement.item, uuid, name))
+            }
+        }
+        .Rename { input, old_name, new_name } => {
+            let data = JsonObject.new()
+            if input_index_by_id(state, input) is .Some(index) {
+                data.text("inputUuid", state.inputs[index].uuid)
+            }
+            data.text("oldInputName", old_name)
+            data.text("inputName", new_name)
+            events.push(raised("InputNameChanged", SUBSCRIPTION_INPUTS, data.finish()))
+        }
+        .SetSettings { input, settings } => {
+            events.push(input_event(state, "InputSettingsChanged", input, "inputSettings", settings))
+        }
+        .SetBalance { input, balance } => {
+            events.push(input_event(state, "InputAudioBalanceChanged", input, "inputAudioBalance", std.json.encode(balance)))
+        }
+        .SetSyncOffset { input, offset_ms } => {
+            events.push(input_event(state, "InputAudioSyncOffsetChanged", input, "inputAudioSyncOffset", "$offset_ms"))
+        }
+        .SetMonitor { input, monitor } => {
+            events.push(input_event(state, "InputAudioMonitorTypeChanged", input, "monitorType", json_quoted(monitor_name(monitor))))
+        }
+        .SetTracks { input, tracks } => {
+            events.push(input_event(state, "InputAudioTracksChanged", input, "inputAudioTracks", tracks_data(tracks)))
+        }
+        .PressButton { .. } => {}
+    }
+    events
+}
+
+priv fn transition_change_events(state: State, change: TransitionAction) -> Vec<Event> {
+    let events: Vec<Event> = []
+    match change {
+        .SetCurrent { name, uuid } => {
+            let data = JsonObject.new()
+            data.text("transitionName", name)
+            data.text("transitionUuid", uuid)
+            events.push(raised("CurrentSceneTransitionChanged", SUBSCRIPTION_TRANSITIONS, data.finish()))
+        }
+        .SetDuration { duration_ms } => {
+            events.push(raised("CurrentSceneTransitionDurationChanged", SUBSCRIPTION_TRANSITIONS, single_field("transitionDuration", "$duration_ms")))
+        }
+        .SetSettings { .. } => {}
+        .SetTBar { outcome, .. } => {
+            if outcome == .Completed {
+                events.push(scene_event(state, "CurrentProgramSceneChanged", state.program))
+                events.push(scene_event(state, "CurrentPreviewSceneChanged", state.preview))
+            }
+        }
+    }
+    events
+}
+
+priv fn filter_event(kind: str, move data: JsonObject) -> Event {
+    raised(kind, SUBSCRIPTION_FILTERS, data.finish())
+}
+
+priv fn filter_change_events(state: State, action: FilterAction) -> Vec<Event> {
+    let events: Vec<Event> = []
+    let data = JsonObject.new()
+    data.text("sourceName", source_name(state, action.owner))
+    let filters = filters_of(state, action.owner)
+    match action.change {
+        .Create { name, .. } => {
+            if filter_position(filters, name) is .Some(position) {
+                data.text("filterName", name)
+                data.text("filterKind", filters[position].kind)
+                data.integer("filterIndex", position)
+                data.raw("filterSettings", filters[position].settings)
+                data.raw("defaultFilterSettings", "{}")
+                events.push(filter_event("SourceFilterCreated", move data))
+            }
+        }
+        .Remove { name } => {
+            data.text("filterName", name)
+            events.push(filter_event("SourceFilterRemoved", move data))
+        }
+        .Rename { old_name, new_name } => {
+            data.text("oldFilterName", old_name)
+            data.text("filterName", new_name)
+            events.push(filter_event("SourceFilterNameChanged", move data))
+        }
+        .Reindex { .. } => {
+            data.raw("filters", filter_list_json(filters))
+            events.push(filter_event("SourceFilterListReindexed", move data))
+        }
+        .SetSettings { name, .. } => {
+            if filter_position(filters, name) is .Some(position) {
+                data.text("filterName", name)
+                data.raw("filterSettings", filters[position].settings)
+                events.push(filter_event("SourceFilterSettingsChanged", move data))
+            }
+        }
+        .SetEnabled { name, enabled } => {
+            data.text("filterName", name)
+            data.flag("filterEnabled", enabled)
+            events.push(filter_event("SourceFilterEnableStateChanged", move data))
+        }
+    }
+    events
+}
+
+priv fn item_change_events(state: State, change: ItemAction) -> Vec<Event> {
+    let events: Vec<Event> = []
+    match change {
+        .Create { scene, item, .. } => {
+            if item_created_event(state, scene, item.id) is .Some(placed) {
+                events.push(placed.clone())
+            }
+        }
+        .Remove { scene, item, input } => {
+            if input_index_by_id(state, input) is .Some(index) {
+                events.push(item_removed_event(state, scene, item, state.inputs[index].uuid, state.inputs[index].name))
+            }
+        }
+        .SetTransform { scene, item, transform } => {
+            let data = JsonObject.new()
+            item_fields(mut data, state, scene, item)
+            data.raw("sceneItemTransform", transform_json(transform))
+            events.push(raised("SceneItemTransformChanged", SUBSCRIPTION_SCENE_ITEM_TRANSFORMS, data.finish()))
+        }
+        .SetLocked { scene, item, locked } => {
+            let data = JsonObject.new()
+            item_fields(mut data, state, scene, item)
+            data.flag("sceneItemLocked", locked)
+            events.push(raised("SceneItemLockStateChanged", SUBSCRIPTION_SCENE_ITEMS, data.finish()))
+        }
+        .SetIndex { scene, .. } => {
+            if scene_index_by_id(state, scene) is .Some(index) {
+                let data = JsonObject.new()
+                scene_fields(mut data, state, scene, "sceneName", "sceneUuid")
+                data.raw("sceneItems", item_order_json(state.scenes[index]))
+                events.push(raised("SceneItemListReindexed", SUBSCRIPTION_SCENE_ITEMS, data.finish()))
+            }
+        }
+        .SetBlend { .. } => {}
+    }
+    events
+}
+
+priv fn output_change_events(change: OutputAction) -> Vec<Event> {
+    let events: Vec<Event> = []
+    match change {
+        .StartVirtualCam => {
+            events.push(switched_output_event("VirtualcamStateChanged", true))
+        }
+        .StopVirtualCam => {
+            events.push(switched_output_event("VirtualcamStateChanged", false))
+        }
+        .StartReplayBuffer => {
+            events.push(switched_output_event("ReplayBufferStateChanged", true))
+        }
+        .StopReplayBuffer => {
+            events.push(switched_output_event("ReplayBufferStateChanged", false))
+        }
+        .ReplaySaved { path } => {
+            events.push(raised("ReplayBufferSaved", SUBSCRIPTION_OUTPUTS, text_data("savedReplayPath", path)))
+        }
+        .PauseRecord => {
+            events.push(record_pause_event(true))
+        }
+        .ResumeRecord => {
+            events.push(record_pause_event(false))
+        }
+        .SplitRecordFile | .CreateRecordChapter { .. } | .SendStreamCaption { .. } => {}
+    }
+    events
+}
+
+priv fn media_change_events(state: State, change: MediaAction) -> Vec<Event> {
+    let events: Vec<Event> = []
+    match change {
+        .SetCursor { .. } => {}
+        .Trigger { input, command } => {
+            let data = JsonObject.new()
+            input_identity(mut data, state, input)
+            data.text("mediaAction", media_command_name(command))
+            events.push(raised("MediaInputActionTriggered", SUBSCRIPTION_MEDIA_INPUTS, data.finish()))
+        }
+    }
+    events
+}
+
+pub fn Event.all_after(state: State, action: Action) -> Vec<Event> {
+    let events: Vec<Event> = []
+    match action {
+        .SetProgramScene { scene } => {
+            events.push(scene_event(state, "CurrentProgramSceneChanged", scene))
+        }
+        .SetSceneItemEnabled { scene, item, enabled } => {
+            let data = JsonObject.new()
+            item_fields(mut data, state, scene, item)
+            data.flag("sceneItemEnabled", enabled)
+            events.push(raised("SceneItemEnableStateChanged", SUBSCRIPTION_SCENE_ITEMS, data.finish()))
+        }
+        .SetInputMute { input, muted } => {
+            events.push(input_event(state, "InputMuteStateChanged", input, "inputMuted", if muted { "true" } else { "false" }))
+        }
+        .SetInputVolume { input, mul } => {
+            let data = JsonObject.new()
+            input_identity(mut data, state, input)
+            data.decimal("inputVolumeMul", mul)
+            data.decimal("inputVolumeDb", decibels_from_multiplier(mul))
+            events.push(raised("InputVolumeChanged", SUBSCRIPTION_INPUTS, data.finish()))
+        }
+        .StartRecord | .StopRecord => {
+            events.push(record_event(state))
+        }
+        .StartStream | .StopStream => {
+            events.push(switched_output_event("StreamStateChanged", state.stream.active))
+        }
+        .SetStudioMode { enabled } => {
+            events.push(raised("StudioModeStateChanged", SUBSCRIPTION_UI, flag_data("studioModeEnabled", enabled)))
+        }
+        .TriggerTransition => {
+            events.push(scene_event(state, "CurrentProgramSceneChanged", state.program))
+            events.push(scene_event(state, "CurrentPreviewSceneChanged", state.preview))
+        }
+        .SaveReplayBuffer => {}
+        .SetProfile { name } => {
+            events.push(config_event("CurrentProfileChanged", "profileName", json_quoted(name)))
+        }
+        .CreateProfile { name } => {
+            events.push(config_event("CurrentProfileChanged", "profileName", json_quoted(name)))
+            events.push(config_event("ProfileListChanged", "profiles", json_strings(state.profiles.names)))
+        }
+        .RemoveProfile { .. } => {
+            events.push(config_event("ProfileListChanged", "profiles", json_strings(state.profiles.names)))
+        }
+        .SetSceneCollection { name } => {
+            events.push(config_event("CurrentSceneCollectionChanged", "sceneCollectionName", json_quoted(name)))
+        }
+        .CreateSceneCollection { name } => {
+            events.push(config_event("CurrentSceneCollectionChanged", "sceneCollectionName", json_quoted(name)))
+            events.push(config_event("SceneCollectionListChanged", "sceneCollections", json_strings(state.collections.names)))
+        }
+        .General(change) => {
+            if change is .CustomEvent { data } {
+                events.push(raised("CustomEvent", SUBSCRIPTION_GENERAL, single_field("eventData", data)))
+            }
+        }
+        .Config(_) => {}
+        .Scene(change) => return scene_change_events(state, change)
+        .Input(change) => return input_change_events(state, change)
+        .Transition(change) => return transition_change_events(state, change)
+        .Filter(change) => return filter_change_events(state, change)
+        .Item(change) => return item_change_events(state, change)
+        .Output(change) => return output_change_events(change)
+        .Media(change) => return media_change_events(state, change)
+        .Interface(_) => {}
+    }
+    events
+}
+
+pub fn Event.after(state: State, action: Action) -> Option<Event> {
+    let events = Event.all_after(state, action)
+    if events.get_view(0u64) is .Some(first) {
+        Option.Some(copied_event(first))
+    } else {
+        Option.None
+    }
+}
+
+priv fn copied_event(event: Event) -> Event {
+    raised(event.kind, event.intent, event.data)
+}
+
+pub fn Event.before(state: State, action: Action) -> Option<Event> {
+    match action {
+        .SetProfile { .. } | .CreateProfile { .. } => Option.Some(config_event("CurrentProfileChanging", "profileName", json_quoted(state.profiles.current)))
+        .SetSceneCollection { .. } | .CreateSceneCollection { .. } => .Some(config_event("CurrentSceneCollectionChanging", "sceneCollectionName", json_quoted(state.collections.current)))
+        _ => .None
+    }
+}

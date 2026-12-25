@@ -1,0 +1,206 @@
+namespace bobs.ctl;
+
+pub enum SceneAction {
+    SetPreview { scene: bobs.base.SceneId },
+    Create { scene: bobs.base.SceneId, uuid: str, name: str },
+    Remove { scene: bobs.base.SceneId, uuid: str, name: str, is_group: bool, next_program: Option<bobs.base.SceneId>, next_preview: Option<bobs.base.SceneId> },
+    Rename { scene: bobs.base.SceneId, old_name: str, new_name: str },
+    SetTransitionOverride { scene: bobs.base.SceneId, transition: Option<str>, duration_ms: Option<u64> },
+}
+
+priv fn scene_fields(mut data: JsonObject, state: State, id: bobs.base.SceneId, name_key: str, uuid_key: str) {
+    if scene_index_by_id(state, id) is .Some(index) {
+        data.text(name_key, state.scenes[index].name)
+        data.text(uuid_key, state.scenes[index].uuid)
+    } else {
+        data.null(name_key)
+        data.null(uuid_key)
+    }
+}
+
+priv fn scene_entries(state: State) -> str {
+    let ungrouped: Vec<u64> = []
+    for index in 0u64..state.scenes.len() {
+        if !state.scenes[index].is_group {
+            ungrouped.push(index)
+        }
+    }
+    let entries: Vec<str> = []
+    let count = ungrouped.len()
+    for position in 0u64..count {
+        let index = ungrouped[count - 1u64 - position]
+        let entry = JsonObject.new()
+        entry.text("sceneName", state.scenes[index].name)
+        entry.text("sceneUuid", state.scenes[index].uuid)
+        entry.integer("sceneIndex", position)
+        entries.push(entry.finish())
+    }
+    json_array(entries)
+}
+
+priv fn scene_list_data(state: State) -> str {
+    let data = JsonObject.new()
+    scene_fields(mut data, state, state.program, "currentProgramSceneName", "currentProgramSceneUuid")
+    if state.studio_mode {
+        scene_fields(mut data, state, state.preview, "currentPreviewSceneName", "currentPreviewSceneUuid")
+    } else {
+        data.null("currentPreviewSceneName")
+        data.null("currentPreviewSceneUuid")
+    }
+    data.raw("scenes", scene_entries(state))
+    data.finish()
+}
+
+priv fn group_names(state: State) -> Vec<str> {
+    let names: Vec<str> = []
+    for scene in state.scenes {
+        if scene.is_group {
+            names.push(scene.name.clone())
+        }
+    }
+    names
+}
+
+priv fn create_scene(state: State, data: std.json.Value) -> Outcome fails { Rejection } {
+    let name = required_text(data, "sceneName")?
+    require_free_source_name(state, name)?
+    let raw = next_scene_id(state)
+    let uuid = "scene-$raw"
+    let response = text_data("sceneUuid", uuid)
+    act_and_reply(Action.Scene(SceneAction.Create { scene: bobs.base.SceneId { raw }, uuid, name }), response)
+}
+
+priv fn replacement_scene(state: State, removed: bobs.base.SceneId, current: bobs.base.SceneId) -> Option<bobs.base.SceneId> {
+    if current != removed {
+        return Option.None
+    }
+    for scene in state.scenes {
+        if scene.id != removed && !scene.is_group {
+            return Option.Some(scene.id)
+        }
+    }
+    .None
+}
+
+priv fn remove_scene(state: State, data: std.json.Value) -> Outcome fails { Rejection } {
+    let index = requested_scene(state, data)?
+    let id = state.scenes[index].id
+    let is_group = state.scenes[index].is_group
+    let ungrouped = 0u64
+    for scene in state.scenes {
+        if !scene.is_group {
+            ungrouped += 1u64
+        }
+    }
+    if !is_group && ungrouped < 2u64 {
+        fail rejection(.NotEnoughResources, "You cannot remove the last scene in the collection.")
+    }
+    act(Action.Scene(SceneAction.Remove {
+        scene: id,
+        uuid: state.scenes[index].uuid.clone(),
+        name: state.scenes[index].name.clone(),
+        is_group,
+        next_program: replacement_scene(state, id, state.program),
+        next_preview: replacement_scene(state, id, state.preview),
+    }))
+}
+
+priv fn set_override(state: State, data: std.json.Value) -> Outcome fails { Rejection } {
+    let index = requested_scene(state, data)?
+    let transition = state.scenes[index].transition_override.clone()
+    let duration_ms = state.scenes[index].transition_override_ms
+    let names_transition = has_key(data, "transitionName")
+    if names_transition {
+        transition = optional_text(data, "transitionName")?
+        if transition is .Some(name) {
+            if transition_position(state.transitions, name).is_none() {
+                fail rejection(.ResourceNotFound, "No scene transition was found by that name.")
+            }
+        }
+    }
+    let names_duration = has_key(data, "transitionDuration")
+    if names_duration {
+        duration_ms = if has_field(data, "transitionDuration") { Option.Some(unsigned_between(data, "transitionDuration", 50.0, 20_000.0)?) } else { Option.None }
+    }
+    if !names_transition && !names_duration {
+        fail rejection(.MissingRequestField, "Your request data must include either `transitionName` or `transitionDuration`.")
+    }
+    act(Action.Scene(SceneAction.SetTransitionOverride { scene: state.scenes[index].id, transition, duration_ms }))
+}
+
+priv fn handle_scenes(state: State, request_type: str, data: std.json.Value) -> Outcome fails { Rejection } {
+    match request_type {
+        "GetGroupList" => reply_with(single_field("groups", json_strings(group_names(state))))
+        "GetCurrentPreviewScene" => {
+            require_studio_mode(state)?
+            let response = JsonObject.new()
+            scene_fields(mut response, state, state.preview, "sceneName", "sceneUuid")
+            scene_fields(mut response, state, state.preview, "currentPreviewSceneName", "currentPreviewSceneUuid")
+            reply_with(response.finish())
+        }
+        "SetCurrentPreviewScene" => {
+            require_studio_mode(state)?
+            let index = find_ungrouped_scene(state, reference(data, "sceneName", "sceneUuid")?)?
+            act(Action.Scene(SceneAction.SetPreview { scene: state.scenes[index].id }))
+        }
+        "CreateScene" => create_scene(state, data)?
+        "RemoveScene" => remove_scene(state, data)?
+        "SetSceneName" => {
+            let index = requested_scene(state, data)?
+            let new_name = required_text(data, "newSceneName")?
+            require_free_source_name(state, new_name)?
+            act(Action.Scene(SceneAction.Rename { scene: state.scenes[index].id, old_name: state.scenes[index].name.clone(), new_name }))
+        }
+        "GetSceneSceneTransitionOverride" => {
+            let index = requested_scene(state, data)?
+            let response = JsonObject.new()
+            response.optional_text("transitionName", state.scenes[index].transition_override.clone())
+            if state.scenes[index].transition_override_ms is .Some(duration) {
+                response.integer("transitionDuration", duration)
+            } else {
+                response.null("transitionDuration")
+            }
+            reply_with(response.finish())
+        }
+        "SetSceneSceneTransitionOverride" => set_override(state, data)?
+        _ => fail unknown_request(request_type)
+    }
+}
+
+priv fn apply_scene(mut state: State, action: SceneAction) {
+    match action {
+        .SetPreview { scene } => {
+            state.preview = scene
+        }
+        .Create { scene, uuid, name } => {
+            state.issued.scene = std.num.max(state.issued.scene, scene.raw)
+            state.scenes.push(Scene { id: scene, uuid: uuid.clone(), name: name.clone(), items: [] })
+        }
+        .Remove { scene, next_program, next_preview, .. } => {
+            if scene_index_by_id(state, scene) is .Some(index) {
+                state.issued.scene = std.num.max(state.issued.scene, scene.raw)
+                for item in state.scenes[index].items {
+                    state.issued.item = std.num.max(state.issued.item, item.id.raw)
+                }
+            }
+            state.scenes.retain { known => known.id != scene }
+            if next_program is .Some(program) {
+                state.program = program
+            }
+            if next_preview is .Some(preview) {
+                state.preview = preview
+            }
+        }
+        .Rename { scene, new_name, .. } => {
+            if scene_index_by_id(state, scene) is .Some(index) {
+                state.scenes[index].name = new_name.clone()
+            }
+        }
+        .SetTransitionOverride { scene, transition, duration_ms } => {
+            if scene_index_by_id(state, scene) is .Some(index) {
+                state.scenes[index].transition_override = transition.clone()
+                state.scenes[index].transition_override_ms = duration_ms
+            }
+        }
+    }
+}
