@@ -2,6 +2,8 @@ namespace bobs.doc;
 
 priv const MAX_GROUP_DEPTH: u32 = 8u32
 priv const NANOS_PER_MILLI: u64 = 1000000u64
+priv const OBS_MAX_TRANSITION_MILLIS: i64 = 60000i64
+priv const OBS_DEFAULT_TRANSITION_MILLIS: i64 = 300i64
 pub const MAX_IMPORTED_ITEMS: u64 = 4096u64
 priv const OBS_GLOBAL_AUDIO_KEYS: [str; 6] = ["DesktopAudioDevice1", "DesktopAudioDevice2", "AuxAudioDevice1", "AuxAudioDevice2", "AuxAudioDevice3", "AuxAudioDevice4"]
 
@@ -20,8 +22,14 @@ priv struct ObsObject {
     json: str
 }
 
+priv struct ObsTransition {
+    name: str
+    type_id: str
+}
+
 priv struct ObsImport {
     doc: Document
+    transitions: Vec<ObsTransition>
     warnings: Vec<str>
     objects: Vec<ObsObject>
     by_name: Map<str, u64>
@@ -64,6 +72,7 @@ pub fn import_obs_collection(json_text: str) -> ImportResult fails { Rejected } 
     for object_at in order {
         add_scene_object(mut import, object_at)?
     }
+    add_transition_overrides(mut import, order)
     for object_at in 0u64..import.objects.len() {
         if import.objects[object_at].kind != "scene" {
             let _ = add_source_object(mut import, object_at)?
@@ -98,7 +107,44 @@ priv fn start_import(json_text: str) -> ObsImport {
     let doc = Document.new(width, height, bobs.base.Rational { num: 60u32, den: 1u32 })
     doc.scenes.clear()
     doc.next_id = 1u32
-    ObsImport { doc, warnings, objects: [], by_name: Map.new(), by_uuid: Map.new(), source_ids: Map.new(), scene_ids: Map.new(), expanded_entries: 0u64, truncated: false }
+    let transitions: Vec<ObsTransition> = []
+    for entry in elements_of(json_text, "transitions") {
+        transitions.push(ObsTransition { name: text_of(entry, "name", ""), type_id: text_of(entry, "id", "") })
+    }
+    ObsImport { doc, transitions, warnings, objects: [], by_name: Map.new(), by_uuid: Map.new(), source_ids: Map.new(), scene_ids: Map.new(), expanded_entries: 0u64, truncated: false }
+}
+
+priv fn add_transition_overrides(mut import: ObsImport, order: Vec<u64>) {
+    for object_at in order {
+        let private_settings = object_of(import.objects[object_at].json, "private_settings")
+        let name = text_of(private_settings, "transition", "")
+        if name.is_empty() {
+            continue
+        }
+        let .Some(scene) = import.scene_ids.lookup(object_at) else {
+            continue
+        }
+        let .Some(index) = import.doc.scene_index(bobs.base.SceneId { raw: scene }) else {
+            continue
+        }
+        let type_id = transition_type_id(import, name)
+        if type_id.is_empty() {
+            import.warnings.push("scene '${import.doc.scenes[index].name}' overrides with unknown transition '${name}'; override dropped")
+            continue
+        }
+        let dur_ns = transition_nanos(integer_of(private_settings, "transition_duration", OBS_DEFAULT_TRANSITION_MILLIS))
+        import.doc.scenes[index].transition_override = .Some(TransitionSpec { kind: transition_of_type(type_id), dur_ns })
+    }
+}
+
+priv fn item_transition_from_obs(entry: str, key: str) -> Option<TransitionSpec> {
+    let saved = object_of(entry, key)
+    let type_id = text_of(saved, "id", "")
+    if type_id.is_empty() {
+        return .None
+    }
+    let dur_ns = transition_nanos(integer_of(saved, "duration", OBS_DEFAULT_TRANSITION_MILLIS))
+    .Some(TransitionSpec { kind: transition_of_type(type_id), dur_ns })
 }
 
 priv fn read_object(json: str) -> ObsObject {
@@ -319,6 +365,8 @@ priv fn add_scene_item(mut import: ObsImport, container: ItemContainer, entry: s
         parent_group: container.group
         source_w: if extent.assumed { 0.0f32 } else { extent.width }
         source_h: if extent.assumed { 0.0f32 } else { extent.height }
+        show_transition: item_transition_from_obs(entry, "show_transition")
+        hide_transition: item_transition_from_obs(entry, "hide_transition")
     })
     if import.doc.sources[source_at].kind is .Group {
         let group_settings = object_of(import.objects[object_at].json, "settings")
@@ -463,15 +511,19 @@ priv fn scale_from_obs(name: str) -> bobs.base.ScaleFilter {
     }
 }
 
-priv fn transition_from_obs(name: str, json_text: str) -> TransitionKind {
+priv fn transition_type_id(import: ObsImport, name: str) -> str {
     let type_id = if name == "Cut" { "cut_transition" } else if name == "Fade" { "fade_transition" } else { "" }
     let resolved = type_id.clone()
-    for entry in elements_of(json_text, "transitions") {
-        if text_of(entry, "name", "") == name {
-            resolved = text_of(entry, "id", "")
+    for transition in import.transitions {
+        if transition.name == name {
+            resolved = transition.type_id.clone()
         }
     }
-    match resolved {
+    resolved
+}
+
+priv fn transition_of_type(type_id: str) -> TransitionKind {
+    match type_id {
         "cut_transition" => TransitionKind.Cut
         "swipe_transition" => TransitionKind.Swipe
         "slide_transition" => TransitionKind.Slide
@@ -480,6 +532,10 @@ priv fn transition_from_obs(name: str, json_text: str) -> TransitionKind {
         "wipe_transition" => TransitionKind.LumaWipe
         _ => TransitionKind.Fade
     }
+}
+
+priv fn transition_nanos(millis: i64) -> u64 {
+    std.num.clamp(millis, 0i64, OBS_MAX_TRANSITION_MILLIS).to_u64() * NANOS_PER_MILLI
 }
 
 priv fn scene_named(import: ObsImport, name: str) -> Option<bobs.base.SceneId> {
@@ -499,8 +555,8 @@ priv fn select_program(mut import: ObsImport, json_text: str) {
     if scene_named(import, current) is .Some(selected) && selected != program {
         import.doc.preview_scene = .Some(selected)
     }
-    let kind = transition_from_obs(text_of(json_text, "current_transition", "Fade"), json_text)
-    let millis = std.num.clamp(integer_of(json_text, "transition_duration", 300i64), 0i64, 60000i64)
+    let kind = transition_of_type(transition_type_id(import, text_of(json_text, "current_transition", "Fade")))
+    let dur_ns = transition_nanos(integer_of(json_text, "transition_duration", OBS_DEFAULT_TRANSITION_MILLIS))
     import.doc.program_scene = program
-    import.doc.program_switch = ProgramSwitch { serial: 1u64, from: program, kind, dur_ns: millis.to_u64() * NANOS_PER_MILLI }
+    import.doc.program_switch = ProgramSwitch { serial: 1u64, from: program, kind, dur_ns }
 }
