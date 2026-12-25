@@ -111,3 +111,233 @@ test "each limit kind fails on the wrong side and an empty report never passes" 
     let nothing: Vec<Metric> = []
     assert !all_passed(nothing.view_of())
 }
+
+priv const FAKE_SOURCE: u64 = 500u64
+
+priv const PAGE_BLANK: u32 = 1u32
+priv const PAGE_OPAQUE: u32 = 2u32
+priv const PAGE_NEVER_READY: u32 = 3u32
+priv const PAGE_CRASHES: u32 = 4u32
+priv const PAGE_REFUSES_INPUT: u32 = 5u32
+priv const PAGE_STALLED: u32 = 6u32
+
+priv shareable service FakePage {
+    fn behave(mode: u32);
+    fn mode() -> u32;
+    fn open_page() -> u64;
+    fn close_page();
+    fn current() -> u64;
+    fn opens() -> u64;
+    fn closes() -> u64;
+    fn request_probe();
+    fn take_ready() -> bool;
+    fn take_probe() -> bool;
+    fn next_frame() -> u64;
+}
+
+priv layer FakePage.Scripted: FakePage {
+    let behaviour: Atomic<u32> = Atomic.new(0u32)
+    let open_count: Atomic<u64> = Atomic.new(0u64)
+    let close_count: Atomic<u64> = Atomic.new(0u64)
+    let ready_pending: Atomic<bool> = Atomic.new(false)
+    let probe_pending: Atomic<bool> = Atomic.new(false)
+    let frame_seq: Atomic<u64> = Atomic.new(0u64)
+
+    fn behave(next: u32) {
+        behaviour.store(next, .Relaxed)
+    }
+
+    fn mode() -> u32 {
+        behaviour.load(.Relaxed)
+    }
+
+    fn open_page() -> u64 {
+        ready_pending.store(behaviour.load(.Relaxed) != PAGE_NEVER_READY, .Relaxed)
+        probe_pending.store(false, .Relaxed)
+        frame_seq.store(0u64, .Relaxed)
+        FAKE_SOURCE + open_count.fetch_add(1u64, .Relaxed)
+    }
+
+    fn close_page() {
+        let _ = close_count.fetch_add(1u64, .Relaxed)
+    }
+
+    fn current() -> u64 {
+        FAKE_SOURCE + open_count.load(.Relaxed) - 1u64
+    }
+
+    fn opens() -> u64 {
+        open_count.load(.Relaxed)
+    }
+
+    fn closes() -> u64 {
+        close_count.load(.Relaxed)
+    }
+
+    fn request_probe() {
+        probe_pending.store(true, .Relaxed)
+    }
+
+    fn take_ready() -> bool {
+        ready_pending.swap(false, .Relaxed)
+    }
+
+    fn take_probe() -> bool {
+        probe_pending.swap(false, .Relaxed)
+    }
+
+    fn next_frame() -> u64 {
+        if behaviour.load(.Relaxed) == PAGE_STALLED { 1u64 } else { frame_seq.fetch_add(1u64, .Relaxed) + 1u64 }
+    }
+}
+
+priv layer bobs.port.Web.Fake: bobs.port.Web needs { FakePage } {
+    fn load_engine(engine: u32, library_path: [u8]) -> bool {
+        let _ = engine
+        let _ = library_path
+        true
+    }
+
+    fn open(desc: bobs.hostabi.BhWebDesc, url: [u8]) -> bobs.port.Handle fails { bobs.port.HostError } {
+        let _ = desc
+        let _ = url
+        bobs.port.Handle { raw: FakePage.open_page() }
+    }
+
+    fn command(source: bobs.port.Handle, op: u32, arg: [u8]) -> bool {
+        let _ = source
+        let _ = arg
+        if op == bobs.hostabi.WEB_CMD_PROBE_ALPHA {
+            FakePage.request_probe()
+        }
+        true
+    }
+
+    fn input(source: bobs.port.Handle, event: bobs.hostabi.BhInput) -> bool {
+        let _ = source
+        let _ = event
+        FakePage.mode() != PAGE_REFUSES_INPUT
+    }
+}
+
+priv layer bobs.port.Events.FakeWeb: bobs.port.Events needs { FakePage } {
+    fn poll(mut out: [bobs.hostabi.BhEvent]) -> u64 {
+        let mode = FakePage.mode()
+        let subject = FakePage.current()
+        let count: u64 = 0u64
+        if FakePage.take_ready() {
+            let code = if mode == PAGE_CRASHES { bobs.hostabi.WEB_STATE_CRASHED } else { bobs.hostabi.WEB_STATE_READY }
+            out[count] = bobs.hostabi.BhEvent { kind: bobs.hostabi.EV_WEB_STATE, code, subject, a: 0u64, b: 0u64, t_ns: 0u64 }
+            count += 1u64
+        }
+        if FakePage.take_probe() {
+            let transparent: u64 = if mode == PAGE_BLANK { 57_600u64 } else if mode == PAGE_OPAQUE { 0u64 } else { 40_000u64 }
+            out[count] = bobs.hostabi.BhEvent { kind: bobs.hostabi.EV_WEB_STATE, code: bobs.hostabi.WEB_STATE_ALPHA, subject, a: transparent, b: 0u64, t_ns: 0u64 }
+            count += 1u64
+        }
+        count
+    }
+}
+
+priv layer bobs.port.Sources.FakeWeb: bobs.port.Sources needs { FakePage } {
+    fn open(desc: bobs.hostabi.BhSourceDesc, config: [u8]) -> bobs.port.Handle fails { bobs.port.HostError } {
+        let _ = desc
+        let _ = config
+        fail bobs.port.HostError { code: 1u32 }
+    }
+
+    fn update(source: bobs.port.Handle, config: [u8]) -> bool {
+        let _ = source
+        let _ = config
+        false
+    }
+
+    fn set_active(source: bobs.port.Handle, active: bool) -> bool {
+        let _ = source
+        let _ = active
+        false
+    }
+
+    fn close(source: bobs.port.Handle) {
+        let _ = source
+        FakePage.close_page()
+    }
+
+    fn latch(mut frames: [bobs.hostabi.BhSourceFrame]) -> u64 {
+        let seq = FakePage.next_frame()
+        frames[0] = bobs.hostabi.BhSourceFrame { source: FakePage.current(), texture: 1u64, pts_ns: seq, seq, width: 320u32, height: 180u32, format: 0u32, color: 0u32, flags: 0u32, rotation: 0u32 }
+        1u64
+    }
+}
+
+priv fn suite_options() -> SuiteOptions fails { GateError } {
+    parse_suite_options(["--browser-suite", "http://127.0.0.1:1", "--timeout-ms", "200"])?
+}
+
+priv fn failures_of(report: SuiteReport, error: str) -> u64 {
+    let found: u64 = 0u64
+    for index in 0u64..report.results.len() {
+        if !report.results[index].ok && report.results[index].error == error {
+            found += 1u64
+        }
+    }
+    found
+}
+
+test "browser suite flags are parsed and bad ones are refused" {
+    let plain = parse_suite_options(["--browser-suite", "http://host"])?
+    assert plain.base_url == "http://host" && plain.engine.is_none() && plain.library == ""
+    assert plain.width == 320u32 && plain.height == 180u32 && plain.timeout_ms == 5_000u64
+    let full = parse_suite_options(["--engine", "servo", "--lib", "/tmp/x.dylib", "--width", "640", "--height", "360", "--browser-suite", "u", "--timeout-ms", "9"])?
+    assert full.engine == Option<u32>.Some(bobs.hostabi.ENGINE_SERVO) && full.library == "/tmp/x.dylib"
+    assert full.width == 640u32 && full.height == 360u32 && full.timeout_ms == 9u64
+    assert refused_suite_arguments(["--browser-suite"])
+    assert refused_suite_arguments(["--engine", "webkit"])
+    assert refused_suite_arguments(["--browser-suite", "u", "--engine", "gecko"])
+    assert refused_suite_arguments(["--browser-suite", "u", "--width", "0"])
+    assert refused_suite_arguments(["--browser-suite", "u", "--height", "tall"])
+    assert refused_suite_arguments(["--browser-suite", "u", "--long-jitter", "1"])
+}
+
+priv fn refused_suite_arguments(args: [str]) -> bool {
+    try {
+        let _ = parse_suite_options(args)?
+        false
+    } catch {
+        GateError { .. } => true
+    }
+}
+
+test "a healthy fake browser passes all twenty overlays and closes each source" {
+    provide { FakePage.Scripted, bobs.port.Web.Fake, bobs.port.Events.FakeWeb, bobs.port.Sources.FakeWeb, bobs.port.Clock.Sim } {
+        let report = run_suite(suite_options()?, bobs.hostabi.ENGINE_WEBKIT)?
+        assert report.total == 20u64 && report.passed == 20u64 && report.failed == 0u64 && report.crashes == 0u64
+        assert report.engine == "webkit"
+        assert report.results[0u64].transparent == 40_000u64 && report.results[0u64].opaque == 17_600u64
+        assert report.results[0u64].frames >= 2u64
+        assert FakePage.opens() == 20u64 && FakePage.closes() == 20u64
+        let encoded = std.json.encode(report)
+        assert encoded.starts_with("{\"mode\":\"browser-suite\",\"engine\":\"webkit\",\"total\":20,\"passed\":20,\"failed\":0,")
+    }
+}
+
+test "blank, opaque, stuck, crashed and unresponsive pages fail the browser suite" {
+    provide { FakePage.Scripted, bobs.port.Web.Fake, bobs.port.Events.FakeWeb, bobs.port.Sources.FakeWeb, bobs.port.Clock.Sim } {
+        let options = suite_options()?
+        FakePage.behave(PAGE_BLANK)
+        assert failures_of(run_suite(options, bobs.hostabi.ENGINE_WEBKIT)?, "blank frame: every pixel is transparent") == 20u64
+        FakePage.behave(PAGE_OPAQUE)
+        assert failures_of(run_suite(options, bobs.hostabi.ENGINE_WEBKIT)?, "no transparent pixels") == 20u64
+        FakePage.behave(PAGE_NEVER_READY)
+        assert failures_of(run_suite(options, bobs.hostabi.ENGINE_WEBKIT)?, "page not ready before timeout") == 20u64
+        FakePage.behave(PAGE_CRASHES)
+        let crashed = run_suite(options, bobs.hostabi.ENGINE_WEBKIT)?
+        assert crashed.crashes == 20u64 && failures_of(crashed, "web content process crashed") == 20u64
+        FakePage.behave(PAGE_STALLED)
+        assert failures_of(run_suite(options, bobs.hostabi.ENGINE_WEBKIT)?, "not enough frames before timeout") == 20u64
+        FakePage.behave(PAGE_REFUSES_INPUT)
+        let refused = run_suite(options, bobs.hostabi.ENGINE_WEBKIT)?
+        assert refused.failed == 1u64 && failures_of(refused, "pointer down refused") == 1u64
+        assert FakePage.opens() == FakePage.closes()
+    }
+}

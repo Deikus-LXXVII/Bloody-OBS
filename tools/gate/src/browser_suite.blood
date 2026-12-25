@@ -1,0 +1,358 @@
+namespace bobs.gate;
+
+pub const BROWSER_SUITE_FLAG: str = "--browser-suite"
+pub const BROWSER_SUITE_USAGE: str = "usage: bobs.gate --browser-suite <base_url> [--engine webkit|servo|chrome] [--lib <path>] [--width <u32>] [--height <u32>] [--timeout-ms <u64>]"
+
+priv const HOST_OS_MACOS: u32 = 1u32
+priv const WEB_FPS: u32 = 60u32
+priv const MAX_WEB_DIMENSION: u64 = 8_192u64
+priv const MAX_TIMEOUT_MS: u64 = 600_000u64
+priv const EVENT_BATCH: u64 = 64u64
+priv const FRAME_BATCH: u64 = 64u64
+priv const NANOS_PER_MILLI: u64 = 1_000_000u64
+priv const SETTLE_TICKS: u64 = 4u64
+priv const POINTER_X: f32 = 60.0f32
+priv const POINTER_Y: f32 = 55.0f32
+priv const KEY_A: u32 = 65u32
+priv const HIDE_WATERMARK_CSS: str = "#watermark{display:none!important;}"
+
+pub struct SuiteOptions {
+    pub base_url: str
+    pub engine: Option<u32>
+    pub library: str
+    pub width: u32
+    pub height: u32
+    pub timeout_ms: u64
+}
+
+@derive(std.Json)
+pub struct OverlayResult {
+    pub slug: str
+    pub ready: bool
+    pub frames: u64
+    pub transparent: u64
+    pub translucent: u64
+    pub opaque: u64
+    pub load_ms: u64
+    pub ok: bool
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct SuiteReport {
+    pub mode: str
+    pub engine: str
+    pub total: u64
+    pub passed: u64
+    pub failed: u64
+    pub crashes: u64
+    pub results: Vec<OverlayResult>
+}
+
+pub fn overlay_slugs() -> Vec<str> {
+    [
+        "01-css-alert",
+        "02-canvas-particles",
+        "03-svg-ticker",
+        "04-chat-feed",
+        "05-css-vars-glass",
+        "06-css-3d-badge",
+        "07-spectrum-bars",
+        "08-obsstudio-bridge",
+        "09-custom-css-target",
+        "10-interact-input",
+        "11-hidpi-hairlines",
+        "12-countdown-timer",
+        "13-fetch-scoreboard",
+        "14-eventsource-feed",
+        "15-clip-path-webcam",
+        "16-blend-gradients",
+        "17-unicode-cyrillic",
+        "18-responsive-viewport",
+        "19-webaudio-tone",
+        "20-raf-frame-counter"
+    ]
+}
+
+priv fn required_frames(slug: str) -> u64 {
+    match slug {
+        "01-css-alert" | "02-canvas-particles" | "03-svg-ticker" | "06-css-3d-badge" | "07-spectrum-bars" | "12-countdown-timer" => 2u64
+        _ => 1u64
+    }
+}
+
+priv fn usage_error() -> GateError {
+    GateError { stage: BROWSER_SUITE_USAGE }
+}
+
+priv fn bounded_number(text: str, max: u64) -> u64 fails { GateError } {
+    let value = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail usage_error()
+        std.Overflow { .. } => fail usage_error()
+    }
+    if value == 0u64 || value > max {
+        fail usage_error()
+    }
+    value
+}
+
+priv fn engine_id(name: str) -> Option<u32> {
+    match name {
+        "webkit" => .Some(bobs.hostabi.ENGINE_WEBKIT)
+        "servo" => .Some(bobs.hostabi.ENGINE_SERVO)
+        "chrome" => .Some(bobs.hostabi.ENGINE_CHROME)
+        _ => .None
+    }
+}
+
+priv fn engine_name(engine: u32) -> str {
+    if engine == bobs.hostabi.ENGINE_WEBKIT {
+        "webkit"
+    } else if engine == bobs.hostabi.ENGINE_SERVO {
+        "servo"
+    } else {
+        "chrome"
+    }
+}
+
+pub fn parse_suite_options(args: [str]) -> SuiteOptions fails { GateError } {
+    let options = SuiteOptions { base_url: "", engine: .None, library: "", width: 320u32, height: 180u32, timeout_ms: 5_000u64 }
+    if args.len() % 2u64 != 0u64 {
+        fail usage_error()
+    }
+    for pair in 0u64..args.len() / 2u64 {
+        let value = args[pair * 2u64 + 1u64].clone()
+        match args[pair * 2u64] {
+            "--browser-suite" => options.base_url = value
+            "--engine" => {
+                let .Some(engine) = engine_id(value) else {
+                    fail usage_error()
+                }
+                options.engine = .Some(engine)
+            }
+            "--lib" => options.library = value
+            "--width" => options.width = bounded_number(value, MAX_WEB_DIMENSION)?.to_u32()
+            "--height" => options.height = bounded_number(value, MAX_WEB_DIMENSION)?.to_u32()
+            "--timeout-ms" => options.timeout_ms = bounded_number(value, MAX_TIMEOUT_MS)?
+            _ => fail usage_error()
+        }
+    }
+    if options.base_url.is_empty() {
+        fail usage_error()
+    }
+    options
+}
+
+priv struct OverlayWatch {
+    source: u64
+    events: Vec<bobs.hostabi.BhEvent>
+    frames: Vec<bobs.hostabi.BhSourceFrame>
+    ready: bool = false
+    ready_at_ns: u64 = 0u64
+    frames_at_ready: u64 = 0u64
+    latest_seq: u64 = 0u64
+    probed: bool = false
+    transparent: u64 = 0u64
+    translucent: u64 = 0u64
+    failed: bool = false
+    crashed: bool = false
+}
+
+priv fn OverlayWatch.on(source: u64) -> OverlayWatch {
+    let event = bobs.hostabi.BhEvent { kind: 0u32, code: 0u32, subject: 0u64, a: 0u64, b: 0u64, t_ns: 0u64 }
+    let frame = bobs.hostabi.BhSourceFrame { source: 0u64, texture: 0u64, pts_ns: 0u64, seq: 0u64, width: 0u32, height: 0u32, format: 0u32, color: 0u32, flags: 0u32, rotation: 0u32 }
+    OverlayWatch { source, events: Vec.filled(EVENT_BATCH, event), frames: Vec.filled(FRAME_BATCH, frame) }
+}
+
+priv fn OverlayWatch.broken(watch: OverlayWatch) -> bool {
+    watch.failed || watch.crashed
+}
+
+priv fn OverlayWatch.observe(mut watch: OverlayWatch, clock: bobs.port.ClockId) needs { bobs.port.Clock, bobs.port.Sources, bobs.port.Events } {
+    let _ = bobs.port.Clock.wait(clock)
+    let latched = std.num.min(bobs.port.Sources.latch(mut watch.frames.items.slice_mut(0u64, FRAME_BATCH)), FRAME_BATCH)
+    for index in 0u64..latched {
+        if watch.frames[index].source == watch.source {
+            watch.latest_seq = watch.frames[index].seq
+        }
+    }
+    let polled = std.num.min(bobs.port.Events.poll(mut watch.events.items.slice_mut(0u64, EVENT_BATCH)), EVENT_BATCH)
+    for index in 0u64..polled {
+        let event = watch.events[index]
+        if event.subject != watch.source || event.kind != bobs.hostabi.EV_WEB_STATE {
+            continue
+        }
+        if event.code == bobs.hostabi.WEB_STATE_READY && !watch.ready {
+            watch.ready = true
+            watch.ready_at_ns = bobs.port.Clock.now_ns()
+            watch.frames_at_ready = watch.latest_seq
+        } else if event.code == bobs.hostabi.WEB_STATE_ALPHA {
+            watch.probed = true
+            watch.transparent = event.a
+            watch.translucent = event.b
+        } else if event.code == bobs.hostabi.WEB_STATE_FAILED {
+            watch.failed = true
+        } else if event.code == bobs.hostabi.WEB_STATE_CRASHED {
+            watch.crashed = true
+        }
+    }
+}
+
+priv fn OverlayWatch.painted_since_ready(watch: OverlayWatch, wanted: u64) -> bool {
+    watch.ready && watch.latest_seq > watch.frames_at_ready && watch.latest_seq >= wanted
+}
+
+priv fn web_input(kind: u32, key: u32, text_utf32: u32) -> bobs.hostabi.BhInput {
+    bobs.hostabi.BhInput { kind, mods: 0u32, x: POINTER_X, y: POINTER_Y, dx: 0.0f32, dy: 0.0f32, key, text_utf32 }
+}
+
+priv fn interaction_error(slug: str, source: bobs.port.Handle) -> str needs { bobs.port.Web } {
+    if slug == "09-custom-css-target" {
+        let css = std.bytes.of_str(HIDE_WATERMARK_CSS)
+        if !bobs.port.Web.command(source, bobs.hostabi.WEB_CMD_SET_CSS, css.view_of()) {
+            return "set css refused"
+        }
+    }
+    if slug == "10-interact-input" {
+        if !bobs.port.Web.input(source, web_input(bobs.hostabi.WEB_INPUT_DOWN, 0u32, 0u32)) {
+            return "pointer down refused"
+        }
+        if !bobs.port.Web.input(source, web_input(bobs.hostabi.WEB_INPUT_UP, 0u32, 0u32)) {
+            return "pointer up refused"
+        }
+        if !bobs.port.Web.input(source, web_input(bobs.hostabi.WEB_INPUT_KEY_DOWN, KEY_A, KEY_A)) {
+            return "key down refused"
+        }
+    }
+    ""
+}
+
+priv fn alpha_error(watch: OverlayWatch, pixels: u64) -> str {
+    if !watch.probed {
+        "no alpha probe result before timeout"
+    } else if watch.transparent == 0u64 {
+        "no transparent pixels"
+    } else if watch.transparent >= pixels {
+        "blank frame: every pixel is transparent"
+    } else {
+        ""
+    }
+}
+
+priv fn load_error(watch: OverlayWatch, wanted: u64) -> str {
+    if watch.crashed {
+        "web content process crashed"
+    } else if watch.failed {
+        "page load failed"
+    } else if !watch.ready {
+        "page not ready before timeout"
+    } else if !watch.painted_since_ready(wanted) {
+        "not enough frames before timeout"
+    } else {
+        ""
+    }
+}
+
+priv fn drive_overlay(options: SuiteOptions, slug: str, clock: bobs.port.ClockId, mut watch: OverlayWatch, deadline_ns: u64) -> str needs { bobs.port.Clock, bobs.port.Web, bobs.port.Sources, bobs.port.Events } {
+    let wanted = required_frames(slug)
+    while !watch.painted_since_ready(wanted) && !watch.broken() && bobs.port.Clock.now_ns() < deadline_ns {
+        watch.observe(clock)
+    }
+    let not_loaded = load_error(watch, wanted)
+    if !not_loaded.is_empty() {
+        return not_loaded
+    }
+    let source = bobs.port.Handle { raw: watch.source }
+    let none: Vec<u8> = []
+    if !bobs.port.Web.command(source, bobs.hostabi.WEB_CMD_PROBE_ALPHA, none.view_of()) {
+        return "alpha probe refused"
+    }
+    let probe_deadline_ns = bobs.port.Clock.now_ns() + options.timeout_ms * NANOS_PER_MILLI
+    while !watch.probed && !watch.broken() && bobs.port.Clock.now_ns() < probe_deadline_ns {
+        watch.observe(clock)
+    }
+    if watch.broken() {
+        return load_error(watch, wanted)
+    }
+    let not_alpha = alpha_error(watch, options.width.to_u64() * options.height.to_u64())
+    if !not_alpha.is_empty() {
+        return not_alpha
+    }
+    let refused = interaction_error(slug, source)
+    for _ in 0u64..SETTLE_TICKS {
+        watch.observe(clock)
+    }
+    if watch.broken() { load_error(watch, wanted) } else { refused }
+}
+
+priv fn unopened_result(slug: str, error: str) -> OverlayResult {
+    OverlayResult { slug: slug.clone(), ready: false, frames: 0u64, transparent: 0u64, translucent: 0u64, opaque: 0u64, load_ms: 0u64, ok: false, error: error.clone() }
+}
+
+priv fn run_overlay(options: SuiteOptions, engine: u32, slug: str, clock: bobs.port.ClockId, mut crashes: u64) -> OverlayResult needs { bobs.port.Clock, bobs.port.Web, bobs.port.Sources, bobs.port.Events } {
+    let desc = bobs.hostabi.BhWebDesc { engine, w: options.width, h: options.height, fps: WEB_FPS, flags: 0u32, reserved: 0u32 }
+    let base = options.base_url.clone()
+    let url = std.bytes.of_str("$base/overlay/$slug")
+    let started_ns = bobs.port.Clock.now_ns()
+    let source = try {
+        Option<bobs.port.Handle>.Some(bobs.port.Web.open(desc, url.view_of())?)
+    } catch {
+        bobs.port.HostError { .. } => Option<bobs.port.Handle>.None
+    }
+    let .Some(handle) = source else {
+        return unopened_result(slug, "web open failed")
+    }
+    let watch = OverlayWatch.on(handle.raw)
+    let error = drive_overlay(options, slug, clock, mut watch, started_ns + options.timeout_ms * NANOS_PER_MILLI)
+    bobs.port.Sources.close(handle)
+    if watch.crashed {
+        crashes += 1u64
+    }
+    let pixels = options.width.to_u64() * options.height.to_u64()
+    let measured = watch.transparent + watch.translucent
+    let opaque = if watch.probed && pixels >= measured { pixels - measured } else { 0u64 }
+    let load_ms = if watch.ready { (watch.ready_at_ns - started_ns) / NANOS_PER_MILLI } else { 0u64 }
+    OverlayResult { slug: slug.clone(), ready: watch.ready, frames: watch.latest_seq, transparent: watch.transparent, translucent: watch.translucent, opaque, load_ms, ok: error.is_empty(), error }
+}
+
+pub fn run_suite(options: SuiteOptions, engine: u32) -> SuiteReport needs { bobs.port.Clock, bobs.port.Web, bobs.port.Sources, bobs.port.Events } fails { GateError } {
+    let clock = try {
+        bobs.port.Clock.open(bobs.base.Rational { num: WEB_FPS, den: 1u32 })?
+    } catch {
+        bobs.port.HostError { .. } => fail GateError { stage: "host clock open" }
+    }
+    defer bobs.port.Clock.close(clock)
+    let results: Vec<OverlayResult> = []
+    let passed: u64 = 0u64
+    let crashes: u64 = 0u64
+    for slug in overlay_slugs() {
+        let result = run_overlay(options, engine, slug, clock, mut crashes)
+        if result.ok {
+            passed += 1u64
+        }
+        results.push(result)
+    }
+    let total = results.len()
+    SuiteReport { mode: "browser-suite", engine: engine_name(engine), total, passed, failed: total - passed, crashes, results }
+}
+
+priv fn default_engine() -> u32 needs { bobs.host.Sys } {
+    let caps = bobs.hostabi.BhCaps { os: 0u32, gfx_api: 0u32, encoders: 0u64, engines: 0u64, features: 0u64, max_texture: 0u32, reserved: 0u32 }
+    let _ = bobs.host.Sys.caps(mut caps)
+    if caps.os == HOST_OS_MACOS { bobs.hostabi.ENGINE_WEBKIT } else { bobs.hostabi.ENGINE_SERVO }
+}
+
+priv fn run_live_suite(options: SuiteOptions) -> SuiteReport needs { bobs.host.Sys, bobs.port.Clock, bobs.port.Web, bobs.port.Sources, bobs.port.Events } fails { GateError } {
+    if bobs.host.Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 0u32 {
+        fail GateError { stage: "host init" }
+    }
+    defer bobs.host.Sys.shutdown()
+    let engine = options.engine ?? default_engine()
+    let library = std.bytes.of_str(options.library)
+    if bobs.host.Sys.web_engine_load(engine, library.view_of()) == 0u32 {
+        fail GateError { stage: "web engine load failed" }
+    }
+    run_suite(options, engine)?
+}
