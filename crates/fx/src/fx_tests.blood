@@ -23,6 +23,156 @@ priv fn correct(brightness: f32, contrast: f32, saturation: f32, gamma: f32, opa
     compiled.pixel(values, inputs)?
 }
 
+priv fn gray(level: f32) -> [f32; 4] {
+    [level, level, level, 1.0f32]
+}
+
+priv fn point_pixel(kind: EffectKind, values: [[f32; 4]], input: [f32; 4]) -> [u8; 4] fails { FxError } {
+    let compiled = compile_effect(kind)?
+    let inputs: [[f32; 4]; 1] = [input]
+    compiled.pixel(values, inputs)?
+}
+
+priv fn color_key_pixel(opacity: f32, spill: f32, input: [f32; 4]) -> [u8; 4] fails { FxError } {
+    let values = EffectKind.ColorKey.defaults()
+    values[3u64] = scalar_value(opacity)
+    values[4u64] = scalar_value(spill)
+    point_pixel(EffectKind.ColorKey, values.view_of(), input)?
+}
+
+priv fn scroll_map(speed_x: f32, limit_width: f32, wrap: f32, width: u64) -> Vec<u8> fails { FxError } {
+    let compiled = compile_effect(EffectKind.Scroll)?
+    let values = EffectKind.Scroll.defaults()
+    values[0u64] = scalar_value(speed_x)
+    values[2u64] = scalar_value(1.0)
+    values[3u64] = scalar_value(limit_width)
+    values[5u64] = scalar_value(wrap)
+    values[6u64] = scalar_value(8.0)
+    values[7u64] = scalar_value(4.0)
+    compiled.render(values.view_of(), [], width, 1u64)?
+}
+
+priv fn mask_pixel(mode: f32, opacity: f32, color: [f32; 4], mask: [f32; 4]) -> [u8; 4] fails { FxError } {
+    let compiled = compile_effect(EffectKind.ImageMaskBlend)?
+    let values = EffectKind.ImageMaskBlend.defaults()
+    values[0u64] = scalar_value(mode)
+    values[1u64] = scalar_value(opacity)
+    let inputs: [[f32; 4]; 2] = [color, mask]
+    compiled.pixel(values.view_of(), inputs)?
+}
+
+priv fn resample_pixel(mode: f32, scale: f32, taps: [f32; 6], phase: f32) -> [u8; 4] fails { FxError } {
+    let compiled = compile_effect(EffectKind.ScalingAspect)?
+    let values = EffectKind.ScalingAspect.defaults()
+    values[0u64] = scalar_value(mode)
+    values[1u64] = scalar_value(scale)
+    let inputs: Vec<[f32; 4]> = []
+    for tap in 0u64..6u64 {
+        inputs.push(gray(taps[tap]))
+    }
+    inputs.push(scalar_value(phase))
+    compiled.pixel(values.view_of(), inputs.view_of())?
+}
+
+priv fn tone_map(mode: f32, white: f32, peak: f32, pq: f32, input: [f32; 4]) -> [u8; 4] fails { FxError } {
+    let values: [[f32; 4]; 4] = [scalar_value(mode), scalar_value(white), scalar_value(peak), scalar_value(pq)]
+    point_pixel(EffectKind.HdrToneMap, values, input)?
+}
+
+priv fn deinterlaced_column(mode: f32, top_first: f32, parity: f32) -> Vec<u8> fails { FxError } {
+    let compiled = compile_effect(EffectKind.Deinterlace)?
+    let values: [[f32; 4]; 4] = [scalar_value(mode), scalar_value(top_first), scalar_value(parity), scalar_value(0.25)]
+    let inputs: [[f32; 4]; 3] = [gray(1.0), gray(0.0), gray(0.5)]
+    let column = compiled.render(values, inputs, 1u64, 4u64)?
+    let reds: Vec<u8> = []
+    for row in 0u64..4u64 {
+        reds.push(column[row * 4u64])
+    }
+    reds
+}
+
+priv fn rows_are(column: [u8], first: u8, second: u8, third: u8, fourth: u8) -> bool {
+    near_byte(column[0u64], first) && near_byte(column[1u64], second) && near_byte(column[2u64], third) && near_byte(column[3u64], fourth)
+}
+
+priv fn fusable_kinds() -> [EffectKind; 5] {
+    [EffectKind.ColorCorrection, EffectKind.ChromaKey, EffectKind.LumaKey, EffectKind.ColorKey, EffectKind.HdrToneMap]
+}
+
+priv fn gentle_values(kind: EffectKind) -> Vec<[f32; 4]> {
+    let values = kind.defaults()
+    match kind {
+        .ColorCorrection => {
+            values[0u64] = scalar_value(0.05)
+            values[1u64] = scalar_value(-0.2)
+            values[2u64] = scalar_value(0.2)
+            values[4u64] = scalar_value(0.9)
+        }
+        .ChromaKey => {
+            values[1u64] = scalar_value(0.2)
+            values[2u64] = scalar_value(0.7)
+            values[3u64] = scalar_value(0.7)
+        }
+        .LumaKey => {
+            values[0u64] = scalar_value(0.1)
+            values[1u64] = scalar_value(0.95)
+            values[2u64] = scalar_value(0.9)
+            values[3u64] = scalar_value(0.9)
+        }
+        .ColorKey => {
+            values[1u64] = scalar_value(0.2)
+            values[2u64] = scalar_value(0.9)
+            values[4u64] = scalar_value(0.9)
+        }
+        _ => {}
+    }
+    values
+}
+
+priv fn unit_lanes(bytes: [u8; 4]) -> [f32; 4] {
+    [bytes[0].to_f32() / 255.0f32, bytes[1].to_f32() / 255.0f32, bytes[2].to_f32() / 255.0f32, bytes[3].to_f32() / 255.0f32]
+}
+
+priv fn chain_matches_sequential(chain: [EffectKind], stage_values: [Vec<[f32; 4]>], input: [f32; 4]) -> bool fails { FxError } {
+    let fused = fuse_point_effects(chain)?
+    let values: Vec<[f32; 4]> = []
+    let current: [f32; 4] = input
+    let last: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    for stage in 0u64..chain.len() {
+        for lanes in stage_values[stage] {
+            values.push(lanes)
+        }
+        last = point_pixel(chain[stage], stage_values[stage].view_of(), current)?
+        current = unit_lanes(last)
+    }
+    near_pixel(fused.pixel(values.view_of(), input)?, last[0], last[1], last[2], last[3])
+}
+
+priv fn probe_colors() -> [[f32; 4]; 5] {
+    [
+        [0.8f32, 0.4f32, 0.3f32, 1.0f32],
+        [0.3f32, 0.7f32, 0.35f32, 1.0f32],
+        [0.45f32, 0.5f32, 0.9f32, 0.8f32],
+        [0.6f32, 0.6f32, 0.6f32, 1.0f32],
+        [0.25f32, 0.85f32, 0.3f32, 0.6f32]
+    ]
+}
+
+priv fn hlsl_slot(offset: u64) -> str {
+    let register = offset / 16u64
+    let lane: str = match offset % 16u64 / 4u64 {
+        0u64 => "x"
+        1u64 => "y"
+        2u64 => "z"
+        _ => "w"
+    }
+    "packoffset(c$register.$lane)"
+}
+
+priv fn is_clean_hlsl(source: str) -> bool {
+    !source.contains("vec2f") && !source.contains("vec3f") && !source.contains("vec4f") && !source.contains("f32") && !source.contains("params.") && !source.contains("let ") && !source.contains("var ") && !source.contains("fn ") && !source.contains("mix(")
+}
+
 test "color correction defaults are the identity and each control moves pixels as specified" {
     let sample: [f32; 4] = [0.25f32, 0.5f32, 0.75f32, 1.0f32]
     assert near_pixel(correct(0.0, 0.0, 0.0, 0.0, 1.0, sample)?, 64u8, 128u8, 191u8, 255u8)
@@ -155,4 +305,193 @@ test "filter effect codes occupy a distinct range that never collides with built
             assert code != built_in
         }
     }
+}
+
+test "color key removes the key color, honors opacity and desaturates spill" {
+    let green: [f32; 4] = [0.0f32, 1.0f32, 0.0f32, 1.0f32]
+    assert color_key_pixel(1.0, 0.0, green)?[3] == 0u8
+    let red: [f32; 4] = [0.8f32, 0.2f32, 0.2f32, 1.0f32]
+    assert near_pixel(color_key_pixel(1.0, 0.0, red)?, 204u8, 51u8, 51u8, 255u8)
+    assert near_byte(color_key_pixel(0.5, 0.0, red)?[3], 128u8)
+    let fringe: [f32; 4] = [0.2f32, 0.8f32, 0.2f32, 1.0f32]
+    let kept = color_key_pixel(1.0, 0.0, fringe)?
+    let spilled = color_key_pixel(1.0, 1.0, fringe)?
+    assert kept[1] == 204u8 && spilled[1] < kept[1] && spilled[0] > kept[0]
+}
+
+test "scroll offsets by speed times time, wraps when looping and blanks when not" {
+    let looping = scroll_map(6.0, 0.0, 1.0, 8u64)?
+    assert near_byte(looping[0u64], 207u8) && looping[2u64] == 255u8
+    assert near_byte(looping[5u64 * 4u64], 112u8) && looping[5u64 * 4u64 + 2u64] == 255u8
+    let backwards = scroll_map(-2.0, 0.0, 1.0, 8u64)?
+    assert near_byte(backwards[0u64], 207u8) && backwards[2u64] == 255u8
+    let clipped = scroll_map(6.0, 0.0, 0.0, 8u64)?
+    assert clipped[2u64] == 255u8 && clipped[5u64 * 4u64 + 2u64] == 0u8
+    let limited = scroll_map(0.0, 4.0, 1.0, 4u64)?
+    assert near_byte(limited[3u64 * 4u64], 112u8)
+    let size = scroll_output_size(8u32, 4u32, 4u32, 0u32)
+    assert size.width == 4u32 && size.height == 4u32
+}
+
+test "image mask blend masks alpha or combines color with the aux texture" {
+    let color: [f32; 4] = [0.5f32, 0.6f32, 0.8f32, 1.0f32]
+    let mask: [f32; 4] = [0.5f32, 0.5f32, 0.5f32, 0.25f32]
+    assert near_pixel(mask_pixel(0.0, 1.0, color, mask)?, 128u8, 153u8, 204u8, 128u8)
+    assert near_pixel(mask_pixel(1.0, 1.0, color, mask)?, 128u8, 153u8, 204u8, 64u8)
+    let solid: [f32; 4] = [0.5f32, 0.5f32, 0.5f32, 1.0f32]
+    assert near_pixel(mask_pixel(2.0, 1.0, color, solid)?, 64u8, 77u8, 102u8, 255u8)
+    assert near_pixel(mask_pixel(3.0, 1.0, color, solid)?, 255u8, 255u8, 255u8, 255u8)
+    assert near_pixel(mask_pixel(4.0, 1.0, color, solid)?, 0u8, 26u8, 77u8, 255u8)
+    assert near_pixel(mask_pixel(2.0, 0.0, color, solid)?, 128u8, 153u8, 204u8, 255u8)
+}
+
+test "scaling kernels keep samples at zero phase and weight neighbors by mode" {
+    let taps: [f32; 6] = [0.0f32, 0.0f32, 0.2f32, 0.8f32, 0.0f32, 0.0f32]
+    let flat: [f32; 6] = [0.6f32, 0.6f32, 0.6f32, 0.6f32, 0.6f32, 0.6f32]
+    for mode in 0u64..4u64 {
+        let selected = mode.to_f32()
+        assert near_byte(resample_pixel(selected, 1.0, taps, 0.0)?[0], 51u8)
+        assert near_byte(resample_pixel(selected, 1.0, flat, 0.3)?[0], 153u8)
+        assert near_byte(resample_pixel(selected, 0.3, flat, 0.7)?[0], 153u8)
+    }
+    assert near_byte(resample_pixel(0.0, 1.0, taps, 0.5)?[0], 128u8)
+    assert near_byte(resample_pixel(1.0, 1.0, taps, 0.5)?[0], 151u8)
+    assert near_byte(resample_pixel(3.0, 0.5, taps, 0.5)?[0], 128u8)
+    let size = scaled_output_size(1_920u32, 1_080u32, 0.5, 2.0)
+    assert size.width == 960u32 && size.height == 2_160u32
+}
+
+test "hdr tone mapping compresses values above one without clipping them" {
+    for mode in 0u64..3u64 {
+        let selected = mode.to_f32()
+        let low = tone_map(selected, 200.0, 1_000.0, 0.0, gray(1.5))?
+        let high = tone_map(selected, 200.0, 1_000.0, 0.0, gray(2.5))?
+        assert low[0] < high[0] && high[0] < 255u8 && low[3] == 255u8
+        assert tone_map(selected, 200.0, 1_000.0, 0.0, gray(5.0))?[0] == 255u8
+        assert tone_map(selected, 200.0, 1_000.0, 0.0, gray(0.0))?[0] == 0u8
+    }
+    let bright: [f32; 4] = [2.0f32, 1.0f32, 0.5f32, 1.0f32]
+    assert near_pixel(tone_map(0.0, 200.0, 1_000.0, 0.0, bright)?, 221u8, 191u8, 158u8, 255u8)
+    assert near_pixel(tone_map(1.0, 200.0, 1_000.0, 0.0, bright)?, 221u8, 162u8, 118u8, 255u8)
+    assert near_pixel(tone_map(0.0, 100.0, 1_000.0, 1.0, gray(0.508_078))?, 188u8, 188u8, 188u8, 255u8)
+}
+
+test "deinterlace blends adjacent rows and rebuilds the hidden field by order" {
+    assert rows_are(deinterlaced_column(1.0, 1.0, 0.0)?.view_of(), 159u8, 159u8, 159u8, 159u8)
+    assert rows_are(deinterlaced_column(2.0, 1.0, 0.0)?.view_of(), 255u8, 64u8, 255u8, 64u8)
+    assert rows_are(deinterlaced_column(0.0, 1.0, 0.0)?.view_of(), 255u8, 0u8, 255u8, 0u8)
+    assert rows_are(deinterlaced_column(0.0, 0.0, 0.0)?.view_of(), 128u8, 255u8, 128u8, 255u8)
+    assert rows_are(deinterlaced_column(0.0, 1.0, 1.0)?.view_of(), 128u8, 255u8, 128u8, 255u8)
+    assert rows_are(deinterlaced_column(0.0, 0.0, 1.0)?.view_of(), 255u8, 0u8, 255u8, 0u8)
+}
+
+test "every effect translates to hlsl with packed constants and the windows register slots" {
+    for kind in EffectKind.all() {
+        let compiled = compile_effect(kind)?
+        let hlsl = compiled.to_hlsl()?
+        assert is_clean_hlsl(hlsl)
+        assert hlsl.contains("cbuffer Params : register(b1) {")
+        assert hlsl.contains("Texture2D source : register(t0);")
+        assert hlsl.contains("SamplerState source_sampler : register(s0);")
+        assert hlsl.contains("float4 effect_fs(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {")
+        for offset in kind.uniform_offsets() {
+            assert hlsl.contains(hlsl_slot(offset))
+        }
+        assert hlsl.contains("Texture2D aux : register(t1);") == (kind == EffectKind.ImageMaskBlend)
+        assert hlsl.contains("Texture3D aux : register(t1);") == (kind == EffectKind.Lut3d)
+        assert compiled.to_metal()? == compiled.msl()?
+        assert textured_wgsl(kind).contains("fn effect_fs(")
+    }
+    let crop = compile_effect(EffectKind.CropPad)?.to_hlsl()?
+    assert crop.contains("max(source_size - float2(p_left + p_right, p_top + p_bottom), ((float2)(1.0)))")
+}
+
+test "fusion refuses empty chains and effects that need more than one texel" {
+    let nothing: [EffectKind; 0] = []
+    let empty = try fuse_point_effects(nothing)
+    assert empty is .Err(problem) && problem.kind == FxErrorKind.EmptyChain
+    for kind in EffectKind.all() {
+        if kind.sampling() == Sampling.Point {
+            continue
+        }
+        let chain: [EffectKind; 2] = [EffectKind.ColorCorrection, kind]
+        let refused = try fuse_point_effects(chain)
+        assert refused is .Err(reason) && reason.kind == FxErrorKind.NotFusable && reason.detail == kind.id()
+    }
+}
+
+test "color correction, chroma key and tone map fuse into one pass" {
+    let chain: [EffectKind; 3] = [EffectKind.ColorCorrection, EffectKind.ChromaKey, EffectKind.HdrToneMap]
+    let fused = fuse_point_effects(chain)?
+    assert fused.kinds.len() == 3u64 && fused.uniform_offsets.len() == 13u64
+    let expected: [u64; 13] = [0u64, 4u64, 8u64, 12u64, 16u64, 32u64, 48u64, 52u64, 56u64, 60u64, 64u64, 68u64, 72u64]
+    for index in 0u64..expected.len() {
+        assert fused.uniform_offsets[index] == expected[index]
+    }
+    assert fused.total_uniform_bytes == 96u64
+    assert fused.pack_uniforms(fused.defaults().view_of())?.len() == 96u64
+
+    let wgsl = fused.wgsl()
+    assert wgsl.contains("s0_brightness: f32") && wgsl.contains("s1_key_color: vec4f") && wgsl.contains("s2_pq_input: f32")
+    assert wgsl.contains("fn effect_fs(") && wgsl.contains("s2_effect(current)")
+
+    let metal = fused.to_metal()?
+    assert metal.contains("fragment float4 effect_fs(") && !metal.contains("texture(1)")
+    assert metal.contains("static_assert(sizeof(Params) == ${fused.total_uniform_bytes}, \"\");")
+    for index in 0u64..fused.uniform_offsets.len() {
+        assert metal.contains("__builtin_offsetof(Params, f_$index) == ${fused.uniform_offsets[index]},")
+    }
+
+    let hlsl = fused.to_hlsl()?
+    assert is_clean_hlsl(hlsl) && hlsl.contains("p_s1_key_color") && hlsl.contains("s2_effect(current)")
+    for offset in fused.uniform_offsets {
+        assert hlsl.contains(hlsl_slot(offset))
+    }
+    assert !hlsl.contains("register(t1)")
+
+    let stages: Vec<Vec<[f32; 4]>> = [gentle_values(EffectKind.ColorCorrection), gentle_values(EffectKind.ChromaKey), gentle_values(EffectKind.HdrToneMap)]
+    for input in probe_colors() {
+        assert chain_matches_sequential(chain, stages.view_of(), input)?
+    }
+}
+
+test "every ordered pair of point effects matches sequential application" {
+    let kinds = fusable_kinds()
+    for first in kinds {
+        for second in kinds {
+            let chain: [EffectKind; 2] = [first, second]
+            let stages: Vec<Vec<[f32; 4]>> = [gentle_values(first), gentle_values(second)]
+            for input in probe_colors() {
+                assert chain_matches_sequential(chain, stages.view_of(), input)?
+            }
+        }
+    }
+}
+
+test "ten chained point effects stay in one pass" {
+    let chain: [EffectKind; 10] = [
+        EffectKind.ColorCorrection,
+        EffectKind.ChromaKey,
+        EffectKind.ColorKey,
+        EffectKind.LumaKey,
+        EffectKind.ColorCorrection,
+        EffectKind.ChromaKey,
+        EffectKind.ColorKey,
+        EffectKind.LumaKey,
+        EffectKind.ColorCorrection,
+        EffectKind.HdrToneMap
+    ]
+    let fused = fuse_point_effects(chain)?
+    let stages: Vec<Vec<[f32; 4]>> = []
+    for kind in chain {
+        stages.push(kind.defaults())
+    }
+    let warm: [f32; 4] = [0.8f32, 0.4f32, 0.2f32, 1.0f32]
+    assert chain_matches_sequential(chain, stages.view_of(), warm)?
+    let metal = fused.to_metal()?
+    assert metal.contains("fragment float4 effect_fs(") && is_clean_hlsl(fused.to_hlsl()?)
+    assert fused.total_uniform_bytes % 16u64 == 0u64
+    let short: [[f32; 4]; 1] = [scalar_value(0.0)]
+    let refused = try fused.pack_uniforms(short)
+    assert refused is .Err(problem) && problem.kind == FxErrorKind.ValueCount
 }
