@@ -1104,3 +1104,62 @@ uint32_t bh_gfx_stats(BhGfxStats *out) {
     out->texture_bytes = atomic_load_explicit(&g_texture_bytes, memory_order_relaxed);
     return 1u;
 }
+
+static id<MTLBuffer> bh_mac_copy_target(id<MTLTexture> source, size_t bytes) {
+    id<MTLBuffer> staging = [g_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (staging == nil) {
+        return nil;
+    }
+    id<MTLCommandBuffer> commands = [g_queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    [blit copyFromTexture:source
+                 sourceSlice:0
+                 sourceLevel:0
+                sourceOrigin:MTLOriginMake(0, 0, 0)
+                  sourceSize:MTLSizeMake(source.width, source.height, 1)
+                    toBuffer:staging
+           destinationOffset:0
+      destinationBytesPerRow:source.width * 4u
+    destinationBytesPerImage:bytes];
+    [blit endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    return commands.status == MTLCommandBufferStatusCompleted ? staging : nil;
+}
+
+uint32_t bh_gfx_readback_rgba(uint64_t target_handle, uint8_t *rgba_out, size_t capacity, uint32_t *w_out, uint32_t *h_out) {
+    if (rgba_out == NULL || w_out == NULL || h_out == NULL) {
+        bh_common_set_error("target readback needs a pixel buffer and size outputs");
+        return 0u;
+    }
+    *w_out = 0u;
+    *h_out = 0u;
+    @autoreleasepool {
+        BhMacTexture *target = bh_mac_lookup(target_handle, BhMacTexture.class);
+        if (target == nil || (target->primary.usage & MTLTextureUsageRenderTarget) == 0
+            || target->primary.pixelFormat != MTLPixelFormatBGRA8Unorm) {
+            bh_common_set_error("target readback needs a canvas or scratch target");
+            return 0u;
+        }
+        size_t bytes = (size_t)target->width * target->height * 4u;
+        if (capacity < bytes) {
+            bh_common_set_error("target readback buffer is smaller than the target");
+            return 0u;
+        }
+        id<MTLBuffer> staging = bh_mac_copy_target(target->primary, bytes);
+        if (staging == nil) {
+            bh_common_set_error("target readback failed on the GPU");
+            return 0u;
+        }
+        const uint8_t *bgra = staging.contents;
+        for (size_t offset = 0; offset < bytes; offset += 4u) {
+            rgba_out[offset] = bgra[offset + 2u];
+            rgba_out[offset + 1u] = bgra[offset + 1u];
+            rgba_out[offset + 2u] = bgra[offset];
+            rgba_out[offset + 3u] = bgra[offset + 3u];
+        }
+        *w_out = target->width;
+        *h_out = target->height;
+    }
+    return 1u;
+}
