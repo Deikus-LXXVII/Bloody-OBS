@@ -168,7 +168,7 @@ static bool bh_hotkey_start_locked(void) {
     return g_hotkey_window != NULL;
 }
 
-uint64_t bh_win_hotkey_register(uint32_t keycode, uint32_t mods) {
+uint64_t bh_hotkey_register(uint32_t keycode, uint32_t mods) {
     if (keycode == 0u || keycode > BH_HOTKEY_MAX_KEY || (mods & ~BH_HOTKEY_MODIFIERS) != 0u) {
         bh_common_set_error("hotkey needs a virtual key code and MOD_ALT, MOD_CONTROL, MOD_SHIFT or MOD_WIN");
         return 0u;
@@ -191,7 +191,7 @@ uint64_t bh_win_hotkey_register(uint32_t keycode, uint32_t mods) {
     return request.handle;
 }
 
-uint32_t bh_win_hotkey_unregister(uint64_t handle) {
+uint32_t bh_hotkey_unregister(uint64_t handle) {
     uint32_t removed = 0u;
     AcquireSRWLockExclusive(&g_hotkey_lock);
     if (g_hotkey_window != NULL) {

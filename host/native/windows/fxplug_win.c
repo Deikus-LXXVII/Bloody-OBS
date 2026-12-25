@@ -272,7 +272,7 @@ static void bh_fx_release(BhFxEffect *effect) {
     WakeAllConditionVariable(&g_fx_changed);
 }
 
-uint64_t bh_win_fx_open_plugin(const uint8_t *path, size_t len, uint32_t rate, uint32_t channels) {
+uint64_t bh_fx_open_plugin(const uint8_t *path, size_t len, uint32_t rate, uint32_t channels) {
     if (rate < BH_FX_MIN_RATE || rate > BH_FX_MAX_RATE || channels == 0u || channels > BH_FX_MAX_CHANNELS) {
         bh_common_set_error("audio effects take 1 or 2 channels at 8 to 384 kHz");
         return 0u;
@@ -319,7 +319,7 @@ uint64_t bh_win_fx_open_plugin(const uint8_t *path, size_t len, uint32_t rate, u
     return handle;
 }
 
-uint32_t bh_win_fx_set_param(uint64_t handle, uint32_t parameter, float value) {
+uint32_t bh_fx_set_param(uint64_t handle, uint32_t parameter, float value) {
     BhFxEffect *effect = bh_fx_acquire(handle);
     if (effect == NULL) {
         return 0u;
@@ -330,7 +330,7 @@ uint32_t bh_win_fx_set_param(uint64_t handle, uint32_t parameter, float value) {
     return accepted;
 }
 
-uint32_t bh_win_fx_process(uint64_t handle, float *pcm, uint32_t frames) {
+uint32_t bh_fx_process(uint64_t handle, float *pcm, size_t frames) {
     BhFxEffect *effect = pcm != NULL ? bh_fx_acquire(handle) : NULL;
     if (effect == NULL) {
         return 0u;
@@ -340,7 +340,7 @@ uint32_t bh_win_fx_process(uint64_t handle, float *pcm, uint32_t frames) {
     return 1u;
 }
 
-uint64_t bh_win_fx_save_state(uint64_t handle, uint8_t *out, size_t cap) {
+uint64_t bh_fx_save_state(uint64_t handle, uint8_t *out, size_t cap) {
     BhFxEffect *effect = bh_fx_acquire(handle);
     if (effect == NULL) {
         return 0u;
@@ -351,7 +351,7 @@ uint64_t bh_win_fx_save_state(uint64_t handle, uint8_t *out, size_t cap) {
     return size;
 }
 
-uint32_t bh_win_fx_load_state(uint64_t handle, const uint8_t *state, size_t len) {
+uint32_t bh_fx_restore_state(uint64_t handle, const uint8_t *state, size_t len) {
     BhFxEffect *effect = state != NULL && len != 0u ? bh_fx_acquire(handle) : NULL;
     if (effect == NULL) {
         return 0u;
@@ -390,7 +390,7 @@ static bool bh_fx_close_one(uint64_t handle) {
     return true;
 }
 
-void bh_win_fx_close(uint64_t handle) {
+void bh_fx_close(uint64_t handle) {
     if (handle != 0u) {
         bh_fx_close_one(handle);
     }

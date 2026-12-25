@@ -12,8 +12,6 @@ priv const SOURCE_POLL_TICKS: u64 = 300u64
 priv const WINDOW_CANDIDATES: u64 = 8u64
 priv const WINDOW_ON_SCREEN: u32 = 1u32
 priv const AUDIO_DEVICE_KINDS: u32 = 256u32
-priv const PASS_PROBE_TEXEL: u32 = 2147483648u32
-priv const EVENT_TEXEL_PROBE: u32 = 256u32
 priv const EVENT_BUFFER: u64 = 64u64
 priv const TEXEL_TOLERANCE: u32 = 3u32
 priv const PAGE_WIDTH: u32 = 320u32
@@ -847,6 +845,57 @@ priv fn win_page_alpha(source: u64) -> Option<bobs.hostabi.BhEvent> needs { bobs
     found
 }
 
+priv fn win_ready_texel(source: u64, canvas: u64) -> Option<WinTexel> needs { bobs.port.Sources, bobs.port.Gfx, bobs.port.Clock, bobs.port.Events } fails { bobs.port.HostError } {
+    let clock = bobs.port.Clock.open(bobs.base.Rational { num: 60u32, den: 1u32 })?
+    let events = win_events()
+    let ready = false
+    for _ in 0u64..SOURCE_POLL_TICKS {
+        if !ready {
+            let _ = bobs.port.Clock.wait(clock)
+            let count = bobs.port.Events.poll(mut events)
+            for i in 0u64..count {
+                if events[i].kind == bobs.hostabi.EV_WEB_STATE && events[i].code == bobs.hostabi.WEB_STATE_READY && events[i].subject == source {
+                    ready = true
+                }
+            }
+        }
+    }
+    bobs.port.Clock.close(clock)
+    if !ready {
+        return .None
+    }
+    match win_texel_of(source, canvas, PAGE_WIDTH / 2u32, PAGE_HEIGHT / 2u32) {
+        .Some(texel) => .Some(texel)
+        .None => .Some(win_backdrop())
+    }
+}
+
+priv fn win_open_page(markup: str) -> bobs.port.Handle needs { bobs.port.Web } fails { bobs.port.HostError } {
+    bobs.port.Web.open(bobs.hostabi.BhWebDesc { engine: bobs.hostabi.ENGINE_CHROME, w: PAGE_WIDTH, h: PAGE_HEIGHT, fps: 30u32, flags: 0u32, reserved: 0u32 }, win_bytes("data:text/html,${markup}"))?
+}
+
+test "windows reports a WebView2 page ready only after its late paint reached the texture" {
+    provide { Sys, Live } {
+        assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        if win_caps().os == WINDOWS_OS {
+            let discovered: Vec<u8> = []
+            if bobs.port.Web.load_engine(bobs.hostabi.ENGINE_CHROME, discovered) {
+                let canvas = win_canvas(PAGE_WIDTH, PAGE_HEIGHT)?
+                let late = win_open_page("<body style='margin:0;height:180px;background:rgb(10,200,30)' onload=\"setTimeout(()=>{let end=performance.now()+900;while(performance.now()<end);document.body.style.background='rgb(200,40,60)'},0)\"></body>")?
+                assert win_matches(win_ready_texel(late.raw, canvas.raw)?, win_crimson(), TEXEL_TOLERANCE)
+                assert bobs.port.Web.command(late, bobs.hostabi.WEB_CMD_RELOAD, [])
+                assert win_matches(win_ready_texel(late.raw, canvas.raw)?, win_crimson(), TEXEL_TOLERANCE)
+                bobs.port.Sources.close(late)
+                let blank = win_open_page("<body></body>")?
+                assert win_matches(win_ready_texel(blank.raw, canvas.raw)?, win_backdrop(), TEXEL_TOLERANCE)
+                bobs.port.Sources.close(blank)
+                bobs.port.Gfx.release(canvas)
+            }
+        }
+        Sys.shutdown()
+    }
+}
+
 test "windows hosts a WebView2 page as a GPU source when it advertises Chrome" {
     provide { Sys, Live } {
         assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
@@ -1292,7 +1341,47 @@ priv fn win_image_shows(clock: bobs.port.ClockId, path: str, canvas: u64, wanted
     }
 }
 
-priv fn win_image_scenario(folder: str, mut failures: Vec<str>) needs { std.sys.Env, std.sys.Process, bobs.port.Sources, bobs.port.Clock, bobs.port.Gfx, bobs.port.Events } fails { bobs.port.HostError } {
+priv fn win_animation_plays(clock: bobs.port.ClockId, path: str, canvas: u64, mut failures: Vec<str>) needs { bobs.port.Sources, bobs.port.Clock, bobs.port.Gfx, bobs.port.Events } {
+    match try bobs.port.Sources.open(win_source_desc(bobs.hostabi.SRC_IMAGE, 0u64), win_bytes("path=${path}")) {
+        .Ok(source) => {
+            win_expect(mut failures, win_becomes(clock, source.raw, canvas, 0u32, 0u32, win_pure_red(), TEXEL_TOLERANCE), "animated GIF starts red")
+            let red = win_sequence_of(source.raw)
+            win_expect(mut failures, win_becomes(clock, source.raw, canvas, 0u32, 0u32, win_pure_blue(), TEXEL_TOLERANCE), "animated GIF turns blue")
+            let blue = win_sequence_of(source.raw)
+            win_expect(mut failures, blue > red, "animated GIF publishes a new frame")
+            win_expect(mut failures, win_becomes(clock, source.raw, canvas, 0u32, 0u32, win_pure_red(), TEXEL_TOLERANCE), "animated GIF loops back to red")
+            let before = win_sequence_of(source.raw)
+            let began = bobs.port.Clock.now_ns()
+            win_ticks(clock, source.raw, 60u64)
+            let advanced = win_sequence_of(source.raw) - before
+            let expected = (bobs.port.Clock.now_ns() - began) / 40_000_000u64
+            win_expect(mut failures, advanced <= expected + 2u64 && advanced >= expected / 2u64, "animated GIF keeps its 40 ms delay: ${advanced} of ${expected}")
+            win_expect(mut failures, bobs.port.Sources.set_active(source, false), "animated GIF pauses")
+            let held = win_sequence_of(source.raw)
+            win_ticks(clock, source.raw, 30u64)
+            win_expect(mut failures, win_sequence_of(source.raw) == held, "inactive animated GIF holds its frame")
+            win_expect(mut failures, bobs.port.Sources.set_active(source, true), "animated GIF resumes")
+            win_ticks(clock, source.raw, 30u64)
+            win_expect(mut failures, win_sequence_of(source.raw) > held, "active animated GIF advances again")
+            bobs.port.Sources.close(source)
+        }
+        .Err(_) => win_expect(mut failures, false, "animated GIF opens")
+    }
+}
+
+priv fn win_animation_composites(clock: bobs.port.ClockId, path: str, canvas: u64, mut failures: Vec<str>) needs { bobs.port.Sources, bobs.port.Clock, bobs.port.Gfx, bobs.port.Events } {
+    match try bobs.port.Sources.open(win_source_desc(bobs.hostabi.SRC_IMAGE, 0u64), win_bytes("path=${path}")) {
+        .Ok(source) => {
+            win_expect(mut failures, win_becomes(clock, source.raw, canvas, 1u32, 1u32, win_pure_blue(), TEXEL_TOLERANCE), "partial GIF frame lands at its offset")
+            win_expect(mut failures, win_matches(win_texel_of(source.raw, canvas, 0u32, 0u32), win_pure_red(), TEXEL_TOLERANCE), "partial GIF frame keeps the frame below")
+            win_expect(mut failures, win_becomes(clock, source.raw, canvas, 1u32, 1u32, win_pure_red(), TEXEL_TOLERANCE), "disposed GIF frame restores the previous pixels")
+            bobs.port.Sources.close(source)
+        }
+        .Err(_) => win_expect(mut failures, false, "layered GIF opens")
+    }
+}
+
+priv fn win_image_scenario(folder: str, mut failures: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, bobs.port.Sources, bobs.port.Clock, bobs.port.Gfx, bobs.port.Events } fails { bobs.port.HostError, std.sys.IoError } {
     let cut = "-f lavfi -i color=c=black:s=64x64,format=rgba,geq=r=200:g=40:b=60:a='if(lt(X,32),255,0)' -frames:v 1"
     let jade = "-f lavfi -i color=c=0x0AC81E:s=64x64 -frames:v 1"
     let red = "-f lavfi -i color=c=red:s=64x64 -frames:v 1"
@@ -1319,6 +1408,10 @@ priv fn win_image_scenario(folder: str, mut failures: Vec<str>) needs { std.sys.
     }
     win_image_shows(clock, "${folder}\\red.bmp", canvas.raw, win_pure_red(), "BMP pixels", mut failures)
     win_image_shows(clock, "${folder}\\red.gif", canvas.raw, win_pure_red(), "GIF pixels", mut failures)
+    std.sys.Fs.write_atomic("${folder}\\blink.gif", two_frame_gif())?
+    std.sys.Fs.write_atomic("${folder}\\layers.gif", disposal_gif())?
+    win_animation_plays(clock, "${folder}\\blink.gif", canvas.raw, mut failures)
+    win_animation_composites(clock, "${folder}\\layers.gif", canvas.raw, mut failures)
     bobs.port.Clock.close(clock)
     bobs.port.Gfx.release(canvas)
 }
@@ -1657,20 +1750,6 @@ priv const AV1_FUZZ_CASES: u64 = 40_000u64
 
 priv extern service WinProbe {
     fn av1_has_sequence_header(bytes: [u8]) -> u32 = "bh_win_av1_has_sequence_header";
-}
-
-priv extern service WinHotkeys {
-    fn register(keycode: u32, modifiers: u32) -> u64 = "bh_win_hotkey_register";
-    fn unregister(hotkey: u64) -> u32 = "bh_win_hotkey_unregister";
-}
-
-priv shareable extern service WinFx {
-    fn open_plugin(path: [u8], rate: u32, channels: u32) -> u64 = "bh_win_fx_open_plugin";
-    fn set_param(effect: u64, parameter: u32, value: f32) -> u32 = "bh_win_fx_set_param";
-    fn process(effect: u64, @ptr mut pcm: [f32], frames: u32) -> u32 = "bh_win_fx_process";
-    fn save_state(effect: u64, mut out: [u8]) -> u64 = "bh_win_fx_save_state";
-    fn load_state(effect: u64, state: [u8]) -> u32 = "bh_win_fx_load_state";
-    fn close(effect: u64) = "bh_win_fx_close";
 }
 
 priv fn win_helper_source() -> str {
@@ -2017,59 +2096,59 @@ priv fn win_hardlink(link: str, target: str) -> bool needs { std.sys.Process } {
     ran.is_some()
 }
 
-priv fn win_hotkey(keycode: u32, modifiers: u32) -> u64 needs { WinHotkeys } {
+priv fn win_hotkey(keycode: u32, modifiers: u32) -> u64 needs { Sys } {
     if std.os.target() is .Windows {
-        return WinHotkeys.register(keycode, modifiers)
+        return Sys.hotkey_register(keycode, modifiers)
     }
     0u64
 }
 
-priv fn win_drop_hotkey(hotkey: u64) -> bool needs { WinHotkeys } {
+priv fn win_drop_hotkey(hotkey: u64) -> bool needs { Sys } {
     if std.os.target() is .Windows {
-        return WinHotkeys.unregister(hotkey) == 1u32
+        return Sys.hotkey_unregister(hotkey) == 1u32
     }
     false
 }
 
-priv fn win_open_plugin(path: str, rate: u32, channels: u32) -> u64 needs { WinFx } {
+priv fn win_open_plugin(path: str, rate: u32, channels: u32) -> u64 needs { Sys } {
     if std.os.target() is .Windows {
-        return WinFx.open_plugin(win_bytes(path), rate, channels)
+        return Sys.fx_open_plugin(win_bytes(path), rate, channels)
     }
     0u64
 }
 
-priv fn win_set_param(effect: u64, parameter: u32, value: f32) -> bool needs { WinFx } {
+priv fn win_set_param(effect: u64, parameter: u32, value: f32) -> bool needs { Sys } {
     if std.os.target() is .Windows {
-        return WinFx.set_param(effect, parameter, value) == 1u32
+        return Sys.fx_set_param(effect, parameter, value) == 1u32
     }
     false
 }
 
-priv fn win_process(effect: u64, mut pcm: Vec<f32>) -> bool needs { WinFx } {
+priv fn win_process(effect: u64, mut pcm: Vec<f32>) -> bool needs { Sys } {
     if std.os.target() is .Windows {
-        let frames = (pcm.len() / 2u64).to_u32()
-        return WinFx.process(effect, mut pcm, frames) == 1u32
+        let frames = std.ffi.CSize.from_u64(pcm.len() / 2u64)
+        return Sys.fx_process(effect, mut pcm, frames) == 1u32
     }
     false
 }
 
-priv fn win_save_state(effect: u64, mut out: [u8]) -> u64 needs { WinFx } {
+priv fn win_save_state(effect: u64, mut out: [u8]) -> u64 needs { Sys } {
     if std.os.target() is .Windows {
-        return WinFx.save_state(effect, mut out)
+        return Sys.fx_save_state(effect, mut out)
     }
     0u64
 }
 
-priv fn win_load_state(effect: u64, state: [u8]) -> bool needs { WinFx } {
+priv fn win_load_state(effect: u64, state: [u8]) -> bool needs { Sys } {
     if std.os.target() is .Windows {
-        return WinFx.load_state(effect, state) == 1u32
+        return Sys.fx_restore_state(effect, state) == 1u32
     }
     false
 }
 
-priv fn win_close_effect(effect: u64) needs { WinFx } {
+priv fn win_close_effect(effect: u64) needs { Sys } {
     if std.os.target() is .Windows {
-        WinFx.close(effect)
+        Sys.fx_close(effect)
     }
 }
 
@@ -2562,7 +2641,7 @@ priv fn win_hotkey_events(clock: bobs.port.ClockId, wanted: u64, ticks: u64) -> 
     seen
 }
 
-priv fn win_hotkey_scenario(desktop: bool, helper: str, mut failures: Vec<str>) needs { WinHost, WinHotkeys, std.sys.Process, bobs.port.Clock, bobs.port.Events } fails { bobs.port.HostError } {
+priv fn win_hotkey_scenario(desktop: bool, helper: str, mut failures: Vec<str>) needs { WinHost, Sys, std.sys.Process, bobs.port.Clock, bobs.port.Events } fails { bobs.port.HostError } {
     win_expect(mut failures, win_hotkey(0u32, HOTKEY_MODIFIERS) == 0u64, "key zero refused")
     win_expect(mut failures, win_hotkey(256u32, HOTKEY_MODIFIERS) == 0u64, "key out of range refused")
     win_expect(mut failures, win_hotkey(HOTKEY_KEY, 16u32) == 0u64, "unknown modifier refused")
@@ -2605,7 +2684,7 @@ priv fn win_hotkey_scenario(desktop: bool, helper: str, mut failures: Vec<str>) 
 }
 
 test "windows hotkeys register system wide and arrive as polled events" {
-    provide { Sys, Live, WinHost, WinHotkeys, std.sys.Host } {
+    provide { Sys, Live, WinHost, std.sys.Host } {
         assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
         if win_caps().os == WINDOWS_OS {
             let folder = win_fixture_folder("hotkey")?
@@ -2659,7 +2738,7 @@ priv fn win_bad_plugin_source(struct_size_expr: str, abi_expr: str, kind_expr: s
     "${part1}${escaped}${part2}${struct_size_expr}${part3}${abi_expr}${part4}${kind_expr}${part5}"
 }
 
-priv fn win_scales(effect: u64, factor: f32) -> bool needs { WinFx } {
+priv fn win_scales(effect: u64, factor: f32) -> bool needs { Sys } {
     let pcm: Vec<f32> = [0.25, -0.25, 0.125, -0.125]
     if !win_process(effect, mut pcm) {
         return false
@@ -2669,7 +2748,7 @@ priv fn win_scales(effect: u64, factor: f32) -> bool needs { WinFx } {
     error < 0.001 && error > -0.001 && tail < 0.001 && tail > -0.001
 }
 
-priv fn win_plugin_scenario(folder: str, helper: str, library: str, mut failures: Vec<str>) needs { Sys, WinHost, WinFx, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn win_plugin_scenario(folder: str, helper: str, library: str, mut failures: Vec<str>) needs { Sys, WinHost, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let doubled = win_open_plugin(library, 48_000u32, 2u32)
     let unity = win_open_plugin(library, 48_000u32, 2u32)
     win_expect(mut failures, doubled != 0u64 && unity > doubled, "plugin opens twice")
@@ -2784,7 +2863,7 @@ priv fn win_plugin_scenario(folder: str, helper: str, library: str, mut failures
 }
 
 test "windows loads a bloody plugin DLL, processes audio and restores its state" {
-    provide { Sys, Live, WinHost, WinFx, std.tasks.PoolTasks, std.sys.Host } {
+    provide { Sys, Live, WinHost, std.tasks.PoolTasks, std.sys.Host } {
         assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
         if win_caps().os == WINDOWS_OS {
             let folder = win_fixture_folder("plugin")?

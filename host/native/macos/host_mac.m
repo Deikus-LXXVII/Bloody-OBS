@@ -38,8 +38,6 @@ static os_unfair_lock g_event_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock g_activity_lock = OS_UNFAIR_LOCK_INIT;
 static id g_activity;
 static uint32_t g_activity_users;
-static _Atomic uint64_t g_race_pending;
-static _Atomic uint64_t g_race_stamp;
 
 static void bh_mac_clock_set_demand(BhMacClock *clock, uint32_t consumers);
 
@@ -309,6 +307,14 @@ bool bh_mac_source_install(
     return open;
 }
 
+void bh_mac_source_on_tick(BhMacSource *source, void (^tick)(uint64_t nowNs)) {
+    os_unfair_lock_lock(&g_source_lock);
+    if (!source->closed) {
+        source->tickHandler = tick;
+    }
+    os_unfair_lock_unlock(&g_source_lock);
+}
+
 BhMacSource *bh_mac_source_find(uint64_t handle) {
     return bh_mac_lookup(handle, BhMacSource.class);
 }
@@ -376,12 +382,16 @@ static uint64_t bh_mac_source_texture(BhMacSource *source, BhMacFrame *frame) {
 
 uint64_t bh_sources_latch(BhSourceFrame *frames, size_t cap) {
     @autoreleasepool {
+        uint64_t now = bh_now_ns();
         os_unfair_lock_lock(&g_source_lock);
         for (uint32_t slot = 0; slot < BH_MAX_SOURCES; ++slot) {
             BhMacSource *source = g_sources[slot];
             if (source == nil) {
                 bh_common_mailbox_clear(slot);
                 continue;
+            }
+            if (source->tickHandler != nil) {
+                source->tickHandler(now);
             }
             [source takePending];
             BhMacFrame *frame = source->latched;
@@ -426,6 +436,7 @@ void bh_source_close(uint64_t handle) {
         source->closeHandler = nil;
         source->activeHandler = nil;
         source->updateHandler = nil;
+        source->tickHandler = nil;
         os_unfair_lock_unlock(&g_source_lock);
         if (close != nil) {
             close();
@@ -821,47 +832,4 @@ void bh_clock_close(uint64_t clock_handle) {
             bh_mac_clock_set_demand(clock, 1u);
         }
     }
-}
-
-static void bh_mac_race_step(uint32_t action, uint64_t object, uint32_t round) {
-    BhTick tick = {0};
-    switch (action) {
-        case BH_MAC_RACE_TOGGLE_SOURCE:
-            bh_source_active(object, round & 1u);
-            break;
-        case BH_MAC_RACE_CLOSE:
-            bh_source_close(object);
-            bh_enc_close(object);
-            bh_audio_close(object);
-            break;
-        case BH_MAC_RACE_DEMAND_CLOCK:
-            atomic_store(&g_race_stamp, bh_now_ns());
-            bh_clock_demand(object, 1u);
-            break;
-        case BH_MAC_RACE_WAIT_CLOCK:
-            bh_clock_wait(object, &tick);
-            atomic_store(&g_race_stamp, bh_now_ns());
-            break;
-        default:
-            break;
-    }
-}
-
-void bh_mac_probe_race(uint32_t action, uint64_t object, uint32_t rounds, uint64_t delay_ns) {
-    atomic_fetch_add(&g_race_pending, 1u);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        bh_mac_precise_wait(bh_now_ns() + delay_ns);
-        for (uint32_t round = 0; round < rounds; ++round) {
-            bh_mac_race_step(action, object, round);
-        }
-        atomic_fetch_sub(&g_race_pending, 1u);
-    });
-}
-
-uint64_t bh_mac_probe_race_pending(void) {
-    return atomic_load(&g_race_pending);
-}
-
-uint64_t bh_mac_probe_race_stamp(void) {
-    return atomic_load(&g_race_stamp);
 }

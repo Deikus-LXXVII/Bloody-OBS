@@ -225,6 +225,8 @@ static uint32_t bh_web_load_servo(const uint8_t *path, size_t len) {
 #define BH_WV2_CLOSE_TIMEOUT_MS 5000u
 #define BH_WV2_SHUTDOWN_TIMEOUT_MS 10000u
 #define BH_WV2_QUEUE_TIMEOUT_MS 1000u
+#define BH_WV2_PAINT_CALLBACK_TIMEOUT_MS 2000u
+#define BH_WV2_PAINT_FRAME_TIMEOUT_MS 500u
 #define BH_ASYNC_STATUS_STARTED 0
 #define BH_WV2_DEFAULT_FPS 30u
 #define BH_WV2_MAX_FPS 60u
@@ -265,6 +267,7 @@ static const GUID bh_iid_environment_completed = {0x4e8a3389, 0xc9d8, 0x4bd2, {0
 static const GUID bh_iid_composition_completed = {0x02fab84b, 0x1428, 0x4fb7, {0xad, 0x45, 0x1b, 0x2e, 0x64, 0x73, 0x61, 0x84}};
 static const GUID bh_iid_navigation_completed = {0xd33a35bf, 0x1c49, 0x4f98, {0x93, 0xab, 0x00, 0x6e, 0x05, 0x33, 0xfe, 0x1c}};
 static const GUID bh_iid_process_failed = {0x79e0aea4, 0x990b, 0x42d9, {0xaa, 0x1d, 0x0f, 0xcc, 0x2e, 0x5b, 0xc7, 0xf1}};
+static const GUID bh_iid_devtools_completed = {0x5c4889f0, 0x5ef6, 0x4c5a, {0x95, 0x2c, 0xd8, 0xf1, 0xb9, 0x2d, 0x05, 0x74}};
 static const GUID bh_iid_environment3 = {0x80a22ae3, 0xbe7c, 0x4ce2, {0xaf, 0xe1, 0x5a, 0x50, 0x05, 0x6c, 0xde, 0xeb}};
 static const GUID bh_iid_controller = {0x4d00c0d1, 0x9434, 0x4eb6, {0x80, 0x78, 0x86, 0x97, 0xa5, 0x60, 0x33, 0x4f}};
 static const GUID bh_iid_controller2 = {0xc979903e, 0xd4ca, 0x4228, {0x92, 0xeb, 0x47, 0xee, 0x3f, 0xa9, 0x6e, 0xab}};
@@ -337,6 +340,12 @@ typedef struct BhWinrt {
     BhCreateDispatcherQueue create_queue;
 } BhWinrt;
 
+typedef enum BhWv2Paint {
+    BH_WV2_PAINT_SETTLED,
+    BH_WV2_PAINT_AWAITS_CALLBACK,
+    BH_WV2_PAINT_AWAITS_FRAME
+} BhWv2Paint;
+
 typedef struct BhWv2View {
     uint64_t id;
     _Atomic long owners;
@@ -353,8 +362,9 @@ typedef struct BhWv2View {
     bool suspended;
     bool closing;
     bool painted;
-    bool ready_pending;
-    ULONGLONG ready_after_ms;
+    BhWv2Paint paint;
+    uint64_t navigation;
+    ULONGLONG paint_deadline_ms;
     BhRegistrationToken navigation_token;
     BhRegistrationToken process_token;
     ID3D11Device *device;
@@ -377,6 +387,7 @@ typedef struct BhWv2Handler {
     _Atomic long references;
     const GUID *iid;
     BhWv2View *view;
+    uint64_t navigation;
     bool done;
     HRESULT status;
     IUnknown *created;
@@ -485,6 +496,18 @@ static HRESULT STDMETHODCALLTYPE bh_wv2_completed(BhWv2Handler *handler, HRESULT
 }
 
 static void bh_wv2_apply_css(const BhWv2View *view);
+static void bh_wv2_request_paint(BhWv2View *view);
+static void bh_wv2_forget_paint(BhWv2View *view);
+
+static HRESULT STDMETHODCALLTYPE bh_wv2_painted(BhWv2Handler *handler, HRESULT status, PCWSTR evaluation) {
+    BhWv2View *view = handler->view;
+    if (SUCCEEDED(status) && evaluation != NULL && wcsstr(evaluation, L"\"exceptionDetails\"") == NULL && !view->closing &&
+        view->paint == BH_WV2_PAINT_AWAITS_CALLBACK && handler->navigation == view->navigation) {
+        view->paint = BH_WV2_PAINT_AWAITS_FRAME;
+        view->paint_deadline_ms = GetTickCount64() + BH_WV2_PAINT_FRAME_TIMEOUT_MS;
+    }
+    return S_OK;
+}
 
 static HRESULT STDMETHODCALLTYPE bh_wv2_navigated(BhWv2Handler *handler, void *sender, void *arguments) {
     (void)sender;
@@ -497,10 +520,9 @@ static HRESULT STDMETHODCALLTYPE bh_wv2_navigated(BhWv2Handler *handler, void *s
     }
     if (succeeded) {
         bh_wv2_apply_css(handler->view);
-        handler->view->ready_pending = true;
-        handler->view->ready_after_ms = GetTickCount64() + 300u;
+        bh_wv2_request_paint(handler->view);
     } else {
-        handler->view->ready_pending = false;
+        bh_wv2_forget_paint(handler->view);
         bh_wv2_emit(handler->view, BH_WEB_STATE_FAILED);
     }
     return S_OK;
@@ -524,6 +546,8 @@ static const struct {
                             (void *)bh_wv2_completed},
   bh_wv2_navigated_table = {(void *)bh_wv2_handler_query, (void *)bh_wv2_handler_add_reference, (void *)bh_wv2_handler_release,
                             (void *)bh_wv2_navigated},
+  bh_wv2_painted_table = {(void *)bh_wv2_handler_query, (void *)bh_wv2_handler_add_reference, (void *)bh_wv2_handler_release,
+                          (void *)bh_wv2_painted},
   bh_wv2_crashed_table = {(void *)bh_wv2_handler_query, (void *)bh_wv2_handler_add_reference, (void *)bh_wv2_handler_release,
                           (void *)bh_wv2_crashed};
 
@@ -533,6 +557,7 @@ static BhWv2Handler *bh_wv2_handler(const void *table, const GUID *iid, BhWv2Vie
         handler->table = table;
         handler->iid = iid;
         handler->view = view;
+        handler->navigation = view->navigation;
         atomic_fetch_add_explicit(&view->owners, 1, memory_order_relaxed);
         atomic_store_explicit(&handler->references, 1, memory_order_relaxed);
     }
@@ -749,9 +774,10 @@ static bool bh_wv2_start_capture(BhWv2View *view) {
     return bh_wv2_step(view, "graphics capture", result);
 }
 
-static void bh_wv2_copy_frame(BhWv2View *view, void *frame) {
+static bool bh_wv2_copy_frame(BhWv2View *view, void *frame) {
     ID3D11Texture2D *source = NULL;
     BhSizeInt32 content = {0, 0};
+    bool copied = false;
     if (SUCCEEDED(bh_wgc_frame_texture(frame, &source, &content))) {
         D3D11_TEXTURE2D_DESC desc;
         ID3D11Texture2D_GetDesc(source, &desc);
@@ -766,19 +792,20 @@ static void bh_wv2_copy_frame(BhWv2View *view, void *frame) {
         }
         bh_gfx_unlock();
         if (destination != NULL) {
+            copied = true;
             view->painted = true;
             bh_web_publish_texture(view->id, view->texture, view->width, view->height, bh_now_ns());
         }
     }
     BH_RELEASE(source);
+    return copied;
 }
 
-static void bh_wv2_poll_frames(BhWv2View *view) {
+static bool bh_wv2_poll_frames(BhWv2View *view) {
     void *latest = bh_wgc_latest_frame(&view->capture);
-    if (latest != NULL && !view->suspended) {
-        bh_wv2_copy_frame(view, latest);
-    }
+    bool copied = latest != NULL && !view->suspended && bh_wv2_copy_frame(view, latest);
     bh_wgc_close_frame(&latest);
+    return copied;
 }
 
 static wchar_t *bh_wv2_wide(const uint8_t *text, size_t len) {
@@ -839,8 +866,38 @@ static void bh_wv2_apply_css(const BhWv2View *view) {
     free(script);
 }
 
-static void bh_wv2_devtools(const BhWv2View *view, const wchar_t *method, const wchar_t *parameters) {
-    ((BhMethodDevTools)bh_com_method(view->webview, BH_SLOT_WEBVIEW_CALL_DEVTOOLS))(view->webview, method, parameters, NULL);
+static void bh_wv2_devtools(const BhWv2View *view, const wchar_t *method, const wchar_t *parameters, BhWv2Handler *handler) {
+    ((BhMethodDevTools)bh_com_method(view->webview, BH_SLOT_WEBVIEW_CALL_DEVTOOLS))(view->webview, method, parameters, handler);
+}
+
+static void bh_wv2_forget_paint(BhWv2View *view) {
+    view->navigation += 1u;
+    view->paint = BH_WV2_PAINT_SETTLED;
+}
+
+static void bh_wv2_request_paint(BhWv2View *view) {
+    view->navigation += 1u;
+    view->paint = BH_WV2_PAINT_AWAITS_CALLBACK;
+    view->paint_deadline_ms = GetTickCount64() + BH_WV2_PAINT_CALLBACK_TIMEOUT_MS;
+    BhWv2Handler *handler = bh_wv2_handler(&bh_wv2_painted_table, &bh_iid_devtools_completed, view);
+    if (handler != NULL) {
+        bh_wv2_devtools(view, L"Runtime.evaluate",
+                        L"{\"expression\":\"new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(1))))\","
+                        L"\"awaitPromise\":true,\"returnByValue\":true}",
+                        handler);
+        bh_wv2_handler_release(handler);
+    }
+}
+
+static void bh_wv2_settle_paint(BhWv2View *view, bool copied_frame) {
+    if (view->paint == BH_WV2_PAINT_SETTLED) {
+        return;
+    }
+    bool presented = view->paint == BH_WV2_PAINT_AWAITS_FRAME && copied_frame;
+    if (presented || GetTickCount64() >= view->paint_deadline_ms) {
+        view->paint = BH_WV2_PAINT_SETTLED;
+        bh_wv2_emit(view, BH_WEB_STATE_READY);
+    }
 }
 
 static void bh_wv2_mouse(const BhWv2View *view, const BhInput *input) {
@@ -876,13 +933,13 @@ static void bh_wv2_keyboard(const BhWv2View *view, const BhInput *input) {
         } else {
             swprintf(parameters, 128u, L"{\"text\":\"\\u%04x\"}", (unsigned)code);
         }
-        bh_wv2_devtools(view, L"Input.insertText", parameters);
+        bh_wv2_devtools(view, L"Input.insertText", parameters, NULL);
         return;
     }
     swprintf(parameters, 128u, L"{\"type\":\"%ls\",\"windowsVirtualKeyCode\":%u,\"modifiers\":%u}",
              input->kind == BH_WEB_INPUT_KEY_DOWN ? L"rawKeyDown" : L"keyUp", (unsigned)input->key,
              (unsigned)(((input->mods & 1u) != 0u ? 8u : 0u) | ((input->mods & 2u) != 0u ? 2u : 0u)));
-    bh_wv2_devtools(view, L"Input.dispatchKeyEvent", parameters);
+    bh_wv2_devtools(view, L"Input.dispatchKeyEvent", parameters, NULL);
 }
 
 static void bh_wv2_probe_alpha(const BhWv2View *view) {
@@ -918,11 +975,11 @@ static void bh_wv2_apply(BhWv2View *view, BhWv2Command *command) {
     void *mutable_view = NULL;
     switch (command->op) {
         case BH_WEB_CMD_RELOAD:
-            view->ready_pending = false;
+            bh_wv2_forget_paint(view);
             ((BhMethod)bh_com_method(view->webview, BH_SLOT_WEBVIEW_RELOAD))(view->webview);
             break;
         case BH_WEB_CMD_NAVIGATE:
-            view->ready_pending = false;
+            bh_wv2_forget_paint(view);
             ((BhMethodText)bh_com_method(view->webview, BH_SLOT_WEBVIEW_NAVIGATE))(view->webview, text);
             break;
         case BH_WEB_CMD_SET_CSS:
@@ -946,6 +1003,8 @@ static void bh_wv2_apply(BhWv2View *view, BhWv2Command *command) {
                                                                                               !view->suspended);
             if (view->suspended) {
                 bh_wv2_emit(view, BH_WEB_STATE_SUSPENDED);
+            } else if (view->paint != BH_WV2_PAINT_SETTLED) {
+                bh_wv2_request_paint(view);
             }
             break;
         case BH_WEB_CMD_PROBE_ALPHA:
@@ -1125,11 +1184,7 @@ static unsigned __stdcall bh_wv2_thread(void *argument) {
         }
         bh_wv2_pump();
         if (!view->suspended && GetTickCount64() >= next_frame) {
-            bh_wv2_poll_frames(view);
-            if (view->ready_pending && !view->closing && GetTickCount64() >= view->ready_after_ms) {
-                view->ready_pending = false;
-                bh_wv2_emit(view, BH_WEB_STATE_READY);
-            }
+            bh_wv2_settle_paint(view, bh_wv2_poll_frames(view));
             next_frame = GetTickCount64() + period_ms;
         }
     }
