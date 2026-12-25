@@ -93,6 +93,9 @@ static const char *bh_json_string(BhJsonCursor *cursor) {
     while (cursor->at < cursor->end && *cursor->at != '"') {
         char next = *cursor->at++;
         if (next != '\\') {
+            if ((unsigned char)next < 0x20u) {
+                return NULL;
+            }
             *cursor->out++ = next;
             continue;
         }

@@ -169,7 +169,7 @@ static float bh_text_clamped(double value, double low, double high) {
     return (float)(value < low ? low : value > high ? high : value);
 }
 
-static bool bh_text_apply(BhText *source, const BhConfig *config) {
+static bool bh_text_apply(BhText *source, const BhConfig *config, bool *replaced_text) {
     wchar_t file[BH_TEXT_PATH_CAP];
     wchar_t font[BH_TEXT_FONT_CAP];
     bool names_file = bh_config_text(config, "file") != NULL;
@@ -185,8 +185,8 @@ static bool bh_text_apply(BhText *source, const BhConfig *config) {
         if (copy == NULL) {
             return false;
         }
-        free(source->text);
         source->text = copy;
+        *replaced_text = true;
         source->file[0] = L'\0';
     }
     if (names_file) {
@@ -235,10 +235,35 @@ static uint32_t bh_text_update(void *impl, const uint8_t *bytes, size_t len) {
         return 0u;
     }
     AcquireSRWLockExclusive(&source->lock);
-    bool applied = bh_text_apply(source, &config) && bh_text_render_locked(source);
+    BhTextStyle previous_style = source->style;
+    uint32_t previous_chat_lines = source->chat_lines;
+    BhTextStamp previous_shown = source->shown;
+    bool previous_unreadable = source->unreadable;
+    wchar_t previous_file[BH_TEXT_PATH_CAP];
+    wmemcpy(previous_file, source->file, wcslen(source->file) + 1u);
+    char *previous_text = source->text;
+    bool replaced_text = false;
+    bool applied = bh_text_apply(source, &config, &replaced_text) && bh_text_render_locked(source);
+    if (applied) {
+        if (replaced_text) {
+            free(previous_text);
+        }
+    } else {
+        if (replaced_text) {
+            free(source->text);
+            source->text = previous_text;
+        }
+        source->style = previous_style;
+        source->chat_lines = previous_chat_lines;
+        source->shown = previous_shown;
+        source->unreadable = previous_unreadable;
+        wmemcpy(source->file, previous_file, wcslen(previous_file) + 1u);
+    }
     ReleaseSRWLockExclusive(&source->lock);
     bh_config_free(&config);
-    bh_worker_wake(&source->worker);
+    if (applied) {
+        bh_worker_wake(&source->worker);
+    }
     return applied ? 1u : 0u;
 }
 

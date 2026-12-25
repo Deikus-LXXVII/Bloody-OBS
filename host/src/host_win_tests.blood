@@ -185,7 +185,7 @@ priv fn win_starts_with_sequence_header(bytes: [u8], size: u64) -> bool {
             return false
         }
         if kind == 1u8 {
-            return !has_size || payload > 0u64
+            return if has_size { payload > 0u64 } else { at < size }
         }
         if !has_size || kind != 2u8 {
             return false
@@ -409,6 +409,10 @@ test "windows parses AV1 and HEVC parameter headers strictly" {
     assert !win_starts_with_sequence_header(unterminated, 3u64)
     let oversized: [u8] = [10u8, 9u8, 1u8]
     assert !win_starts_with_sequence_header(oversized, 3u64)
+    let unsized_empty: [u8] = [8u8]
+    assert !win_starts_with_sequence_header(unsized_empty, 1u64)
+    let delimited_unsized_empty: [u8] = [18u8, 0u8, 8u8]
+    assert !win_starts_with_sequence_header(delimited_unsized_empty, 3u64)
     let frame_first: [u8] = [50u8, 1u8, 0u8]
     assert !win_starts_with_sequence_header(frame_first, 3u64)
     let hevc: [u8] = [0u8, 0u8, 1u8, 70u8, 1u8, 0u8, 0u8, 1u8, 64u8, 1u8, 0u8, 0u8, 1u8, 66u8, 1u8]
@@ -1478,7 +1482,30 @@ $ring = [System.IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting('Local\Bloo
 $frames = $ring.CreateViewAccessor()
 $width = $view.ReadUInt32(12)
 $height = $view.ReadUInt32(16)
-$offset = 64 + $frames.ReadUInt32(28) * $frames.ReadUInt32(24) + (($height / 2) * $width + $width / 2) * 4
+$ok = $false
+$seq1 = [uint64]0
+$pts = [uint64]0
+$r = 0
+$g = 0
+$b = 0
+$a = 0
+for ($i = 0; $i -lt 200; $i++) {
+    $seq1 = $frames.ReadUInt64(32)
+    [System.Threading.Thread]::MemoryBarrier()
+    if (($seq1 -band 1) -ne 0) { continue }
+    $front = $frames.ReadUInt32(28)
+    if ($front -gt 1) { continue }
+    $pts = $frames.ReadUInt64(40 + $front * 8)
+    $offset = 64 + $front * $frames.ReadUInt32(24) + (($height / 2) * $width + $width / 2) * 4
+    $r = $frames.ReadByte($offset + 2)
+    $g = $frames.ReadByte($offset + 1)
+    $b = $frames.ReadByte($offset)
+    $a = $frames.ReadByte($offset + 3)
+    [System.Threading.Thread]::MemoryBarrier()
+    $seq2 = $frames.ReadUInt64(32)
+    if ($seq1 -eq $seq2 -and ($seq1 -band 1) -eq 0) { $ok = $true; break }
+}
+if (-not $ok) { Write-Output 'torn'; exit 0 }
 $rights = [System.IO.MemoryMappedFiles.MemoryMappedFileRights]::Read -bor [System.IO.MemoryMappedFiles.MemoryMappedFileRights]::ReadPermissions
 $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $private = 0
@@ -1489,9 +1516,7 @@ foreach ($name in @('Local\BloodyOBS_VCam_Active', ('Local\BloodyOBS_VCam_' + $o
 }
 $values = @(
     $view.ReadUInt32(0), $view.ReadUInt32(4), $owner, $width, $height, $view.ReadUInt32(20),
-    $frames.ReadUInt32(0), $frames.ReadUInt64(32), $frames.ReadUInt64(40),
-    $frames.ReadByte($offset + 2), $frames.ReadByte($offset + 1), $frames.ReadByte($offset), $frames.ReadByte($offset + 3),
-    $private, [uint64]$frames.Capacity
+    $frames.ReadUInt32(0), $seq1, $pts, $r, $g, $b, $a, $private, [uint64]$frames.Capacity
 )
 Write-Output ($values -join ' ')
 "
@@ -1554,7 +1579,10 @@ priv fn win_vcam_published(line: str, mut failures: Vec<str>) -> WinPublished fa
     published
 }
 
-priv fn win_vcam_scenario(folder: str, mut failures: Vec<str>) needs { WinProbe, std.sys.Fs, std.sys.Process, bobs.port.VirtualCam, bobs.port.Clock, bobs.port.Gfx, bobs.port.Sources } fails { bobs.port.HostError, std.sys.IoError, std.sys.Nonzero, std.Malformed, std.Overflow } {
+priv fn win_vcam_scenario(folder: str, mut failures: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, bobs.port.VirtualCam, bobs.port.Clock, bobs.port.Gfx, bobs.port.Sources } fails { bobs.port.HostError, std.sys.IoError, std.sys.Nonzero, std.Malformed, std.Overflow } {
+    let helper = "${folder}\\win_test_helper.exe"
+    let built = win_compile_helper(folder, helper)
+    win_expect(mut failures, built, "test helper compiles")
     let script = "${folder}\\reader.ps1"
     std.sys.Fs.write_atomic(script, win_bytes(win_vcam_reader_script()))?
     let desc = bobs.hostabi.BhTargetDesc { kind: bobs.hostabi.TARGET_VCAM, format: 0u32, w: VCAM_WIDTH, h: VCAM_HEIGHT, color: 0u32, flags: 0u32, owner: 0u64 }
@@ -1579,10 +1607,22 @@ priv fn win_vcam_scenario(folder: str, mut failures: Vec<str>) needs { WinProbe,
     win_expect(mut failures, win_matches(.Some(second.color), win_jade(), TEXEL_TOLERANCE), "second frame color")
     let frame_bytes = VCAM_WIDTH.to_u64() * VCAM_HEIGHT.to_u64() * 4u64
     win_expect(mut failures, bobs.port.Gfx.stats().readback_bytes == idle + 2u64 * frame_bytes, "readback counts only published camera frames")
-    win_expect(mut failures, win_ring_magic() == VCAM_MAGIC.to_u32(), "open virtual camera ring is marked live")
-    bobs.port.VirtualCam.close(vcam)
-    win_expect(mut failures, win_ring_magic() == 0u32, "closed virtual camera ring is unmarked for a lingering reader")
-    win_ring_release()
+    if built {
+        let holder_cmd = std.sys.command(helper)
+        std.sys.arg(mut holder_cmd, "ring-hold")
+        std.sys.arg(mut holder_cmd, "${std.os.current_pid()}")
+        let holder = std.sys.spawn_io(holder_cmd, std.sys.SpawnOptions.piped())?
+        let open_magic = win_child_line(mut holder, CHILD_TIMEOUT_NS)
+        win_expect(mut failures, open_magic == "${VCAM_MAGIC}", "open virtual camera ring is marked live: ${open_magic}")
+        bobs.port.VirtualCam.close(vcam)
+        let release_outcome: Option<()> = try std.sys.IoChild.write_all(mut holder, win_bytes("\n"))
+        win_expect(mut failures, release_outcome.is_some(), "lingering ring reader notified")
+        let closed_magic = win_child_line(mut holder, CHILD_TIMEOUT_NS)
+        win_expect(mut failures, closed_magic == "0", "closed virtual camera ring is unmarked for a lingering reader: ${closed_magic}")
+        let _ = std.sys.IoChild.close_exit(move holder)?
+    } else {
+        bobs.port.VirtualCam.close(vcam)
+    }
     let after = win_vcam_read(script)?
     win_expect(mut failures, after == "absent" || after == "closed", "closed virtual camera is withdrawn: ${after}")
     win_expect(mut failures, !win_vcam_submit(vcam.raw, win_jade(), 333u64), "closed virtual camera handle refused")
@@ -1593,7 +1633,7 @@ priv fn win_vcam_scenario(folder: str, mut failures: Vec<str>) needs { WinProbe,
 }
 
 test "windows publishes virtual camera frames to another process" {
-    provide { Sys, Live, WinHost, WinProbe, std.sys.Host } {
+    provide { Sys, Live, WinHost, std.sys.Host } {
         assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
         if win_caps().os == WINDOWS_OS {
             let folder = win_fixture_folder("vcam")?
@@ -1607,12 +1647,6 @@ test "windows publishes virtual camera frames to another process" {
     }
 }
 
-priv const RACE_CLOCK_DEMAND: u32 = 1u32
-priv const RACE_SOURCE_UPDATE: u32 = 2u32
-priv const RACE_CLOSE_SOURCES: u32 = 3u32
-priv const RACE_EFFECT_PROCESS: u32 = 4u32
-priv const RACE_CLOCK_WAIT: u32 = 5u32
-priv const RACE_TIMEOUT_MS: u32 = 60_000u32
 priv const HOTKEY_EVENT: u32 = 9u32
 priv const HOTKEY_KEY: u32 = 135u32
 priv const HOTKEY_SECOND_KEY: u32 = 134u32
@@ -1623,18 +1657,6 @@ priv const AV1_FUZZ_CASES: u64 = 40_000u64
 
 priv extern service WinProbe {
     fn av1_has_sequence_header(bytes: [u8]) -> u32 = "bh_win_av1_has_sequence_header";
-    fn race(action: u32, object: u64, rounds: u32) -> u32 = "bh_win_probe_race";
-    fn race_accepted() -> u64 = "bh_win_probe_race_accepted";
-    fn race_pending() -> u32 = "bh_win_probe_race_pending";
-    fn race_join(timeout_ms: u32) -> u32 = "bh_win_probe_race_join";
-    fn key(keycode: u32, modifiers: u32, pressed: u32) -> u32 = "bh_win_probe_key";
-    fn module_loaded(path: [u8]) -> u32 = "bh_win_probe_module_loaded";
-    fn lock_file(path: [u8], bytes: [u8]) -> u32 = "bh_win_probe_lock_file";
-    fn unlock_file() = "bh_win_probe_unlock_file";
-    fn ring_magic() -> u32 = "bh_win_probe_ring_magic";
-    fn ring_release() = "bh_win_probe_ring_release";
-    fn window_open() -> u64 = "bh_win_probe_window_open";
-    fn window_close(window: u64) = "bh_win_probe_window_close";
 }
 
 priv extern service WinHotkeys {
@@ -1642,13 +1664,301 @@ priv extern service WinHotkeys {
     fn unregister(hotkey: u64) -> u32 = "bh_win_hotkey_unregister";
 }
 
-priv extern service WinFx {
+priv shareable extern service WinFx {
     fn open_plugin(path: [u8], rate: u32, channels: u32) -> u64 = "bh_win_fx_open_plugin";
     fn set_param(effect: u64, parameter: u32, value: f32) -> u32 = "bh_win_fx_set_param";
     fn process(effect: u64, @ptr mut pcm: [f32], frames: u32) -> u32 = "bh_win_fx_process";
     fn save_state(effect: u64, mut out: [u8]) -> u64 = "bh_win_fx_save_state";
     fn load_state(effect: u64, state: [u8]) -> u32 = "bh_win_fx_load_state";
     fn close(effect: u64) = "bh_win_fx_close";
+}
+
+priv fn win_helper_source() -> str {
+    r#"#define _CRT_SECURE_NO_WARNINGS
+#include <process.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+#include <windows.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
+
+static unsigned __stdcall bh_helper_stdin_close(void *argument) {
+    HWND window = (HWND)argument;
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    char byte = 0;
+    DWORD read = 0u;
+    if (input != INVALID_HANDLE_VALUE && input != NULL) {
+        while (ReadFile(input, &byte, 1u, &read, NULL) && read > 0u) {
+            if (byte == '\n') {
+                break;
+            }
+        }
+    }
+    PostMessageW(window, WM_CLOSE, 0, 0);
+    return 0u;
+}
+
+static LRESULT CALLBACK bh_helper_wndproc(HWND window, UINT message, WPARAM wide, LPARAM narrow) {
+    if (message == WM_DESTROY) {
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wide, narrow);
+}
+
+static int bh_helper_send_key(unsigned long keycode, unsigned long mods, unsigned long pressed) {
+    WORD keys[5];
+    unsigned long count = 0u;
+    if ((mods & MOD_CONTROL) != 0u) {
+        keys[count++] = VK_CONTROL;
+    }
+    if ((mods & MOD_ALT) != 0u) {
+        keys[count++] = VK_MENU;
+    }
+    if ((mods & MOD_SHIFT) != 0u) {
+        keys[count++] = VK_SHIFT;
+    }
+    if ((mods & MOD_WIN) != 0u) {
+        keys[count++] = VK_LWIN;
+    }
+    keys[count++] = (WORD)keycode;
+    INPUT inputs[5];
+    memset(inputs, 0, sizeof(inputs));
+    for (unsigned long i = 0u; i < count; ++i) {
+        inputs[i].type = INPUT_KEYBOARD;
+        inputs[i].ki.wVk = pressed != 0u ? keys[i] : keys[count - 1u - i];
+        inputs[i].ki.dwFlags = pressed != 0u ? 0u : KEYEVENTF_KEYUP;
+    }
+    return SendInput((UINT)count, inputs, sizeof(INPUT)) == (UINT)count ? 0 : 1;
+}
+
+static int bh_helper_same_file(const wchar_t *left, const wchar_t *right) {
+    if (_wcsicmp(left, right) == 0) {
+        return 1;
+    }
+    HANDLE left_file = CreateFileW(left, 0u, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE right_file = CreateFileW(right, 0u, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, NULL);
+    int same = 0;
+    if (left_file != INVALID_HANDLE_VALUE && right_file != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION left_info;
+        BY_HANDLE_FILE_INFORMATION right_info;
+        if (GetFileInformationByHandle(left_file, &left_info) && GetFileInformationByHandle(right_file, &right_info)) {
+            same = left_info.dwVolumeSerialNumber == right_info.dwVolumeSerialNumber &&
+                   left_info.nFileIndexHigh == right_info.nFileIndexHigh &&
+                   left_info.nFileIndexLow == right_info.nFileIndexLow;
+        }
+    }
+    if (left_file != INVALID_HANDLE_VALUE) {
+        CloseHandle(left_file);
+    }
+    if (right_file != INVALID_HANDLE_VALUE) {
+        CloseHandle(right_file);
+    }
+    return same;
+}
+
+static int bh_helper_module_count(DWORD pid, const wchar_t *path) {
+    wchar_t full[4096];
+    DWORD length = GetFullPathNameW(path, 4096, full, NULL);
+    const wchar_t *target = length != 0u && length < 4096u ? full : path;
+    HANDLE snapshot = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
+        if (snapshot != INVALID_HANDLE_VALUE || GetLastError() != ERROR_BAD_LENGTH) {
+            break;
+        }
+        Sleep(10u);
+    }
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return 2;
+    }
+    MODULEENTRY32W entry;
+    entry.dwSize = sizeof(entry);
+    int count = 0;
+    if (Module32FirstW(snapshot, &entry)) {
+        do {
+            if (bh_helper_same_file(entry.szExePath, target)) {
+                count += 1;
+            }
+        } while (Module32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    printf("%d\n", count);
+    fflush(stdout);
+    return 0;
+}
+
+static void bh_helper_wait_stdin(void) {
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    char byte = 0;
+    DWORD read = 0u;
+    if (input != INVALID_HANDLE_VALUE && input != NULL) {
+        while (ReadFile(input, &byte, 1u, &read, NULL) && read > 0u) {
+            if (byte == '\n') {
+                break;
+            }
+        }
+    }
+}
+
+static int bh_helper_lock_file(const wchar_t *target, const wchar_t *source) {
+    HANDLE input = CreateFileW(source, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (input == INVALID_HANDLE_VALUE) {
+        return 1;
+    }
+    BYTE buffer[4096];
+    DWORD read = 0u;
+    if (!ReadFile(input, buffer, sizeof(buffer), &read, NULL)) {
+        CloseHandle(input);
+        return 1;
+    }
+    CloseHandle(input);
+    HANDLE locked = CreateFileW(target, GENERIC_WRITE, 0u, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (locked == INVALID_HANDLE_VALUE) {
+        return 1;
+    }
+    DWORD written = 0u;
+    BOOL ok = WriteFile(locked, buffer, read, &written, NULL) && written == read;
+    if (!ok) {
+        CloseHandle(locked);
+        return 1;
+    }
+    printf("ready\n");
+    fflush(stdout);
+    bh_helper_wait_stdin();
+    CloseHandle(locked);
+    return 0;
+}
+
+static int bh_helper_ring_hold(DWORD pid) {
+    wchar_t name[64];
+    swprintf(name, 64, L"Local\\BloodyOBS_VCam_%lu", (unsigned long)pid);
+    HANDLE mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
+    if (mapping == NULL) {
+        printf("absent\n");
+        fflush(stdout);
+        return 1;
+    }
+    const uint32_t *magic = (const uint32_t *)MapViewOfFile(mapping, FILE_MAP_READ, 0u, 0u, 4u);
+    if (magic == NULL) {
+        CloseHandle(mapping);
+        printf("absent\n");
+        fflush(stdout);
+        return 1;
+    }
+    printf("%lu\n", (unsigned long)__atomic_load_n(magic, __ATOMIC_ACQUIRE));
+    fflush(stdout);
+    bh_helper_wait_stdin();
+    printf("%lu\n", (unsigned long)__atomic_load_n(magic, __ATOMIC_ACQUIRE));
+    fflush(stdout);
+    UnmapViewOfFile(magic);
+    CloseHandle(mapping);
+    return 0;
+}
+
+static int bh_helper_window(void) {
+    WNDCLASSEXW window_class = {0};
+    window_class.cbSize = sizeof(window_class);
+    window_class.lpfnWndProc = bh_helper_wndproc;
+    window_class.hInstance = GetModuleHandleW(NULL);
+    window_class.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
+    window_class.lpszClassName = L"BloodyObsTestWindow";
+    RegisterClassExW(&window_class);
+    HWND window = CreateWindowExW(0, window_class.lpszClassName, L"bobs-own-window", WS_POPUP | WS_VISIBLE, 60, 60, 200,
+                                  120, NULL, NULL, window_class.hInstance, NULL);
+    if (window == NULL) {
+        return 1;
+    }
+    ShowWindow(window, SW_SHOW);
+    UpdateWindow(window);
+    HANDLE watcher = (HANDLE)_beginthreadex(NULL, 0, bh_helper_stdin_close, window, 0, NULL);
+    printf("%llu\n", (unsigned long long)(uintptr_t)window);
+    fflush(stdout);
+    MSG message;
+    while (GetMessageW(&message, NULL, 0u, 0u) > 0) {
+        DispatchMessageW(&message);
+    }
+    if (watcher != NULL) {
+        WaitForSingleObject(watcher, 1000u);
+        CloseHandle(watcher);
+    }
+    return 0;
+}
+
+int main(void) {
+    int argc = 0;
+    wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv == NULL) {
+        return 2;
+    }
+    int status = 2;
+    if (argc == 5 && wcscmp(argv[1], L"key") == 0) {
+        status = bh_helper_send_key(wcstoul(argv[2], NULL, 10), wcstoul(argv[3], NULL, 10), wcstoul(argv[4], NULL, 10));
+    } else if (argc == 4 && wcscmp(argv[1], L"loaded") == 0) {
+        status = bh_helper_module_count((DWORD)wcstoul(argv[2], NULL, 10), argv[3]);
+    } else if (argc == 4 && wcscmp(argv[1], L"lock") == 0) {
+        status = bh_helper_lock_file(argv[2], argv[3]);
+    } else if (argc == 3 && wcscmp(argv[1], L"ring-hold") == 0) {
+        status = bh_helper_ring_hold((DWORD)wcstoul(argv[2], NULL, 10));
+    } else if (argc == 2 && wcscmp(argv[1], L"window") == 0) {
+        status = bh_helper_window();
+    }
+    LocalFree(argv);
+    return status;
+}
+"#
+}
+
+priv fn win_compile_helper(folder: str, output: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let source = "${folder}\\win_test_helper.c"
+    if (try std.sys.Fs.write_atomic(source, win_bytes(win_helper_source()))).is_err() {
+        return false
+    }
+    let cmd = std.sys.command(std.os.env("BLOOD_CC") ?? "clang")
+    std.sys.arg(mut cmd, "-O1")
+    std.sys.arg(mut cmd, "-DWIN32_LEAN_AND_MEAN")
+    std.sys.arg(mut cmd, "-DUNICODE")
+    std.sys.arg(mut cmd, "-D_UNICODE")
+    std.sys.arg(mut cmd, source)
+    std.sys.arg(mut cmd, "-luser32")
+    std.sys.arg(mut cmd, "-lkernel32")
+    std.sys.arg(mut cmd, "-lgdi32")
+    std.sys.arg(mut cmd, "-lshell32")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, output)
+    std.sys.timeout(mut cmd, CHILD_TIMEOUT_NS)
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    ran.is_some()
+}
+
+priv fn win_child_line(mut child: std.sys.IoChild, timeout_ns: u64) -> str {
+    let buffer = std.bytes.Bytes.new()
+    loop (reading: bool = true) {
+        if !reading {
+            break
+        }
+        let chunk: Option<u64> = try std.sys.IoChild.read_stdout_within(mut child, mut buffer, timeout_ns)
+        let got = chunk ?? 0u64
+        if got == 0u64 {
+            break
+        }
+        let text = match try buffer.to_str() {
+            .Ok(decoded) => decoded
+            .Err(_) => ""
+        }
+        continue(!text.contains("\n"))
+    }
+    let full = match try buffer.to_str() {
+        .Ok(decoded) => decoded
+        .Err(_) => ""
+    }
+    let line = full.split("\n")[0u64]
+    line.trim().clone()
 }
 
 priv fn win_av1_accepts(bytes: [u8]) -> bool needs { WinProbe } {
@@ -1658,85 +1968,53 @@ priv fn win_av1_accepts(bytes: [u8]) -> bool needs { WinProbe } {
     false
 }
 
-priv fn win_race(action: u32, object: u64, rounds: u32) -> bool needs { WinProbe } {
+priv fn win_key(helper: str, keycode: u32, modifiers: u32, pressed: u32) -> bool needs { std.sys.Process } {
     if std.os.target() is .Windows {
-        return WinProbe.race(action, object, rounds) == 1u32
+        let cmd = std.sys.command(helper)
+        std.sys.arg(mut cmd, "key")
+        std.sys.arg(mut cmd, "${keycode}")
+        std.sys.arg(mut cmd, "${modifiers}")
+        std.sys.arg(mut cmd, "${pressed}")
+        std.sys.timeout(mut cmd, CHILD_TIMEOUT_NS)
+        let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        return ran.is_some()
     }
     false
 }
 
-priv fn win_race_accepted() -> u64 needs { WinProbe } {
+priv fn win_module_count(helper: str, path: str) -> u64 needs { std.sys.Process } {
     if std.os.target() is .Windows {
-        return WinProbe.race_accepted()
+        let cmd = std.sys.command(helper)
+        std.sys.arg(mut cmd, "loaded")
+        std.sys.arg(mut cmd, "${std.os.current_pid()}")
+        std.sys.arg(mut cmd, path)
+        std.sys.timeout(mut cmd, CHILD_TIMEOUT_NS)
+        let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        match ran {
+            .Some(output) => {
+                let parsed: Option<u64> = try std.num.parse_u64(output.stdout.trim())
+                return parsed ?? 99u64
+            }
+            .None => return 99u64
+        }
     }
     0u64
 }
 
-priv fn win_race_pending() -> bool needs { WinProbe } {
-    if std.os.target() is .Windows {
-        return WinProbe.race_pending() == 1u32
-    }
-    false
+priv fn win_module_loaded(helper: str, path: str) -> bool needs { std.sys.Process } {
+    win_module_count(helper, path) > 0u64
 }
 
-priv fn win_race_join() -> bool needs { WinProbe } {
-    if std.os.target() is .Windows {
-        return WinProbe.race_join(RACE_TIMEOUT_MS) == 1u32
-    }
-    false
-}
-
-priv fn win_key(keycode: u32, modifiers: u32, pressed: u32) -> bool needs { WinProbe } {
-    if std.os.target() is .Windows {
-        return WinProbe.key(keycode, modifiers, pressed) == 1u32
-    }
-    false
-}
-
-priv fn win_module_loaded(path: str) -> bool needs { WinProbe } {
-    if std.os.target() is .Windows {
-        return WinProbe.module_loaded(win_bytes(path)) == 1u32
-    }
-    false
-}
-
-priv fn win_lock_file(path: str, content: str) -> bool needs { WinProbe } {
-    if std.os.target() is .Windows {
-        return WinProbe.lock_file(win_bytes(path), win_bytes(content)) == 1u32
-    }
-    false
-}
-
-priv fn win_unlock_file() needs { WinProbe } {
-    if std.os.target() is .Windows {
-        WinProbe.unlock_file()
-    }
-}
-
-priv fn win_ring_magic() -> u32 needs { WinProbe } {
-    if std.os.target() is .Windows {
-        return WinProbe.ring_magic()
-    }
-    1u32
-}
-
-priv fn win_ring_release() needs { WinProbe } {
-    if std.os.target() is .Windows {
-        WinProbe.ring_release()
-    }
-}
-
-priv fn win_own_window() -> u64 needs { WinProbe } {
-    if std.os.target() is .Windows {
-        return WinProbe.window_open()
-    }
-    0u64
-}
-
-priv fn win_close_own_window(window: u64) needs { WinProbe } {
-    if std.os.target() is .Windows {
-        WinProbe.window_close(window)
-    }
+priv fn win_hardlink(link: str, target: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("cmd")
+    std.sys.arg(mut cmd, "/c")
+    std.sys.arg(mut cmd, "mklink")
+    std.sys.arg(mut cmd, "/H")
+    std.sys.arg(mut cmd, link)
+    std.sys.arg(mut cmd, target)
+    std.sys.timeout(mut cmd, CHILD_TIMEOUT_NS)
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    ran.is_some()
 }
 
 priv fn win_hotkey(keycode: u32, modifiers: u32) -> u64 needs { WinHotkeys } {
@@ -1843,6 +2121,8 @@ test "windows host AV1 check agrees with the strict OBU reference" {
     let extended_sequence: [u8] = [22u8, 0u8, 0u8, 14u8, 0u8, 129u8, 0u8, 9u8]
     let forbidden_bit: [u8] = [138u8, 1u8, 1u8]
     let empty_payload: [u8] = [10u8, 0u8]
+    let unsized_empty: [u8] = [8u8]
+    let delimited_unsized_empty: [u8] = [18u8, 0u8, 8u8]
     let cut_extension: [u8] = [14u8]
     let unterminated: [u8] = [10u8, 128u8, 128u8]
     let oversized: [u8] = [10u8, 9u8, 1u8]
@@ -1851,6 +2131,8 @@ test "windows host AV1 check agrees with the strict OBU reference" {
     assert win_starts_with_sequence_header(extended_sequence, extended_sequence.len())
     assert !win_starts_with_sequence_header(forbidden_bit, forbidden_bit.len())
     assert !win_starts_with_sequence_header(empty_payload, empty_payload.len())
+    assert !win_starts_with_sequence_header(unsized_empty, unsized_empty.len())
+    assert !win_starts_with_sequence_header(delimited_unsized_empty, delimited_unsized_empty.len())
     assert !win_starts_with_sequence_header(cut_extension, cut_extension.len())
     assert !win_starts_with_sequence_header(unterminated, unterminated.len())
     assert !win_starts_with_sequence_header(oversized, oversized.len())
@@ -1861,6 +2143,8 @@ test "windows host AV1 check agrees with the strict OBU reference" {
             assert win_av1_accepts(extended_sequence)
             assert !win_av1_accepts(forbidden_bit)
             assert !win_av1_accepts(empty_payload)
+            assert !win_av1_accepts(unsized_empty)
+            assert !win_av1_accepts(delimited_unsized_empty)
             assert !win_av1_accepts(cut_extension)
             assert !win_av1_accepts(unterminated)
             assert !win_av1_accepts(oversized)
@@ -1894,7 +2178,8 @@ test "windows host AV1 check agrees with the strict OBU reference" {
     }
 }
 
-priv fn win_clock_scenario() needs { Sys, WinProbe, bobs.port.Clock } fails { bobs.port.HostError } {
+priv fn win_clock_scenario() needs { Sys, std.tasks.Tasks, bobs.port.Clock } fails { bobs.port.HostError } {
+    assert (try bobs.port.Clock.open(bobs.base.Rational { num: 2_000_000_000u32, den: 1u32 })).is_err()
     let rate = bobs.base.Rational { num: 60u32, den: 1u32 }
     let first = bobs.port.Clock.open(rate)?
     bobs.port.Clock.close(first)
@@ -1911,26 +2196,72 @@ priv fn win_clock_scenario() needs { Sys, WinProbe, bobs.port.Clock } fails { bo
         let clock = bobs.port.Clock.open(rate)?
         assert clock.raw > previous
         previous = clock.raw
-        assert win_race(RACE_CLOCK_DEMAND, clock.raw, 200_000u32)
-        bobs.port.Clock.close(clock)
-        assert win_race_join()
+        let demand_started = std.sync.WaitFlag.new()
+        let demand_raw = clock.raw
+        scope {
+            let worker = fork {
+                for round in 0u64..200_000u64 {
+                    let _ = Sys.clock_demand(demand_raw, (round % 2u64).to_u32())
+                    if round == 0u64 {
+                        demand_started.notify_all()
+                    }
+                }
+            }
+            let _ = demand_started.wait_timeout(5_000_000_000u64)
+            bobs.port.Clock.close(clock)
+            std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.WaitFlag.close(move demand_started)
         assert !bobs.port.Clock.demand(clock, 1u32)
         let parked = bobs.port.Clock.open(rate)?
         previous = parked.raw
-        assert win_race(RACE_CLOCK_WAIT, parked.raw, 1_000u32)
-        bobs.port.Clock.close(parked)
-        assert win_race_join()
-        assert win_race_accepted() >= 1u64 && win_race_accepted() < 1_000u64
+        let wait_started = std.sync.WaitFlag.new()
+        let wait_accepted = std.sync.Atomic.new(0u64)
+        let parked_raw = parked.raw
+        scope {
+            let waiter = fork {
+                for round in 0u64..1_000u64 {
+                    let tick = bobs.hostabi.BhTick { index: 0u64, target_ns: 0u64, woke_ns: 0u64, missed: 0u32, flags: 0u32 }
+                    let _ = Sys.clock_demand(parked_raw, 0u32)
+                    Sys.clock_wait(parked_raw, mut tick)
+                    if tick.woke_ns != 0u64 {
+                        let _ = wait_accepted.fetch_add(1u64, .Relaxed)
+                    }
+                    if round == 0u64 {
+                        wait_started.notify_all()
+                    }
+                }
+            }
+            let _ = wait_started.wait_timeout(5_000_000_000u64)
+            bobs.port.Clock.close(parked)
+            std.tasks.Task.join_ok(move waiter)
+        }
+        let woke_count = wait_accepted.load(.Acquire)
+        std.sync.WaitFlag.close(move wait_started)
+        assert woke_count >= 1u64 && woke_count < 1_000u64
     }
     let survivor = bobs.port.Clock.open(rate)?
-    assert win_race(RACE_CLOCK_DEMAND, survivor.raw, 200_000u32)
-    Sys.shutdown()
-    assert win_race_join()
+    let survivor_started = std.sync.WaitFlag.new()
+    let survivor_raw = survivor.raw
+    scope {
+        let worker = fork {
+            for round in 0u64..200_000u64 {
+                let _ = Sys.clock_demand(survivor_raw, (round % 2u64).to_u32())
+                if round == 0u64 {
+                    survivor_started.notify_all()
+                }
+            }
+        }
+        let _ = survivor_started.wait_timeout(5_000_000_000u64)
+        Sys.shutdown()
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.WaitFlag.close(move survivor_started)
     assert !bobs.port.Clock.demand(survivor, 1u32)
 }
 
 test "windows clock handles are never reused and survive a racing close" {
-    provide { Sys, Live, WinProbe } {
+    provide { Sys, Live, std.tasks.PoolTasks } {
         assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
         if win_caps().os == WINDOWS_OS {
             win_clock_scenario()?
@@ -1946,56 +2277,106 @@ priv fn win_text_desc() -> bobs.hostabi.BhSourceDesc {
     desc
 }
 
-priv fn win_source_race_scenario(desktop: bool, mut failures: Vec<str>) needs { WinProbe, bobs.port.Sources, bobs.port.Clock, bobs.port.Gfx } fails { bobs.port.HostError } {
+priv fn win_source_race_scenario(desktop: bool, folder: str, mut failures: Vec<str>) needs { Sys, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process, bobs.port.Sources, bobs.port.Clock, bobs.port.Gfx } fails { bobs.port.HostError, std.sys.IoError } {
     for _ in 0u64..6u64 {
         let source = bobs.port.Sources.open(win_text_desc(), win_bytes("text=race"))?
-        win_expect(mut failures, win_race(RACE_SOURCE_UPDATE, source.raw, 4_000u32), "source race starts")
-        bobs.port.Sources.close(source)
-        win_expect(mut failures, win_race_join(), "source race finishes")
+        let started = std.sync.WaitFlag.new()
+        let source_raw = source.raw
+        let recolor = win_bytes("color=#00FF00")
+        scope {
+            let updater = fork {
+                for round in 0u64..4_000u64 {
+                    let _ = Sys.source_active(source_raw, (round % 2u64).to_u32())
+                    let _ = Sys.source_update(source_raw, recolor)
+                    if round == 0u64 {
+                        started.notify_all()
+                    }
+                }
+            }
+            let _ = started.wait_timeout(5_000_000_000u64)
+            bobs.port.Sources.close(source)
+            std.tasks.Task.join_ok(move updater)
+        }
+        std.sync.WaitFlag.close(move started)
         win_expect(mut failures, !bobs.port.Sources.update(source, win_bytes("color=#FF0000")), "closed source refuses updates")
         win_expect(mut failures, !bobs.port.Sources.set_active(source, true), "closed source refuses activation")
     }
     win_expect(mut failures, bobs.port.Gfx.stats().texture_bytes == 0u64, "racing closes release every texture")
-    win_expect(mut failures, win_race(RACE_CLOSE_SOURCES, 0u64, 200u32), "close-all race starts")
-    let opened = 0u64
-    let refused = 0u64
-    for _ in 0u64..2_000u64 {
-        if win_race_pending() {
-            match try bobs.port.Sources.open(win_text_desc(), win_bytes("text=race")) {
-                .Ok(source) => {
-                    opened = opened + 1u64
-                    bobs.port.Sources.close(source)
+    let queue = std.sync.Channel.new<u64>(64u64)
+    let opened = std.sync.Atomic.new(0u64)
+    let refused = std.sync.Atomic.new(0u64)
+    scope {
+        let closer = fork {
+            loop (draining: bool = true) {
+                if !draining {
+                    break
                 }
-                .Err(_) => refused = refused + 1u64
+                match try queue.recv() {
+                    .Ok(handle) => {
+                        Sys.source_close(handle)
+                        continue(true)
+                    }
+                    .Err(_) => break
+                }
             }
         }
+        let desc = win_text_desc()
+        let initial = win_bytes("text=race")
+        for _ in 0u64..200u64 {
+            let handle = Sys.source_open(desc, initial)
+            if handle != 0u64 {
+                let _ = opened.fetch_add(1u64, .Relaxed)
+                let _ = queue.send(handle)
+            } else {
+                let _ = refused.fetch_add(1u64, .Relaxed)
+            }
+        }
+        std.sync.Channel.close(queue)
+        std.tasks.Task.join_ok(move closer)
     }
-    win_expect(mut failures, win_race_join(), "close-all race finishes")
-    let _ = dbg("source close-all race opened=$opened refused=$refused")
-    win_expect(mut failures, opened + refused > 0u64, "sources open while close-all runs")
-    win_expect(mut failures, bobs.port.Gfx.stats().texture_bytes == 0u64, "close-all race releases every texture")
+    std.sync.Channel.release(move queue)
+    win_expect(mut failures, opened.load(.Acquire) + refused.load(.Acquire) > 0u64, "sources open while close runs concurrently")
+    win_expect(mut failures, bobs.port.Gfx.stats().texture_bytes == 0u64, "concurrent open and close release every texture")
     if desktop {
-        let window = win_own_window()
-        win_expect(mut failures, window != 0u64, "own window opens")
-        let clock = bobs.port.Clock.open(bobs.base.Rational { num: 60u32, den: 1u32 })?
-        for _ in 0u64..3u64 {
-            let source = bobs.port.Sources.open(win_source_desc(bobs.hostabi.SRC_WINDOW, window), [])?
-            for _ in 0u64..12u64 {
-                let _ = bobs.port.Clock.wait(clock)
+        let helper = "${folder}\\win_test_helper.exe"
+        let built = win_compile_helper(folder, helper)
+        win_expect(mut failures, built, "test helper compiles")
+        if built {
+            let clock = bobs.port.Clock.open(bobs.base.Rational { num: 60u32, den: 1u32 })?
+            let window_cmd = std.sys.command(helper)
+            std.sys.arg(mut window_cmd, "window")
+            let window_child = std.sys.spawn_io(window_cmd, std.sys.SpawnOptions.piped())?
+            let window_text = win_child_line(mut window_child, CHILD_TIMEOUT_NS)
+            let parsed_window: Option<u64> = try std.num.parse_u64(window_text)
+            let window = parsed_window ?? 0u64
+            win_expect(mut failures, window != 0u64, "own window opens")
+            for _ in 0u64..3u64 {
+                match try bobs.port.Sources.open(win_source_desc(bobs.hostabi.SRC_WINDOW, window), []) {
+                    .Ok(source) => {
+                        for _ in 0u64..12u64 {
+                            let _ = bobs.port.Clock.wait(clock)
+                        }
+                        bobs.port.Sources.close(source)
+                    }
+                    .Err(_) => win_expect(mut failures, false, "own window source opens")
+                }
             }
-            bobs.port.Sources.close(source)
+            let _ = try std.sys.IoChild.write_all(mut window_child, win_bytes("\n"))
+            let _ = std.sys.IoChild.close_exit(move window_child)?
+            bobs.port.Clock.close(clock)
         }
-        win_close_own_window(window)
-        bobs.port.Clock.close(clock)
     }
 }
 
 test "windows sources survive concurrent update and close" {
-    provide { Sys, Live, WinProbe } {
+    provide { Sys, Live, std.tasks.PoolTasks, std.sys.Host } {
         assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
         if win_caps().os == WINDOWS_OS {
+            let folder = win_fixture_folder("source-race")?
             let failures: Vec<str> = []
-            win_source_race_scenario(win_has_desktop(), mut failures)?
+            let outcome: Option<()> = try win_source_race_scenario(win_has_desktop(), folder, mut failures)
+            assert win_remove_folder(folder)
+            assert outcome.is_some()
             assert std.text.join(failures, "; ") == ""
         }
         Sys.shutdown()
@@ -2019,7 +2400,7 @@ priv fn win_config_accepted(config: str, mut failures: Vec<str>) needs { bobs.po
     }
 }
 
-priv fn win_config_scenario(folder: str, mut failures: Vec<str>) needs { WinProbe, std.sys.Fs, bobs.port.Sources, bobs.port.Clock, bobs.port.Gfx, bobs.port.Events } fails { bobs.port.HostError, std.sys.IoError } {
+priv fn win_config_scenario(folder: str, mut failures: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, bobs.port.Sources, bobs.port.Clock, bobs.port.Gfx, bobs.port.Events } fails { bobs.port.HostError, std.sys.IoError } {
     win_config_refused(win_bytes(r#"{"text":"a"}x"#), "trailing garbage", mut failures)
     win_config_refused(win_bytes(r#"{"text":"a\u0000b"}"#), "escaped NUL", mut failures)
     win_config_refused(win_bytes(r#"{"text":"\udc00"}"#), "lone low surrogate", mut failures)
@@ -2027,6 +2408,15 @@ priv fn win_config_scenario(folder: str, mut failures: Vec<str>) needs { WinProb
     win_config_refused(win_bytes(r#"{"text":abc}"#), "bare word", mut failures)
     win_config_refused(win_bytes(r#"{"size":01}"#), "leading zero", mut failures)
     win_config_refused(win_bytes(r#"{"size":1.}"#), "bare decimal point", mut failures)
+    let raw_nl = win_bytes(r#"{"text":"aXb"}"#)
+    raw_nl[10u64] = 10u8
+    win_config_refused(raw_nl, "unescaped newline control byte", mut failures)
+    let raw_tab = win_bytes(r#"{"text":"aXb"}"#)
+    raw_tab[10u64] = 9u8
+    win_config_refused(raw_tab, "unescaped tab control byte", mut failures)
+    let raw_us = win_bytes(r#"{"text":"aXb"}"#)
+    raw_us[10u64] = 31u8
+    win_config_refused(raw_us, "unescaped 0x1F control byte", mut failures)
     let embedded = win_bytes("text=ab")
     embedded[6u64] = 0u8
     win_config_refused(embedded, "raw NUL byte", mut failures)
@@ -2076,14 +2466,28 @@ priv fn win_config_scenario(folder: str, mut failures: Vec<str>) needs { WinProb
     }
 
     let chat = "${folder}\\locked.txt"
+    let lock_payload = "${folder}\\lock-content.bin"
     std.sys.Fs.write_atomic(chat, win_bytes(" "))?
+    std.sys.Fs.write_atomic(lock_payload, win_bytes("\u{2588}\u{2588}\u{2588}\u{2588}"))?
+    let helper = "${folder}\\win_test_helper.exe"
+    let helper_built = win_compile_helper(folder, helper)
+    win_expect(mut failures, helper_built, "test helper compiles")
     match try bobs.port.Sources.open(win_text_desc(), win_bytes("file=${chat}\nsize=96\ncolor=#FF0000")) {
         .Ok(source) => {
             win_expect(mut failures, win_becomes(clock, source.raw, canvas.raw, 40u32, 64u32, win_backdrop(), TEXEL_TOLERANCE), "blank file is transparent")
-            win_expect(mut failures, win_lock_file(chat, "\u{2588}\u{2588}\u{2588}\u{2588}"), "file is rewritten under an exclusive lock")
-            win_ticks(clock, source.raw, 60u64)
-            win_unlock_file()
-            win_expect(mut failures, win_becomes(clock, source.raw, canvas.raw, 40u32, 64u32, win_pure_red(), TEXEL_TOLERANCE), "a locked file is read after it unlocks")
+            if helper_built {
+                let lock_cmd = std.sys.command(helper)
+                std.sys.arg(mut lock_cmd, "lock")
+                std.sys.arg(mut lock_cmd, chat)
+                std.sys.arg(mut lock_cmd, lock_payload)
+                let locker = std.sys.spawn_io(lock_cmd, std.sys.SpawnOptions.piped())?
+                let ready = win_child_line(mut locker, CHILD_TIMEOUT_NS)
+                win_expect(mut failures, ready == "ready", "file is rewritten under an exclusive lock")
+                win_ticks(clock, source.raw, 60u64)
+                let _ = try std.sys.IoChild.write_all(mut locker, win_bytes("\n"))
+                let _ = std.sys.IoChild.close_exit(move locker)?
+                win_expect(mut failures, win_becomes(clock, source.raw, canvas.raw, 40u32, 64u32, win_pure_red(), TEXEL_TOLERANCE), "a locked file is read after it unlocks")
+            }
             bobs.port.Sources.close(source)
         }
         .Err(_) => win_expect(mut failures, false, "locked text source opens")
@@ -2093,7 +2497,7 @@ priv fn win_config_scenario(folder: str, mut failures: Vec<str>) needs { WinProb
 }
 
 test "windows rejects malformed source config and reloads text files safely" {
-    provide { Sys, Live, WinProbe, std.sys.Host } {
+    provide { Sys, Live, std.sys.Host } {
         assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
         if win_caps().os == WINDOWS_OS {
             let folder = win_fixture_folder("config")?
@@ -2158,7 +2562,7 @@ priv fn win_hotkey_events(clock: bobs.port.ClockId, wanted: u64, ticks: u64) -> 
     seen
 }
 
-priv fn win_hotkey_scenario(desktop: bool, mut failures: Vec<str>) needs { WinHost, WinHotkeys, WinProbe, bobs.port.Clock, bobs.port.Events } fails { bobs.port.HostError } {
+priv fn win_hotkey_scenario(desktop: bool, helper: str, mut failures: Vec<str>) needs { WinHost, WinHotkeys, std.sys.Process, bobs.port.Clock, bobs.port.Events } fails { bobs.port.HostError } {
     win_expect(mut failures, win_hotkey(0u32, HOTKEY_MODIFIERS) == 0u64, "key zero refused")
     win_expect(mut failures, win_hotkey(256u32, HOTKEY_MODIFIERS) == 0u64, "key out of range refused")
     win_expect(mut failures, win_hotkey(HOTKEY_KEY, 16u32) == 0u64, "unknown modifier refused")
@@ -2170,21 +2574,30 @@ priv fn win_hotkey_scenario(desktop: bool, mut failures: Vec<str>) needs { WinHo
     let clock = bobs.port.Clock.open(bobs.base.Rational { num: 60u32, den: 1u32 })?
     if desktop {
         let _ = win_hotkey_events(clock, 64u64, 3u64)
-        win_expect(mut failures, win_key(HOTKEY_KEY, HOTKEY_MODIFIERS, 1u32), "key press injected")
+        win_expect(mut failures, win_key(helper, HOTKEY_KEY, HOTKEY_MODIFIERS, 1u32), "key press injected")
         let pressed = win_hotkey_events(clock, 1u64, 120u64)
         win_expect(mut failures, pressed.len() == 1u64 && pressed[0u64].code == 1u32 && pressed[0u64].subject == hotkey, "press event names the hotkey")
         win_expect(mut failures, pressed.len() == 1u64 && pressed[0u64].a == HOTKEY_KEY.to_u64() && pressed[0u64].b == HOTKEY_MODIFIERS.to_u64(), "press event carries key and modifiers")
-        win_expect(mut failures, win_key(HOTKEY_KEY, HOTKEY_MODIFIERS, 0u32), "key release injected")
+        win_expect(mut failures, win_key(helper, HOTKEY_KEY, HOTKEY_MODIFIERS, 0u32), "key release injected")
         let released = win_hotkey_events(clock, 1u64, 120u64)
         win_expect(mut failures, released.len() == 1u64 && released[0u64].code == 0u32 && released[0u64].subject == hotkey, "release event names the hotkey")
     }
     win_expect(mut failures, win_drop_hotkey(hotkey), "hotkey unregisters")
     win_expect(mut failures, !win_drop_hotkey(hotkey), "second unregister refused")
     if desktop {
-        win_expect(mut failures, win_key(HOTKEY_KEY, HOTKEY_MODIFIERS, 1u32), "key press after unregister")
+        win_expect(mut failures, win_key(helper, HOTKEY_KEY, HOTKEY_MODIFIERS, 1u32), "key press after unregister")
         let silent = win_hotkey_events(clock, 1u64, 30u64)
-        win_expect(mut failures, win_key(HOTKEY_KEY, HOTKEY_MODIFIERS, 0u32), "key release after unregister")
+        win_expect(mut failures, win_key(helper, HOTKEY_KEY, HOTKEY_MODIFIERS, 0u32), "key release after unregister")
         win_expect(mut failures, silent.len() == 0u64, "unregistered hotkey stays silent")
+        let held_key = win_hotkey(HOTKEY_KEY, HOTKEY_MODIFIERS)
+        win_expect(mut failures, held_key != 0u64, "hotkey re-registers for held unregister")
+        win_expect(mut failures, win_key(helper, HOTKEY_KEY, HOTKEY_MODIFIERS, 1u32), "held press injected")
+        let held_pressed = win_hotkey_events(clock, 1u64, 120u64)
+        win_expect(mut failures, held_pressed.len() == 1u64 && held_pressed[0u64].code == 1u32 && held_pressed[0u64].subject == held_key, "held press received")
+        win_expect(mut failures, win_drop_hotkey(held_key), "held hotkey unregisters")
+        let synthetic_release = win_hotkey_events(clock, 1u64, 10u64)
+        win_expect(mut failures, synthetic_release.len() == 1u64 && synthetic_release[0u64].code == 0u32 && synthetic_release[0u64].subject == held_key, "unregister while held emits release")
+        win_expect(mut failures, win_key(helper, HOTKEY_KEY, HOTKEY_MODIFIERS, 0u32), "held key released")
     }
     let again = win_hotkey(HOTKEY_KEY, HOTKEY_MODIFIERS)
     win_expect(mut failures, again > other, "hotkey handles are never reused")
@@ -2192,12 +2605,20 @@ priv fn win_hotkey_scenario(desktop: bool, mut failures: Vec<str>) needs { WinHo
 }
 
 test "windows hotkeys register system wide and arrive as polled events" {
-    provide { Sys, Live, WinHost, WinHotkeys, WinProbe } {
+    provide { Sys, Live, WinHost, WinHotkeys, std.sys.Host } {
         assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
         if win_caps().os == WINDOWS_OS {
+            let folder = win_fixture_folder("hotkey")?
+            let helper = "${folder}\\win_test_helper.exe"
             let failures: Vec<str> = []
             let desktop = win_has_desktop()
-            win_hotkey_scenario(desktop, mut failures)?
+            let built = !desktop || win_compile_helper(folder, helper)
+            win_expect(mut failures, built, "test helper compiles")
+            if built {
+                let outcome: Option<()> = try win_hotkey_scenario(desktop, helper, mut failures)
+                assert outcome.is_some()
+            }
+            assert win_remove_folder(folder)
             Sys.shutdown()
             assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
             let restored = win_hotkey(HOTKEY_KEY, HOTKEY_MODIFIERS)
@@ -2209,19 +2630,33 @@ test "windows hotkeys register system wide and arrive as polled events" {
     }
 }
 
-priv fn win_compile_plugin(output: str) -> bool needs { std.sys.Env, std.sys.Process } {
+priv fn win_compile_c_plugin(source_path: str, output: str) -> bool needs { std.sys.Env, std.sys.Process } {
     let cmd = std.sys.command(std.os.env("BLOOD_CC") ?? "clang")
     std.sys.arg(mut cmd, "-shared")
     std.sys.arg(mut cmd, "-O1")
     std.sys.arg(mut cmd, "-DBOBS_PLUGIN_BUILD")
     std.sys.arg(mut cmd, "-I")
     std.sys.arg(mut cmd, "host\\include")
-    std.sys.arg(mut cmd, "plugins\\example_gain\\gain_plugin.c")
+    std.sys.arg(mut cmd, source_path)
     std.sys.arg(mut cmd, "-o")
     std.sys.arg(mut cmd, output)
     std.sys.timeout(mut cmd, CHILD_TIMEOUT_NS)
     let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
     ran.is_some()
+}
+
+priv fn win_compile_plugin(output: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    win_compile_c_plugin("plugins\\example_gain\\gain_plugin.c", output)
+}
+
+priv fn win_bad_plugin_source(struct_size_expr: str, abi_expr: str, kind_expr: str, marker_path: str) -> str {
+    let escaped = marker_path.replace("\\", "\\\\")
+    let part1 = "#include <windows.h>\n#include \"bloody_plugin.h\"\nstatic void *bad_create(uint32_t r, uint32_t c) { (void)r; (void)c; return (void *)1; }\nstatic void bad_process(void *f, float *s, size_t n) { (void)f; (void)s; (void)n; }\nstatic void bad_destroy(void *f) { (void)f; }\nstatic void bad_shutdown(void) { HANDLE h = CreateFileA(\""
+    let part2 = "\", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL); if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); } }\nstatic const BobsAudioFilterVtable bad_vtable = { bad_create, bad_process, NULL, NULL, NULL, bad_destroy };\nuint32_t bobs_plugin_entry(const BobsPluginHost *host, BobsPluginExport *out) { (void)host; out->struct_size = "
+    let part3 = "; out->manifest.abi_version = "
+    let part4 = "; out->manifest.kind_mask = "
+    let part5 = "; out->audio_filter = &bad_vtable; out->video_filter = NULL; out->shutdown = bad_shutdown; return 1u; }\n"
+    "${part1}${escaped}${part2}${struct_size_expr}${part3}${abi_expr}${part4}${kind_expr}${part5}"
 }
 
 priv fn win_scales(effect: u64, factor: f32) -> bool needs { WinFx } {
@@ -2234,11 +2669,11 @@ priv fn win_scales(effect: u64, factor: f32) -> bool needs { WinFx } {
     error < 0.001 && error > -0.001 && tail < 0.001 && tail > -0.001
 }
 
-priv fn win_plugin_scenario(library: str, mut failures: Vec<str>) needs { Sys, WinHost, WinFx, WinProbe } {
+priv fn win_plugin_scenario(folder: str, helper: str, library: str, mut failures: Vec<str>) needs { Sys, WinHost, WinFx, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let doubled = win_open_plugin(library, 48_000u32, 2u32)
     let unity = win_open_plugin(library, 48_000u32, 2u32)
     win_expect(mut failures, doubled != 0u64 && unity > doubled, "plugin opens twice")
-    win_expect(mut failures, win_module_loaded(library), "plugin library is loaded")
+    win_expect(mut failures, win_module_count(helper, library) == 1u64, "plugin library is loaded once")
     win_expect(mut failures, win_set_param(doubled, GAIN_PARAM, GAIN_DOUBLE_DB), "gain parameter accepted")
     win_expect(mut failures, !win_set_param(doubled, 99u32, 1.0), "unknown parameter refused")
     win_expect(mut failures, win_scales(doubled, 2.0), "gain is applied")
@@ -2252,19 +2687,86 @@ priv fn win_plugin_scenario(library: str, mut failures: Vec<str>) needs { Sys, W
         win_expect(mut failures, win_scales(unity, 2.0), "loaded state restores the gain")
         win_expect(mut failures, !win_load_state(unity, state[0u64..4u64]), "cut state refused")
     }
+    let hardlink = "${folder}\\gain-hardlink.dll"
+    let linked_created = win_hardlink(hardlink, library)
+    win_expect(mut failures, linked_created, "plugin hardlink created")
+    let prefixed = win_open_plugin("\\\\?\\${library}", 48_000u32, 2u32)
+    let linked = if linked_created { win_open_plugin(hardlink, 48_000u32, 2u32) } else { 0u64 }
+    win_expect(mut failures, prefixed != 0u64 && (!linked_created || linked != 0u64), "extended prefix and hardlink open")
+    win_expect(mut failures, win_module_count(helper, library) == 1u64, "extended prefix and hardlink share one module")
+    win_close_effect(prefixed)
+    win_close_effect(linked)
     win_close_effect(doubled)
     win_close_effect(doubled)
     win_expect(mut failures, !win_scales(doubled, 1.0), "closed effect refuses audio")
-    win_expect(mut failures, win_module_loaded(library), "library stays while an instance lives")
+    win_expect(mut failures, win_module_loaded(helper, library), "library stays while an instance lives")
     win_close_effect(unity)
-    win_expect(mut failures, !win_module_loaded(library), "last close unloads the library")
+    win_expect(mut failures, !win_module_loaded(helper, library), "last close unloads the library")
 
     let raced = win_open_plugin(library, 48_000u32, 2u32)
-    win_expect(mut failures, win_race(RACE_EFFECT_PROCESS, raced, 20_000u32), "effect race starts")
-    win_close_effect(raced)
-    win_expect(mut failures, win_race_join(), "effect race finishes")
-    win_expect(mut failures, win_race_accepted() >= 1u64, "audio processed before the close")
-    win_expect(mut failures, !win_module_loaded(library), "racing close unloads the library")
+    let race_started = std.sync.WaitFlag.new()
+    let race_accepted = std.sync.Atomic.new(0u64)
+    scope {
+        let processor = fork {
+            let pcm: Vec<f32> = []
+            for _ in 0u64..512u64 {
+                pcm.push(0.0)
+            }
+            for round in 0u64..20_000u64 {
+                if win_process(raced, mut pcm) {
+                    let _ = race_accepted.fetch_add(1u64, .Relaxed)
+                }
+                if round == 0u64 {
+                    race_started.notify_all()
+                }
+            }
+        }
+        let _ = race_started.wait_timeout(5_000_000_000u64)
+        win_close_effect(raced)
+        std.tasks.Task.join_ok(move processor)
+    }
+    let processed = race_accepted.load(.Acquire)
+    std.sync.WaitFlag.close(move race_started)
+    win_expect(mut failures, processed >= 1u64, "audio processed before the close")
+    win_expect(mut failures, !win_module_loaded(helper, library), "racing close unloads the library")
+
+    let abi_marker = "${folder}\\bad_abi.ran"
+    let abi_src = "${folder}\\bad_abi.c"
+    let abi_dll = "${folder}\\bad_abi.dll"
+    let _ = try std.sys.Fs.write_atomic(abi_src, win_bytes(win_bad_plugin_source("sizeof(*out)", "99u", "BOBS_PLUG_AUDIO_FILTER", abi_marker)))
+    let abi_built = win_compile_c_plugin(abi_src, abi_dll)
+    win_expect(mut failures, abi_built, "bad ABI plugin compiles")
+    if abi_built {
+        win_expect(mut failures, win_open_plugin(abi_dll, 48_000u32, 2u32) == 0u64, "wrong ABI plugin refused")
+        let abi_exists = match try std.sys.Fs.exists(abi_marker) {
+            .Ok(present) => present
+            .Err(_) => true
+        }
+        win_expect(mut failures, !abi_exists, "wrong ABI plugin shutdown was not called")
+    }
+    let size_marker = "${folder}\\bad_size.ran"
+    let size_src = "${folder}\\bad_size.c"
+    let size_dll = "${folder}\\bad_size.dll"
+    let _ = try std.sys.Fs.write_atomic(size_src, win_bytes(win_bad_plugin_source("8u", "BOBS_PLUGIN_ABI_VERSION", "BOBS_PLUG_AUDIO_FILTER", size_marker)))
+    let size_built = win_compile_c_plugin(size_src, size_dll)
+    win_expect(mut failures, size_built, "bad size plugin compiles")
+    if size_built {
+        win_expect(mut failures, win_open_plugin(size_dll, 48_000u32, 2u32) == 0u64, "truncated export struct plugin refused")
+        let size_exists = match try std.sys.Fs.exists(size_marker) {
+            .Ok(present) => present
+            .Err(_) => true
+        }
+        win_expect(mut failures, !size_exists, "truncated export struct shutdown was not called")
+    }
+    let kind_marker = "${folder}\\bad_kind.ran"
+    let kind_src = "${folder}\\bad_kind.c"
+    let kind_dll = "${folder}\\bad_kind.dll"
+    let _ = try std.sys.Fs.write_atomic(kind_src, win_bytes(win_bad_plugin_source("sizeof(*out)", "BOBS_PLUGIN_ABI_VERSION", "BOBS_PLUG_VIDEO_FILTER", kind_marker)))
+    let kind_built = win_compile_c_plugin(kind_src, kind_dll)
+    win_expect(mut failures, kind_built, "bad kind plugin compiles")
+    if kind_built {
+        win_expect(mut failures, win_open_plugin(kind_dll, 48_000u32, 2u32) == 0u64, "non-audio-filter plugin refused")
+    }
 
     win_expect(mut failures, win_open_plugin(library, 48_000u32, 3u32) == 0u64, "three channels refused")
     win_expect(mut failures, win_open_plugin(library, 100u32, 2u32) == 0u64, "tiny sample rate refused")
@@ -2278,20 +2780,23 @@ priv fn win_plugin_scenario(library: str, mut failures: Vec<str>) needs { Sys, W
     win_expect(mut failures, kept != 0u64, "plugin reloads")
     Sys.shutdown()
     win_expect(mut failures, !win_scales(kept, 1.0), "shutdown closes open effects")
-    win_expect(mut failures, !win_module_loaded(library), "shutdown unloads plugin libraries")
+    win_expect(mut failures, !win_module_loaded(helper, library), "shutdown unloads plugin libraries")
 }
 
 test "windows loads a bloody plugin DLL, processes audio and restores its state" {
-    provide { Sys, Live, WinHost, WinFx, WinProbe, std.sys.Host } {
+    provide { Sys, Live, WinHost, WinFx, std.tasks.PoolTasks, std.sys.Host } {
         assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
         if win_caps().os == WINDOWS_OS {
             let folder = win_fixture_folder("plugin")?
             let failures: Vec<str> = []
+            let helper = "${folder}\\win_test_helper.exe"
             let library = "${folder}\\gain.dll"
+            let helper_built = win_compile_helper(folder, helper)
             let compiled = win_compile_plugin(library)
+            win_expect(mut failures, helper_built, "test helper compiles")
             win_expect(mut failures, compiled, "example plugin compiles")
-            if compiled {
-                win_plugin_scenario(library, mut failures)
+            if helper_built && compiled {
+                win_plugin_scenario(folder, helper, library, mut failures)
             }
             assert win_remove_folder(folder)
             assert std.text.join(failures, "; ") == ""

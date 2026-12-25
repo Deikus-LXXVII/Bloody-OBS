@@ -48,9 +48,13 @@ static void bh_hotkey_emit(const BhHotkey *hotkey, uint32_t pressed) {
 }
 
 static void bh_hotkey_clear(HWND window, uint32_t index) {
+    BhHotkey hotkey = g_hotkeys[index];
     KillTimer(window, index + 1u);
     UnregisterHotKey(window, (int)(index + 1u));
     memset(&g_hotkeys[index], 0, sizeof(g_hotkeys[index]));
+    if (hotkey.held) {
+        bh_hotkey_emit(&hotkey, 0u);
+    }
 }
 
 static void bh_hotkey_add(HWND window, BhHotkeyRequest *request) {
@@ -171,12 +175,16 @@ uint64_t bh_win_hotkey_register(uint32_t keycode, uint32_t mods) {
     }
     bh_win_prepare();
     BhHotkeyRequest request = {keycode, mods, 0u, false};
+    bool started = false;
     AcquireSRWLockExclusive(&g_hotkey_lock);
-    if (bh_hotkey_start_locked()) {
+    started = bh_hotkey_start_locked();
+    if (started) {
         SendMessageW(g_hotkey_window, BH_HOTKEY_REGISTER, 0, (LPARAM)&request);
     }
     ReleaseSRWLockExclusive(&g_hotkey_lock);
-    if (request.handle == 0u) {
+    if (!started) {
+        bh_common_set_error("hotkey worker thread or message window could not start");
+    } else if (request.handle == 0u) {
         bh_common_set_error(request.duplicate ? "hotkey is already registered"
                                               : "the system refused the hotkey, another registration may own it");
     }

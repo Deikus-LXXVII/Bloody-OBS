@@ -555,16 +555,21 @@ uint64_t bh_gfx_add_vcam(BhVcam *vcam, uint32_t width, uint32_t height) {
                                     NULL, vcam);
 }
 
-BhVcam *bh_gfx_take_vcam(uint64_t handle) {
-    BhVcam *vcam = NULL;
-    bh_gfx_lock();
+static BhVcam *bh_gfx_take_vcam_locked(uint64_t handle) {
     BhGfxObject *found = (BhGfxObject *)bh_handle_get(handle, BH_HANDLE_GFX);
-    if (found != NULL && found->kind == BH_GFX_VCAM) {
-        vcam = found->vcam;
-        g_vcam_object = NULL;
-        g_vcam_handle = 0u;
-        bh_gfx_object_destroy_locked((BhGfxObject *)bh_handle_take(handle, BH_HANDLE_GFX));
+    if (found == NULL || found->kind != BH_GFX_VCAM) {
+        return NULL;
     }
+    BhVcam *vcam = found->vcam;
+    g_vcam_object = NULL;
+    g_vcam_handle = 0u;
+    bh_gfx_object_destroy_locked((BhGfxObject *)bh_handle_take(handle, BH_HANDLE_GFX));
+    return vcam;
+}
+
+BhVcam *bh_gfx_take_vcam(uint64_t handle) {
+    bh_gfx_lock();
+    BhVcam *vcam = bh_gfx_take_vcam_locked(handle);
     bh_gfx_unlock();
     return vcam;
 }
@@ -572,9 +577,10 @@ BhVcam *bh_gfx_take_vcam(uint64_t handle) {
 uint64_t bh_gfx_take_any_vcam(BhVcam **vcam_out) {
     bh_gfx_lock();
     uint64_t handle = g_vcam_object != NULL ? g_vcam_handle : 0u;
+    BhVcam *vcam = handle != 0u ? bh_gfx_take_vcam_locked(handle) : NULL;
     bh_gfx_unlock();
-    *vcam_out = handle != 0u ? bh_gfx_take_vcam(handle) : NULL;
-    return *vcam_out != NULL ? handle : 0u;
+    *vcam_out = vcam;
+    return vcam != NULL ? handle : 0u;
 }
 
 void bh_gfx_remove_encoder_target(uint64_t handle) {

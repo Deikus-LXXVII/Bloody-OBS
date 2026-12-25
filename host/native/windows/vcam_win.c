@@ -2,6 +2,7 @@
 #include <string.h>
 #include <wchar.h>
 #include "win_internal.h"
+#include <aclapi.h>
 #include <sddl.h>
 
 #define BH_VCAM_MAGIC 0x53424f42u
@@ -32,8 +33,8 @@ typedef struct BhVcamRing {
     uint32_t buffer_bytes;
     _Atomic uint32_t front;
     _Atomic uint64_t sequence;
-    _Atomic uint64_t pts_ns;
-    uint64_t reserved[2];
+    _Atomic uint64_t pts_ns[2];
+    uint64_t reserved;
 } BhVcamRing;
 
 _Static_assert(sizeof(BhVcamRing) == 64, "BhVcamRing: size");
@@ -95,12 +96,58 @@ static void bh_vcam_dispose(void *owner) {
     atomic_store_explicit(&g_vcam_open, 0u, memory_order_release);
 }
 
-static void *bh_vcam_map(const wchar_t *name, uint64_t bytes, SECURITY_ATTRIBUTES *security, HANDLE *mapping_out) {
-    *mapping_out = CreateFileMappingW(INVALID_HANDLE_VALUE, security, PAGE_READWRITE, (DWORD)(bytes >> 32), (DWORD)bytes, name);
-    return *mapping_out != NULL ? MapViewOfFile(*mapping_out, FILE_MAP_ALL_ACCESS, 0, 0, (SIZE_T)bytes) : NULL;
+static bool bh_vcam_owned_by(HANDLE mapping, PSID current_user) {
+    PSID owner = NULL;
+    PACL dacl = NULL;
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    if (GetSecurityInfo(mapping, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, NULL,
+                        &dacl, NULL, &descriptor) != ERROR_SUCCESS) {
+        return false;
+    }
+    bool valid = owner != NULL && dacl != NULL && EqualSid(owner, current_user) != FALSE;
+    for (DWORD i = 0u; valid && i < dacl->AceCount; ++i) {
+        void *entry = NULL;
+        if (!GetAce(dacl, i, &entry)) {
+            valid = false;
+            break;
+        }
+        PACE_HEADER header = (PACE_HEADER)entry;
+        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+            valid = false;
+            break;
+        }
+        ACCESS_ALLOWED_ACE *allowed = (ACCESS_ALLOWED_ACE *)entry;
+        valid = EqualSid((PSID)&allowed->SidStart, current_user) != FALSE;
+    }
+    LocalFree(descriptor);
+    return valid;
 }
 
-static bool bh_vcam_current_user_only(SECURITY_ATTRIBUTES *security) {
+static void *bh_vcam_map(const wchar_t *name, uint64_t bytes, SECURITY_ATTRIBUTES *security, PSID current_user,
+                         HANDLE *mapping_out, DWORD *error_out) {
+    *error_out = ERROR_SUCCESS;
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, security, PAGE_READWRITE, (DWORD)(bytes >> 32), (DWORD)bytes, name);
+    DWORD created_error = GetLastError();
+    if (mapping == NULL) {
+        *error_out = created_error;
+        return NULL;
+    }
+    if (created_error == ERROR_ALREADY_EXISTS && !bh_vcam_owned_by(mapping, current_user)) {
+        CloseHandle(mapping);
+        *error_out = ERROR_ACCESS_DENIED;
+        return NULL;
+    }
+    void *view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, (SIZE_T)bytes);
+    if (view == NULL) {
+        *error_out = GetLastError();
+        CloseHandle(mapping);
+        return NULL;
+    }
+    *mapping_out = mapping;
+    return view;
+}
+
+static bool bh_vcam_current_user_only(SECURITY_ATTRIBUTES *security, BYTE *sid_storage, DWORD sid_storage_bytes, PSID *sid_out) {
     HANDLE token = NULL;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
         return false;
@@ -112,8 +159,12 @@ static bool bh_vcam_current_user_only(SECURITY_ATTRIBUTES *security) {
     DWORD needed = 0u;
     BOOL known = GetTokenInformation(token, TokenUser, &holder, sizeof(holder), &needed);
     CloseHandle(token);
+    if (!known || !CopySid(sid_storage_bytes, (PSID)sid_storage, holder.user.User.Sid)) {
+        return false;
+    }
+    *sid_out = (PSID)sid_storage;
     wchar_t *sid = NULL;
-    if (!known || !ConvertSidToStringSidW(holder.user.User.Sid, &sid)) {
+    if (!ConvertSidToStringSidW(*sid_out, &sid)) {
         return false;
     }
     wchar_t rule[256];
@@ -147,13 +198,15 @@ static bool bh_vcam_claim(BhVcamActive *active) {
     }
 }
 
-static bool bh_vcam_publish_secured(BhVcam *vcam, SECURITY_ATTRIBUTES *security) {
+static bool bh_vcam_publish_secured(BhVcam *vcam, SECURITY_ATTRIBUTES *security, PSID current_user) {
     wchar_t ring_name[64];
     swprintf(ring_name, 64, BH_VCAM_RING_PREFIX L"%lu", (unsigned long)GetCurrentProcessId());
     uint64_t capacity = sizeof(BhVcamRing) + 2ull * vcam->buffer_bytes;
-    vcam->active = (BhVcamActive *)bh_vcam_map(BH_VCAM_ACTIVE_NAME, sizeof(BhVcamActive), security, &vcam->active_mapping);
+    DWORD error = ERROR_SUCCESS;
+    vcam->active = (BhVcamActive *)bh_vcam_map(BH_VCAM_ACTIVE_NAME, sizeof(BhVcamActive), security, current_user,
+                                               &vcam->active_mapping, &error);
     if (vcam->active == NULL) {
-        bh_win_fail("virtual camera discovery mapping", HRESULT_FROM_WIN32(GetLastError()));
+        bh_win_fail("virtual camera discovery mapping", HRESULT_FROM_WIN32(error));
         return false;
     }
     vcam->claimed = bh_vcam_claim(vcam->active);
@@ -162,9 +215,9 @@ static bool bh_vcam_publish_secured(BhVcam *vcam, SECURITY_ATTRIBUTES *security)
         return false;
     }
     atomic_store_explicit(&vcam->active->magic, 0u, memory_order_release);
-    vcam->ring = (BhVcamRing *)bh_vcam_map(ring_name, capacity, security, &vcam->ring_mapping);
+    vcam->ring = (BhVcamRing *)bh_vcam_map(ring_name, capacity, security, current_user, &vcam->ring_mapping, &error);
     if (vcam->ring == NULL) {
-        bh_win_fail("virtual camera frame ring, a reader may still hold a smaller one", HRESULT_FROM_WIN32(GetLastError()));
+        bh_win_fail("virtual camera frame ring, a reader may still hold a smaller one", HRESULT_FROM_WIN32(error));
         return false;
     }
     BhVcamRing *ring = vcam->ring;
@@ -172,7 +225,8 @@ static bool bh_vcam_publish_secured(BhVcam *vcam, SECURITY_ATTRIBUTES *security)
     atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&ring->front, 0u, memory_order_relaxed);
     atomic_store_explicit(&ring->sequence, 0u, memory_order_relaxed);
-    atomic_store_explicit(&ring->pts_ns, 0u, memory_order_relaxed);
+    atomic_store_explicit(&ring->pts_ns[0], 0u, memory_order_relaxed);
+    atomic_store_explicit(&ring->pts_ns[1], 0u, memory_order_relaxed);
     ring->version = BH_VCAM_VERSION;
     ring->width = vcam->width;
     ring->height = vcam->height;
@@ -190,11 +244,13 @@ static bool bh_vcam_publish_secured(BhVcam *vcam, SECURITY_ATTRIBUTES *security)
 
 static bool bh_vcam_publish_names(BhVcam *vcam) {
     SECURITY_ATTRIBUTES security;
-    if (!bh_vcam_current_user_only(&security)) {
+    BYTE sid_storage[SECURITY_MAX_SID_SIZE];
+    PSID current_user = NULL;
+    if (!bh_vcam_current_user_only(&security, sid_storage, sizeof(sid_storage), &current_user)) {
         bh_win_fail("virtual camera security descriptor", HRESULT_FROM_WIN32(GetLastError()));
         return false;
     }
-    bool published = bh_vcam_publish_secured(vcam, &security);
+    bool published = bh_vcam_publish_secured(vcam, &security, current_user);
     LocalFree(security.lpSecurityDescriptor);
     return published;
 }
@@ -238,7 +294,7 @@ static void bh_vcam_write(BhVcam *vcam, const D3D11_MAPPED_SUBRESOURCE *mapped, 
     for (uint32_t row = 0; row < vcam->height; ++row) {
         memcpy(pixels + (size_t)row * vcam->stride, (const uint8_t *)mapped->pData + (size_t)row * mapped->RowPitch, vcam->stride);
     }
-    atomic_store_explicit(&ring->pts_ns, pts_ns, memory_order_relaxed);
+    atomic_store_explicit(&ring->pts_ns[back], pts_ns, memory_order_relaxed);
     atomic_store_explicit(&ring->front, back, memory_order_relaxed);
     vcam->front = back;
     vcam->sequence += 2u;

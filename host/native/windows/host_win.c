@@ -312,6 +312,11 @@ uint64_t bh_clock_open(uint32_t num, uint32_t den) {
         bh_common_set_error("invalid clock rational");
         return 0u;
     }
+    uint64_t step_ns = (uint64_t)den * 1000000000ull / (uint64_t)num;
+    if (step_ns == 0u) {
+        bh_common_set_error("clock rate is too fast");
+        return 0u;
+    }
     BhWinClock *clock = (BhWinClock *)calloc(1, sizeof(BhWinClock));
     if (clock == NULL) {
         bh_common_set_error("clock allocation failed");
@@ -377,7 +382,7 @@ static void bh_clock_retire(BhWinClock *clock) {
     bh_clock_release(clock);
 }
 
-static bool bh_clock_park(BhWinClock *clock) {
+static bool bh_clock_park(BhWinClock *clock, bool *detached_out) {
     AcquireSRWLockExclusive(&clock->demand_lock);
     bool parked = clock->demand == 0u && !clock->detached;
     ULONGLONG deadline = GetTickCount64() + BH_CLOCK_IDLE_WAIT_MS;
@@ -388,6 +393,7 @@ static bool bh_clock_park(BhWinClock *clock) {
             break;
         }
     }
+    *detached_out = clock->detached;
     ReleaseSRWLockExclusive(&clock->demand_lock);
     return parked;
 }
@@ -399,7 +405,13 @@ void bh_clock_wait(uint64_t clock_handle, BhTick *out) {
     }
     uint64_t index = clock->index;
     uint64_t step_ns = (uint64_t)clock->den * 1000000000ull / (uint64_t)clock->num;
-    if (bh_clock_park(clock)) {
+    bool detached = false;
+    bool parked = bh_clock_park(clock, &detached);
+    if (detached) {
+        bh_clock_release(clock);
+        return;
+    }
+    if (parked) {
         uint64_t resumed = (bh_now_ns() - clock->start_ns + step_ns - 1u) / step_ns;
         index = resumed > index ? resumed : index;
     }

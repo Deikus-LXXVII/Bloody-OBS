@@ -1085,11 +1085,20 @@ static bool bh_wv2_await_workers(DWORD timeout_ms) {
 
 static unsigned __stdcall bh_wv2_thread(void *argument) {
     BhWv2View *view = (BhWv2View *)argument;
+    if (WaitForSingleObject(view->stop, 0u) == WAIT_OBJECT_0) {
+        view->opened = false;
+        SetEvent(view->ready);
+        SetEvent(view->finished);
+        bh_wv2_release(view);
+        bh_wv2_worker_finished();
+        return 0u;
+    }
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HRESULT apartment = g_winrt.initialize(0);
-    view->opened = bh_wv2_step(view, "WinRT apartment", apartment) && bh_wv2_create_visual(view) && bh_wv2_create_window(view) &&
-                   bh_wv2_create_environment(view) && bh_wv2_create_controller(view) && bh_wv2_configure(view) &&
-                   bh_wv2_start_capture(view);
+    view->opened = WaitForSingleObject(view->stop, 0u) != WAIT_OBJECT_0 && bh_wv2_step(view, "WinRT apartment", apartment) &&
+                   bh_wv2_create_visual(view) && bh_wv2_create_window(view) &&
+                   WaitForSingleObject(view->stop, 0u) != WAIT_OBJECT_0 && bh_wv2_create_environment(view) &&
+                   bh_wv2_create_controller(view) && bh_wv2_configure(view) && bh_wv2_start_capture(view);
     bool running = view->opened;
     if (running) {
         bh_wv2_emit(view, BH_WEB_STATE_LOADING);
@@ -1206,6 +1215,11 @@ static uint64_t bh_wv2_start(const BhWebDesc *desc, const uint8_t *url, size_t u
         return 0u;
     }
     if (backs_source && !bh_web_bind_opening(BH_ENGINE_CHROME, id)) {
+        bh_wv2_abandon(view, id);
+        bh_common_set_error("web source was closed while it was opening");
+        return 0u;
+    }
+    if (WaitForSingleObject(view->stop, 0u) == WAIT_OBJECT_0) {
         bh_wv2_abandon(view, id);
         bh_common_set_error("web source was closed while it was opening");
         return 0u;
