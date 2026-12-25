@@ -1305,48 +1305,32 @@ priv fn OutputManager.abandon_recording(mut manager: OutputManager, why: str) ne
     manager.notices.push("Recording stopped: $why$saved")
 }
 
-priv fn lower_ascii_byte(byte: u8) -> u8 {
-    if byte >= 'A' && byte <= 'Z' { byte + 32u8 } else { byte }
-}
-
-priv fn ascii_eq_ignore_case(left: str, right: str) -> bool {
-    if left.len() != right.len() {
-        return false
-    }
-    for index in 0u64..left.len() {
-        if lower_ascii_byte(left.byte(index)) != lower_ascii_byte(right.byte(index)) {
-            return false
-        }
-    }
-    true
-}
-
-priv fn redact_query_pairs(query: str) -> str {
-    let kept: Vec<str> = []
-    for part in query.split("&") {
-        let eq = try std.text.split_once(part, "=")
-        if eq is .Ok(pair) && (ascii_eq_ignore_case(pair.before, "passphrase") || ascii_eq_ignore_case(pair.before, "password") || ascii_eq_ignore_case(pair.before, "token") || ascii_eq_ignore_case(pair.before, "key")) {
-            kept.push("${pair.before}=<redacted>")
-        } else {
-            kept.push(part.clone())
-        }
-    }
-    std.text.join(kept, "&")
-}
-
 pub fn redact_stream_url(url: str) -> str {
-    let fragment = ""
-    let before_hash = url.clone()
-    let hash_split = try std.text.split_once(url, "#")
-    if hash_split is .Ok(pair) {
-        before_hash = pair.before.clone()
-        fragment = "#${pair.after}"
+    let scheme_split = try std.text.split_once(url, "://")
+    let .Ok(parts) = scheme_split else {
+        return "<redacted-url>"
     }
-    let query_split = try std.text.split_once(before_hash, "?")
-    match query_split {
-        .Ok(pair) => "${pair.before}?${redact_query_pairs(pair.after)}$fragment"
-        .Err(_) => url.clone()
+    let rest = parts.after
+    let authority_end = rest.len()
+    for index in 0u64..rest.len() {
+        let ch = rest.byte(index)
+        if ch == '/' || ch == '?' || ch == '#' {
+            authority_end = index
+            break
+        }
     }
+    let authority = rest[0u64..authority_end].clone()
+    let host_start: u64 = 0u64
+    for index in 0u64..authority.len() {
+        if authority.byte(index) == '@' {
+            host_start = index + 1u64
+        }
+    }
+    let host = authority[host_start..authority.len()].clone()
+    if host.is_empty() {
+        return "<redacted-url>"
+    }
+    "${parts.before}://$host"
 }
 
 priv fn read_key_env(key_ref: str) -> str needs { std.sys.Env } fails { OutputError } {
@@ -1366,13 +1350,18 @@ pub fn resolve_stream_target(server: str, key_ref: str) -> (str, str) needs { st
     }
     if server.starts_with("srt://") {
         match try bobs.net.SrtUrl.parse(server) {
-            .Ok(_) => return (server.clone(), read_key_env(key_ref)?)
+            .Ok(parsed) => {
+                if parsed.passphrase.is_some() || server.contains("pbkeylen=") {
+                    fail output_error("SRT encryption is not supported yet")
+                }
+                return (server.clone(), "")
+            }
             .Err(refused) => fail output_error("Invalid SRT stream URL (${redact_stream_url(server)}): $refused")
         }
     }
     if server.starts_with("rist://") {
         match try bobs.net.RistUrl.parse(server) {
-            .Ok(_) => return (server.clone(), read_key_env(key_ref)?)
+            .Ok(_) => return (server.clone(), "")
             .Err(refused) => fail output_error("Invalid RIST stream URL (${redact_stream_url(server)}): $refused")
         }
     }
@@ -1429,16 +1418,13 @@ priv fn open_ts_muxer(video: bobs.mux.VideoConfig, audio: bobs.mux.AudioConfig) 
     }
 }
 
-priv fn open_srt_socket(url: str, key: str) -> bobs.net.SrtSocket needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock } fails { OutputError } {
+priv fn open_srt_socket(url: str, _key: str) -> bobs.net.SrtSocket needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock } fails { OutputError } {
     let parsed = match try bobs.net.SrtUrl.parse(url) {
         .Ok(found) => found
         .Err(refused) => fail output_error("Invalid SRT URL (${redact_stream_url(url)}): $refused")
     }
-    if !key.is_empty() && parsed.passphrase.is_none() {
-        if key.len() < 10u64 || key.len() > 79u64 {
-            fail output_error("SRT passphrase must be between 10 and 79 bytes")
-        }
-        parsed.passphrase = .Some(key.clone())
+    if parsed.passphrase.is_some() || url.contains("pbkeylen=") {
+        fail output_error("SRT encryption is not supported yet")
     }
     match try bobs.net.SrtSocket.open(parsed) {
         .Ok(socket) => socket
@@ -1705,7 +1691,8 @@ priv fn OutputManager.poll_stream(mut manager: OutputManager, now_ns: u64) needs
     } else if !manager.streams[0u64].rist.is_empty() {
         match try manager.streams[0u64].rist[0u64].poll_once() {
             .Ok(_) => {
-                if !(manager.streams[0u64].state is .Live { .. }) {
+                let stats = manager.streams[0u64].rist[0u64].stats()
+                if stats.peer_reports > 0u64 && !(manager.streams[0u64].state is .Live { .. }) {
                     become_live = true
                 }
             }
@@ -1760,6 +1747,14 @@ priv fn OutputManager.adapt_stream(mut manager: OutputManager, now_ns: u64) need
         let stats = manager.streams[0u64].publisher[0u64].stats()
         bytes_sent = stats.bytes_sent
         pending_bytes = stats.pending_bytes
+    } else if !manager.streams[0u64].srt.is_empty() {
+        let stats = manager.streams[0u64].srt[0u64].stats()
+        pending_bytes = (stats.retransmitted + stats.lost_reported) * 1_316u64
+        manager.streams[0u64].ts_pending = pending_bytes
+    } else if !manager.streams[0u64].rist.is_empty() {
+        let stats = manager.streams[0u64].rist[0u64].stats()
+        pending_bytes = stats.retransmitted * 1_316u64
+        manager.streams[0u64].ts_pending = pending_bytes
     }
     manager.streams[0u64].bytes = bytes_sent
     manager.streams[0u64].meter.observe(now_ns, bytes_sent)
