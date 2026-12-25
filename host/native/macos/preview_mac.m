@@ -1,0 +1,119 @@
+#include <dlfcn.h>
+#import "mac_internal.h"
+
+typedef void *(*BhMacUiWindow)(uint64_t host);
+
+@implementation BhMacPreview
+@end
+
+static NSWindow *bh_mac_ui_window(uint64_t ui_host) {
+    BhMacUiWindow lookup = (BhMacUiWindow)dlsym(RTLD_DEFAULT, "blood_mac_nswindow");
+    return lookup != NULL ? (__bridge NSWindow *)lookup(ui_host) : nil;
+}
+
+static NSView *bh_mac_ui_metal_view(NSView *content) {
+    for (NSView *view in content.subviews.reverseObjectEnumerator) {
+        if ([view.layer isKindOfClass:CAMetalLayer.class]) {
+            return view;
+        }
+    }
+    return nil;
+}
+
+static void bh_mac_place_preview(BhMacPreview *preview, const BhRect *rect) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    CGFloat scale = preview->window != nil ? preview->window.backingScaleFactor : 1.0;
+    CGRect frame = CGRectMake(rect->x / scale, rect->y / scale, rect->w / scale, rect->h / scale);
+    if (preview->view != nil) {
+        NSView *parent = preview->view.superview;
+        if (!parent.isFlipped) {
+            frame.origin.y = parent.bounds.size.height - frame.origin.y - frame.size.height;
+        }
+        preview->view.frame = frame;
+    } else {
+        preview->layer.frame = frame;
+    }
+    preview->layer.contentsScale = scale;
+    preview->layer.drawableSize = CGSizeMake(rect->w, rect->h);
+    [CATransaction commit];
+}
+
+uint64_t bh_preview_open(uint64_t ui_host, const BhRect *rect_px) {
+    if (rect_px == NULL || rect_px->w == 0u || rect_px->h == 0u || bh_mac_device() == nil) {
+        bh_common_set_error("preview needs a non-empty rectangle and a Metal device");
+        return 0u;
+    }
+    BhRect rect = *rect_px;
+    __block uint64_t handle = 0u;
+    bh_mac_on_main(^{
+        @autoreleasepool {
+            BhMacPreview *preview = [[BhMacPreview alloc] init];
+            CAMetalLayer *layer = [CAMetalLayer layer];
+            layer.device = bh_mac_device();
+            layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+            layer.opaque = YES;
+            layer.maximumDrawableCount = 3;
+            preview->layer = layer;
+            if (ui_host != 0u) {
+                preview->window = bh_mac_ui_window(ui_host);
+                if (preview->window == nil) {
+                    bh_common_set_error("ui host has no NSWindow or pkg/ui is not linked");
+                    return;
+                }
+                NSView *view = [[NSView alloc] initWithFrame:NSZeroRect];
+                view.layer = layer;
+                view.wantsLayer = YES;
+                NSView *content = preview->window.contentView;
+                NSView *ui_view = bh_mac_ui_metal_view(content);
+                [content addSubview:view positioned:ui_view != nil ? NSWindowBelow : NSWindowAbove relativeTo:ui_view];
+                preview->view = view;
+            }
+            atomic_store_explicit(&preview->visible, 1u, memory_order_release);
+            bh_mac_place_preview(preview, &rect);
+            handle = bh_mac_register(preview);
+        }
+    });
+    return handle;
+}
+
+uint32_t bh_preview_place(uint64_t preview, const BhRect *rect_px, uint32_t visible) {
+    BhMacPreview *found = bh_mac_lookup(preview, BhMacPreview.class);
+    if (found == nil || rect_px == NULL || rect_px->w == 0u || rect_px->h == 0u) {
+        return 0u;
+    }
+    BhRect rect = *rect_px;
+    bh_mac_on_main(^{
+        atomic_store_explicit(&found->visible, visible != 0u ? 1u : 0u, memory_order_release);
+        found->view.hidden = visible == 0u;
+        bh_mac_place_preview(found, &rect);
+    });
+    return 1u;
+}
+
+void bh_preview_close(uint64_t preview) {
+    BhMacPreview *found = bh_mac_lookup(preview, BhMacPreview.class);
+    if (found == nil) {
+        return;
+    }
+    bh_mac_unregister(preview);
+    bh_mac_on_main(^{
+        [found->view removeFromSuperview];
+        found->view = nil;
+        found->window = nil;
+    });
+}
+
+void bh_mac_preview_close_all(void) {
+    NSArray *previews = bh_mac_objects(BhMacPreview.class);
+    if (previews.count == 0u) {
+        return;
+    }
+    bh_mac_on_main(^{
+        for (BhMacPreview *preview in previews) {
+            [preview->view removeFromSuperview];
+            preview->view = nil;
+            preview->window = nil;
+        }
+    });
+}

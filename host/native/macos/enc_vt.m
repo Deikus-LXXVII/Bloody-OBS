@@ -1,0 +1,660 @@
+#import <AudioToolbox/AudioToolbox.h>
+#import <VideoToolbox/VideoToolbox.h>
+#include <os/lock.h>
+#include <stdlib.h>
+#include <string.h>
+#import "mac_internal.h"
+
+#define BH_MAC_MAX_ENCODERS 32u
+#define BH_MAC_PACKET_SLOTS 1024u
+#define BH_MAC_AAC_FRAMES 1024u
+#define BH_MAC_AAC_NEEDS_INPUT 0x6d6f7265
+
+typedef struct BhMacPacketSlot {
+    BhPacket head;
+    uint8_t *data;
+} BhMacPacketSlot;
+
+static dispatch_semaphore_t bh_mac_queue_signal(uint32_t queue) {
+    static dispatch_semaphore_t signals[BH_MAC_MAX_PACKET_QUEUES];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        for (uint32_t index = 0; index < BH_MAC_MAX_PACKET_QUEUES; ++index) {
+            signals[index] = dispatch_semaphore_create(0);
+        }
+    });
+    return signals[queue];
+}
+
+@interface BhMacPacketRing : NSObject {
+@public
+    uint32_t queue;
+    _Atomic uint32_t closed;
+    _Atomic uint64_t head;
+    _Atomic uint64_t tail;
+    BhMacPacketSlot slots[BH_MAC_PACKET_SLOTS];
+}
+@end
+
+@implementation BhMacPacketRing
+- (void)pushPacket:(BhPacket)packet data:(uint8_t *)data {
+    uint64_t write = atomic_load_explicit(&tail, memory_order_relaxed);
+    uint64_t read = atomic_load_explicit(&head, memory_order_acquire);
+    if (write - read >= BH_MAC_PACKET_SLOTS) {
+        free(data);
+        bh_mac_push_event(BH_EV_XRUN, 0u, packet.encoder, 1u, 0u);
+        return;
+    }
+    BhMacPacketSlot *slot = &slots[write % BH_MAC_PACKET_SLOTS];
+    slot->head = packet;
+    slot->data = data;
+    atomic_store_explicit(&tail, write + 1u, memory_order_release);
+    dispatch_semaphore_signal(bh_mac_queue_signal(queue));
+}
+
+- (BhMacPacketSlot *)front {
+    uint64_t read = atomic_load_explicit(&head, memory_order_relaxed);
+    if (read == atomic_load_explicit(&tail, memory_order_acquire)) {
+        return NULL;
+    }
+    return &slots[read % BH_MAC_PACKET_SLOTS];
+}
+
+- (void)pop {
+    uint64_t read = atomic_load_explicit(&head, memory_order_relaxed);
+    free(slots[read % BH_MAC_PACKET_SLOTS].data);
+    slots[read % BH_MAC_PACKET_SLOTS].data = NULL;
+    atomic_store_explicit(&head, read + 1u, memory_order_release);
+}
+
+- (void)dealloc {
+    while ([self front] != NULL) {
+        [self pop];
+    }
+}
+@end
+
+static os_unfair_lock g_ring_lock = OS_UNFAIR_LOCK_INIT;
+static BhMacPacketRing *g_rings[BH_MAC_MAX_ENCODERS];
+
+static BhMacPacketRing *bh_mac_ring_open(uint32_t queue) {
+    if (queue >= BH_MAC_MAX_PACKET_QUEUES) {
+        bh_common_set_error("packet queue index out of range");
+        return nil;
+    }
+    BhMacPacketRing *ring = [[BhMacPacketRing alloc] init];
+    ring->queue = queue;
+    bool placed = false;
+    os_unfair_lock_lock(&g_ring_lock);
+    for (uint32_t index = 0; index < BH_MAC_MAX_ENCODERS; ++index) {
+        BhMacPacketRing *existing = g_rings[index];
+        if (existing == nil || (atomic_load_explicit(&existing->closed, memory_order_acquire) != 0u && [existing front] == NULL)) {
+            g_rings[index] = ring;
+            placed = true;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_ring_lock);
+    if (!placed) {
+        bh_common_set_error("too many open encoders");
+        return nil;
+    }
+    return ring;
+}
+
+static BhMacPacketRing *bh_mac_earliest_ring(uint32_t queue) {
+    BhMacPacketRing *earliest = nil;
+    int64_t earliest_dts = INT64_MAX;
+    for (uint32_t index = 0; index < BH_MAC_MAX_ENCODERS; ++index) {
+        BhMacPacketRing *ring = g_rings[index];
+        if (ring == nil || ring->queue != queue) {
+            continue;
+        }
+        BhMacPacketSlot *slot = [ring front];
+        if (slot != NULL && slot->head.dts_ns < earliest_dts) {
+            earliest = ring;
+            earliest_dts = slot->head.dts_ns;
+        }
+    }
+    return earliest;
+}
+
+uint64_t bh_packets_read(uint32_t queue, BhPacket *heads, size_t cap_heads, uint8_t *bytes, size_t cap_bytes) {
+    if (queue >= BH_MAC_MAX_PACKET_QUEUES || heads == NULL || bytes == NULL) {
+        return 0u;
+    }
+    uint64_t count = 0;
+    size_t used = 0;
+    os_unfair_lock_lock(&g_ring_lock);
+    while (count < cap_heads) {
+        BhMacPacketRing *ring = bh_mac_earliest_ring(queue);
+        if (ring == nil) {
+            break;
+        }
+        BhMacPacketSlot *slot = [ring front];
+        if (slot->head.size > cap_bytes - used) {
+            if (count == 0u) {
+                bh_common_set_error("packet byte buffer is smaller than the next packet");
+            }
+            break;
+        }
+        heads[count] = slot->head;
+        heads[count].offset = (uint32_t)used;
+        memcpy(bytes + used, slot->data, slot->head.size);
+        used += slot->head.size;
+        count += 1u;
+        [ring pop];
+    }
+    os_unfair_lock_unlock(&g_ring_lock);
+    return count;
+}
+
+uint32_t bh_packets_wait(uint32_t queue, uint64_t deadline_ns) {
+    if (queue >= BH_MAC_MAX_PACKET_QUEUES) {
+        return 0u;
+    }
+    while (true) {
+        os_unfair_lock_lock(&g_ring_lock);
+        bool available = bh_mac_earliest_ring(queue) != nil;
+        os_unfair_lock_unlock(&g_ring_lock);
+        uint64_t now = bh_now_ns();
+        if (available || now >= deadline_ns) {
+            return available ? 1u : 0u;
+        }
+        double seconds = MIN((double)(deadline_ns - now) / 1e9, 0.01);
+        bh_mac_wait_semaphore(bh_mac_queue_signal(queue), seconds);
+    }
+}
+
+@implementation BhMacVideoEncoder {
+@public
+    VTCompressionSessionRef _session;
+    BhMacPacketRing *_ring;
+    uint32_t _codec;
+    uint64_t _frameNs;
+    uint64_t _lastPtsNs;
+    _Atomic uint32_t _keyframeRequested;
+}
+
+- (CVPixelBufferRef)newPixelBuffer {
+    CVPixelBufferPoolRef pool = _session != NULL ? VTCompressionSessionGetPixelBufferPool(_session) : NULL;
+    if (pool == NULL) {
+        return NULL;
+    }
+    CVPixelBufferRef buffer = NULL;
+    NSDictionary *limit = @{(__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: @12};
+    if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool, (__bridge CFDictionaryRef)limit,
+                                                            &buffer) != kCVReturnSuccess) {
+        return NULL;
+    }
+    return buffer;
+}
+
+- (void)encodePixelBuffer:(CVPixelBufferRef)buffer ptsNs:(uint64_t)ptsNs keyframe:(BOOL)keyframe {
+    if (_session == NULL) {
+        return;
+    }
+    if (ptsNs <= _lastPtsNs && _lastPtsNs != 0u) {
+        ptsNs = _lastPtsNs + _frameNs;
+    }
+    _lastPtsNs = ptsNs;
+    BOOL force = keyframe || atomic_exchange_explicit(&_keyframeRequested, 0u, memory_order_acq_rel) != 0u;
+    NSDictionary *options = force ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES} : nil;
+    OSStatus status = VTCompressionSessionEncodeFrame(
+        _session, buffer, CMTimeMake((int64_t)ptsNs, (int32_t)BH_MAC_NS_PER_SECOND),
+        CMTimeMake((int64_t)_frameNs, (int32_t)BH_MAC_NS_PER_SECOND), (__bridge CFDictionaryRef)options, NULL, NULL);
+    if (status != noErr) {
+        bh_mac_push_event(BH_EV_ENCODER_ERROR, (uint32_t)status, handle, 0u, 0u);
+    }
+}
+
+- (void)close {
+    if (_session == NULL) {
+        return;
+    }
+    dispatch_group_wait(gpuWork, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    VTCompressionSessionCompleteFrames(_session, kCMTimeInvalid);
+    VTCompressionSessionInvalidate(_session);
+    CFRelease(_session);
+    _session = NULL;
+    atomic_store_explicit(&_ring->closed, 1u, memory_order_release);
+}
+
+- (void)dealloc {
+    [self close];
+}
+@end
+
+static int64_t bh_mac_time_ns(CMTime time) {
+    return CMTimeConvertScale(time, (int32_t)BH_MAC_NS_PER_SECOND, kCMTimeRoundingMethod_RoundHalfAwayFromZero).value;
+}
+
+static int bh_mac_append_parameter_sets(CMFormatDescriptionRef format, uint32_t codec, NSMutableData *out) {
+    static const uint8_t start_code[4] = {0, 0, 0, 1};
+    size_t count = 0;
+    int length_size = 4;
+    for (size_t index = 0; index == 0 || index < count; ++index) {
+        const uint8_t *set = NULL;
+        size_t size = 0;
+        OSStatus status = codec == BH_CODEC_HEVC
+            ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, index, &set, &size, &count, &length_size)
+            : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, index, &set, &size, &count, &length_size);
+        if (status != noErr) {
+            break;
+        }
+        if (out != nil) {
+            [out appendBytes:start_code length:sizeof(start_code)];
+            [out appendBytes:set length:size];
+        }
+    }
+    return length_size;
+}
+
+static void bh_mac_append_annex_b(CMBlockBufferRef block, int length_size, NSMutableData *out) {
+    static const uint8_t start_code[4] = {0, 0, 0, 1};
+    size_t total = CMBlockBufferGetDataLength(block);
+    NSMutableData *avcc = [NSMutableData dataWithLength:total];
+    if (CMBlockBufferCopyDataBytes(block, 0, total, avcc.mutableBytes) != noErr) {
+        return;
+    }
+    const uint8_t *bytes = avcc.bytes;
+    size_t offset = 0;
+    while (offset + (size_t)length_size <= total) {
+        size_t nal_size = 0;
+        for (int index = 0; index < length_size; ++index) {
+            nal_size = (nal_size << 8) | bytes[offset + (size_t)index];
+        }
+        offset += (size_t)length_size;
+        if (nal_size > total - offset) {
+            break;
+        }
+        [out appendBytes:start_code length:sizeof(start_code)];
+        [out appendBytes:bytes + offset length:nal_size];
+        offset += nal_size;
+    }
+}
+
+static void bh_mac_video_output(void *context, void *frame_context, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
+    (void)frame_context;
+    @autoreleasepool {
+        BhMacVideoEncoder *encoder = (__bridge BhMacVideoEncoder *)context;
+        if (status != noErr || sample == NULL || (flags & kVTEncodeInfo_FrameDropped) != 0) {
+            bh_mac_push_event(BH_EV_ENCODER_ERROR, (uint32_t)status, encoder->handle, flags, 0u);
+            return;
+        }
+        NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
+        BOOL keyframe = ![attachments.firstObject[(__bridge NSString *)kCMSampleAttachmentKey_NotSync] boolValue];
+        NSMutableData *stream = [NSMutableData data];
+        int length_size = bh_mac_append_parameter_sets(CMSampleBufferGetFormatDescription(sample), encoder->_codec,
+                                                       keyframe ? stream : nil);
+        bh_mac_append_annex_b(CMSampleBufferGetDataBuffer(sample), length_size, stream);
+        CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+        CMTime dts = CMSampleBufferGetDecodeTimeStamp(sample);
+        uint8_t *copy = malloc(stream.length);
+        if (copy == NULL) {
+            return;
+        }
+        memcpy(copy, stream.bytes, stream.length);
+        BhPacket packet = {
+            .encoder = encoder->handle,
+            .pts_ns = bh_mac_time_ns(pts),
+            .dts_ns = bh_mac_time_ns(CMTIME_IS_VALID(dts) ? dts : pts),
+            .size = (uint32_t)stream.length,
+            .flags = keyframe ? BH_MAC_PACKET_KEYFRAME : 0u,
+            .track = 0u
+        };
+        [encoder->_ring pushPacket:packet data:copy];
+    }
+}
+
+static OSStatus bh_mac_set_number(VTCompressionSessionRef session, CFStringRef key, int64_t value) {
+    return VTSessionSetProperty(session, key, (__bridge CFNumberRef)@(value));
+}
+
+static void bh_mac_configure_video(VTCompressionSessionRef session, const BhVideoEncDesc *desc) {
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering,
+                         desc->bframes > 0u ? kCFBooleanTrue : kCFBooleanFalse);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel,
+                         desc->codec == BH_CODEC_HEVC ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_ColorPrimaries, kCMFormatDescriptionColorPrimaries_ITU_R_709_2);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_TransferFunction, kCMFormatDescriptionTransferFunction_ITU_R_709_2);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_YCbCrMatrix, kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2);
+    bh_mac_set_number(session, kVTCompressionPropertyKey_ExpectedFrameRate, (int64_t)desc->fps_num / desc->fps_den);
+    if (desc->keyint_frames > 0u) {
+        bh_mac_set_number(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, desc->keyint_frames);
+    }
+    if (desc->bitrate_kbps > 0u) {
+        bh_mac_set_number(session, kVTCompressionPropertyKey_AverageBitRate, (int64_t)desc->bitrate_kbps * 1000);
+    }
+    if (desc->max_kbps > 0u) {
+        NSArray *limits = @[@((int64_t)desc->max_kbps * 1000 / 8), @1.0];
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
+    }
+}
+
+static VTCompressionSessionRef bh_mac_create_session(const BhVideoEncDesc *desc, BhMacVideoEncoder *encoder, bool low_latency) {
+    NSMutableDictionary *specification = [NSMutableDictionary dictionary];
+    specification[(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = @YES;
+    if (low_latency) {
+        specification[(__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
+    }
+    NSDictionary *image = @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:
+            @(encoder->fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                                 : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (__bridge NSString *)kCVPixelBufferWidthKey: @(desc->w),
+        (__bridge NSString *)kCVPixelBufferHeightKey: @(desc->h),
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES
+    };
+    VTCompressionSessionRef session = NULL;
+    OSStatus status = VTCompressionSessionCreate(
+        kCFAllocatorDefault, (int32_t)desc->w, (int32_t)desc->h,
+        desc->codec == BH_CODEC_HEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
+        (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)image, NULL, bh_mac_video_output,
+        (__bridge void *)encoder, &session);
+    return status == noErr ? session : NULL;
+}
+
+uint64_t bh_venc_open(const BhVideoEncDesc *desc) {
+    @autoreleasepool {
+        if (desc == NULL || desc->w == 0u || desc->h == 0u || (desc->w & 1u) != 0u || (desc->h & 1u) != 0u
+            || desc->fps_num == 0u || desc->fps_den == 0u
+            || (desc->codec != BH_CODEC_H264 && desc->codec != BH_CODEC_HEVC)
+            || (desc->backend != BH_BACKEND_AUTO && desc->backend != BH_BACKEND_VIDEOTOOLBOX)) {
+            bh_common_set_error("video encoder needs H.264 or HEVC, VideoToolbox, even size and a frame rate");
+            return 0u;
+        }
+        BhMacPacketRing *ring = bh_mac_ring_open(desc->queue);
+        if (ring == nil) {
+            return 0u;
+        }
+        BhMacVideoEncoder *encoder = [[BhMacVideoEncoder alloc] init];
+        encoder->width = desc->w;
+        encoder->height = desc->h;
+        encoder->fullRange = desc->color == 1u;
+        encoder->planesBySurface = [NSMutableDictionary dictionary];
+        encoder->gpuWork = dispatch_group_create();
+        encoder->_ring = ring;
+        encoder->_codec = desc->codec;
+        encoder->_frameNs = (uint64_t)desc->fps_den * BH_MAC_NS_PER_SECOND / desc->fps_num;
+        if (desc->bframes == 0u) {
+            encoder->_session = bh_mac_create_session(desc, encoder, true);
+        }
+        if (encoder->_session == NULL) {
+            encoder->_session = bh_mac_create_session(desc, encoder, false);
+        }
+        if (encoder->_session == NULL) {
+            atomic_store_explicit(&ring->closed, 1u, memory_order_release);
+            bh_common_set_error("VideoToolbox refused a hardware compression session");
+            return 0u;
+        }
+        bh_mac_configure_video(encoder->_session, desc);
+        VTCompressionSessionPrepareToEncodeFrames(encoder->_session);
+        encoder->handle = bh_mac_register(encoder);
+        bh_mac_activity_retain();
+        return encoder->handle;
+    }
+}
+
+uint64_t bh_venc_target(uint64_t encoder) {
+    return bh_mac_lookup(encoder, BhMacVideoEncoder.class) != nil ? encoder : 0u;
+}
+
+uint32_t bh_venc_control(uint64_t encoder, uint32_t op, uint64_t value) {
+    @autoreleasepool {
+        BhMacVideoEncoder *video = bh_mac_lookup(encoder, BhMacVideoEncoder.class);
+        if (video == nil || video->_session == NULL) {
+            return 0u;
+        }
+        switch (op) {
+            case BH_MAC_VENC_FORCE_KEYFRAME:
+                atomic_store_explicit(&video->_keyframeRequested, 1u, memory_order_release);
+                return 1u;
+            case BH_MAC_VENC_BITRATE_KBPS:
+                return bh_mac_set_number(video->_session, kVTCompressionPropertyKey_AverageBitRate, (int64_t)value * 1000) == noErr
+                    ? 1u : 0u;
+            case BH_MAC_VENC_FLUSH:
+                if (dispatch_group_wait(video->gpuWork, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0) {
+                    return 0u;
+                }
+                return VTCompressionSessionCompleteFrames(video->_session, kCMTimeInvalid) == noErr ? 1u : 0u;
+            default:
+                bh_common_set_error("unknown video encoder control");
+                return 0u;
+        }
+    }
+}
+
+@interface BhMacAudioEncoder : NSObject {
+@public
+    uint64_t handle;
+    uint32_t rate;
+    uint32_t channels;
+    uint32_t track;
+    AudioConverterRef converter;
+    BhMacPacketRing *ring;
+    NSMutableData *fifo;
+    NSMutableData *staged;
+    NSMutableData *output;
+    uint64_t basePtsNs;
+    uint64_t packetCount;
+    BOOL started;
+}
+- (void)close;
+@end
+
+@implementation BhMacAudioEncoder
+- (void)close {
+    @synchronized(self) {
+        if (converter != NULL) {
+            AudioConverterDispose(converter);
+            converter = NULL;
+            atomic_store_explicit(&ring->closed, 1u, memory_order_release);
+        }
+    }
+}
+
+- (void)dealloc {
+    [self close];
+}
+@end
+
+static OSStatus bh_mac_aac_input(
+    AudioConverterRef converter,
+    UInt32 *packet_count,
+    AudioBufferList *buffers,
+    AudioStreamPacketDescription **descriptions,
+    void *context
+) {
+    (void)converter;
+    (void)descriptions;
+    BhMacAudioEncoder *encoder = (__bridge BhMacAudioEncoder *)context;
+    size_t frame_bytes = sizeof(float) * encoder->channels;
+    UInt32 frames = (UInt32)MIN((size_t)*packet_count, encoder->fifo.length / frame_bytes);
+    *packet_count = frames;
+    if (frames == 0u) {
+        return BH_MAC_AAC_NEEDS_INPUT;
+    }
+    [encoder->staged setLength:0];
+    [encoder->staged appendBytes:encoder->fifo.bytes length:frames * frame_bytes];
+    [encoder->fifo replaceBytesInRange:NSMakeRange(0, frames * frame_bytes) withBytes:NULL length:0];
+    buffers->mBuffers[0].mData = encoder->staged.mutableBytes;
+    buffers->mBuffers[0].mDataByteSize = (UInt32)(frames * frame_bytes);
+    buffers->mBuffers[0].mNumberChannels = encoder->channels;
+    return noErr;
+}
+
+static bool bh_mac_emit_aac(BhMacAudioEncoder *encoder, const uint8_t *data, size_t size, int64_t pts_ns, uint32_t flags) {
+    uint8_t *copy = malloc(size);
+    if (copy == NULL) {
+        return false;
+    }
+    memcpy(copy, data, size);
+    BhPacket packet = {
+        .encoder = encoder->handle,
+        .pts_ns = pts_ns,
+        .dts_ns = pts_ns,
+        .size = (uint32_t)size,
+        .flags = flags,
+        .track = encoder->track
+    };
+    [encoder->ring pushPacket:packet data:copy];
+    return true;
+}
+
+static bool bh_mac_audio_specific_config(uint32_t rate, uint32_t channels, uint8_t config[2]) {
+    static const uint32_t rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000};
+    for (uint32_t index = 0; index < sizeof(rates) / sizeof(rates[0]); ++index) {
+        if (rates[index] == rate) {
+            uint32_t bits = (2u << 11) | (index << 7) | (channels << 3);
+            config[0] = (uint8_t)(bits >> 8);
+            config[1] = (uint8_t)(bits & 0xffu);
+            return true;
+        }
+    }
+    return false;
+}
+
+uint64_t bh_aenc_open(const BhAudioEncDesc *desc) {
+    @autoreleasepool {
+        uint8_t config[2];
+        if (desc == NULL || desc->codec != BH_CODEC_AAC || desc->channels == 0u || desc->channels > 2u
+            || !bh_mac_audio_specific_config(desc->rate, desc->channels, config)) {
+            bh_common_set_error("audio encoder supports AAC-LC, 1 or 2 channels, standard sample rates");
+            return 0u;
+        }
+        AudioStreamBasicDescription input = {
+            .mSampleRate = desc->rate,
+            .mFormatID = kAudioFormatLinearPCM,
+            .mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            .mBytesPerPacket = (UInt32)sizeof(float) * desc->channels,
+            .mFramesPerPacket = 1,
+            .mBytesPerFrame = (UInt32)sizeof(float) * desc->channels,
+            .mChannelsPerFrame = desc->channels,
+            .mBitsPerChannel = 32
+        };
+        AudioStreamBasicDescription output = {
+            .mSampleRate = desc->rate,
+            .mFormatID = kAudioFormatMPEG4AAC,
+            .mFramesPerPacket = BH_MAC_AAC_FRAMES,
+            .mChannelsPerFrame = desc->channels
+        };
+        AudioConverterRef converter = NULL;
+        if (AudioConverterNew(&input, &output, &converter) != noErr) {
+            bh_common_set_error("AudioToolbox cannot create an AAC encoder");
+            return 0u;
+        }
+        UInt32 bitrate = desc->bitrate_kbps * 1000u;
+        if (bitrate != 0u
+            && AudioConverterSetProperty(converter, kAudioConverterEncodeBitRate, sizeof(bitrate), &bitrate) != noErr) {
+            AudioConverterDispose(converter);
+            bh_common_set_error("AAC bitrate is not supported for this format");
+            return 0u;
+        }
+        UInt32 max_packet = 0;
+        UInt32 property_size = sizeof(max_packet);
+        AudioConverterGetProperty(converter, kAudioConverterPropertyMaximumOutputPacketSize, &property_size, &max_packet);
+        BhMacPacketRing *ring = bh_mac_ring_open(desc->queue);
+        if (ring == nil) {
+            AudioConverterDispose(converter);
+            return 0u;
+        }
+        BhMacAudioEncoder *encoder = [[BhMacAudioEncoder alloc] init];
+        encoder->rate = desc->rate;
+        encoder->channels = desc->channels;
+        encoder->track = desc->track;
+        encoder->converter = converter;
+        encoder->ring = ring;
+        encoder->fifo = [NSMutableData data];
+        encoder->staged = [NSMutableData data];
+        encoder->output = [NSMutableData dataWithLength:MAX(max_packet, 8192u)];
+        encoder->handle = bh_mac_register(encoder);
+        return encoder->handle;
+    }
+}
+
+static uint32_t bh_mac_encode_aac(BhMacAudioEncoder *audio, const float *pcm, size_t samples, uint64_t pts_ns) {
+    @synchronized(audio) {
+        if (audio->converter == NULL) {
+            return 0u;
+        }
+        if (!audio->started) {
+            audio->started = YES;
+            audio->basePtsNs = pts_ns;
+            uint8_t config[2];
+            bh_mac_audio_specific_config(audio->rate, audio->channels, config);
+            bh_mac_emit_aac(audio, config, sizeof(config), (int64_t)pts_ns, BH_MAC_PACKET_CONFIG);
+        }
+        [audio->fifo appendBytes:pcm length:samples * sizeof(float)];
+        size_t block_bytes = sizeof(float) * audio->channels * BH_MAC_AAC_FRAMES;
+        while (audio->fifo.length >= block_bytes) {
+            AudioBufferList list = {
+                .mNumberBuffers = 1,
+                .mBuffers = {{
+                    .mNumberChannels = audio->channels,
+                    .mDataByteSize = (UInt32)audio->output.length,
+                    .mData = audio->output.mutableBytes
+                }}
+            };
+            UInt32 produced = 1;
+            AudioStreamPacketDescription description = {0};
+            OSStatus status = AudioConverterFillComplexBuffer(audio->converter, bh_mac_aac_input, (__bridge void *)audio,
+                                                              &produced, &list, &description);
+            if (status != noErr && status != BH_MAC_AAC_NEEDS_INPUT) {
+                bh_mac_push_event(BH_EV_ENCODER_ERROR, (uint32_t)status, audio->handle, 0u, 0u);
+                return 0u;
+            }
+            if (produced == 0u) {
+                break;
+            }
+            int64_t packet_pts = (int64_t)(audio->basePtsNs
+                + audio->packetCount * BH_MAC_AAC_FRAMES * BH_MAC_NS_PER_SECOND / audio->rate);
+            audio->packetCount += 1u;
+            bh_mac_emit_aac(audio, audio->output.bytes, list.mBuffers[0].mDataByteSize, packet_pts, BH_MAC_PACKET_KEYFRAME);
+        }
+        return 1u;
+    }
+}
+
+uint32_t bh_aenc_push(uint64_t encoder, const float *pcm, size_t samples, uint64_t pts_ns) {
+    @autoreleasepool {
+        BhMacAudioEncoder *audio = bh_mac_lookup(encoder, BhMacAudioEncoder.class);
+        if (audio == nil || pcm == NULL || samples % audio->channels != 0u) {
+            return 0u;
+        }
+        return bh_mac_encode_aac(audio, pcm, samples, pts_ns);
+    }
+}
+
+void bh_enc_close(uint64_t encoder) {
+    @autoreleasepool {
+        BhMacVideoEncoder *video = bh_mac_lookup(encoder, BhMacVideoEncoder.class);
+        if (video != nil) {
+            bh_mac_unregister(encoder);
+            [video close];
+            bh_mac_activity_release();
+            return;
+        }
+        BhMacAudioEncoder *audio = bh_mac_lookup(encoder, BhMacAudioEncoder.class);
+        if (audio != nil) {
+            bh_mac_unregister(encoder);
+            [audio close];
+        }
+    }
+}
+
+void bh_mac_encoders_close_all(void) {
+    for (BhMacVideoEncoder *video in bh_mac_objects(BhMacVideoEncoder.class)) {
+        bh_enc_close(video->handle);
+    }
+    for (BhMacAudioEncoder *audio in bh_mac_objects(BhMacAudioEncoder.class)) {
+        bh_enc_close(audio->handle);
+    }
+    os_unfair_lock_lock(&g_ring_lock);
+    for (uint32_t index = 0; index < BH_MAC_MAX_ENCODERS; ++index) {
+        g_rings[index] = nil;
+    }
+    os_unfair_lock_unlock(&g_ring_lock);
+}
