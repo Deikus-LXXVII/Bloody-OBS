@@ -1,0 +1,184 @@
+#ifndef BLOODY_HOST_H
+#define BLOODY_HOST_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "bloody_host_types.h"
+
+#define BH_ABI_VERSION 1u
+
+enum {
+    BH_ROLE_RENDER = 1,
+    BH_ROLE_AUDIO = 2,
+    BH_ROLE_MUX = 3
+};
+
+enum {
+    BH_ENGINE_WEBKIT = 1,
+    BH_ENGINE_SERVO = 2,
+    BH_ENGINE_CHROME = 3
+};
+
+enum {
+    BH_SRC_DISPLAY = 1,
+    BH_SRC_WINDOW = 2,
+    BH_SRC_APP = 3,
+    BH_SRC_CAMERA = 4,
+    BH_SRC_MEDIA = 5,
+    BH_SRC_IMAGE = 6,
+    BH_SRC_TEXT = 7,
+    BH_SRC_WEB = 8
+};
+
+enum {
+    BH_TARGET_CANVAS = 1,
+    BH_TARGET_SCRATCH = 2,
+    BH_TARGET_PREVIEW = 3,
+    BH_TARGET_ENCODER = 4,
+    BH_TARGET_VCAM = 5
+};
+
+enum {
+    BH_CODEC_H264 = 1,
+    BH_CODEC_HEVC = 2,
+    BH_CODEC_AV1 = 3,
+    BH_CODEC_AAC = 4,
+    BH_CODEC_OPUS = 5
+};
+
+enum {
+    BH_BACKEND_AUTO = 0,
+    BH_BACKEND_VIDEOTOOLBOX = 1,
+    BH_BACKEND_NVENC = 2,
+    BH_BACKEND_AMF = 3,
+    BH_BACKEND_QSV = 4,
+    BH_BACKEND_MEDIAFOUNDATION = 5,
+    BH_BACKEND_SOFTWARE = 6
+};
+
+enum {
+    BH_AUDIO_CAPTURE = 1,
+    BH_AUDIO_LOOPBACK = 2,
+    BH_AUDIO_APP_TAP = 3,
+    BH_AUDIO_RENDER = 4
+};
+
+enum {
+    BH_SURFACE_IOSURFACE = 1,
+    BH_SURFACE_MACH_PORT = 2,
+    BH_SURFACE_DXGI_NT_HANDLE = 3
+};
+
+enum {
+    BH_EV_SOURCE_STATE = 1,
+    BH_EV_DEVICE_CHANGE = 2,
+    BH_EV_ENCODER_ERROR = 3,
+    BH_EV_GPU_LOST = 4,
+    BH_EV_WEB_STATE = 5,
+    BH_EV_WEB_AUDIO_PORT = 6,
+    BH_EV_PERMISSION = 7,
+    BH_EV_XRUN = 8
+};
+
+enum {
+    BH_PASS_PRESENT = 1,
+    BH_PASS_ENCODE = 2,
+    BH_PASS_KEYFRAME = 4
+};
+
+enum {
+    BH_CONVERT_NONE = 0,
+    BH_CONVERT_NV12 = 1,
+    BH_CONVERT_P010 = 2,
+    BH_CONVERT_I420 = 3
+};
+
+uint32_t bh_abi_version(void);
+uint32_t bh_init(const BhInit *init);
+void bh_shutdown(void);
+uint64_t bh_now_ns(void);
+uint32_t bh_caps(BhCaps *out);
+uint64_t bh_last_error(uint8_t *msg, size_t cap);
+uint32_t bh_thread_promote(uint32_t role);
+uint64_t bh_events_poll(BhEvent *out, size_t cap);
+uint64_t bh_enum(uint32_t kind, BhDevice *out, size_t cap);
+uint32_t bh_permission(uint32_t kind, uint32_t request);
+
+uint64_t bh_clock_open(uint32_t num, uint32_t den);
+void bh_clock_wait(uint64_t clock_handle, BhTick *out);
+uint32_t bh_clock_follow(uint64_t clock_handle, uint64_t source, int64_t guard_ns);
+uint32_t bh_clock_demand(uint64_t clock_handle, uint32_t consumers);
+void bh_clock_close(uint64_t clock_handle);
+
+uint64_t bh_source_open(const BhSourceDesc *desc, const uint8_t *config, size_t config_len);
+uint32_t bh_source_update(uint64_t source, const uint8_t *config, size_t config_len);
+uint32_t bh_source_active(uint64_t source, uint32_t active);
+void bh_source_close(uint64_t source);
+uint64_t bh_sources_latch(BhSourceFrame *frames, size_t cap);
+
+uint64_t bh_gfx_effect(const BhEffectDesc *desc, const uint8_t *code, size_t code_len);
+uint64_t bh_gfx_image(const BhImageDesc *desc, const uint8_t *pixels, size_t len);
+uint64_t bh_gfx_target(const BhTargetDesc *desc);
+void bh_gfx_release(uint64_t object);
+uint64_t bh_gfx_submit(
+    const BhFramePlanHead *head,
+    const BhTargetPass *passes,
+    size_t n_passes,
+    const BhDrawItem *items,
+    size_t n_items,
+    const uint8_t *uniforms,
+    size_t n_uniforms
+);
+uint32_t bh_gfx_stats(BhGfxStats *out);
+
+uint64_t bh_preview_open(uint64_t ui_host, const BhRect *rect_px);
+uint32_t bh_preview_place(uint64_t preview, const BhRect *rect_px, uint32_t visible);
+void bh_preview_close(uint64_t preview);
+
+uint64_t bh_audio_open(const BhAudioDesc *desc, const uint8_t *device_uid, size_t uid_len);
+uint64_t bh_audio_read(uint64_t port, float *pcm, size_t cap_samples, BhAudioStamp *stamp);
+uint64_t bh_audio_write(uint64_t port, const float *pcm, size_t samples, uint64_t pts_ns);
+uint32_t bh_audio_wait(uint64_t deadline_ns);
+void bh_audio_close(uint64_t port);
+
+uint64_t bh_venc_open(const BhVideoEncDesc *desc);
+uint64_t bh_venc_target(uint64_t encoder);
+uint32_t bh_venc_control(uint64_t encoder, uint32_t op, uint64_t value);
+uint64_t bh_aenc_open(const BhAudioEncDesc *desc);
+uint32_t bh_aenc_push(uint64_t encoder, const float *pcm, size_t samples, uint64_t pts_ns);
+void bh_enc_close(uint64_t encoder);
+uint64_t bh_packets_read(uint32_t queue, BhPacket *heads, size_t cap_heads, uint8_t *bytes, size_t cap_bytes);
+uint32_t bh_packets_wait(uint32_t queue, uint64_t deadline_ns);
+
+uint32_t bh_web_engine_load(uint32_t engine, const uint8_t *library_path, size_t len);
+uint64_t bh_web_open(const BhWebDesc *desc, const uint8_t *url, size_t url_len);
+uint32_t bh_web_command(uint64_t source, uint32_t op, const uint8_t *arg, size_t len);
+uint32_t bh_web_input(uint64_t source, const BhInput *event);
+
+uint64_t bh_vcam_open(const BhTargetDesc *desc);
+void bh_vcam_close(uint64_t vcam);
+
+typedef struct BhWebHost {
+    uint32_t abi;
+    uint32_t reserved;
+    void *ctx;
+    void (*frame)(void *ctx, uint64_t view, const BhSurface *surface, uint64_t pts_ns);
+    void (*audio)(void *ctx, uint64_t view, const float *pcm, size_t frames, uint32_t channels, uint32_t rate, uint64_t pts_ns);
+    void (*event)(void *ctx, uint64_t view, uint32_t kind, uint32_t code, const uint8_t *text, size_t len);
+    uint64_t (*now_ns)(void);
+} BhWebHost;
+
+typedef struct BhWebEngine {
+    uint32_t abi;
+    uint32_t engine;
+    uint64_t (*open)(const BhWebDesc *desc, const uint8_t *url, size_t url_len);
+    uint32_t (*command)(uint64_t view, uint32_t op, const uint8_t *arg, size_t len);
+    uint32_t (*input)(uint64_t view, const BhInput *event);
+    uint32_t (*tick)(uint64_t view, uint64_t target_ns);
+    void (*close)(uint64_t view);
+    void (*shutdown)(void);
+} BhWebEngine;
+
+uint32_t bh_web_engine_entry(const BhWebHost *host, BhWebEngine *out);
+
+#endif
