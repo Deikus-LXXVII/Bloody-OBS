@@ -1,5 +1,3 @@
-#include <process.h>
-#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include "win_internal.h"
@@ -11,8 +9,7 @@
 
 #define BH_CAPTURE_RETRY_NS 500000000ull
 #define BH_DEVICE_FLAG_PRIMARY 1u
-#define BH_FEED_CLOSE_TIMEOUT_MS 500u
-#define BH_FEED_DEFAULT_PERIOD_MS 33u
+#define BH_FEED_DEFAULT_PERIOD_NS 33000000ull
 #define BH_CAMERA_LINK_CAP 512
 #define BH_PRINT_WINDOW_FULL_CONTENT 0x00000002u
 #define BH_DWM_EXTENDED_FRAME_BOUNDS 9u
@@ -21,22 +18,10 @@
 typedef HRESULT(WINAPI *BhDwmGetWindowAttribute)(HWND window, DWORD attribute, PVOID value, DWORD size);
 
 typedef struct BhFeed {
-    uint32_t kind;
-    _Atomic long owners;
-    HANDLE thread;
-    HANDLE stop;
-    HANDLE wake;
+    BhPublisher publisher;
+    BhWorker worker;
     _Atomic uint32_t active;
-    SRWLOCK publish_lock;
-    bool retired;
-    uint32_t slot;
-    uint64_t handle;
-    uint64_t texture;
-    uint32_t width;
-    uint32_t height;
-    uint64_t sequence;
-    uint32_t reported_state;
-    DWORD period_ms;
+    uint64_t period_ns;
     uint32_t wanted_width;
     uint32_t wanted_height;
     HWND window;
@@ -58,42 +43,6 @@ typedef struct BhCapture {
     uint32_t slot;
     uint64_t handle;
 } BhCapture;
-
-typedef struct BhSource {
-    uint32_t slot;
-    BhCapture *capture;
-    BhFeed *feed;
-    void *web_view;
-} BhSource;
-
-static uint8_t g_slot_used[BH_MAX_SOURCES];
-static SRWLOCK g_slot_lock = SRWLOCK_INIT;
-static BhCapture *g_captures[BH_MAX_SOURCES];
-static SRWLOCK g_capture_lock = SRWLOCK_INIT;
-
-uint32_t bh_source_slot_reserve(void) {
-    uint32_t reserved = BH_MAX_SOURCES;
-    AcquireSRWLockExclusive(&g_slot_lock);
-    for (uint32_t i = 0; i < BH_MAX_SOURCES; ++i) {
-        if (g_slot_used[i] == 0u) {
-            g_slot_used[i] = 1u;
-            reserved = i;
-            break;
-        }
-    }
-    ReleaseSRWLockExclusive(&g_slot_lock);
-    return reserved;
-}
-
-void bh_source_slot_release(uint32_t slot) {
-    if (slot >= BH_MAX_SOURCES) {
-        return;
-    }
-    bh_common_mailbox_clear(slot);
-    AcquireSRWLockExclusive(&g_slot_lock);
-    g_slot_used[slot] = 0u;
-    ReleaseSRWLockExclusive(&g_slot_lock);
-}
 
 void bh_capture_enum_displays(BhDevice *out, size_t cap, uint64_t *count) {
     IDXGIFactory1 *factory = NULL;
@@ -288,32 +237,46 @@ static void bh_capture_poll(BhCapture *capture) {
     IDXGIOutputDuplication_ReleaseFrame(capture->duplication);
 }
 
-static void bh_capture_destroy(BhCapture *capture) {
-    if (capture == NULL) {
-        return;
-    }
-    AcquireSRWLockExclusive(&g_capture_lock);
-    if (capture->slot < BH_MAX_SOURCES && g_captures[capture->slot] == capture) {
-        g_captures[capture->slot] = NULL;
-    }
-    ReleaseSRWLockExclusive(&g_capture_lock);
+static void bh_capture_destroy(void *impl) {
+    BhCapture *capture = (BhCapture *)impl;
     BH_RELEASE(capture->duplication);
     BH_RELEASE(capture->output);
     bh_gfx_release(capture->texture);
     free(capture);
 }
 
-static void bh_feed_destroy(struct BhFeed *feed);
-
-static void bh_source_destroy(BhSource *source) {
-    if (source->web_view != NULL) {
-        bh_web_view_close(source->web_view);
+static void *bh_capture_open(const BhSourceDesc *desc, const uint8_t *config, size_t config_len, uint32_t slot, uint64_t handle) {
+    (void)config;
+    (void)config_len;
+    BhCapture *capture = (BhCapture *)calloc(1, sizeof(BhCapture));
+    if (capture == NULL) {
+        return NULL;
     }
-    bh_feed_destroy(source->feed);
-    bh_capture_destroy(source->capture);
-    bh_source_slot_release(source->slot);
-    free(source);
+    capture->slot = slot;
+    capture->handle = handle;
+    capture->active = true;
+    capture->output = bh_capture_find_output(desc->device);
+    if (capture->output == NULL) {
+        bh_common_set_error("no desktop output on the compositing GPU");
+        free(capture);
+        return NULL;
+    }
+    return capture;
 }
+
+static void bh_capture_set_active(void *impl, bool active) {
+    BhCapture *capture = (BhCapture *)impl;
+    capture->active = active;
+    if (!active) {
+        BH_RELEASE(capture->duplication);
+    }
+}
+
+static void bh_capture_poll_source(void *impl) {
+    bh_capture_poll((BhCapture *)impl);
+}
+
+const BhSourceProvider bh_display_provider = {bh_capture_open, bh_capture_destroy, NULL, bh_capture_set_active, bh_capture_poll_source};
 
 static BOOL CALLBACK bh_dwm_resolve(PINIT_ONCE once, PVOID parameter, PVOID *context) {
     (void)once;
@@ -330,6 +293,11 @@ static bool bh_dwm_attribute(HWND window, DWORD attribute, void *value, DWORD si
     return resolved != NULL && SUCCEEDED(((BhDwmGetWindowAttribute)resolved)(window, attribute, value, size));
 }
 
+bool bh_dwm_cloaked(HWND window) {
+    DWORD cloaked = 0u;
+    return bh_dwm_attribute(window, BH_DWM_CLOAKED, &cloaked, sizeof(cloaked)) && cloaked != 0u;
+}
+
 typedef struct BhWindowList {
     BhDevice *out;
     size_t cap;
@@ -340,10 +308,8 @@ static BOOL CALLBACK bh_capture_list_window(HWND window, LPARAM parameter) {
     BhWindowList *list = (BhWindowList *)parameter;
     wchar_t title[256];
     RECT rect;
-    DWORD cloaked = 0u;
     if (!IsWindowVisible(window) || GetWindowTextW(window, title, 256) == 0 || !GetWindowRect(window, &rect) ||
-        rect.right <= rect.left || rect.bottom <= rect.top ||
-        (bh_dwm_attribute(window, BH_DWM_CLOAKED, &cloaked, sizeof(cloaked)) && cloaked != 0u)) {
+        rect.right <= rect.left || rect.bottom <= rect.top || bh_dwm_cloaked(window)) {
         return TRUE;
     }
     if (list->out != NULL && *list->count < list->cap) {
@@ -437,86 +403,12 @@ static bool bh_camera_find(uint64_t device_id, wchar_t *link_out) {
     return found;
 }
 
-static void bh_feed_release(BhFeed *feed) {
-    if (atomic_fetch_sub_explicit(&feed->owners, 1, memory_order_acq_rel) != 1) {
-        return;
-    }
-    if (feed->stop != NULL) {
-        CloseHandle(feed->stop);
-    }
-    if (feed->wake != NULL) {
-        CloseHandle(feed->wake);
-    }
-    free(feed);
+void bh_window_surface_init(BhWindowSurface *surface) {
+    memset(surface, 0, sizeof(*surface));
+    surface->context = CreateCompatibleDC(NULL);
 }
 
-static void bh_feed_report(BhFeed *feed, uint32_t state, HRESULT result) {
-    if (feed->reported_state != state) {
-        feed->reported_state = state;
-        bh_win_event(BH_EV_SOURCE_STATE, state, feed->handle, (uint64_t)(uint32_t)result);
-    }
-}
-
-static void bh_feed_blank(BhFeed *feed) {
-    AcquireSRWLockExclusive(&feed->publish_lock);
-    if (!feed->retired) {
-        bh_common_mailbox_clear(feed->slot);
-    }
-    ReleaseSRWLockExclusive(&feed->publish_lock);
-}
-
-static bool bh_feed_publish(BhFeed *feed, const uint8_t *pixels, uint32_t row_bytes, uint32_t width, uint32_t height) {
-    bool delivered = false;
-    AcquireSRWLockExclusive(&feed->publish_lock);
-    if (!feed->retired) {
-        if (feed->texture == 0u || feed->width != width || feed->height != height) {
-            bh_common_mailbox_clear(feed->slot);
-            bh_gfx_release(feed->texture);
-            feed->texture = bh_gfx_add_texture(BH_GFX_TEXTURE, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, NULL, BH_TEXTURE_OPAQUE);
-            feed->width = width;
-            feed->height = height;
-        }
-        bh_gfx_lock();
-        ID3D11Texture2D *texture = bh_gfx_texture_of(feed->texture);
-        if (texture != NULL) {
-            ID3D11DeviceContext_UpdateSubresource(bh_gfx_context(), (ID3D11Resource *)texture, 0, NULL, pixels, row_bytes, 0);
-        }
-        bh_gfx_unlock();
-        if (texture != NULL) {
-            BhSourceFrame published = {0};
-            published.source = feed->handle;
-            published.texture = feed->texture;
-            published.pts_ns = bh_now_ns();
-            published.seq = ++feed->sequence;
-            published.width = width;
-            published.height = height;
-            published.format = BH_IMAGE_FORMAT_BGRA8;
-            bh_common_mailbox_publish(feed->slot, &published);
-            delivered = true;
-        }
-    }
-    ReleaseSRWLockExclusive(&feed->publish_lock);
-    return delivered;
-}
-
-static bool bh_feed_wait(BhFeed *feed, DWORD milliseconds) {
-    HANDLE events[2] = {feed->stop, feed->wake};
-    DWORD wait_ms = atomic_load_explicit(&feed->active, memory_order_acquire) != 0u ? milliseconds : INFINITE;
-    return WaitForMultipleObjects(2, events, FALSE, wait_ms) != WAIT_OBJECT_0;
-}
-
-typedef struct BhWindowSurface {
-    HDC context;
-    HBITMAP bitmap;
-    HGDIOBJ original;
-    uint32_t *pixels;
-    uint32_t *previous;
-    uint32_t width;
-    uint32_t height;
-    bool published;
-} BhWindowSurface;
-
-static void bh_window_surface_release(BhWindowSurface *surface) {
+void bh_window_surface_release(BhWindowSurface *surface) {
     if (surface->bitmap != NULL) {
         SelectObject(surface->context, surface->original);
         DeleteObject(surface->bitmap);
@@ -527,6 +419,14 @@ static void bh_window_surface_release(BhWindowSurface *surface) {
     surface->width = 0u;
     surface->height = 0u;
     surface->published = false;
+}
+
+void bh_window_surface_destroy(BhWindowSurface *surface) {
+    bh_window_surface_release(surface);
+    if (surface->context != NULL) {
+        DeleteDC(surface->context);
+        surface->context = NULL;
+    }
 }
 
 static bool bh_window_surface_resize(BhWindowSurface *surface, uint32_t width, uint32_t height) {
@@ -555,17 +455,17 @@ static bool bh_window_surface_resize(BhWindowSurface *surface, uint32_t width, u
     return true;
 }
 
-static void bh_window_capture(BhFeed *feed, BhWindowSurface *surface) {
-    if (!IsWindow(feed->window)) {
+void bh_window_capture(BhPublisher *publisher, HWND window, BhWindowSurface *surface) {
+    if (!IsWindow(window)) {
         if (surface->published) {
-            bh_feed_blank(feed);
+            bh_publisher_blank(publisher);
             surface->published = false;
         }
-        bh_feed_report(feed, BH_SOURCE_STATE_UNAVAILABLE, HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE));
+        bh_publisher_report(publisher, BH_SOURCE_STATE_UNAVAILABLE, HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE), 0u);
         return;
     }
     RECT bounds;
-    if (IsIconic(feed->window) || IsHungAppWindow(feed->window) || !GetWindowRect(feed->window, &bounds)) {
+    if (IsIconic(window) || IsHungAppWindow(window) || !GetWindowRect(window, &bounds)) {
         return;
     }
     LONG width = bounds.right - bounds.left;
@@ -574,8 +474,8 @@ static void bh_window_capture(BhFeed *feed, BhWindowSurface *surface) {
         height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || !bh_window_surface_resize(surface, (uint32_t)width, (uint32_t)height)) {
         return;
     }
-    if (!PrintWindow(feed->window, surface->context, BH_PRINT_WINDOW_FULL_CONTENT)) {
-        bh_feed_report(feed, BH_SOURCE_STATE_UNAVAILABLE, HRESULT_FROM_WIN32(GetLastError()));
+    if (!PrintWindow(window, surface->context, BH_PRINT_WINDOW_FULL_CONTENT)) {
+        bh_publisher_report(publisher, BH_SOURCE_STATE_UNAVAILABLE, HRESULT_FROM_WIN32(GetLastError()), 0u);
         return;
     }
     GdiFlush();
@@ -589,37 +489,36 @@ static void bh_window_capture(BhFeed *feed, BhWindowSurface *surface) {
     memcpy(surface->previous, surface->pixels, count * sizeof(uint32_t));
     RECT visible = bounds;
     RECT frame;
-    if (bh_dwm_attribute(feed->window, BH_DWM_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame)) && frame.left >= bounds.left &&
+    if (bh_dwm_attribute(window, BH_DWM_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame)) && frame.left >= bounds.left &&
         frame.top >= bounds.top && frame.right <= bounds.right && frame.bottom <= bounds.bottom && frame.right > frame.left &&
         frame.bottom > frame.top) {
         visible = frame;
     }
     const uint32_t *start = surface->pixels + (size_t)(visible.top - bounds.top) * (size_t)width + (visible.left - bounds.left);
-    surface->published = bh_feed_publish(feed, (const uint8_t *)start, (uint32_t)width * 4u,
-                                         (uint32_t)(visible.right - visible.left), (uint32_t)(visible.bottom - visible.top));
+    surface->published = bh_publisher_pixels(publisher, (const uint8_t *)start, (uint32_t)width * 4u,
+                                             (uint32_t)(visible.right - visible.left), (uint32_t)(visible.bottom - visible.top));
     if (surface->published) {
-        bh_feed_report(feed, BH_SOURCE_STATE_ACTIVE, S_OK);
+        bh_publisher_report(publisher, BH_SOURCE_STATE_ACTIVE, S_OK, 0u);
     }
 }
 
-static unsigned __stdcall bh_window_feed_thread(void *argument) {
-    BhFeed *feed = (BhFeed *)argument;
+static bool bh_feed_wait(BhFeed *feed, uint64_t pause_ns) {
+    return bh_worker_wait(&feed->worker, atomic_load_explicit(&feed->active, memory_order_acquire) != 0u ? pause_ns : UINT64_MAX);
+}
+
+static void bh_window_feed_run(void *owner) {
+    BhFeed *feed = (BhFeed *)owner;
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    BhWindowSurface surface = {0};
-    surface.context = CreateCompatibleDC(NULL);
-    while (surface.context != NULL && bh_feed_wait(feed, feed->period_ms)) {
+    BhWindowSurface surface;
+    bh_window_surface_init(&surface);
+    while (surface.context != NULL && bh_feed_wait(feed, feed->period_ns)) {
         if (atomic_load_explicit(&feed->active, memory_order_acquire) != 0u) {
-            bh_window_capture(feed, &surface);
+            bh_window_capture(&feed->publisher, feed->window, &surface);
         } else {
             surface.published = false;
         }
     }
-    bh_window_surface_release(&surface);
-    if (surface.context != NULL) {
-        DeleteDC(surface.context);
-    }
-    bh_feed_release(feed);
-    return 0u;
+    bh_window_surface_destroy(&surface);
 }
 
 typedef struct BhCameraSession {
@@ -704,7 +603,7 @@ static HRESULT bh_camera_read_from(BhCameraSession *session, uint32_t width, uin
     return result;
 }
 
-static HRESULT bh_camera_open(const BhFeed *feed, BhCameraSession *session) {
+static HRESULT bh_camera_attach(const BhFeed *feed, BhCameraSession *session) {
     IMFAttributes *attributes = NULL;
     HRESULT result = MFCreateAttributes(&attributes, 2);
     if (SUCCEEDED(result)) {
@@ -784,244 +683,108 @@ static HRESULT bh_camera_pull(BhFeed *feed, BhCameraSession *session) {
     if (SUCCEEDED(result) && sample != NULL) {
         result = bh_camera_copy(session, sample);
         if (SUCCEEDED(result) &&
-            bh_feed_publish(feed, session->pixels, session->width * 4u, session->width, session->height)) {
-            bh_feed_report(feed, BH_SOURCE_STATE_ACTIVE, S_OK);
+            bh_publisher_pixels(&feed->publisher, session->pixels, session->width * 4u, session->width, session->height)) {
+            bh_publisher_report(&feed->publisher, BH_SOURCE_STATE_ACTIVE, S_OK, 0u);
         }
     }
     BH_RELEASE(sample);
     return result;
 }
 
-static unsigned __stdcall bh_camera_feed_thread(void *argument) {
-    BhFeed *feed = (BhFeed *)argument;
+static void bh_camera_feed_run(void *owner) {
+    BhFeed *feed = (BhFeed *)owner;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     BhCameraSession session = {0};
-    DWORD pause_ms = 0u;
-    while (bh_feed_wait(feed, pause_ms)) {
-        pause_ms = 0u;
+    uint64_t pause_ns = 0u;
+    while (bh_feed_wait(feed, pause_ns)) {
+        pause_ns = 0u;
         if (atomic_load_explicit(&feed->active, memory_order_acquire) == 0u) {
             bh_camera_close(&session);
-            bh_feed_blank(feed);
+            bh_publisher_blank(&feed->publisher);
             continue;
         }
-        HRESULT result = session.reader != NULL ? bh_camera_pull(feed, &session) : bh_camera_open(feed, &session);
+        HRESULT result = session.reader != NULL ? bh_camera_pull(feed, &session) : bh_camera_attach(feed, &session);
         if (FAILED(result)) {
             bh_camera_close(&session);
-            bh_feed_report(feed, BH_SOURCE_STATE_UNAVAILABLE, result);
-            pause_ms = (DWORD)(BH_CAPTURE_RETRY_NS / 1000000ull);
+            bh_publisher_report(&feed->publisher, BH_SOURCE_STATE_UNAVAILABLE, result, 0u);
+            pause_ns = BH_CAPTURE_RETRY_NS;
         }
     }
     bh_camera_close(&session);
     CoUninitialize();
-    bh_feed_release(feed);
-    return 0u;
 }
 
-static void bh_feed_destroy(BhFeed *feed) {
-    if (feed == NULL) {
-        return;
-    }
-    AcquireSRWLockExclusive(&feed->publish_lock);
-    feed->retired = true;
-    bh_common_mailbox_clear(feed->slot);
-    bh_gfx_release(feed->texture);
-    feed->texture = 0u;
-    ReleaseSRWLockExclusive(&feed->publish_lock);
-    if (feed->thread != NULL) {
-        SetEvent(feed->stop);
-        WaitForSingleObject(feed->thread, BH_FEED_CLOSE_TIMEOUT_MS);
-        CloseHandle(feed->thread);
-        feed->thread = NULL;
-    }
-    bh_feed_release(feed);
+static void bh_feed_dispose(void *owner) {
+    free(owner);
 }
 
-static BhFeed *bh_feed_create(const BhSourceDesc *desc) {
+static void bh_feed_destroy(void *impl) {
+    BhFeed *feed = (BhFeed *)impl;
+    bh_publisher_retire(&feed->publisher);
+    bh_worker_close(&feed->worker);
+}
+
+static void bh_feed_set_active(void *impl, bool active) {
+    BhFeed *feed = (BhFeed *)impl;
+    atomic_store_explicit(&feed->active, active ? 1u : 0u, memory_order_release);
+    bh_worker_wake(&feed->worker);
+}
+
+static BhFeed *bh_feed_create(const BhSourceDesc *desc, uint32_t slot, uint64_t handle, void (*run)(void *)) {
     BhFeed *feed = (BhFeed *)calloc(1, sizeof(BhFeed));
-    if (feed == NULL) {
+    if (feed == NULL || !bh_worker_init(&feed->worker, feed, run, bh_feed_dispose)) {
+        free(feed);
+        bh_common_set_error("source could not be created");
         return NULL;
     }
-    feed->kind = desc->kind;
-    feed->slot = BH_MAX_SOURCES;
-    atomic_store_explicit(&feed->owners, 1, memory_order_relaxed);
+    bh_publisher_init(&feed->publisher, slot, handle, BH_TEXTURE_OPAQUE);
     atomic_store_explicit(&feed->active, 1u, memory_order_relaxed);
-    InitializeSRWLock(&feed->publish_lock);
-    feed->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
-    feed->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
-    feed->period_ms = desc->fps_num != 0u && desc->fps_den != 0u
-                          ? (DWORD)(1000ull * desc->fps_den / desc->fps_num)
-                          : BH_FEED_DEFAULT_PERIOD_MS;
-    feed->period_ms = feed->period_ms != 0u ? feed->period_ms : 1u;
+    feed->period_ns = desc->fps_num != 0u && desc->fps_den != 0u ? 1000000000ull * desc->fps_den / desc->fps_num
+                                                                  : BH_FEED_DEFAULT_PERIOD_NS;
+    feed->period_ns = feed->period_ns != 0u ? feed->period_ns : BH_FEED_DEFAULT_PERIOD_NS;
     feed->wanted_width = desc->w;
     feed->wanted_height = desc->h;
-    if (feed->stop == NULL || feed->wake == NULL) {
-        bh_feed_release(feed);
+    return feed;
+}
+
+static void *bh_feed_start(BhFeed *feed) {
+    if (!bh_worker_start(&feed->worker)) {
+        bh_feed_destroy(feed);
+        bh_common_set_error("capture thread could not start");
         return NULL;
     }
     return feed;
 }
 
-static uint64_t bh_source_open_feed(const BhSourceDesc *desc) {
-    BhFeed *feed = bh_feed_create(desc);
+static void *bh_window_open(const BhSourceDesc *desc, const uint8_t *config, size_t config_len, uint32_t slot, uint64_t handle) {
+    (void)config;
+    (void)config_len;
+    if (desc->device == 0u || !IsWindow((HWND)(uintptr_t)desc->device)) {
+        bh_common_set_error("window was not found");
+        return NULL;
+    }
+    BhFeed *feed = bh_feed_create(desc, slot, handle, bh_window_feed_run);
     if (feed == NULL) {
-        bh_common_set_error("source could not be created");
-        return 0u;
+        return NULL;
     }
-    if (desc->kind == BH_SRC_WINDOW) {
-        feed->window = (HWND)(uintptr_t)desc->device;
-        if (desc->device == 0u || !IsWindow(feed->window)) {
-            bh_common_set_error("window was not found");
-            bh_feed_release(feed);
-            return 0u;
-        }
-    } else if (!bh_camera_find(desc->device, feed->camera_link)) {
+    feed->window = (HWND)(uintptr_t)desc->device;
+    return bh_feed_start(feed);
+}
+
+static void *bh_camera_open(const BhSourceDesc *desc, const uint8_t *config, size_t config_len, uint32_t slot, uint64_t handle) {
+    (void)config;
+    (void)config_len;
+    BhFeed *feed = bh_feed_create(desc, slot, handle, bh_camera_feed_run);
+    if (feed == NULL) {
+        return NULL;
+    }
+    if (!bh_camera_find(desc->device, feed->camera_link)) {
         bh_common_set_error("camera was not found");
-        bh_feed_release(feed);
-        return 0u;
+        bh_feed_destroy(feed);
+        return NULL;
     }
-    BhSource *source = (BhSource *)calloc(1, sizeof(BhSource));
-    if (source == NULL) {
-        bh_feed_release(feed);
-        return 0u;
-    }
-    source->feed = feed;
-    source->slot = bh_source_slot_reserve();
-    feed->slot = source->slot;
-    if (source->slot >= BH_MAX_SOURCES) {
-        bh_common_set_error("all source slots are in use");
-        bh_source_destroy(source);
-        return 0u;
-    }
-    uint64_t handle = bh_handle_add(BH_HANDLE_SOURCE, source);
-    if (handle == 0u) {
-        bh_source_destroy(source);
-        return 0u;
-    }
-    feed->handle = handle;
-    atomic_store_explicit(&feed->owners, 2, memory_order_relaxed);
-    feed->thread = (HANDLE)_beginthreadex(NULL, 0, desc->kind == BH_SRC_WINDOW ? bh_window_feed_thread : bh_camera_feed_thread,
-                                          feed, 0, NULL);
-    if (feed->thread == NULL) {
-        atomic_store_explicit(&feed->owners, 1, memory_order_relaxed);
-        bh_source_close(handle);
-        bh_common_set_error("capture thread could not start");
-        return 0u;
-    }
-    return handle;
+    return bh_feed_start(feed);
 }
 
-uint64_t bh_source_add_web(void *view, uint32_t *slot_out) {
-    BhSource *source = (BhSource *)calloc(1, sizeof(BhSource));
-    if (source == NULL) {
-        return 0u;
-    }
-    source->slot = bh_source_slot_reserve();
-    if (source->slot >= BH_MAX_SOURCES) {
-        bh_common_set_error("all source slots are in use");
-        free(source);
-        return 0u;
-    }
-    source->web_view = view;
-    uint64_t handle = bh_handle_add(BH_HANDLE_SOURCE, source);
-    if (handle == 0u) {
-        bh_source_slot_release(source->slot);
-        free(source);
-        return 0u;
-    }
-    *slot_out = source->slot;
-    return handle;
-}
-
-uint64_t bh_source_open(const BhSourceDesc *desc, const uint8_t *config, size_t config_len) {
-    (void)config;
-    (void)config_len;
-    if (desc == NULL || (desc->kind != BH_SRC_DISPLAY && desc->kind != BH_SRC_WINDOW && desc->kind != BH_SRC_CAMERA)) {
-        bh_common_set_error("only display, window and camera sources are implemented on windows yet");
-        return 0u;
-    }
-    if (!bh_gfx_ensure_device()) {
-        return 0u;
-    }
-    if (desc->kind != BH_SRC_DISPLAY) {
-        return bh_source_open_feed(desc);
-    }
-    BhSource *source = (BhSource *)calloc(1, sizeof(BhSource));
-    BhCapture *capture = (BhCapture *)calloc(1, sizeof(BhCapture));
-    if (source == NULL || capture == NULL) {
-        free(source);
-        free(capture);
-        return 0u;
-    }
-    source->capture = capture;
-    source->slot = bh_source_slot_reserve();
-    capture->slot = source->slot;
-    capture->output = bh_capture_find_output(desc->device);
-    if (source->slot >= BH_MAX_SOURCES || capture->output == NULL) {
-        bh_common_set_error(capture->output == NULL ? "no desktop output on the compositing GPU" : "all source slots are in use");
-        bh_source_destroy(source);
-        return 0u;
-    }
-    uint64_t handle = bh_handle_add(BH_HANDLE_SOURCE, source);
-    if (handle == 0u) {
-        bh_source_destroy(source);
-        return 0u;
-    }
-    capture->handle = handle;
-    capture->active = true;
-    AcquireSRWLockExclusive(&g_capture_lock);
-    g_captures[capture->slot] = capture;
-    ReleaseSRWLockExclusive(&g_capture_lock);
-    return handle;
-}
-
-uint32_t bh_source_update(uint64_t source, const uint8_t *config, size_t config_len) {
-    (void)config;
-    (void)config_len;
-    return bh_handle_get(source, BH_HANDLE_SOURCE) != NULL ? 1u : 0u;
-}
-
-uint32_t bh_source_active(uint64_t source_handle, uint32_t active) {
-    BhSource *source = (BhSource *)bh_handle_get(source_handle, BH_HANDLE_SOURCE);
-    if (source == NULL) {
-        return 0u;
-    }
-    if (source->capture != NULL) {
-        AcquireSRWLockExclusive(&g_capture_lock);
-        source->capture->active = active != 0u;
-        if (!source->capture->active) {
-            BH_RELEASE(source->capture->duplication);
-        }
-        ReleaseSRWLockExclusive(&g_capture_lock);
-    }
-    if (source->feed != NULL) {
-        atomic_store_explicit(&source->feed->active, active != 0u ? 1u : 0u, memory_order_release);
-        SetEvent(source->feed->wake);
-    }
-    return 1u;
-}
-
-void bh_source_close(uint64_t source_handle) {
-    BhSource *source = (BhSource *)bh_handle_take(source_handle, BH_HANDLE_SOURCE);
-    if (source != NULL) {
-        bh_source_destroy(source);
-    }
-}
-
-void bh_sources_close_all(void) {
-    BhSource *source = NULL;
-    while ((source = (BhSource *)bh_handle_take_any(BH_HANDLE_SOURCE, NULL)) != NULL) {
-        bh_source_destroy(source);
-    }
-}
-
-uint64_t bh_sources_latch(BhSourceFrame *frames, size_t cap) {
-    AcquireSRWLockExclusive(&g_capture_lock);
-    for (uint32_t i = 0; i < BH_MAX_SOURCES; ++i) {
-        if (g_captures[i] != NULL) {
-            bh_capture_poll(g_captures[i]);
-        }
-    }
-    ReleaseSRWLockExclusive(&g_capture_lock);
-    bh_web_tick_all(bh_now_ns());
-    return bh_common_mailbox_latch_all(frames, cap);
-}
+const BhSourceProvider bh_window_provider = {bh_window_open, bh_feed_destroy, NULL, bh_feed_set_active, NULL};
+const BhSourceProvider bh_camera_provider = {bh_camera_open, bh_feed_destroy, NULL, bh_feed_set_active, NULL};
