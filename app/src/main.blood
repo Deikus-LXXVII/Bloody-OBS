@@ -672,9 +672,7 @@ priv fn load_web_engine(engine: u32) -> bool needs { bobs.port.Web } {
 }
 
 fn load_web_engines() -> bool needs { bobs.port.Web } {
-    let servo_loaded = load_web_engine(bobs.hostabi.ENGINE_SERVO)
-    let _ = load_web_engine(bobs.hostabi.ENGINE_CHROME)
-    servo_loaded
+    load_web_engine(bobs.hostabi.ENGINE_SERVO)
 }
 
 priv fn record_to_file(path: str, frames: u64, width: u32, height: u32, format: bobs.doc.RecordFormat, codec: bobs.mux.VideoCodec) -> RecordReport needs { bobs.host.Sys, bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx, bobs.port.Encoders, bobs.port.Packets, std.sys.Fs } fails { AppError } {
@@ -771,6 +769,7 @@ pub struct LiveSource {
     pub active: bool
     signature: str
     refusal_shown: bool = false
+    frame_wait: FrameWait = FrameWait {}
 }
 
 priv enum CaptureRequest {
@@ -1023,6 +1022,13 @@ priv fn source_is_active(doc: bobs.doc.Document, source: bobs.base.SourceId) -> 
     false
 }
 
+priv fn source_is_active_for(doc: bobs.doc.Document, source: bobs.base.SourceId, view: Option<bobs.compose.ProjectorView>) -> bool {
+    if view is .Some(shown) && view_shows(doc, shown, source) {
+        return true
+    }
+    source_is_active(doc, source)
+}
+
 @derive(Copy)
 priv struct SourceLifecycle {
     restart_on_activate: bool = false
@@ -1106,7 +1112,7 @@ pub fn SourceSet.update_image_path(mut set: SourceSet, source: bobs.base.SourceI
     false
 }
 
-pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.base.Os, servo_installed: bool, mut bindings: Vec<bobs.compose.SourceBinding>) -> SourceChange needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
+pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Option<bobs.compose.ProjectorView>, os: bobs.base.Os, servo_installed: bool, mut bindings: Vec<bobs.compose.SourceBinding>) -> SourceChange needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
     let change = SourceChange { changed: false, refused: false }
     let kept: Vec<LiveSource> = []
     for live in set.open {
@@ -1119,9 +1125,9 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.
                 let signature = signature_of(request)
                 let tag = kind_tag_of(request)
                 if signature == live.signature && tag == live.kind_tag {
-                    kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature: live.signature.clone(), refusal_shown: live.refusal_shown })
+                    kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature: live.signature.clone(), refusal_shown: live.refusal_shown, frame_wait: live.frame_wait })
                 } else if tag == live.kind_tag && is_updatable_kind(tag) && live.handle.raw != 0u64 && bobs.port.Sources.update(live.handle, config_of(request)) {
-                    kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature })
+                    kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature, frame_wait: live.frame_wait })
                     change.changed = true
                 } else {
                     if live.handle.raw != 0u64 {
@@ -1147,7 +1153,7 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.
             continue
         }
         let live = LiveSource { source: source.id, handle: bobs.port.Handle { raw: 0u64 }, kind_tag: kind_tag_of(request), active: false, signature: signature_of(request) }
-        if !source_lifecycle(doc, source.id).opens_on_activate || source_is_active(doc, source.id) {
+        if !source_lifecycle(doc, source.id).opens_on_activate || source_is_active_for(doc, source.id, view) {
             open_live(mut live, request, os, mut change)
         }
         set.open.push(live)
@@ -1155,7 +1161,7 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.
     bindings.clear()
     for index in 0u64..set.open.len() {
         let source = set.open[index].source
-        let wanted_active = source_is_active(doc, source)
+        let wanted_active = source_is_active_for(doc, source, view)
         let lifecycle = source_lifecycle(doc, source)
         let is_open = set.open[index].handle.raw != 0u64
         if !wanted_active && (lifecycle.closes_on_deactivate || (lifecycle.opens_on_activate && !is_open)) {
@@ -1177,7 +1183,7 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.
             if set.open[index].active != wanted_active {
                 let _ = bobs.port.Sources.set_active(handle, wanted_active)
                 set.open[index].active = wanted_active
-                if wanted_active && lifecycle.restart_on_activate {
+                if lifecycle.restart_on_activate && source_is_active(doc, source) {
                     let _ = bobs.port.Sources.update(handle, media_restart_config())
                 }
             }
@@ -1203,6 +1209,7 @@ pub struct Desktop {
     pub held: HeldStrips
     pub passive_audio: Vec<PassiveAudio>
     pub audio_apps: Vec<ResolvedApp> = []
+    audio_apps_rev: Option<u64> = .None
 }
 
 pub fn Desktop.new(move shell: bobs.shell.ShellState) -> Desktop {
@@ -1753,6 +1760,7 @@ pub struct Stage {
     unfit: bool
     targets_published: bool
     rebind_due: bool
+    shot_view: Option<bobs.compose.ProjectorView> = .None
 }
 
 priv fn create_canvas(width: u32, height: u32) -> u64 needs { bobs.port.Gfx } fails { bobs.port.HostError } {
@@ -1885,7 +1893,7 @@ fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.
     let redraw = false
     if state.doc.rev != stage.published_rev || stage.rebind_due {
         stage.rebind_due = false
-        let change = stage.sources.reconcile(state.doc, os, servo_installed, mut stage.bindings)
+        let change = stage.sources.reconcile(state.doc, stage.shot_view, os, servo_installed, mut stage.bindings)
         if change.refused {
             state.status_notice = "A source could not be opened"
             redraw = true
@@ -1974,7 +1982,7 @@ priv fn audio_worker(link: AudioLink, policy: bobs.studio.SafeModePolicy) -> boo
     audio_thread(link, policy)
 }
 
-priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, audio: AudioLink, mut desktop: Desktop, mut manager: OutputManager, mut control: ControlRuntime, mut store: SettingsStore, desk: Shared<CaptureDesk>, mut filters: FxCache, mut safety: SafetySession, mut events: HostEvents, places: OutputPlaces, os: bobs.base.Os, servo_installed: bool) needs { bobs.port.Devices, bobs.port.Events, bobs.port.Hotkeys, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx, bobs.port.Encoders, bobs.port.Packets, bobs.port.VirtualCam, bobs.port.Snapshots, bobs.port.Telemetry, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { AppError } {
+priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, audio: AudioLink, mut desktop: Desktop, mut manager: OutputManager, mut control: ControlRuntime, mut store: SettingsStore, desk: Shared<CaptureDesk>, remux: RemuxLink, mut filters: FxCache, mut safety: SafetySession, mut events: HostEvents, places: OutputPlaces, os: bobs.base.Os, servo_installed: bool) needs { bobs.port.Devices, bobs.port.Events, bobs.port.Hotkeys, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx, bobs.port.Encoders, bobs.port.Packets, bobs.port.VirtualCam, bobs.port.Snapshots, bobs.port.Telemetry, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { AppError } {
     let runner = ui.app.Runner.open<ui.app.Main, bobs.shell.ShellMsg>()
     defer runner.close()
     runner.wake_now()
@@ -2013,8 +2021,12 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             std.time.wall_ns() / 1_000_000_000i64,
             pages,
             { mut shown, request => try run_output(mut marks, mut shown, mut manager, audio, places, now_ns, request) },
-            { mut shown, request => try stage.shoot(mut shown.shell, request, link, control_loop, desk, os, servo_installed) }
+            { mut shown, request => try stage.shoot(mut shown.shell, request, link, control_loop, desk, os, servo_installed) },
+            { input, output => remux.start(input, output) }
         ) {
+            redraw = true
+        }
+        if show_finished_remux(remux, mut desktop.shell) {
             redraw = true
         }
         if desktop.edits != edits_before {
@@ -2099,6 +2111,8 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             CONTROL_WAIT_MS
         } else if events.needs_polling(stage.sources) {
             EVENT_WAIT_MS
+        } else if remux.is_busy() {
+            EVENT_WAIT_MS
         } else if !desktop.shell.meters.is_empty() {
             METER_WAIT_MS
         } else if stage.sources.awaits_targets(desktop.shell.doc) || follows_audio_apps(desktop.shell.doc) {
@@ -2106,7 +2120,7 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         } else {
             ui.app.DEFAULT_IDLE_WAIT_MS
         }
-        runner.set_idle_wait_ms(std.num.min(wait_ms, size_watch_ms(stage.sources, desk) ?? wait_ms))
+        runner.set_idle_wait_ms(std.num.min(wait_ms, size_watch_ms(mut stage.sources, desk, now_ns) ?? wait_ms))
     }
     if stage.preview is .Some(preview) {
         bobs.port.Preview.close(preview)
@@ -2254,7 +2268,9 @@ priv fn report_screenshot(path: str, collection: str) -> u8 needs { bobs.port.De
     try {
         start_host()?
         defer bobs.host.Sys.shutdown()
-        save_scene_shot(path, collection)?
+        provide { bobs.port.Web.ChromeOnDemand } {
+            save_scene_shot(path, collection)?
+        }
         0u8
     } catch {
         AppError { stage } => {
@@ -2313,6 +2329,7 @@ priv fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.
     let desk = CaptureDesk.open()
     defer Shared.release(move desk)
     let audio = AudioLink.new()
+    let remux = RemuxLink.new()
     let platform = match os {
         .MacOs => "macos"
         .Windows => "windows"
@@ -2338,11 +2355,14 @@ priv fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.
     let rendered = scope {
         let render = fork { render_thread(link, control_loop, desk) }
         let mixing = fork { audio_worker(audio, audio_policy) }
-        let driven = try drive_window(mut stage, link, control_loop, audio, mut desktop, mut manager, mut control, mut store, desk, mut filters, mut safety, mut events, places, os, servo_installed)
+        let remuxing = fork { remux_worker(remux) }
+        let driven = try drive_window(mut stage, link, control_loop, audio, mut desktop, mut manager, mut control, mut store, desk, remux, mut filters, mut safety, mut events, places, os, servo_installed)
         control_loop.request_stop()
         audio.stop.store(true, .Release)
+        remux.stop_accepting()
         let finished = render.join_ok()
         let _ = mixing.join_ok()
+        remuxing.join_ok()
         if driven is .Err(refused) {
             refusal = refused.stage.clone()
         }
@@ -2353,6 +2373,10 @@ priv fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.
     }
     manager.note_pushed_audio(audio.pushed_pts_ns.load(.Acquire))
     audio.close()
+    while remux.take_notice() is .Some(notice) {
+        std.sys.Stdio.eprintln("bloody-obs: $notice")
+    }
+    remux.close()
     for notice in manager.close() {
         std.sys.Stdio.eprintln("bloody-obs: $notice")
     }
@@ -2437,7 +2461,7 @@ priv fn write_new_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { AppE
 
 pub fn remux_file_with_limit(input: str, output: str, max_bytes: u64) -> RemuxSummary needs { std.sys.Fs } fails { AppError } {
     let data = try {
-        std.sys.Fs.read_regular_bounded(input, max_bytes)?
+        std.sys.Fs.read_regular_bounded_nofollow(input, max_bytes)?
     } catch {
         std.sys.IoError { kind, .. } => {
             if kind is .Invalid || kind is .IsDir {
@@ -2496,7 +2520,9 @@ priv fn report_desktop(options: WindowOptions) -> u8 needs { bobs.port.Devices, 
     try {
         start_host()?
         defer bobs.host.Sys.shutdown()
-        run_window(options)?
+        provide { bobs.port.Web.ChromeOnDemand } {
+            run_window(options)?
+        }
         0u8
     } catch {
         AppError { stage } => {
