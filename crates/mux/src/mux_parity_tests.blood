@@ -804,3 +804,441 @@ test "audio buffered past the pause point is discarded without corrupting later 
     }
     assert table_duration(track_of(out.view_of(), 0u64)) == 60_000u64
 }
+
+priv const SECOND_NS: i64 = 1_000_000_000i64
+priv const FLAC_16_BIT_FRAME: [u8; 8] = [0xffu8, 0xf8u8, 0xcau8, 0x18u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+priv const FLAC_24_BIT_FRAME: [u8; 8] = [0xffu8, 0xf8u8, 0xcau8, 0x1cu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+priv const OPUS_PACKET: [u8; 3] = [0xfcu8, 0x01u8, 0x02u8]
+
+priv fn refused_as(outcome: Result<(), MuxError>, kind: MuxErrorKind) -> bool {
+    match outcome {
+        .Ok(_) => false
+        .Err(refused) => refused.kind == kind
+    }
+}
+
+priv fn audio_of(codec: AudioCodec) -> Option<AudioConfig> {
+    Option<AudioConfig>.Some(AudioConfig { codec })
+}
+
+priv fn publishing_session(mut sent: std.bytes.Bytes) -> RtmpSession fails { MuxError } {
+    let session = test_session()
+    session.start(0u32, 7u64, mut sent)
+    let greeting = server_handshake()
+    session.receive(greeting.view_of(), mut sent)?
+    let reply = std.bytes.Bytes.new()
+    server_command(mut reply, "_result", 1.0, 0.0, "status", "NetConnection.Connect.Success")?
+    server_command(mut reply, "_result", 4.0, 1.0, "", "")?
+    server_command(mut reply, "onStatus", 0.0, 0.0, "status", "NetStream.Publish.Start")?
+    session.receive(reply.view_of(), mut sent)?
+    assert session.state() == RtmpState.Publishing
+    sent.clear()
+    session
+}
+
+test "legacy flv and rtmp refuse non aac audio before writing a single byte" {
+    let body = std.bytes.Bytes.new()
+    let key = access_unit(0u64, GROUP)
+    for codec in [AudioCodec.Opus, AudioCodec.Flac, AudioCodec.Pcm16] {
+        let packager = FlvPackager.new(test_video(), audio_of(codec))
+        let _ = packager.video_body(key.view_of(), 0i64, 0i64, mut body)?
+        let early = try packager.audio_body(OPUS_PACKET, 0i64, mut body)
+        assert early.is_err()
+
+        let muxer = FlvMuxer.new(test_video(), audio_of(codec))
+        let out = std.bytes.Bytes.new()
+        assert refused_as(try muxer.push_video(key.view_of(), 0i64, 0i64, mut out), MuxErrorKind.UnsupportedAudioConfig)
+        assert refused_as(try muxer.push_video(key.view_of(), FRAME_NS, FRAME_NS, mut out), MuxErrorKind.UnsupportedAudioConfig)
+        assert out.is_empty()
+
+        let sent = std.bytes.Bytes.new()
+        let session = publishing_session(mut sent)?
+        let live = FlvPackager.new(test_video(), audio_of(codec))
+        assert refused_as(try session.publish_video(mut live, key.view_of(), 0i64, 0i64, mut sent), MuxErrorKind.UnsupportedAudioConfig)
+        assert refused_as(try session.publish_audio(live, OPUS_PACKET, 0i64, mut sent), MuxErrorKind.UnsupportedAudioConfig)
+        assert sent.is_empty()
+
+        let metadata = std.bytes.Bytes.new()
+        push_metadata(mut metadata, test_video(), audio_of(codec))
+        let label = std.bytes.of_str("audiocodecid")
+        assert find_bytes(metadata.view_of(), label.view_of(), 0u64) == metadata.len()
+    }
+}
+
+test "a zero sample rate is refused on every recording path instead of dividing by zero" {
+    let broken = Option<AudioConfig>.Some(AudioConfig { sample_rate: 0u32, priming_samples: 1_024u32 })
+    let key = access_unit(0u64, GROUP)
+    let out = std.bytes.Bytes.new()
+
+    let fragmented = Fmp4Muxer.new(test_video(), broken)
+    assert refused_as(try fragmented.push_video(key.view_of(), 0i64, 0i64), MuxErrorKind.UnsupportedAudioConfig)
+    assert refused_as(try fragmented.push_audio(silent_aac_frame(), 0i64), MuxErrorKind.UnsupportedAudioConfig)
+    fragmented.finish(mut out)?
+
+    let matroska = MkvMuxer.new(test_video(), broken)
+    matroska.request_split()
+    let pushed = try matroska.push_video(key.view_of(), 0i64, 0i64, mut out)
+    assert pushed.is_err()
+    assert refused_as(try matroska.push_audio(silent_aac_frame(), 0i64, mut out), MuxErrorKind.UnsupportedAudioConfig)
+    let patches = matroska.finalize(mut out)?
+    assert patches.is_empty()
+
+    let hybrid = HybridMp4Muxer.new(test_video(), broken)
+    hybrid.request_split()
+    let admitted = try hybrid.push_video(key.view_of(), 0i64, 0i64, mut out)
+    assert admitted.is_err()
+    assert refused_as(try hybrid.push_audio(silent_aac_frame(), 0i64), MuxErrorKind.UnsupportedAudioConfig)
+    let closed = hybrid.finalize(mut out)?
+    assert closed.is_empty() && out.is_empty()
+}
+
+priv fn hevc_sequence(extra_layers: u64, luma_extra: u64) -> Vec<u8> {
+    let writer = BitWriter {}
+    write_bits(mut writer, 0u64, 4u64)
+    write_bits(mut writer, extra_layers, 3u64)
+    write_bits(mut writer, 1u64, 1u64)
+    write_bits(mut writer, 0x0160u64, 16u64)
+    write_bits(mut writer, 0u64, 40u64)
+    write_bits(mut writer, 0u64, 40u64)
+    if extra_layers > 0u64 {
+        write_bits(mut writer, 0u64, 16u64)
+    }
+    write_ue(mut writer, 0u64)
+    write_ue(mut writer, 1u64)
+    write_ue(mut writer, 64u64)
+    write_ue(mut writer, 48u64)
+    write_bits(mut writer, 0u64, 1u64)
+    write_ue(mut writer, luma_extra)
+    write_ue(mut writer, luma_extra)
+    finish_payload(mut writer)
+    let unit = nal_unit(0x42u8, writer.bytes.view_of())
+    let framed: Vec<u8> = [0x42u8, 0x01u8]
+    for index in 1u64..unit.len() {
+        framed.push(unit[index])
+    }
+    framed
+}
+
+priv fn hevc_key_with(sequence: [u8]) -> std.bytes.Bytes {
+    let slice: [u8; 4] = [0x28u8, 0x01u8, 0xafu8, 0x11u8]
+    annex_b([bytes_of(X265_VPS), bytes_of(sequence), bytes_of(X265_PPS), bytes_of(slice)])
+}
+
+priv fn first_push(video: VideoConfig, unit: [u8]) -> Result<(), MuxError> {
+    let muxer = Fmp4Muxer.new(video, Option<AudioConfig>.None)
+    try muxer.push_video(unit, 0i64, 0i64)
+}
+
+test "hevc sequence headers outside the h265 layer and bit depth limits are refused" {
+    for accepted in [hevc_sequence(0u64, 0u64), hevc_sequence(6u64, 7u64)] {
+        let unit = hevc_key_with(accepted.view_of())
+        assert first_push(hevc_config(), unit.view_of()).is_ok()
+    }
+    for rejected in [hevc_sequence(7u64, 0u64), hevc_sequence(0u64, 8u64)] {
+        let unit = hevc_key_with(rejected.view_of())
+        assert refused_as(first_push(hevc_config(), unit.view_of()), MuxErrorKind.MalformedParameterSets)
+    }
+}
+
+test "malformed sequence headers fail on the first push rather than at finish" {
+    let high_profile_stub: [u8; 3] = [0x67u8, 100u8, 0u8]
+    let picture = picture_set()
+    let slice = keyframe_slice()
+    let avc = annex_b([bytes_of(high_profile_stub), bytes_of(picture.view_of()), bytes_of(slice.view_of())])
+    assert refused_as(first_push(test_video(), avc.view_of()), MuxErrorKind.MalformedParameterSets)
+
+    let hevc_stub: [u8; 4] = [0x42u8, 0x01u8, 0x01u8, 0x02u8]
+    let hevc = hevc_key_with(hevc_stub)
+    assert refused_as(first_push(hevc_config(), hevc.view_of()), MuxErrorKind.MalformedParameterSets)
+
+    let av1_stub: [u8; 3] = [0x0au8, 0x01u8, 0x00u8]
+    let av1 = bytes_of(av1_stub)
+    av1.push_bytes(AV1_KEY_FRAME_OBU)
+    assert refused_as(first_push(av1_config(), av1.view_of()), MuxErrorKind.MalformedParameterSets)
+}
+
+test "an av1 delayed random access unit opens the recording as a sync sample" {
+    let hidden_key: [u8; 6] = [0x32u8, 0x04u8, 0x00u8, 0x00u8, 0xaau8, 0xbbu8]
+    let unit = bytes_of(SVT_SEQUENCE_OBU)
+    unit.push_bytes(hidden_key)
+    let packager = FlvPackager.new(av1_config(), Option<AudioConfig>.None)
+    let body = std.bytes.Bytes.new()
+    let packet = packager.video_body(unit.view_of(), 0i64, 0i64, mut body)?
+    assert packet.keyframe && packet.opens_stream
+}
+
+test "opus declares its roll group without pre-skip and on every split segment" {
+    let fragmented = Fmp4Muxer.new(test_video(), audio_of(AudioCodec.Opus))
+    let out = std.bytes.Bytes.new()
+    let key = access_unit(0u64, GROUP)
+    fragmented.push_video(key.view_of(), 0i64, 0i64)?
+    fragmented.push_audio(OPUS_PACKET, 0i64)?
+    fragmented.finish(mut out)?
+    assert has_box(out.view_of(), "sgpd") && has_box(out.view_of(), "sbgp")
+
+    let audio = Option<AudioConfig>.Some(AudioConfig { codec: AudioCodec.Opus, priming_samples: 312u32 })
+    let hybrid = HybridMp4Muxer.new(test_video(), audio)
+    let file = std.bytes.Bytes.new()
+    for index in 0u64..20u64 {
+        if index == 10u64 {
+            hybrid.request_split()
+        }
+        let unit = access_unit(index, GROUP)
+        if hybrid.push_video(unit.view_of(), frame_time(index), frame_time(index), mut file)? is .Some(finished) {
+            apply_patches(mut file, finished.patches)
+            assert has_box(track_of(file.view_of(), 1u64), "sgpd")
+            file.clear()
+        }
+        hybrid.push_audio(OPUS_PACKET, frame_time(index))?
+    }
+    apply_patches(mut file, hybrid.finalize(mut file)?)
+    let tail = track_of(file.view_of(), 1u64)
+    assert has_box(tail, "sgpd") && has_box(tail, "sbgp")
+}
+
+test "a fragment flushed just before a split leaves later audio for the next segment" {
+    let muxer = HybridMp4Muxer.new(test_video(), test_audio())
+    let out = std.bytes.Bytes.new()
+    for index in 0u64..20u64 {
+        let unit = access_unit(index, GROUP)
+        let _ = muxer.push_video(unit.view_of(), frame_time(index), frame_time(index), mut out)?
+    }
+    let audio_count: u64 = 36u64
+    for index in 0u64..audio_count {
+        let frame = tagged_frame(index)
+        muxer.push_audio(frame.view_of(), audio_time(index))?
+    }
+    muxer.flush_fragment(mut out)?
+    muxer.request_split()
+    let unit = access_unit(20u64, GROUP)
+    let first = std.bytes.Bytes.new()
+    let finished = muxer.push_video(unit.view_of(), frame_time(20u64), frame_time(20u64), mut out)?
+    assert finished.is_some()
+    if finished is .Some(segment) {
+        apply_patches(mut out, segment.patches)
+    }
+    first.push_bytes(out.view_of())
+    out.clear()
+    apply_patches(mut out, muxer.finalize(mut out)?)
+    let head = indexed_samples(first.view_of(), 1u64)
+    let tail = indexed_samples(out.view_of(), 1u64)
+    assert head.len() == 32u64 && tail.len() == audio_count - 32u64
+    let boundary = tagged_frame(32u64)
+    assert same_bytes(tail[0u64].view_of(), boundary.view_of())
+}
+
+priv const DECODE_ORDER: [u64; 10] = [0u64, 3u64, 1u64, 2u64, 6u64, 4u64, 5u64, 9u64, 7u64, 8u64]
+
+priv fn feed_reordered(mut muxer: HybridMp4Muxer, mut out: std.bytes.Bytes, from: u64, to: u64) fails { MuxError } {
+    for index in from..to {
+        let shown = index / GROUP * GROUP + DECODE_ORDER[index % GROUP]
+        let unit = access_unit(index, GROUP)
+        let _ = muxer.push_video(unit.view_of(), frame_time(index), frame_time(shown + 2u64), mut out)?
+    }
+}
+
+test "resuming a reordered stream never squeezes decode times or puts presentation before decode" {
+    let muxer = HybridMp4Muxer.new(test_video(), Option<AudioConfig>.None)
+    let out = std.bytes.Bytes.new()
+    feed_reordered(mut muxer, mut out, 0u64, 14u64)?
+    muxer.pause(frame_time(14u64))
+    feed_reordered(mut muxer, mut out, 14u64, 25u64)?
+    muxer.resume(frame_time(28u64))
+    feed_reordered(mut muxer, mut out, 25u64, 40u64)?
+    apply_patches(mut out, muxer.finalize(mut out)?)
+    let trak = track_of(out.view_of(), 0u64)
+    let durations = box_body(trak, "stts")
+    for entry in 0u64..read_u32(durations, 4u64) {
+        assert read_u32(durations, 12u64 + entry * 8u64) >= 2_999u64
+    }
+    let compositions = box_body(trak, "ctts")
+    for entry in 0u64..read_u32(compositions, 4u64) {
+        assert read_u32(compositions, 12u64 + entry * 8u64) < 0x8000_0000u64
+    }
+    assert indexed_samples(out.view_of(), 0u64).len() > 20u64
+}
+
+test "matroska cues only point at clusters that open on a keyframe" {
+    let muxer = MkvMuxer.new(test_video(), Option<AudioConfig>.None)
+    let out = std.bytes.Bytes.new()
+    for index in 0u64..90u64 {
+        let unit = access_unit(index, 40u64)
+        let at = index.to_i64() * SECOND_NS
+        let _ = muxer.push_video(unit.view_of(), at, at, mut out)?
+    }
+    apply_patches(mut out, muxer.finalize(mut out)?)
+    let data = out.view_of()
+    let segment = segment_of(data)
+    let clusters = children(data, segment.body, segment.end, 0x1F43_B675u64)
+    let cues = children(data, segment.body, segment.end, 0x1C53_BB6Bu64)
+    let points = children(data, cues[0u64].body, cues[0u64].end, 0xBBu64)
+    assert clusters.len() > 3u64 && points.len() == 3u64
+    for index in 0u64..points.len() {
+        assert unsigned(data, first_child(data, points[index], 0xB3u64)) == index * 40_000u64
+        let positions = first_child(data, points[index], 0xB7u64)
+        let target = element_at(data, segment.body + unsigned(data, first_child(data, positions, 0xF1u64)))
+        let block = children(data, target.body, target.end, 0xA3u64)
+        assert data[block[0u64].body + 3u64] == 0x80u8
+    }
+}
+
+test "flac frames with oversized blocks or unknown depth are refused" {
+    let oversized: [u8; 8] = [0xffu8, 0xf8u8, 0x7au8, 0x18u8, 0x00u8, 0xffu8, 0xffu8, 0x00u8]
+    let inherited: [u8; 8] = [0xffu8, 0xf8u8, 0xcau8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let reserved: [u8; 8] = [0xffu8, 0xf8u8, 0xcau8, 0x16u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let muxer = Fmp4Muxer.new(test_video(), audio_of(AudioCodec.Flac))
+    for frame in [oversized, inherited, reserved] {
+        assert refused_as(try muxer.push_audio(frame, 0i64), MuxErrorKind.UnsupportedAudioConfig)
+    }
+    muxer.push_audio(FLAC_16_BIT_FRAME, 0i64)?
+}
+
+priv fn stream_info_bits(data: [u8]) -> u64 {
+    let magic = std.bytes.of_str("fLaC")
+    let marker = find_bytes(data, magic.view_of(), 0u64)
+    assert marker < data.len()
+    ((big_endian(data, marker + 20u64, 2u64).to_u64() >> 4u64) & 0x1fu64) + 1u64
+}
+
+test "late flac audio patches the matroska header with the real depth" {
+    let muxer = MkvMuxer.new(test_video(), audio_of(AudioCodec.Flac))
+    let out = std.bytes.Bytes.new()
+    for index in 0u64..21u64 {
+        let unit = access_unit(index, GROUP)
+        let _ = muxer.push_video(unit.view_of(), frame_time(index), frame_time(index), mut out)?
+    }
+    assert stream_info_bits(out.view_of()) == 16u64
+    muxer.push_audio(FLAC_24_BIT_FRAME, frame_time(20u64), mut out)?
+    apply_patches(mut out, muxer.finalize(mut out)?)
+    let data = out.view_of()
+    assert stream_info_bits(data) == 24u64
+    let depth: [u8; 4] = [0x62u8, 0x64u8, 0x81u8, 24u8]
+    assert find_bytes(data, depth, 0u64) < data.len()
+    let _ = segment_of(data)
+}
+
+test "a fragmented flac recording waits for the first frame unless the depth is declared" {
+    let muxer = Fmp4Muxer.new(test_video(), audio_of(AudioCodec.Flac))
+    let out = std.bytes.Bytes.new()
+    for index in 0u64..21u64 {
+        let unit = access_unit(index, GROUP)
+        muxer.push_video(unit.view_of(), frame_time(index), frame_time(index))?
+        if index % GROUP == 0u64 {
+            muxer.flush_fragment(mut out)?
+        }
+    }
+    assert out.is_empty()
+    muxer.push_audio(FLAC_24_BIT_FRAME, frame_time(20u64))?
+    muxer.flush_fragment(mut out)?
+    assert read_u32(box_body(out.view_of(), "dfLa"), 18u64) == 0x0bb8_0370u64
+
+    let declared = Fmp4Muxer.new(test_video(), Option<AudioConfig>.Some(AudioConfig { codec: AudioCodec.Flac, bits_per_sample: 24u32 }))
+    let header = std.bytes.Bytes.new()
+    for index in 0u64..2u64 {
+        let unit = access_unit(index, GROUP)
+        declared.push_video(unit.view_of(), frame_time(index), frame_time(index))?
+    }
+    declared.flush_fragment(mut header)?
+    assert read_u32(box_body(header.view_of(), "dfLa"), 18u64) == 0x0bb8_0370u64
+}
+
+test "a matroska split with reordered frames restarts the next segment at zero" {
+    let muxer = MkvMuxer.new(test_video(), test_audio())
+    let out = std.bytes.Bytes.new()
+    for index in 0u64..21u64 {
+        if index == 15u64 {
+            muxer.request_split()
+        }
+        let unit = access_unit(index, GROUP)
+        let finished = muxer.push_video(unit.view_of(), frame_time(index), frame_time(index + 2u64), mut out)?
+        if finished is .Some(segment) {
+            apply_patches(mut out, segment.patches)
+            out.clear()
+        }
+    }
+    apply_patches(mut out, muxer.finalize(mut out)?)
+    assert block_times(out.view_of(), 1u8)[0u64] == 0u64
+}
+
+test "the chapter track is tx3g and both chapter lists stop at the same limit" {
+    let muxer = HybridMp4Muxer.new(test_video(), Option<AudioConfig>.None)
+    let out = std.bytes.Bytes.new()
+    for index in 0u64..10u64 {
+        let unit = access_unit(index, GROUP)
+        let _ = muxer.push_video(unit.view_of(), frame_time(index), frame_time(index), mut out)?
+    }
+    for index in 0u64..300u64 {
+        muxer.add_chapter("Mark", index.to_i64() * 1_000_000i64)
+    }
+    apply_patches(mut out, muxer.finalize(mut out)?)
+    let data = out.view_of()
+    assert box_body(data, "chpl")[8u64] == 255u8
+    let chapters = track_of(data, 1u64)
+    assert has_box(chapters, "tx3g")
+    assert read_u32(box_body(chapters, "stsz"), 8u64) == 255u64
+}
+
+test "hls uris cannot inject directives and discontinuities are tagged and counted" {
+    let playlist = HlsPlaylist.live("in\"it.mp4\r\n#EXT-X-ENDLIST", 0u32, 3u64)
+    assert playlist.add(HlsSegment { uri: "#a", duration_ns: 0i64, discontinuity: true }).is_none()
+    assert playlist.add_segment("b\n#EXTINF:9,", 0i64).is_none()
+    assert playlist.add_segment("c", 0i64).is_none()
+    let before = playlist.render()
+    assert before.contains("#EXT-X-TARGETDURATION:1\n")
+    assert before.contains("#EXT-X-MAP:URI=\"in%22it.mp4%0D%0A#EXT-X-ENDLIST\"\n")
+    assert before.contains("#EXT-X-DISCONTINUITY\n#EXTINF:0.000,\n%23a\n")
+    assert before.contains("\nb%0A#EXTINF:9,\n")
+    assert (playlist.add_segment("d", std.i64.MAX) ?? "") == "#a"
+    let after = playlist.render()
+    assert after.contains("#EXT-X-DISCONTINUITY-SEQUENCE:1\n")
+    assert !after.contains("#EXT-X-DISCONTINUITY\n")
+}
+
+test "a large edit media time switches the edit list to 64 bit fields" {
+    let out = std.bytes.Bytes.new()
+    push_edit_list(mut out, 0u64, 10u64, 0x8000_0000u64)
+    let list = box_body(out.view_of(), "elst")
+    assert list[0u64] == 1u8
+    assert read_u32(list, 16u64) == 0u64 && read_u32(list, 20u64) == 0x8000_0000u64
+    let small = std.bytes.Bytes.new()
+    push_edit_list(mut small, 0u64, 10u64, 0x7fff_ffffu64)
+    assert box_body(small.view_of(), "elst")[0u64] == 0u8
+}
+
+test "dynamic bitrate stays quiet without a change, holds its baseline and survives clock steps" {
+    let frozen = DynamicBitrate.new(DynamicBitrateConfig { min_kbps: 1_000u32, max_kbps: 5_000u32, decrease_percent: 0u32 })
+    let _ = frozen.observe(NetworkSample { now_ns: 0i64, queued_ms: 900u32 })
+    assert frozen.observe(NetworkSample { now_ns: 2i64 * SECOND_NS, queued_ms: 900u32 }).is_none()
+    let flat = DynamicBitrate.new(DynamicBitrateConfig { min_kbps: 1_000u32, max_kbps: 5_000u32, recovery_step_kbps: 0u32 })
+    let _ = flat.observe(NetworkSample { now_ns: 0i64, queued_ms: 900u32 })
+    let _ = flat.observe(NetworkSample { now_ns: SECOND_NS, queued_ms: 900u32 })
+    let _ = flat.observe(NetworkSample { now_ns: 2i64 * SECOND_NS, queued_ms: 0u32 })
+    assert flat.observe(NetworkSample { now_ns: 20i64 * SECOND_NS, queued_ms: 0u32 }).is_none()
+
+    let spiky = DynamicBitrate.new(DynamicBitrateConfig { min_kbps: 1_000u32, max_kbps: 5_000u32 })
+    let _ = spiky.observe(NetworkSample { now_ns: 0i64, queued_ms: 0u32, rtt_ms: 40u32 })
+    for tick in 1u64..200u64 {
+        let _ = spiky.observe(NetworkSample { now_ns: tick.to_i64() * SECOND_NS, queued_ms: 0u32, rtt_ms: 400u32 })
+    }
+    assert spiky.kbps() == 1_000u32 && spiky.baseline_rtt_ms == 40u32
+
+    let stepped = DynamicBitrate.new(DynamicBitrateConfig { min_kbps: 1_000u32, max_kbps: 5_000u32 })
+    let _ = stepped.observe(NetworkSample { now_ns: 100i64 * SECOND_NS, queued_ms: 900u32 })
+    assert (stepped.observe(NetworkSample { now_ns: 101i64 * SECOND_NS, queued_ms: 900u32 }) ?? 0u32) == 4_000u32
+    assert stepped.observe(NetworkSample { now_ns: 0i64, queued_ms: 900u32 }).is_none()
+    assert (stepped.observe(NetworkSample { now_ns: SECOND_NS, queued_ms: 900u32 }) ?? 0u32) == 3_200u32
+}
+
+test "opus pre-skip beyond 16 bits is refused and huge bitrates saturate" {
+    let wide = Option<AudioConfig>.Some(AudioConfig { codec: AudioCodec.Opus, priming_samples: 65_536u32 })
+    let muxer = Fmp4Muxer.new(test_video(), wide)
+    assert refused_as(try muxer.push_audio(OPUS_PACKET, 0i64), MuxErrorKind.UnsupportedAudioConfig)
+
+    let loud = Fmp4Muxer.new(test_video(), Option<AudioConfig>.Some(AudioConfig { bitrate_kbps: std.u32.MAX }))
+    let out = std.bytes.Bytes.new()
+    let key = access_unit(0u64, GROUP)
+    loud.push_video(key.view_of(), 0i64, 0i64)?
+    loud.finish(mut out)?
+    let descriptor = box_body(out.view_of(), "esds")
+    assert read_u32(descriptor, 18u64) == 0xffff_ffffu64
+}

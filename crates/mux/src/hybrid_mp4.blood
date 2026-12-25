@@ -3,6 +3,7 @@ namespace bobs.mux;
 priv const CHAPTER_TITLE_LIMIT: u64 = 255u64
 priv const CHAPTER_COUNT_LIMIT: u64 = 255u64
 priv const CHAPTER_TICK_NS: i64 = 100i64
+priv const HYBRID_JITTER_TICKS: i64 = 2i64
 priv const NANOS_PER_CHAPTER_MS: i64 = 1_000_000i64
 priv const MDAT_LARGE_SIZE_MARKER: u32 = 1u32
 
@@ -40,7 +41,7 @@ priv fn scaled_milliseconds(ticks: u64, rate: u64) -> u64 {
     ticks / rate * 1_000u64 + (ticks % rate * 1_000u64 + rate / 2u64) / rate
 }
 
-priv fn audio_timeline(samples: Vec<IndexedSample>) -> AudioTimeline {
+priv fn audio_timeline(samples: Vec<IndexedSample>, tolerance: i64) -> AudioTimeline {
     let timeline = AudioTimeline {}
     if samples.is_empty() {
         return timeline
@@ -52,7 +53,7 @@ priv fn audio_timeline(samples: Vec<IndexedSample>) -> AudioTimeline {
         let end = position + nominal
         if index + 1u64 < samples.len() {
             let next = samples[index + 1u64].ticks
-            if next - end > 2i64 || end - next > 2i64 {
+            if next - end > tolerance || end - next > tolerance {
                 end = std.num.max(next, position)
             }
         }
@@ -102,6 +103,19 @@ priv fn push_sync_table(mut out: std.bytes.Bytes, samples: Vec<IndexedSample>) {
     close_box(mut out, stss)
 }
 
+priv fn uncompressed_frame_size(samples: Vec<IndexedSample>) -> u32 {
+    if samples.is_empty() {
+        return 0u32
+    }
+    let size = samples[0u64].size
+    for sample in samples {
+        if sample.duration != 1u32 || sample.size != size {
+            return 0u32
+        }
+    }
+    size
+}
+
 priv fn push_chunk_tables(mut out: std.bytes.Bytes, samples: Vec<IndexedSample>, chunks: Vec<IndexedChunk>) {
     let stsc = open_full_box(mut out, "stsc", 0u8, 0u32)
     let count_at = out.len()
@@ -118,10 +132,13 @@ priv fn push_chunk_tables(mut out: std.bytes.Bytes, samples: Vec<IndexedSample>,
     out.put_u32_be(count_at, entries)
     close_box(mut out, stsc)
     let stsz = open_full_box(mut out, "stsz", 0u8, 0u32)
-    out.push_u32_be(0u32)
+    let uniform = uncompressed_frame_size(samples)
+    out.push_u32_be(uniform)
     out.push_u32_be(samples.len().to_u32())
-    for sample in samples {
-        out.push_u32_be(sample.size)
+    if uniform == 0u32 {
+        for sample in samples {
+            out.push_u32_be(sample.size)
+        }
     }
     close_box(mut out, stsz)
     let co64 = open_full_box(mut out, "co64", 0u8, 0u32)
@@ -173,7 +190,7 @@ priv fn chapter_title_bytes(title: str) -> u64 {
 priv fn push_chapter_description(mut out: std.bytes.Bytes) {
     let stsd = open_full_box(mut out, "stsd", 0u8, 0u32)
     out.push_u32_be(1u32)
-    let entry = open_box(mut out, "text")
+    let entry = open_box(mut out, "tx3g")
     push_zeros(mut out, 6u64)
     out.push_u16_be(1u16)
     out.push_u32_be(1u32)
@@ -189,7 +206,7 @@ priv fn push_chapter_description(mut out: std.bytes.Bytes) {
     close_box(mut out, stsd)
 }
 
-priv fn push_chapter_track(mut out: std.bytes.Bytes, chapters: Vec<Chapter>, samples: Vec<IndexedSample>, movie_ms: u64) {
+priv fn push_chapter_track(mut out: std.bytes.Bytes, track: u32, chapters: Vec<Chapter>, samples: Vec<IndexedSample>, movie_ms: u64) {
     let durations: Vec<u32> = []
     let offsets: Vec<IndexedChunk> = []
     let total: u64 = 0u64
@@ -202,7 +219,7 @@ priv fn push_chapter_track(mut out: std.bytes.Bytes, chapters: Vec<Chapter>, sam
         offsets.push(IndexedChunk { offset: samples[index].ticks.to_u64(), samples: 1u32 })
     }
     let trak = open_box(mut out, "trak")
-    push_track_header(mut out, CHAPTER_TRACK_ID, 2u32, total, 0u16, 0u32, 0u32)
+    push_track_header(mut out, track, 2u32, total, 0u16, 0u32, 0u32)
     let mdia = open_box(mut out, "mdia")
     push_media_header(mut out, MOVIE_TIMESCALE, total, "text", "ChapterHandler")
     let minf = open_box(mut out, "minf")
@@ -238,6 +255,9 @@ priv fn push_chapter_index(mut out: std.bytes.Bytes, chapters: Vec<Chapter>) {
 priv fn presented_chapters(chapters: Vec<Chapter>, delay_ns: i64) -> Vec<Chapter> {
     let shifted: Vec<Chapter> = []
     for chapter in chapters {
+        if shifted.len() == CHAPTER_COUNT_LIMIT {
+            break
+        }
         shifted.push(Chapter { title: chapter.title.clone(), at_ns: std.num.max(chapter.at_ns - delay_ns, 0i64) })
     }
     shifted
@@ -277,7 +297,7 @@ priv fn presentation_plan(fragments: Fmp4Muxer, sound: AudioTimeline) -> Present
 priv fn push_seekable_index(mut out: std.bytes.Bytes, mut fragments: Fmp4Muxer, recorded: Vec<Chapter>) -> FilePatch fails { MuxError } {
     let start = out.len()
     let audio = fragments.audio ?? AudioConfig {}
-    let sound = audio_timeline(fragments.audio_index.samples)
+    let sound = audio_timeline(fragments.audio_index.samples, HYBRID_JITTER_TICKS)
     let has_audio = !sound.durations.is_empty()
     let plan = presentation_plan(fragments, sound)
     let chapters = presented_chapters(recorded, plan.chapter_shift_ns)
@@ -309,7 +329,7 @@ priv fn push_seekable_index(mut out: std.bytes.Bytes, mut fragments: Fmp4Muxer, 
         close_track(mut out, audio_boxes)
     }
     if !chapters.is_empty() {
-        push_chapter_track(mut out, chapters, chapter_samples, movie_ms)
+        push_chapter_track(mut out, CHAPTER_TRACK_ID, chapters, chapter_samples, movie_ms)
         push_chapter_index(mut out, chapters)
     }
     close_box(mut out, moov)
@@ -363,6 +383,7 @@ priv fn begin_fragments(mut muxer: HybridMp4Muxer, origin_ns: i64) {
     muxer.fragments.sets.video = copied(muxer.gate.sets.video.view_of())
     muxer.fragments.sets.sequence = copied(muxer.gate.sets.sequence.view_of())
     muxer.fragments.sets.picture = copied(muxer.gate.sets.picture.view_of())
+    muxer.fragments.audio_format = muxer.gate.audio_format
     muxer.fragments.origin_ns = Option<i64>.Some(origin_ns)
 }
 

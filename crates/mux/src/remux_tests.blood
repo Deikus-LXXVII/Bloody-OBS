@@ -1,0 +1,364 @@
+namespace bobs.mux;
+
+priv fn remuxed(data: [u8], format: RemuxSourceFormat) -> RemuxOutput fails { MuxError } {
+    match move remux_to_mp4(data, format) {
+        .Ok(done) => done
+        .Err(refused) => fail refused
+    }
+}
+
+priv fn refusal_of(data: [u8], format: RemuxSourceFormat) -> Option<MuxErrorKind> {
+    match move remux_to_mp4(data, format) {
+        .Ok(_) => Option<MuxErrorKind>.None
+        .Err(refused) => Option<MuxErrorKind>.Some(refused.kind)
+    }
+}
+
+struct Recording {
+    mkv: std.bytes.Bytes
+    fragmented: std.bytes.Bytes
+    hybrid: std.bytes.Bytes
+    unfinished: std.bytes.Bytes
+    flv: std.bytes.Bytes
+}
+
+priv fn record_everything(frames: u64) -> Recording fails { MuxError } {
+    let matroska = MkvMuxer.new(test_video(), test_audio())
+    let fragmented = Fmp4Muxer.new(test_video(), test_audio())
+    let hybrid = HybridMp4Muxer.new(test_video(), test_audio())
+    let flash = FlvMuxer.new(test_video(), test_audio())
+    let files = Recording { mkv: std.bytes.Bytes.new(), fragmented: std.bytes.Bytes.new(), hybrid: std.bytes.Bytes.new(), unfinished: std.bytes.Bytes.new(), flv: std.bytes.Bytes.new() }
+    matroska.add_chapter("Boss fight", frame_time(9u64))
+    hybrid.add_chapter("Boss fight", frame_time(9u64))
+    let audio_index: u64 = 0u64
+    for index in 0u64..frames {
+        let unit = access_unit(index, GROUP)
+        let at = frame_time(index)
+        let _ = matroska.push_video(unit.view_of(), at, at, mut files.mkv)?
+        fragmented.push_video(unit.view_of(), at, at)?
+        let _ = hybrid.push_video(unit.view_of(), at, at, mut files.hybrid)?
+        flash.push_video(unit.view_of(), at, at, mut files.flv)?
+        if index % GROUP == 5u64 {
+            fragmented.flush_fragment(mut files.fragmented)?
+            hybrid.flush_fragment(mut files.hybrid)?
+        }
+        while audio_time(audio_index) < frame_time(index + 1u64) {
+            let frame = tagged_frame(audio_index)
+            let sound = audio_time(audio_index)
+            matroska.push_audio(frame.view_of(), sound, mut files.mkv)?
+            fragmented.push_audio(frame.view_of(), sound)?
+            hybrid.push_audio(frame.view_of(), sound)?
+            flash.push_audio(frame.view_of(), sound, mut files.flv)?
+            audio_index += 1u64
+        }
+    }
+    apply_patches(mut files.mkv, matroska.finalize(mut files.mkv)?)
+    fragmented.finish(mut files.fragmented)?
+    files.unfinished.push_bytes(files.hybrid.view_of())
+    apply_patches(mut files.hybrid, hybrid.finalize(mut files.hybrid)?)
+    files
+}
+
+priv fn assert_same_media(out: [u8], frames: u64, audio_frames: u64) {
+    assert box_names(out) == "ftyp moov mdat "
+    let video = indexed_samples(out, 0u64)
+    assert video.len() == frames
+    for index in 0u64..frames {
+        let expected = length_prefixed_slices(index)
+        assert same_bytes(video[index].view_of(), expected.view_of())
+    }
+    let audio = indexed_samples(out, 1u64)
+    assert audio.len() == audio_frames
+    for index in 0u64..audio_frames {
+        let expected = tagged_frame(index)
+        assert same_bytes(audio[index].view_of(), expected.view_of())
+    }
+    let sync = box_body(track_of(out, 0u64), "stss")
+    assert read_u32(sync, 4u64) == (frames + GROUP - 1u64) / GROUP
+    assert read_u32(sync, 12u64) == GROUP + 1u64
+}
+
+test "every recording container remuxes to a fast start mp4 with identical samples" {
+    let files = record_everything(30u64)?
+    let sound: u64 = 47u64
+    let sources = [
+        (files.mkv.view_of(), RemuxSourceFormat.Mkv),
+        (files.fragmented.view_of(), RemuxSourceFormat.Fmp4),
+        (files.hybrid.view_of(), RemuxSourceFormat.Fmp4),
+        (files.flv.view_of(), RemuxSourceFormat.Flv)
+    ]
+    for source in sources {
+        let (data, format) = source
+        assert (detect_container(data) ?? RemuxSourceFormat.Auto) == format
+        let done = remuxed(data, RemuxSourceFormat.Auto)?
+        let out = done.bytes.view_of()
+        assert done.report.format == format
+        assert (done.report.video_codec ?? VideoCodec.Av1) == VideoCodec.H264
+        assert (done.report.audio_codec ?? AudioCodec.Pcm16) == AudioCodec.Aac
+        assert done.report.video_packets == 30u64 && done.report.audio_packets == sound
+        assert done.report.output_bytes == out.len()
+        assert done.report.duration_ns >= 999_000_000i64 && done.report.duration_ns <= 1_010_000_000i64
+        assert_same_media(out, 30u64, sound)
+    }
+}
+
+test "an unfinished hybrid recording is recovered up to its last flushed fragment" {
+    let files = record_everything(30u64)?
+    let done = remuxed(files.unfinished.view_of(), RemuxSourceFormat.Fmp4)?
+    assert done.report.video_packets == 25u64
+    assert_same_media(done.bytes.view_of(), 25u64, done.report.audio_packets)
+
+    let cut = files.mkv.view_of()[0u64..files.mkv.len() * 2u64 / 3u64]
+    let partial = remuxed(cut, RemuxSourceFormat.Mkv)?
+    assert partial.report.video_packets >= 10u64 && partial.report.video_packets < 30u64
+    assert box_names(partial.bytes.view_of()) == "ftyp moov mdat "
+}
+
+test "chapters survive the remux from matroska and hybrid mp4" {
+    let files = record_everything(30u64)?
+    let title = std.bytes.of_str("Boss fight")
+    for source in [files.mkv.view_of(), files.hybrid.view_of()] {
+        let done = remuxed(source, RemuxSourceFormat.Auto)?
+        let out = done.bytes.view_of()
+        let index = box_body(out, "chpl")
+        assert index[8u64] == 2u8
+        assert same_bytes(index[32u64..42u64], title.view_of())
+        assert read_u32(index, 23u64) == 0u64 && read_u32(index, 27u64) >= 2_990_000u64 && read_u32(index, 27u64) <= 3_010_000u64
+        assert has_box(out, "tref") && has_box(out, "chap")
+        let again = remuxed(out, RemuxSourceFormat.Auto)?
+        assert same_bytes(box_body(again.bytes.view_of(), "chpl"), index)
+    }
+}
+
+priv fn primed_recording(priming_samples: u32, codec: AudioCodec) -> Recording fails { MuxError } {
+    let audio = Option<AudioConfig>.Some(AudioConfig { codec, priming_samples })
+    let matroska = MkvMuxer.new(test_video(), audio)
+    let fragmented = Fmp4Muxer.new(test_video(), audio)
+    let hybrid = HybridMp4Muxer.new(test_video(), audio)
+    let files = Recording { mkv: std.bytes.Bytes.new(), fragmented: std.bytes.Bytes.new(), hybrid: std.bytes.Bytes.new(), unfinished: std.bytes.Bytes.new(), flv: std.bytes.Bytes.new() }
+    for index in 0u64..10u64 {
+        let unit = access_unit(index, GROUP)
+        let at = frame_time(index)
+        let _ = matroska.push_video(unit.view_of(), at, at, mut files.mkv)?
+        fragmented.push_video(unit.view_of(), at, at)?
+        let _ = hybrid.push_video(unit.view_of(), at, at, mut files.hybrid)?
+        matroska.push_audio(OPUS_PACKET, at, mut files.mkv)?
+        fragmented.push_audio(OPUS_PACKET, at)?
+        hybrid.push_audio(OPUS_PACKET, at)?
+    }
+    apply_patches(mut files.mkv, matroska.finalize(mut files.mkv)?)
+    fragmented.finish(mut files.fragmented)?
+    apply_patches(mut files.hybrid, hybrid.finalize(mut files.hybrid)?)
+    files
+}
+
+test "audio priming stays an edit list trim and opus keeps its roll group" {
+    for codec in [AudioCodec.Aac, AudioCodec.Opus] {
+        let files = primed_recording(312u32, codec)?
+        for source in [files.mkv.view_of(), files.fragmented.view_of(), files.hybrid.view_of()] {
+            let done = remuxed(source, RemuxSourceFormat.Auto)?
+            let trak = track_of(done.bytes.view_of(), 1u64)
+            let edit = box_body(trak, "elst")
+            assert read_u32(edit, 4u64) == 1u64 && read_u32(edit, 12u64) == 312u64
+            assert has_box(trak, "sgpd") && has_box(trak, "sbgp")
+        }
+    }
+    let unprimed = primed_recording(0u32, AudioCodec.Opus)?
+    let done = remuxed(unprimed.mkv.view_of(), RemuxSourceFormat.Mkv)?
+    assert has_box(track_of(done.bytes.view_of(), 1u64), "sgpd")
+}
+
+test "reordered video keeps every presentation time through matroska and mp4" {
+    let matroska = MkvMuxer.new(test_video(), Option<AudioConfig>.None)
+    let hybrid = HybridMp4Muxer.new(test_video(), Option<AudioConfig>.None)
+    let mkv = std.bytes.Bytes.new()
+    let mp4 = std.bytes.Bytes.new()
+    for index in 0u64..20u64 {
+        let shown = index / GROUP * GROUP + DECODE_ORDER[index % GROUP]
+        let unit = access_unit(index, GROUP)
+        let dts = index.to_i64() * 100_000_000i64
+        let pts = (shown + 2u64).to_i64() * 100_000_000i64
+        let _ = matroska.push_video(unit.view_of(), dts, pts, mut mkv)?
+        let _ = hybrid.push_video(unit.view_of(), dts, pts, mut mp4)?
+    }
+    apply_patches(mut mkv, matroska.finalize(mut mkv)?)
+    apply_patches(mut mp4, hybrid.finalize(mut mp4)?)
+    for source in [mkv.view_of(), mp4.view_of()] {
+        let done = remuxed(source, RemuxSourceFormat.Auto)?
+        let trak = track_of(done.bytes.view_of(), 0u64)
+        let runs = box_body(trak, "stts")
+        assert read_u32(runs, 8u64) >= 19u64 && read_u32(runs, 12u64) == 9_000u64
+        let offsets = box_body(trak, "ctts")
+        let base = read_u32(offsets, 12u64)
+        let sample: u64 = 0u64
+        for entry in 0u64..read_u32(offsets, 4u64) {
+            for _ in 0u64..read_u32(offsets, 8u64 + entry * 8u64) {
+                let presented = sample * 9_000u64 + read_u32(offsets, 12u64 + entry * 8u64)
+                let shown = sample / GROUP * GROUP + DECODE_ORDER[sample % GROUP]
+                assert presented - base == shown * 9_000u64
+                sample += 1u64
+            }
+        }
+        assert sample == 20u64
+    }
+}
+
+priv fn record_codec(video: VideoConfig, unit: [u8], audio: AudioCodec, frame: [u8]) -> Recording fails { MuxError } {
+    let sound = Option<AudioConfig>.Some(AudioConfig { codec: audio })
+    let matroska = MkvMuxer.new(video, sound)
+    let fragmented = Fmp4Muxer.new(video, sound)
+    let files = Recording { mkv: std.bytes.Bytes.new(), fragmented: std.bytes.Bytes.new(), hybrid: std.bytes.Bytes.new(), unfinished: std.bytes.Bytes.new(), flv: std.bytes.Bytes.new() }
+    let _ = matroska.push_video(unit, 0i64, 0i64, mut files.mkv)?
+    matroska.push_audio(frame, 0i64, mut files.mkv)?
+    fragmented.push_video(unit, 0i64, 0i64)?
+    fragmented.push_audio(frame, 0i64)?
+    apply_patches(mut files.mkv, matroska.finalize(mut files.mkv)?)
+    fragmented.finish(mut files.fragmented)?
+    files
+}
+
+test "hevc, av1, flac and pcm configuration records are carried over unchanged" {
+    let hevc = hevc_key_unit()
+    let with_flac = record_codec(hevc_config(), hevc.view_of(), AudioCodec.Flac, FLAC_24_BIT_FRAME)?
+    for source in [with_flac.mkv.view_of(), with_flac.fragmented.view_of()] {
+        let done = remuxed(source, RemuxSourceFormat.Auto)?
+        let out = done.bytes.view_of()
+        assert has_box(out, "hvc1") && same_bytes(box_body(out, "hvcC"), FFMPEG_HVCC)
+        assert read_u32(box_body(out, "dfLa"), 18u64) == 0x0bb8_0370u64
+        assert (done.report.video_codec ?? VideoCodec.H264) == VideoCodec.Hevc
+        assert (done.report.audio_codec ?? AudioCodec.Aac) == AudioCodec.Flac
+    }
+
+    let av1 = av1_temporal_unit(true)
+    let wave: Vec<u8> = []
+    for index in 0u64..400u64 {
+        wave.push((index % 251u64).to_u8())
+    }
+    let with_pcm = record_codec(av1_config(), av1.view_of(), AudioCodec.Pcm16, wave.view_of())?
+    for source in [with_pcm.mkv.view_of(), with_pcm.fragmented.view_of()] {
+        let done = remuxed(source, RemuxSourceFormat.Auto)?
+        let out = done.bytes.view_of()
+        assert has_box(out, "av01") && same_bytes(box_body(out, "av1C"), FFMPEG_AV1C)
+        assert has_box(out, "ipcm") && has_box(out, "pcmC")
+        assert same_bytes(indexed_samples(out, 1u64)[0u64].view_of(), wave.view_of())
+    }
+}
+
+test "enhanced flv hevc and av1 remux with their configuration records" {
+    let hevc = hevc_key_unit()
+    let av1 = av1_temporal_unit(true)
+    let flash = FlvMuxer.new(hevc_config(), Option<AudioConfig>.None)
+    let out = std.bytes.Bytes.new()
+    flash.push_video(hevc.view_of(), 0i64, 0i64, mut out)?
+    let done = remuxed(out.view_of(), RemuxSourceFormat.Flv)?
+    assert same_bytes(box_body(done.bytes.view_of(), "hvcC"), FFMPEG_HVCC)
+
+    let modern = FlvMuxer.new(av1_config(), Option<AudioConfig>.None)
+    out.clear()
+    modern.push_video(av1.view_of(), 0i64, 0i64, mut out)?
+    let carried = remuxed(out.view_of(), RemuxSourceFormat.Flv)?
+    assert same_bytes(box_body(carried.bytes.view_of(), "av1C"), FFMPEG_AV1C)
+    let expected = bytes_of(SVT_SEQUENCE_OBU)
+    expected.push_bytes(AV1_KEY_FRAME_OBU)
+    assert same_bytes(indexed_samples(carried.bytes.view_of(), 0u64)[0u64].view_of(), expected.view_of())
+}
+
+test "uncompressed one frame samples are written with a uniform size table" {
+    let samples: Vec<IndexedSample> = []
+    for _ in 0u64..3u64 {
+        samples.push(IndexedSample { ticks: 0i64, size: 4u32, duration: 1u32 })
+    }
+    let chunks: Vec<IndexedChunk> = [IndexedChunk { offset: 0u64, samples: 3u32 }]
+    let out = std.bytes.Bytes.new()
+    push_chunk_tables(mut out, samples, chunks)
+    let sizes = box_body(out.view_of(), "stsz")
+    assert sizes.len() == 12u64 && read_u32(sizes, 4u64) == 4u64 && read_u32(sizes, 8u64) == 3u64
+}
+
+priv fn append_element(mut out: std.bytes.Bytes, id: u32, body: [u8]) {
+    push_element_id(mut out, id)
+    push_element_size(mut out, body.len())
+    out.push_bytes(body)
+}
+
+priv fn handmade_matroska(block_flags: u8, padding_ns: u64) -> std.bytes.Bytes fails { MuxError } {
+    let muxer = MkvMuxer.new(test_video(), audio_of(AudioCodec.Opus))
+    let file = std.bytes.Bytes.new()
+    let key = access_unit(0u64, GROUP)
+    let _ = muxer.push_video(key.view_of(), 0i64, 0i64, mut file)?
+    muxer.push_audio(OPUS_PACKET, 0i64, mut file)?
+    apply_patches(mut file, muxer.finalize(mut file)?)
+    let segment = segment_of(file.view_of())
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(file.view_of()[0u64..segment.start])
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(file.view_of()[segment.body..segment.end])
+    let block = std.bytes.Bytes.new()
+    block.push_byte(0x82u8)
+    block.push_u16_be(20u16)
+    block.push_byte(block_flags)
+    block.push_bytes(OPUS_PACKET)
+    let group = std.bytes.Bytes.new()
+    append_element(mut group, 0xA1u32, block.view_of())
+    let padding = std.bytes.Bytes.new()
+    push_uint_element(mut padding, 0x75A2u32, padding_ns)
+    group.push_bytes(padding.view_of())
+    let cluster = std.bytes.Bytes.new()
+    push_uint_element(mut cluster, MKV_CLUSTER_TIMESTAMP, 0u64)
+    append_element(mut cluster, 0xA0u32, group.view_of())
+    append_element(mut body, MKV_CLUSTER, cluster.view_of())
+    append_element(mut head, MKV_SEGMENT, body.view_of())
+    head
+}
+
+test "matroska block groups keep their discard padding and laced blocks are refused" {
+    let trimmed = handmade_matroska(0u8, 5_000_000u64)?
+    let done = remuxed(trimmed.view_of(), RemuxSourceFormat.Mkv)?
+    assert done.report.audio_packets == 2u64
+    let runs = box_body(track_of(done.bytes.view_of(), 1u64), "stts")
+    assert read_u32(runs, 4u64) == 2u64 && read_u32(runs, 20u64) == 720u64
+    let laced = handmade_matroska(0x02u8, 0u64)?
+    assert (refusal_of(laced.view_of(), RemuxSourceFormat.Mkv) ?? MuxErrorKind.NotPublishing) == MuxErrorKind.UnsupportedContainer
+}
+
+test "unknown and mismatched inputs are refused" {
+    let noise: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    assert detect_container(noise).is_none()
+    assert (refusal_of(noise, RemuxSourceFormat.Auto) ?? MuxErrorKind.NotPublishing) == MuxErrorKind.UnsupportedContainer
+    let files = record_everything(12u64)?
+    assert refusal_of(files.flv.view_of(), RemuxSourceFormat.Mkv).is_some()
+    assert refusal_of(files.mkv.view_of(), RemuxSourceFormat.Fmp4).is_some()
+    assert refusal_of(files.mkv.view_of(), RemuxSourceFormat.Flv).is_some()
+    assert refusal_of(noise[0u64..0u64], RemuxSourceFormat.Auto).is_some()
+}
+
+priv fn survives(data: [u8]) {
+    for format in [RemuxSourceFormat.Auto, RemuxSourceFormat.Mkv, RemuxSourceFormat.Fmp4, RemuxSourceFormat.Flv] {
+        if move remux_to_mp4(data, format) is .Ok(done) {
+            assert done.report.output_bytes == done.bytes.len()
+        }
+    }
+}
+
+test "damaged recordings never trap the remuxer" (seed: u64) {
+    let files = record_everything(12u64)?
+    for source in [files.mkv.view_of(), files.fragmented.view_of(), files.hybrid.view_of(), files.unfinished.view_of(), files.flv.view_of()] {
+        let state = seed * 2_654_435_761u64 + 1u64
+        for round in 0u64..120u64 {
+            let damaged = std.bytes.Bytes.new()
+            damaged.push_bytes(source)
+            for _ in 0u64..1u64 + round % 4u64 {
+                state = state ^ (state << 13u64)
+                state = state ^ (state >> 7u64)
+                state = state ^ (state << 17u64)
+                let at = state % damaged.len()
+                let target = damaged.slice_mut(at, at + 1u64)
+                target[0u64] = if state % 3u64 == 0u64 { 0xffu8 } else if state % 3u64 == 1u64 { 0u8 } else { (state >> 32u64 & 0xffu64).to_u8() }
+            }
+            survives(damaged.view_of())
+        }
+        for step in 1u64..64u64 {
+            survives(source[0u64..source.len() * step / 64u64])
+        }
+    }
+}
