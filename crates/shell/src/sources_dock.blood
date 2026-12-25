@@ -1,0 +1,273 @@
+namespace bobs.shell;
+
+priv const VIEW_KEYS: [str; 2] = ["list", "add"]
+priv const VIEW_LABELS: [str; 2] = ["Items", "Add"]
+priv const VIEW_CHOICES: [SourcesView; 2] = [SourcesView.Items, SourcesView.Add]
+priv const ENGINE_CHOICES: [bobs.base.EngineChoice; 4] = [bobs.base.EngineChoice.Auto, bobs.base.EngineChoice.WebKit, bobs.base.EngineChoice.Servo, bobs.base.EngineChoice.Chrome]
+priv const ENGINE_KEYS: [str; 4] = ["auto", "webkit", "servo", "chrome"]
+priv const ENGINE_LABELS: [str; 4] = ["Auto", "WebKit", "Servo", "Chrome"]
+priv const VIEW_SWITCH_W: f32 = 116.0f32
+
+priv fn source_name_taken(doc: bobs.doc.Document, name: str) -> bool {
+    for source in doc.sources {
+        if source.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn add_source(mut s: ShellState, stem: str, move kind: bobs.doc.SourceKind) {
+    let number: u64 = 1u64
+    let name: str = stem.clone()
+    while source_name_taken(s.doc, name) {
+        number += 1u64
+        name = "${stem} ${number}"
+    }
+    if !apply(mut s, bobs.doc.Cmd.AddSource { name, kind }) {
+        return
+    }
+    let source = bobs.base.SourceId { raw: s.doc.last_created }
+    if apply(mut s, bobs.doc.Cmd.AddItem { scene: s.selected_scene, source }) {
+        s.selected_item = .Some(bobs.base.ItemId { raw: s.doc.last_created })
+        s.sources_view = SourcesView.Items
+    }
+}
+
+priv fn add_browser_source(mut s: ShellState) {
+    let url: str = s.browser_url_draft.trim().clone()
+    if url.is_empty() {
+        s.status_notice = "Enter a browser address first"
+        return
+    }
+    add_source(mut s, "Browser", bobs.doc.SourceKind.Browser { url, w: 1920u32, h: 1080u32, fps: 60u32, css: "", engine: bobs.base.EngineChoice.Auto, stop_when_hidden: true })
+    if s.status_notice.is_empty() {
+        s.browser_url_draft = ""
+    }
+}
+
+priv fn nestable_scene(doc: bobs.doc.Document, host: bobs.base.SceneId) -> Option<bobs.base.SceneId> {
+    for scene in doc.scenes {
+        if scene.id != host && !doc.scene_reaches(scene.id, host) {
+            return .Some(scene.id)
+        }
+    }
+    .None
+}
+
+priv fn add_nested_scene_source(mut s: ShellState) {
+    let .Some(scene) = nestable_scene(s.doc, s.selected_scene) else {
+        s.status_notice = "Add another scene first"
+        return
+    }
+    add_source(mut s, "Nested scene", bobs.doc.SourceKind.Nested { scene })
+}
+
+priv fn set_browser_engine(mut s: ShellState, engine: bobs.base.EngineChoice) {
+    let .Some(source) = s.selected_source else {
+        s.status_notice = "Select a browser source first"
+        return
+    }
+    let _ = apply(mut s, bobs.doc.Cmd.SetBrowserEngine { source, engine })
+}
+
+priv fn toggle_item_visible(mut s: ShellState, item: bobs.base.ItemId) {
+    if s.doc.item_index(item) is .Some(index) {
+        let visible = !s.doc.items[index].visible
+        let _ = apply(mut s, bobs.doc.Cmd.SetItemVisible { item, visible })
+    }
+}
+
+priv fn toggle_item_locked(mut s: ShellState, item: bobs.base.ItemId) {
+    if s.doc.item_index(item) is .Some(index) {
+        let locked = !s.doc.items[index].locked
+        let _ = apply(mut s, bobs.doc.Cmd.SetItemLocked { item, locked })
+    }
+}
+
+priv fn duplicate_selected(mut s: ShellState, duplicate_source: bool) {
+    let .Some(item) = s.selected_item else {
+        s.status_notice = "Select a source first"
+        return
+    }
+    if apply(mut s, bobs.doc.Cmd.DuplicateItem { item, duplicate_source }) {
+        s.selected_item = .Some(bobs.base.ItemId { raw: s.doc.last_created })
+    }
+}
+
+priv fn remove_selected_item(mut s: ShellState) {
+    let .Some(item) = s.selected_item else {
+        s.status_notice = "Select a source first"
+        return
+    }
+    let .Some(root_at) = s.doc.item_index(item) else {
+        return
+    }
+    let sources: Vec<bobs.base.SourceId> = []
+    sources.push(s.doc.items[root_at].source)
+    for index in 0u64..s.doc.items.len() {
+        if s.doc.item_is_inside(index, item) {
+            sources.push(s.doc.items[index].source)
+        }
+    }
+    if !apply(mut s, bobs.doc.Cmd.RemoveItem { item }) {
+        return
+    }
+    let follow_ups: u64 = 0u64
+    for source in sources {
+        if s.doc.source_index(source).is_some() && !has_item(s.doc, source) {
+            if apply(mut s, bobs.doc.Cmd.RemoveSource { source }) {
+                follow_ups += 1u64
+            }
+        }
+    }
+    merge_history(mut s, follow_ups)
+}
+
+priv fn merge_history(mut s: ShellState, follow_ups: u64) {
+    for _ in 0u64..follow_ups {
+        let _ = (try s.doc.undo_stack.pop()).ok()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ListDirection { Up, Down }
+
+priv fn neighbour_position(doc: bobs.doc.Document, index: u64, direction: ListDirection) -> Option<u64> {
+    let moving = doc.items[index]
+    let sibling: Option<bobs.base.ItemId> = .None
+    for other_at in 0u64..doc.items.len() {
+        let other = doc.items[other_at]
+        if other.scene != moving.scene || other.parent_group != moving.parent_group || other.id == moving.id {
+            continue
+        }
+        if direction == ListDirection.Down && other_at < index {
+            sibling = .Some(other.id)
+        }
+        if direction == ListDirection.Up && other_at > index && sibling.is_none() {
+            sibling = .Some(other.id)
+        }
+    }
+    let .Some(target) = sibling else {
+        return .None
+    }
+    let position: u64 = 0u64
+    let first: Option<u64> = .None
+    let past_last: u64 = 0u64
+    for other_at in 0u64..doc.items.len() {
+        let other = doc.items[other_at]
+        if other.scene != moving.scene || other.id == moving.id || doc.item_is_inside(other_at, moving.id) {
+            continue
+        }
+        if other.id == target || doc.item_is_inside(other_at, target) {
+            if first.is_none() {
+                first = .Some(position)
+            }
+            past_last = position + 1u64
+        }
+        position += 1u64
+    }
+    if direction == ListDirection.Up { .Some(past_last) } else { first }
+}
+
+priv fn move_listed_item(mut s: ShellState, item: bobs.base.ItemId, direction: ListDirection) {
+    let .Some(index) = s.doc.item_index(item) else {
+        return
+    }
+    let .Some(position) = neighbour_position(s.doc, index, direction) else {
+        s.status_notice = if direction == ListDirection.Up { "Source is already at the top" } else { "Source is already at the bottom" }
+        return
+    }
+    let _ = apply(mut s, bobs.doc.Cmd.MoveItem { item, position })
+}
+
+priv fn selected_engine(s: ShellState) -> Option<bobs.base.EngineChoice> {
+    let .Some(source) = s.selected_source else {
+        return .None
+    }
+    if s.doc.source_index(source) is .Some(index) {
+        if s.doc.sources[index].kind is .Browser { engine, .. } {
+            return .Some(engine)
+        }
+    }
+    .None
+}
+
+priv fn draw_sources(s: ShellState, mut v: ui.View<ShellMsg>, inner_w: f32) {
+    v.row("top", ui.Box { h: .Fixed { pt: CONTROL_H }, align: ui.Align.Center }) { mut v =>
+        draw_text(mut v, "heading", "Sources", MARBLE, heading_font())
+        v.spacer("push", .Fill, .Fixed { pt: HAIR })
+        v.col("view", ui.Box { w: .Fixed { pt: VIEW_SWITCH_W } }) { mut v =>
+            let active: u64 = if s.sources_view == SourcesView.Items { 0u64 } else { 1u64 }
+            draw_segmented(mut v, "choice", VIEW_SWITCH_W, SEGMENT_MIN_W, VIEW_KEYS, VIEW_LABELS, .Some(active), |index: u64| -> ShellMsg { ShellMsg.SetSourcesView { view: VIEW_CHOICES[index] } })
+        }
+    }
+    match s.sources_view {
+        .Items => draw_item_list(s, mut v, inner_w)
+        .Add => draw_add_sources(s, mut v)
+    }
+}
+
+priv fn draw_item_list(s: ShellState, mut v: ui.View<ShellMsg>, inner_w: f32) {
+    v.scroll("items", ui.Box { h: .Fill, gap: SEAM }) { mut v =>
+        for back in 0u64..s.doc.items.len() {
+            let index = s.doc.items.len() - 1u64 - back
+            if s.doc.items[index].scene == s.selected_scene {
+                draw_item_row(s, mut v, index)
+            }
+        }
+    }
+    let selected = s.selected_item.is_some()
+    v.row("order", ui.Box { gap: SPACE_2 }) { mut v =>
+        let item = s.selected_item ?? bobs.base.ItemId { raw: 0u32 }
+        draw_gated_button(mut v, "up", "Up", .Fill, selected, secondary_button_style(), ShellMsg.MoveItemUp { item })
+        draw_gated_button(mut v, "down", "Down", .Fill, selected, secondary_button_style(), ShellMsg.MoveItemDown { item })
+        draw_gated_button(mut v, "remove", "Remove", .Fill, selected, danger_button_style(), ShellMsg.RemoveSelectedItem)
+    }
+    v.row("copies", ui.Box { gap: SPACE_2 }) { mut v =>
+        draw_gated_button(mut v, "reference", "Dup ref", .Fill, selected, secondary_button_style(), ShellMsg.DuplicateSelected { duplicate_source: false })
+        draw_gated_button(mut v, "copy", "Dup copy", .Fill, selected, secondary_button_style(), ShellMsg.DuplicateSelected { duplicate_source: true })
+    }
+    v.row("inspect", ui.Box { gap: SPACE_2 }) { mut v =>
+        draw_button(mut v, "transform", "Transform", .Fill, secondary_button_style(), ShellMsg.OpenPanel { panel: ActivePanel.Transform })
+        draw_button(mut v, "filters", "Filters", .Fill, secondary_button_style(), ShellMsg.OpenPanel { panel: ActivePanel.Filters })
+    }
+    if selected_engine(s) is .Some(engine) {
+        let active: u64 = if engine == bobs.base.EngineChoice.WebKit { 1u64 } else if engine == bobs.base.EngineChoice.Servo { 2u64 } else if engine == bobs.base.EngineChoice.Chrome { 3u64 } else { 0u64 }
+        draw_segmented(mut v, "engine", inner_w, SEGMENT_MIN_W, ENGINE_KEYS, ENGINE_LABELS, .Some(active), |index: u64| -> ShellMsg { ShellMsg.SetBrowserEngine { engine: ENGINE_CHOICES[index] } })
+    }
+}
+
+priv fn draw_add_sources(s: ShellState, mut v: ui.View<ShellMsg>) {
+    v.field("address", "Browser address", s.browser_url_draft, field_spec(mut v), |move url| ShellMsg.SetBrowserUrlDraft { url })
+    v.scroll("kinds", ui.Box { h: .Fill, gap: SPACE_2 }) { mut v =>
+        draw_add_pair(mut v, "add_screen", "display", "Add display", ShellMsg.AddDisplaySource, "window", "Add window", ShellMsg.AddWindowSource)
+        draw_add_pair(mut v, "add_live", "camera", "Add camera", ShellMsg.AddCameraSource, "browser", "Add browser", ShellMsg.AddBrowserSource)
+        draw_add_pair(mut v, "add_still", "color", "Add color", ShellMsg.AddColorSource, "image", "Add image", ShellMsg.AddImageSource)
+        draw_add_pair(mut v, "add_audio", "input", "Add mic", ShellMsg.AddAudioInputSource, "output", "Add desktop", ShellMsg.AddAudioOutputSource)
+        draw_add_pair(mut v, "add_media", "media", "Add media", ShellMsg.AddMediaSource, "text", "Add text", ShellMsg.AddTextSource)
+        draw_add_pair(mut v, "add_compose", "group", "Add group", ShellMsg.AddGroupSource, "nested", "Add nested", ShellMsg.AddNestedSceneSource)
+        draw_button(mut v, "app", "Add app audio", .Fill, secondary_button_style(), ShellMsg.AddAppAudioSource)
+    }
+}
+
+priv fn draw_add_pair(mut v: ui.View<ShellMsg>, key: str, first_key: str, first_label: str, move first: ShellMsg, second_key: str, second_label: str, move second: ShellMsg) {
+    v.row(key, ui.Box { gap: SPACE_2 }) { mut v =>
+        draw_button(mut v, first_key, first_label, .Fill, secondary_button_style(), move first)
+        draw_button(mut v, second_key, second_label, .Fill, secondary_button_style(), move second)
+    }
+}
+
+priv fn draw_item_row(s: ShellState, mut v: ui.View<ShellMsg>, index: u64) {
+    let item = s.doc.items[index]
+    let .Some(source_at) = s.doc.source_index(item.source) else {
+        return
+    }
+    let chosen = s.selected_item is .Some(selected) && selected == item.id
+    v.row_ix(item.id.raw.to_u64(), ui.Box { gap: SPACE_1, align: ui.Align.Center }) { mut v =>
+        draw_button(mut v, "pick", s.doc.sources[source_at].name, .Fill, row_button_style(chosen), ShellMsg.SelectItem { item: item.id })
+        draw_button(mut v, "lock", "Lock", .Fixed { pt: LOCK_W }, toggle_style(item.locked), ShellMsg.ToggleItemLocked { item: item.id })
+        v.describe_switch(item.locked)
+        draw_switch(mut v, "visible", "Show ${s.doc.sources[source_at].name}", SwitchCaption.Hidden, item.visible, .Fixed { pt: SWITCH_TRACK_W }, ShellMsg.ToggleItemVisible { item: item.id })
+    }
+}
