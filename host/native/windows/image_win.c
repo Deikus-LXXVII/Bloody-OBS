@@ -448,4 +448,4 @@ static void *bh_image_open(const BhSourceDesc *desc, const uint8_t *bytes, size_
 }
 
 const BhSourceProvider bh_image_provider = {bh_image_open, bh_image_destroy, bh_image_update, bh_image_set_active,
-                                            bh_image_poll};
+                                            bh_image_poll, NULL};

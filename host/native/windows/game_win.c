@@ -184,9 +184,15 @@ static void bh_app_set_active(void *impl, bool active) {
     bh_worker_wake(&app->worker);
 }
 
-static void bh_app_destroy(void *impl) {
+static void bh_app_stop(void *impl) {
     BhApp *app = (BhApp *)impl;
     bh_publisher_retire(&app->publisher);
+    bh_worker_stop(&app->worker);
+}
+
+static void bh_app_destroy(void *impl) {
+    BhApp *app = (BhApp *)impl;
+    bh_app_stop(app);
     bh_worker_close(&app->worker);
 }
 
@@ -217,4 +223,4 @@ static void *bh_app_open(const BhSourceDesc *desc, const uint8_t *config, size_t
     return app;
 }
 
-const BhSourceProvider bh_app_provider = {bh_app_open, bh_app_destroy, NULL, bh_app_set_active, NULL};
+const BhSourceProvider bh_app_provider = {bh_app_open, bh_app_destroy, NULL, bh_app_set_active, NULL, bh_app_stop};

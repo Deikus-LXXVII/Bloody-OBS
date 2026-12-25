@@ -11,7 +11,8 @@
 #define BH_DEVICE_FLAG_PRIMARY 1u
 #define BH_FEED_DEFAULT_PERIOD_NS 33000000ull
 #define BH_CAMERA_LINK_CAP 512
-#define BH_EXECUTABLE_NAME_CAP 128
+#define BH_WINDOW_CLASS_CAP 257
+#define BH_IDENTITY_PART_CAP 1024
 #define BH_PRINT_WINDOW_FULL_CONTENT 0x00000002u
 #define BH_DWM_EXTENDED_FRAME_BOUNDS 9u
 #define BH_DWM_CLOAKED 14u
@@ -37,6 +38,7 @@ typedef struct BhCapture {
     BhWgcRetry composed_retry;
     HMONITOR monitor;
     bool show_cursor;
+    bool cursor_unsupported;
     bool active;
     uint64_t retry_at_ns;
     uint64_t texture;
@@ -175,14 +177,18 @@ static bool bh_capture_match_texture(BhCapture *capture, const D3D11_TEXTURE2D_D
     return capture->texture != 0u;
 }
 
-static void bh_capture_publish(BhCapture *capture, ID3D11Texture2D *frame, uint64_t pts_ns) {
+static void bh_capture_publish(BhCapture *capture, ID3D11Texture2D *frame, uint32_t max_width, uint32_t max_height, uint64_t pts_ns) {
     D3D11_TEXTURE2D_DESC desc;
     ID3D11Texture2D_GetDesc(frame, &desc);
+    desc.Width = max_width < desc.Width ? max_width : desc.Width;
+    desc.Height = max_height < desc.Height ? max_height : desc.Height;
     if (bh_capture_match_texture(capture, &desc)) {
         bh_gfx_lock();
         ID3D11Texture2D *copy = bh_gfx_context() != NULL ? bh_gfx_texture_of(capture->texture) : NULL;
         if (copy != NULL) {
-            ID3D11DeviceContext_CopyResource(bh_gfx_context(), (ID3D11Resource *)copy, (ID3D11Resource *)frame);
+            D3D11_BOX box = {0, 0, 0, desc.Width, desc.Height, 1};
+            ID3D11DeviceContext_CopySubresourceRegion(bh_gfx_context(), (ID3D11Resource *)copy, 0, 0, 0, 0,
+                                                      (ID3D11Resource *)frame, 0, &box);
             ID3D11DeviceContext_Flush(bh_gfx_context());
         }
         bh_gfx_unlock();
@@ -204,9 +210,21 @@ static void bh_capture_publish(BhCapture *capture, ID3D11Texture2D *frame, uint6
 static void bh_capture_publish_resource(BhCapture *capture, IDXGIResource *resource, uint64_t pts_ns) {
     ID3D11Texture2D *frame = NULL;
     if (SUCCEEDED(IDXGIResource_QueryInterface(resource, &IID_ID3D11Texture2D, (void **)&frame))) {
-        bh_capture_publish(capture, frame, pts_ns);
+        bh_capture_publish(capture, frame, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION, pts_ns);
         ID3D11Texture2D_Release(frame);
     }
+}
+
+static bool bh_capture_settle_composed(BhCapture *capture, HRESULT result) {
+    if (bh_wgc_settle(&capture->composed, &capture->composed_retry, result)) {
+        return true;
+    }
+    capture->cursor_unsupported = bh_wgc_unsupported(result);
+    if (!capture->cursor_unsupported) {
+        BH_RELEASE(capture->duplication);
+        bh_capture_report(capture, BH_SOURCE_STATE_UNAVAILABLE, result);
+    }
+    return false;
 }
 
 static bool bh_capture_start_composed(BhCapture *capture) {
@@ -221,10 +239,10 @@ static bool bh_capture_start_composed(BhCapture *capture) {
     }
     if (SUCCEEDED(result)) {
         ID3D11Device *device = bh_gfx_retain_device();
-        result = device != NULL ? bh_wgc_start(&capture->composed, device, true) : E_NOINTERFACE;
+        result = device != NULL ? bh_wgc_start(&capture->composed, device, true) : DXGI_ERROR_DEVICE_REMOVED;
         BH_RELEASE(device);
     }
-    if (!bh_wgc_settle(&capture->composed, &capture->composed_retry, result)) {
+    if (!bh_capture_settle_composed(capture, result)) {
         return false;
     }
     BH_RELEASE(capture->duplication);
@@ -243,7 +261,7 @@ static bool bh_capture_composing(BhCapture *capture) {
     MONITORINFO info = {0};
     info.cbSize = sizeof(info);
     HRESULT attached = GetMonitorInfoW(capture->monitor, &info) ? S_OK : DXGI_ERROR_ACCESS_LOST;
-    return bh_wgc_settle(&capture->composed, &capture->composed_retry, attached);
+    return bh_capture_settle_composed(capture, attached);
 }
 
 static void bh_capture_drain_composed(BhCapture *capture) {
@@ -253,8 +271,8 @@ static void bh_capture_drain_composed(BhCapture *capture) {
     }
     ID3D11Texture2D *source = NULL;
     BhSizeInt32 content = {0, 0};
-    if (SUCCEEDED(bh_wgc_frame_texture(frame, &source, &content))) {
-        bh_capture_publish(capture, source, bh_now_ns());
+    if (SUCCEEDED(bh_wgc_frame_texture(frame, &source, &content)) && content.width > 0 && content.height > 0) {
+        bh_capture_publish(capture, source, (uint32_t)content.width, (uint32_t)content.height, bh_now_ns());
     }
     BH_RELEASE(source);
     bh_wgc_close_frame(&frame);
@@ -286,6 +304,9 @@ static void bh_capture_poll(BhCapture *capture) {
     }
     if (bh_capture_composing(capture)) {
         bh_capture_drain_composed(capture);
+        return;
+    }
+    if (capture->show_cursor && !capture->cursor_unsupported) {
         return;
     }
     if (capture->duplication == NULL) {
@@ -350,6 +371,7 @@ static void *bh_capture_open(const BhSourceDesc *desc, const uint8_t *config, si
 static void bh_capture_set_active(void *impl, bool active) {
     BhCapture *capture = (BhCapture *)impl;
     capture->active = active;
+    capture->composed_retry = (BhWgcRetry){0};
     if (!active) {
         bh_wgc_stop(&capture->composed);
         BH_RELEASE(capture->duplication);
@@ -360,7 +382,8 @@ static void bh_capture_poll_source(void *impl) {
     bh_capture_poll((BhCapture *)impl);
 }
 
-const BhSourceProvider bh_display_provider = {bh_capture_open, bh_capture_destroy, NULL, bh_capture_set_active, bh_capture_poll_source};
+const BhSourceProvider bh_display_provider = {bh_capture_open, bh_capture_destroy, NULL, bh_capture_set_active, bh_capture_poll_source,
+                                               NULL};
 
 static BOOL CALLBACK bh_dwm_resolve(PINIT_ONCE once, PVOID parameter, PVOID *context) {
     (void)once;
@@ -388,19 +411,38 @@ typedef struct BhWindowList {
     uint64_t *count;
 } BhWindowList;
 
+static size_t bh_utf8_clip(const uint8_t *text, size_t length, size_t limit) {
+    if (length <= limit) {
+        return length;
+    }
+    while (limit > 0u && (text[limit] & 0xc0u) == 0x80u) {
+        limit -= 1u;
+    }
+    return limit;
+}
+
 static void bh_window_identity(HWND window, uint8_t *out, size_t cap) {
-    wchar_t class_name[128] = {0};
-    GetClassNameW(window, class_name, 128);
-    bh_win_utf8(class_name, out, cap);
-    uint8_t executable[BH_EXECUTABLE_NAME_CAP] = {0};
+    wchar_t class_wide[BH_WINDOW_CLASS_CAP] = {0};
+    GetClassNameW(window, class_wide, BH_WINDOW_CLASS_CAP);
+    uint8_t class_name[BH_IDENTITY_PART_CAP] = {0};
+    bh_win_utf8(class_wide, class_name, sizeof(class_name));
+    uint8_t executable[BH_IDENTITY_PART_CAP] = {0};
     DWORD process = 0u;
     GetWindowThreadProcessId(window, &process);
     bh_process_executable(process, executable, sizeof(executable));
-    size_t class_length = strlen((const char *)out);
+    size_t class_length = strlen((const char *)class_name);
     size_t executable_length = strlen((const char *)executable);
-    if (executable_length != 0u && class_length + executable_length + 2u <= cap) {
+    memset(out, 0, cap);
+    if (class_length == 0u) {
+        memcpy(out, executable, bh_utf8_clip(executable, executable_length, cap - 1u));
+        return;
+    }
+    bool names_executable = executable_length != 0u && executable_length + 2u < cap;
+    class_length = bh_utf8_clip(class_name, class_length, names_executable ? cap - executable_length - 2u : cap - 1u);
+    memcpy(out, class_name, class_length);
+    if (names_executable) {
         out[class_length] = ':';
-        memcpy(out + class_length + 1u, executable, executable_length + 1u);
+        memcpy(out + class_length + 1u, executable, executable_length);
     }
 }
 
@@ -528,6 +570,9 @@ static void bh_window_surface_destroy(BhWindowSurface *surface) {
 }
 
 static bool bh_window_surface_resize(BhWindowSurface *surface, uint32_t width, uint32_t height) {
+    if (surface->context == NULL) {
+        return false;
+    }
     if (surface->bitmap != NULL && surface->width == width && surface->height == height) {
         return true;
     }
@@ -905,9 +950,15 @@ static void bh_feed_dispose(void *owner) {
     free(owner);
 }
 
-static void bh_feed_destroy(void *impl) {
+static void bh_feed_stop(void *impl) {
     BhFeed *feed = (BhFeed *)impl;
     bh_publisher_retire(&feed->publisher);
+    bh_worker_stop(&feed->worker);
+}
+
+static void bh_feed_destroy(void *impl) {
+    BhFeed *feed = (BhFeed *)impl;
+    bh_feed_stop(feed);
     bh_worker_close(&feed->worker);
 }
 
@@ -974,5 +1025,5 @@ static void *bh_camera_open(const BhSourceDesc *desc, const uint8_t *config, siz
     return bh_feed_start(feed);
 }
 
-const BhSourceProvider bh_window_provider = {bh_window_open, bh_feed_destroy, NULL, bh_feed_set_active, NULL};
-const BhSourceProvider bh_camera_provider = {bh_camera_open, bh_feed_destroy, NULL, bh_feed_set_active, NULL};
+const BhSourceProvider bh_window_provider = {bh_window_open, bh_feed_destroy, NULL, bh_feed_set_active, NULL, bh_feed_stop};
+const BhSourceProvider bh_camera_provider = {bh_camera_open, bh_feed_destroy, NULL, bh_feed_set_active, NULL, bh_feed_stop};

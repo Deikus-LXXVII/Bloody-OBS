@@ -1185,7 +1185,7 @@ void bh_encoders_close_all(void) {
     AcquireSRWLockExclusive(&g_platform_lock);
     BH_RELEASE(g_device_manager);
     g_managed_device = NULL;
-    if (g_media_foundation_started) {
+    if (g_media_foundation_started && bh_workers_active() == 0u) {
         MFShutdown();
         g_media_foundation_started = false;
     }

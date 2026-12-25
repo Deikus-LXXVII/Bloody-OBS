@@ -1043,12 +1043,13 @@ static void bh_wv2_apply(BhWv2View *view, BhWv2Command *command) {
                                                                                               !view->suspended);
             if (view->suspended) {
                 bh_wgc_stop(&view->capture);
+                view->capture_retry = (BhWgcRetry){0};
                 bh_wv2_emit(view, BH_WEB_STATE_SUSPENDED);
-            } else {
-                bh_wv2_capturing(view);
-                if (view->paint != BH_WV2_PAINT_SETTLED) {
-                    bh_wv2_request_paint(view);
-                }
+            } else if (!bh_wv2_capturing(view)) {
+                bh_wv2_forget_paint(view);
+                bh_wv2_emit(view, BH_WEB_STATE_FAILED);
+            } else if (view->paint != BH_WV2_PAINT_SETTLED) {
+                bh_wv2_request_paint(view);
             }
             break;
         case BH_WEB_CMD_PROBE_ALPHA:

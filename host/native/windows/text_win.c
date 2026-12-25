@@ -267,9 +267,15 @@ static uint32_t bh_text_update(void *impl, const uint8_t *bytes, size_t len) {
     return applied ? 1u : 0u;
 }
 
-static void bh_text_destroy(void *impl) {
+static void bh_text_stop(void *impl) {
     BhText *source = (BhText *)impl;
     bh_publisher_retire(&source->publisher);
+    bh_worker_stop(&source->worker);
+}
+
+static void bh_text_destroy(void *impl) {
+    BhText *source = (BhText *)impl;
+    bh_text_stop(source);
     bh_worker_close(&source->worker);
 }
 
@@ -295,4 +301,4 @@ static void *bh_text_open(const BhSourceDesc *desc, const uint8_t *bytes, size_t
     return source;
 }
 
-const BhSourceProvider bh_text_provider = {bh_text_open, bh_text_destroy, bh_text_update, NULL, NULL};
+const BhSourceProvider bh_text_provider = {bh_text_open, bh_text_destroy, bh_text_update, NULL, NULL, bh_text_stop};

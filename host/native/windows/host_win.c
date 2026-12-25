@@ -246,11 +246,17 @@ void bh_shutdown(void) {
     bh_sources_close_all();
     bh_web_shutdown();
     bh_audio_close_all();
-    bh_encoders_close_all();
     bh_vcam_close_all();
+    bh_encoders_close_all();
     bh_gfx_shutdown();
     bh_packets_reset();
     bh_common_reset();
+    uint32_t blocked = bh_workers_active();
+    if (blocked != 0u) {
+        char message[BH_ERROR_BUF_CAP];
+        snprintf(message, sizeof(message), "%u source threads are still blocked by another program", blocked);
+        bh_common_set_error(message);
+    }
 }
 
 uint64_t bh_now_ns(void) {

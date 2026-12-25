@@ -6,6 +6,7 @@
 #define BH_WORKER_CLOSE_TIMEOUT_MS 3000u
 
 typedef struct BhSource {
+    struct BhSource *next_closing;
     uint32_t slot;
     const BhSourceProvider *provider;
     void *impl;
@@ -19,12 +20,13 @@ static uint8_t g_slot_used[BH_MAX_SOURCES];
 static SRWLOCK g_registry_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE g_source_changed = CONDITION_VARIABLE_INIT;
 static uint32_t g_sources_opening;
+static _Atomic uint32_t g_active_workers;
 
 static void bh_web_source_destroy(void *impl) {
     bh_web_view_close(impl);
 }
 
-static const BhSourceProvider bh_web_provider = {NULL, bh_web_source_destroy, NULL, NULL, NULL};
+static const BhSourceProvider bh_web_provider = {NULL, bh_web_source_destroy, NULL, NULL, NULL, NULL};
 
 static const BhSourceProvider *bh_source_provider(uint32_t kind) {
     static const BhSourceProvider *const providers[] = {
@@ -127,14 +129,12 @@ static void bh_source_destroy(BhSource *source) {
     free(source);
 }
 
-static void bh_source_retire(BhSource *source) {
+static bool bh_source_claim(BhSource *source) {
     AcquireSRWLockExclusive(&g_registry_lock);
     bool opening = source->opening;
     source->closing = opening;
     ReleaseSRWLockExclusive(&g_registry_lock);
-    if (!opening) {
-        bh_source_destroy(source);
-    }
+    return !opening;
 }
 
 uint64_t bh_source_add_web(void *view, uint32_t *slot_out) {
@@ -226,17 +226,35 @@ uint32_t bh_source_active(uint64_t source_handle, uint32_t active) {
 
 void bh_source_close(uint64_t source_handle) {
     BhSource *source = (BhSource *)bh_handle_take(source_handle, BH_HANDLE_SOURCE);
-    if (source != NULL) {
-        bh_source_retire(source);
+    if (source != NULL && bh_source_claim(source)) {
+        bh_source_destroy(source);
     }
+}
+
+static BhSource *bh_sources_stop_all(void) {
+    BhSource *stopped = NULL;
+    BhSource *source = NULL;
+    while ((source = (BhSource *)bh_handle_take_any(BH_HANDLE_SOURCE, NULL)) != NULL) {
+        if (!bh_source_claim(source)) {
+            continue;
+        }
+        if (source->impl != NULL && source->provider->stop != NULL) {
+            source->provider->stop(source->impl);
+        }
+        source->next_closing = stopped;
+        stopped = source;
+    }
+    return stopped;
 }
 
 void bh_sources_close_all(void) {
     bool opening = true;
     while (opening) {
-        BhSource *source = NULL;
-        while ((source = (BhSource *)bh_handle_take_any(BH_HANDLE_SOURCE, NULL)) != NULL) {
-            bh_source_retire(source);
+        BhSource *stopped = bh_sources_stop_all();
+        while (stopped != NULL) {
+            BhSource *source = stopped;
+            stopped = source->next_closing;
+            bh_source_destroy(source);
         }
         AcquireSRWLockExclusive(&g_registry_lock);
         opening = g_sources_opening != 0u;
@@ -290,7 +308,9 @@ ID3D11Texture2D *bh_publisher_begin(BhPublisher *publisher, uint32_t width, uint
 }
 
 void bh_publisher_end(BhPublisher *publisher, bool publish, uint64_t pts_ns, uint32_t rotation) {
-    ID3D11DeviceContext_Flush(bh_gfx_context());
+    if (publish) {
+        ID3D11DeviceContext_Flush(bh_gfx_context());
+    }
     bh_gfx_unlock();
     if (publish) {
         BhSourceFrame frame = {0};
@@ -318,10 +338,12 @@ bool bh_publisher_pixels(BhPublisher *publisher, const uint8_t *pixels, uint32_t
 }
 
 void bh_publisher_report(BhPublisher *publisher, uint32_t state, HRESULT result, uint64_t detail) {
-    if (publisher->reported_state != state) {
+    AcquireSRWLockExclusive(&publisher->lock);
+    if (!publisher->retired && publisher->reported_state != state) {
         publisher->reported_state = state;
         bh_win_event_detail(BH_EV_SOURCE_STATE, state, publisher->handle, (uint64_t)(uint32_t)result, detail);
     }
+    ReleaseSRWLockExclusive(&publisher->lock);
 }
 
 void bh_publisher_blank(BhPublisher *publisher) {
@@ -385,13 +407,16 @@ static unsigned __stdcall bh_worker_thread(void *argument) {
     BhWorker *worker = (BhWorker *)argument;
     worker->run(worker->owner);
     bh_worker_release(worker);
+    atomic_fetch_sub_explicit(&g_active_workers, 1u, memory_order_acq_rel);
     return 0u;
 }
 
 bool bh_worker_start(BhWorker *worker) {
     atomic_store_explicit(&worker->owners, 2, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_active_workers, 1u, memory_order_acq_rel);
     worker->thread = (HANDLE)_beginthreadex(NULL, 0, bh_worker_thread, worker, 0, NULL);
     if (worker->thread == NULL) {
+        atomic_fetch_sub_explicit(&g_active_workers, 1u, memory_order_acq_rel);
         atomic_store_explicit(&worker->owners, 1, memory_order_relaxed);
         return false;
     }
@@ -425,21 +450,39 @@ void bh_worker_wake(BhWorker *worker) {
     SetEvent(worker->wake);
 }
 
-static void bh_worker_join(HANDLE thread) {
-    ULONGLONG deadline = GetTickCount64() + BH_WORKER_CLOSE_TIMEOUT_MS;
-    ULONGLONG now = GetTickCount64();
-    while (now < deadline &&
-           MsgWaitForMultipleObjectsEx(1u, &thread, (DWORD)(deadline - now), QS_SENDMESSAGE, 0u) == WAIT_OBJECT_0 + 1u) {
+uint32_t bh_workers_active(void) {
+    return atomic_load_explicit(&g_active_workers, memory_order_acquire);
+}
+
+void bh_worker_stop(BhWorker *worker) {
+    if (worker->close_deadline_ms == 0u) {
+        worker->close_deadline_ms = GetTickCount64() + BH_WORKER_CLOSE_TIMEOUT_MS;
+        SetEvent(worker->stop);
+    }
+}
+
+static bool bh_worker_join(HANDLE thread, ULONGLONG deadline_ms) {
+    for (;;) {
+        ULONGLONG now = GetTickCount64();
+        DWORD remaining_ms = now < deadline_ms ? (DWORD)(deadline_ms - now) : 0u;
+        DWORD waited = MsgWaitForMultipleObjectsEx(1u, &thread, remaining_ms, QS_SENDMESSAGE, 0u);
+        if (waited != WAIT_OBJECT_0 + 1u) {
+            return waited == WAIT_OBJECT_0;
+        }
         MSG message;
         PeekMessageW(&message, NULL, 0u, 0u, PM_NOREMOVE | PM_QS_SENDMESSAGE);
-        now = GetTickCount64();
+        if (remaining_ms == 0u) {
+            return WaitForSingleObject(thread, 0u) == WAIT_OBJECT_0;
+        }
     }
 }
 
 void bh_worker_close(BhWorker *worker) {
     if (worker->thread != NULL) {
-        SetEvent(worker->stop);
-        bh_worker_join(worker->thread);
+        bh_worker_stop(worker);
+        if (!bh_worker_join(worker->thread, worker->close_deadline_ms)) {
+            bh_common_set_error("a source thread is blocked by another program and was detached");
+        }
         CloseHandle(worker->thread);
         worker->thread = NULL;
     }
