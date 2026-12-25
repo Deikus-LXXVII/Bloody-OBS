@@ -1,0 +1,213 @@
+namespace bobs.studio;
+
+pub const PLUGIN_ABI_VERSION: u32 = 1u32
+pub const PLUGIN_CHOICES_VERSION: u32 = 1u32
+
+priv const ALL_PLUGIN_KINDS: u32 = 63u32
+
+@derive(Copy, Eq)
+pub enum PluginKind { Source, Filter, Transition, Encoder, Output, Tool }
+
+pub fn PluginKind.bit(kind: PluginKind) -> u32 {
+    match kind {
+        .Source => 1u32
+        .Filter => 2u32
+        .Transition => 4u32
+        .Encoder => 8u32
+        .Output => 16u32
+        .Tool => 32u32
+    }
+}
+
+pub struct PluginManifest {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub abi_version: u32 = PLUGIN_ABI_VERSION
+    pub kind_mask: u32
+    pub r#requires: Vec<str> = []
+    pub builtin: bool = false
+}
+
+pub fn PluginManifest.provides(manifest: PluginManifest, kind: PluginKind) -> bool {
+    (manifest.kind_mask & kind.bit()) != 0u32
+}
+
+@derive(Copy, Eq)
+pub enum BlockReason { Disabled, SafeMode, MissingDependency, BlockedDependency }
+
+pub struct BlockedPlugin {
+    pub id: str
+    pub reason: BlockReason
+}
+
+pub struct LoadPlan {
+    pub order: Vec<str>
+    pub blocked: Vec<BlockedPlugin>
+}
+
+@derive(std.Json)
+pub struct PluginChoice {
+    pub id: str
+    pub enabled: bool
+}
+
+@derive(std.Json)
+pub struct PluginChoicesFile {
+    pub version: u32
+    pub plugins: Vec<PluginChoice>
+}
+
+pub struct PluginManager {
+    priv manifests: Vec<PluginManifest>
+    choices: Map<str, bool>
+}
+
+pub fn PluginManager.new() -> PluginManager {
+    PluginManager { manifests: [], choices: [] }
+}
+
+pub fn PluginManager.manifest_count(manager: PluginManager) -> u64 {
+    manager.manifests.len()
+}
+
+pub fn PluginManager.index_of(manager: PluginManager, id: str) -> Option<u64> {
+    for index in 0u64..manager.manifests.len() {
+        if manager.manifests[index].id == id {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn closes_cycle(manager: PluginManager, candidate: PluginManifest) -> bool {
+    let visited: Set<str> = []
+    let pending: Vec<str> = []
+    for needed in candidate.r#requires {
+        pending.push(needed.clone())
+    }
+    while (try pending.pop()).ok() is .Some(id) {
+        if id == candidate.id {
+            return true
+        }
+        if !visited.insert(id.clone()) {
+            continue
+        }
+        if manager.index_of(id) is .Some(index) {
+            for needed in manager.manifests[index].r#requires {
+                pending.push(needed.clone())
+            }
+        }
+    }
+    false
+}
+
+pub fn PluginManager.register(mut manager: PluginManager, move manifest: PluginManifest) fails { bobs.doc.Rejected } {
+    if manifest.id.is_empty() {
+        fail bobs.doc.Rejected { why: "plugin id is empty" }
+    }
+    if manifest.abi_version != PLUGIN_ABI_VERSION {
+        fail bobs.doc.Rejected { why: "plugin ABI version does not match" }
+    }
+    if manifest.kind_mask == 0u32 || manifest.kind_mask > ALL_PLUGIN_KINDS {
+        fail bobs.doc.Rejected { why: "plugin kind mask is invalid" }
+    }
+    if manager.index_of(manifest.id).is_some() {
+        fail bobs.doc.Rejected { why: "plugin id is already registered" }
+    }
+    if closes_cycle(manager, manifest) {
+        fail bobs.doc.Rejected { why: "plugin dependency cycle" }
+    }
+    manager.manifests.push(manifest)
+}
+
+pub fn PluginManager.is_enabled(manager: PluginManager, id: str) -> bool {
+    manager.choices.lookup(id.clone()) ?? true
+}
+
+pub fn PluginManager.set_enabled(mut manager: PluginManager, id: str, enabled: bool) {
+    manager.choices.insert(id.clone(), enabled)
+}
+
+priv fn own_block(manager: PluginManager, manifest: PluginManifest, safe_mode: bool) -> Option<BlockReason> {
+    if safe_mode && !manifest.builtin {
+        return .Some(.SafeMode)
+    }
+    if !manager.is_enabled(manifest.id) {
+        return .Some(.Disabled)
+    }
+    for needed in manifest.r#requires {
+        if manager.index_of(needed).is_none() {
+            return .Some(.MissingDependency)
+        }
+    }
+    .None
+}
+
+priv fn all_loaded(loaded: Set<str>, needed_ids: Vec<str>) -> bool {
+    for needed in needed_ids {
+        if !loaded.contains(needed.clone()) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn PluginManager.resolve_load_order(manager: PluginManager, safe_mode: bool) -> LoadPlan {
+    let order: Vec<str> = []
+    let blocked: Vec<BlockedPlugin> = []
+    let loaded: Set<str> = []
+    let waiting: Vec<u64> = []
+    for index in 0u64..manager.manifests.len() {
+        if own_block(manager, manager.manifests[index], safe_mode) is .Some(reason) {
+            blocked.push(BlockedPlugin { id: manager.manifests[index].id.clone(), reason })
+        } else {
+            waiting.push(index)
+        }
+    }
+    loop (progressed: bool = true) {
+        if !progressed {
+            break
+        }
+        let still_waiting: Vec<u64> = []
+        for index in waiting {
+            if all_loaded(loaded, manager.manifests[index].r#requires) {
+                order.push(manager.manifests[index].id.clone())
+                let _ = loaded.insert(manager.manifests[index].id.clone())
+            } else {
+                still_waiting.push(index)
+            }
+        }
+        let moved = still_waiting.len() != waiting.len()
+        waiting = still_waiting
+        continue(moved)
+    }
+    for index in waiting {
+        blocked.push(BlockedPlugin { id: manager.manifests[index].id.clone(), reason: .BlockedDependency })
+    }
+    LoadPlan { order, blocked }
+}
+
+pub fn PluginManager.to_json(manager: PluginManager) -> str {
+    let ids: Vec<str> = []
+    for id in manager.choices.keys_view() {
+        ids.push(id.clone())
+    }
+    ids.sort()
+    let plugins: Vec<PluginChoice> = [PluginChoice { id: id.clone(), enabled: manager.is_enabled(id) } for id in ids]
+    std.json.encode(PluginChoicesFile { version: PLUGIN_CHOICES_VERSION, plugins })
+}
+
+pub fn PluginManager.from_json(text: str) -> PluginManager fails { bobs.doc.Rejected } {
+    let file = std.json.decode<PluginChoicesFile>(text) catch {
+        std.json.Bad { .. } => fail bobs.doc.Rejected { why: "plugin choices are not valid JSON" }
+    }
+    if file.version != PLUGIN_CHOICES_VERSION {
+        fail bobs.doc.Rejected { why: "plugin choices version is unsupported" }
+    }
+    let manager = PluginManager.new()
+    for choice in file.plugins {
+        manager.set_enabled(choice.id, choice.enabled)
+    }
+    manager
+}

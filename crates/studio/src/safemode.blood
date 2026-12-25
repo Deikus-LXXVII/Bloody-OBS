@@ -1,0 +1,379 @@
+namespace bobs.studio;
+
+pub const MAX_BREADCRUMBS: u64 = 32u64
+
+priv const SENTINEL_BOOTED: str = "booted"
+priv const SENTINEL_RUNNING: str = "running"
+priv const SENTINEL_CLEAN: str = "clean"
+priv const REDACTED: str = "<redacted>"
+priv const LUT_EFFECT: str = "lut_3d"
+priv const MASK_EFFECT: str = "image_mask"
+priv const FILE_URL_PREFIX: str = "file://"
+
+@derive(Copy, Eq)
+pub enum SentinelState { Booted, Running, CleanShutdown }
+
+@derive(Copy, Eq)
+pub struct SafeModePolicy {
+    pub disable_third_party_plugins: bool
+    pub disable_scripts: bool
+    pub disable_custom_docks: bool
+    pub disable_websocket_auto: bool
+}
+
+pub fn SafeModePolicy.normal() -> SafeModePolicy {
+    SafeModePolicy { disable_third_party_plugins: false, disable_scripts: false, disable_custom_docks: false, disable_websocket_auto: false }
+}
+
+pub fn SafeModePolicy.restricted() -> SafeModePolicy {
+    SafeModePolicy { disable_third_party_plugins: true, disable_scripts: true, disable_custom_docks: true, disable_websocket_auto: true }
+}
+
+@derive(Copy)
+pub struct SafeModeGuard {
+    pub state: SentinelState
+    pub prior_exit_dirty: bool
+}
+
+pub fn SafeModeGuard.boot(previous_marker: Option<str>) -> SafeModeGuard {
+    let dirty = if previous_marker is .Some(marker) { marker.trim() != SENTINEL_CLEAN } else { false }
+    SafeModeGuard { state: .Booted, prior_exit_dirty: dirty }
+}
+
+pub fn SafeModeGuard.marker(guard: SafeModeGuard) -> str {
+    match guard.state {
+        .Booted => SENTINEL_BOOTED.clone()
+        .Running => SENTINEL_RUNNING.clone()
+        .CleanShutdown => SENTINEL_CLEAN.clone()
+    }
+}
+
+pub fn SafeModeGuard.mark_running(mut guard: SafeModeGuard) fails { bobs.doc.Rejected } {
+    if guard.state != SentinelState.Booted {
+        fail bobs.doc.Rejected { why: "only a booted session can start running" }
+    }
+    guard.state = .Running
+}
+
+pub fn SafeModeGuard.mark_clean_shutdown(mut guard: SafeModeGuard) {
+    guard.state = .CleanShutdown
+}
+
+pub fn SafeModeGuard.policy(guard: SafeModeGuard) -> SafeModePolicy {
+    if guard.prior_exit_dirty { SafeModePolicy.restricted() } else { SafeModePolicy.normal() }
+}
+
+pub struct Breadcrumb {
+    pub at_ms: u64
+    pub event: str
+}
+
+pub struct CrashReport {
+    pub os: str
+    pub version: str
+    pub uptime_ms: u64 = 0u64
+    pub active_scene: str = ""
+    pub active_outputs: Vec<str> = []
+    pub last_error: str = ""
+    priv breadcrumbs: std.VecDeque<Breadcrumb> = std.VecDeque.new()
+}
+
+pub fn CrashReport.new(os: str, version: str) -> CrashReport {
+    CrashReport { os: os.clone(), version: version.clone() }
+}
+
+pub fn CrashReport.breadcrumb_count(report: CrashReport) -> u64 {
+    report.breadcrumbs.len()
+}
+
+pub fn CrashReport.leave_breadcrumb(mut report: CrashReport, at_ms: u64, move event: str) {
+    if report.breadcrumbs.len() >= MAX_BREADCRUMBS {
+        let _ = report.breadcrumbs.pop_front()
+    }
+    report.breadcrumbs.push_back(Breadcrumb { at_ms, event })
+}
+
+pub fn CrashReport.to_text(report: CrashReport) -> str {
+    let text: str = "Bloody-OBS crash report\n"
+    push_line(mut text, "os", scrub(report.os))
+    push_line(mut text, "version", scrub(report.version))
+    push_line(mut text, "uptime_ms", "${report.uptime_ms}")
+    push_line(mut text, "active_scene", scrub(report.active_scene))
+    for output in report.active_outputs {
+        push_line(mut text, "active_output", scrub(output))
+    }
+    push_line(mut text, "last_error", scrub(report.last_error))
+    for index in 0u64..report.breadcrumbs.len() {
+        if report.breadcrumbs.get(index) is .Some(crumb) {
+            push_line(mut text, "breadcrumb", "${crumb.at_ms} ${scrub(crumb.event)}")
+        }
+    }
+    text
+}
+
+priv fn push_line(mut text: str, label: str, value: str) {
+    text.push(label)
+    text.push(": ")
+    text.push(value)
+    text.push("\n")
+}
+
+priv fn scrub(value: str) -> str {
+    let flat = value.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    let homeless = hide_home(hide_home(hide_home(flat, "/Users/"), "/home/"), "\\Users\\")
+    let kept: Vec<str> = []
+    let hide_next = false
+    for word in homeless.split(" ") {
+        if word.is_empty() {
+            continue
+        }
+        kept.push(if hide_next { REDACTED.clone() } else { scrub_word(word) })
+        hide_next = announces_secret(word)
+    }
+    std.text.join(kept, " ")
+}
+
+priv fn hide_home(text: str, marker: str) -> str {
+    let parts = text.split(marker)
+    let hidden: str = ""
+    for index in 0u64..parts.len() {
+        if index == 0u64 {
+            hidden.push(parts[index])
+            continue
+        }
+        hidden.push(marker)
+        hidden.push("~")
+        hidden.push(after_first_separator(parts[index]))
+    }
+    hidden
+}
+
+priv fn after_first_separator(tail: str) -> str {
+    for at in 0u64..tail.len() {
+        let byte = tail.byte(at)
+        if byte == '/' || byte == '\\' {
+            return tail[at..].clone()
+        }
+    }
+    ""
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let lowered = std.bytes.Bytes.new()
+    for at in 0u64..text.len() {
+        let byte = text.byte(at)
+        if byte >= 'A' && byte <= 'Z' {
+            lowered.push_byte(byte + 32u8)
+        } else {
+            lowered.push_byte(byte)
+        }
+    }
+    lowered.to_str() catch {
+        std.Malformed { .. } => REDACTED.clone()
+    }
+}
+
+priv fn names_secret(word: str) -> bool {
+    let lowered = ascii_lower(word)
+    lowered.contains("key") || lowered.contains("token") || lowered.contains("password") || lowered.contains("secret") || lowered.contains("auth") || lowered.contains("bearer")
+}
+
+priv fn announces_secret(word: str) -> bool {
+    names_secret(word) && word_separator(word).is_none()
+}
+
+priv fn word_separator(word: str) -> Option<u64> {
+    for at in 0u64..word.len() {
+        let byte = word.byte(at)
+        if (byte == '=' || byte == ':') && at + 1u64 < word.len() {
+            return .Some(at)
+        }
+    }
+    .None
+}
+
+priv fn scrub_word(word: str) -> str {
+    if word.contains("://") {
+        let pieces = word.split("://")
+        return "${pieces[0]}://${REDACTED}"
+    }
+    if word.contains("@") || word.starts_with("live_") {
+        return REDACTED.clone()
+    }
+    if word_separator(word) is .Some(at) && names_secret(word[..at].clone()) {
+        return "${word[..at + 1u64]}${REDACTED}"
+    }
+    word.clone()
+}
+
+@derive(Copy, Eq)
+pub enum MissingTarget {
+    SourceField
+    FilterParam { filter: bobs.base.FilterId }
+    External
+}
+
+pub struct FileReference {
+    pub source_id: bobs.base.SourceId
+    pub source_name: str
+    pub field: str
+    pub path: str
+}
+
+pub struct MissingFile {
+    pub source_id: bobs.base.SourceId
+    pub source_name: str
+    pub field: str
+    pub path: str
+    pub replacement: Option<str> = .None
+    pub target: MissingTarget
+}
+
+priv fn local_path(path: str) -> Option<str> {
+    if path.starts_with(FILE_URL_PREFIX) {
+        return .Some(path[FILE_URL_PREFIX.len()..].clone())
+    }
+    if path.is_empty() || path.contains("://") {
+        return .None
+    }
+    .Some(path.clone())
+}
+
+priv fn is_missing(present: Set<str>, path: str) -> bool {
+    if local_path(path) is .Some(local) {
+        return !present.contains(local)
+    }
+    false
+}
+
+priv fn is_file_param(effect: str, param: str) -> bool {
+    (effect == LUT_EFFECT || effect == MASK_EFFECT) && (param == "image_path" || param == "path")
+}
+
+priv fn source_file(kind: bobs.doc.SourceKind) -> Option<str> {
+    match kind {
+        .Image { path } => .Some(path.clone())
+        .Media { path, .. } => .Some(path.clone())
+        _ => .None
+    }
+}
+
+pub fn scan_missing_files(doc: bobs.doc.Document, existing_paths: Vec<str>, external: Vec<FileReference>) -> Vec<MissingFile> {
+    let present: Set<str> = []
+    for path in existing_paths {
+        let _ = present.insert(path.clone())
+    }
+    let missing: Vec<MissingFile> = []
+    for source in doc.sources {
+        if source_file(source.kind) is .Some(path) && is_missing(present, path) {
+            missing.push(MissingFile { source_id: source.id, source_name: source.name.clone(), field: "path", path, target: .SourceField })
+        }
+    }
+    for filter in doc.filters {
+        let .Some(source_at) = doc.source_index(filter.source) else {
+            continue
+        }
+        for param in filter.params {
+            if is_file_param(filter.effect, param.name) && is_missing(present, param.value) {
+                missing.push(MissingFile { source_id: filter.source, source_name: doc.sources[source_at].name.clone(), field: param.name.clone(), path: param.value.clone(), target: .FilterParam { filter: filter.id } })
+            }
+        }
+    }
+    for reference in external {
+        if is_missing(present, reference.path) {
+            missing.push(MissingFile { source_id: reference.source_id, source_name: reference.source_name.clone(), field: reference.field.clone(), path: reference.path.clone(), target: .External })
+        }
+    }
+    missing
+}
+
+priv fn basename(path: str) -> str {
+    let start: u64 = 0u64
+    for at in 0u64..path.len() {
+        let byte = path.byte(at)
+        if byte == '/' || byte == '\\' {
+            start = at + 1u64
+        }
+    }
+    path[start..].clone()
+}
+
+priv fn only_match(wanted: str, available: Vec<str>, ignore_case: bool) -> Option<str> {
+    let found: Option<str> = .None
+    for candidate in available {
+        let name = basename(candidate)
+        let matches = if ignore_case { ascii_lower(name) == ascii_lower(wanted) } else { name == wanted }
+        if matches {
+            if found.is_some() {
+                return .None
+            }
+            found = .Some(candidate.clone())
+        }
+    }
+    found
+}
+
+priv fn has_exact_name(wanted: str, available: Vec<str>) -> bool {
+    for candidate in available {
+        if basename(candidate) == wanted {
+            return true
+        }
+    }
+    false
+}
+
+pub fn relink_in_directory(mut missing: Vec<MissingFile>, available_files: Vec<str>) -> u64 {
+    let relinked: u64 = 0u64
+    for entry in mut missing {
+        let wanted = basename(entry.path)
+        if wanted.is_empty() {
+            continue
+        }
+        let ignore_case = !has_exact_name(wanted, available_files)
+        if only_match(wanted, available_files, ignore_case) is .Some(found) {
+            entry.replacement = .Some(found)
+            relinked += 1u64
+        }
+    }
+    relinked
+}
+
+priv fn relinked_kind(kind: bobs.doc.SourceKind, replacement: str) -> Option<bobs.doc.SourceKind> {
+    match kind {
+        .Image { .. } => .Some(bobs.doc.SourceKind.Image { path: replacement.clone() })
+        .Media { looping, .. } => .Some(bobs.doc.SourceKind.Media { path: replacement.clone(), looping })
+        _ => .None
+    }
+}
+
+pub fn replacement_commands(doc: bobs.doc.Document, missing: Vec<MissingFile>) -> Vec<bobs.doc.Cmd> {
+    let commands: Vec<bobs.doc.Cmd> = []
+    for entry in missing {
+        let .Some(replacement) = entry.replacement.clone() else {
+            continue
+        }
+        match entry.target {
+            .SourceField => {
+                if doc.source_index(entry.source_id) is .Some(at) && relinked_kind(doc.sources[at].kind, replacement) is .Some(kind) {
+                    commands.push(bobs.doc.Cmd.SetSourceKind { source: entry.source_id, kind })
+                }
+            }
+            .FilterParam { filter } => {
+                if doc.filter_index(filter).is_some() {
+                    commands.push(bobs.doc.Cmd.SetFilterParam { filter, name: entry.field.clone(), value: replacement })
+                }
+            }
+            .External => {}
+        }
+    }
+    commands
+}
+
+pub fn apply_replacements(mut doc: bobs.doc.Document, missing: Vec<MissingFile>) -> u64 fails { bobs.doc.Rejected } {
+    let commands = replacement_commands(doc, missing)
+    let count = commands.len()
+    for command in move commands {
+        let _ = doc.apply(move command)?
+    }
+    count
+}

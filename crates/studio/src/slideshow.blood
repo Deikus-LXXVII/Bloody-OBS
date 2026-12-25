@@ -1,0 +1,394 @@
+namespace bobs.studio;
+
+pub const MIN_SLIDE_TIME_MS: u64 = 50u64
+
+@derive(Copy, Eq)
+pub enum SlideMode { Automatic, Manual }
+
+@derive(Copy, Eq)
+pub enum SlideTransition { Cut, Fade, Swipe, Slide }
+
+@derive(Copy, Eq)
+pub enum SlidePlayback { Playing, Paused, Stopped }
+
+@derive(Copy, Eq)
+pub enum SlideCommand { Play, Pause, Stop, Restart, Next, Prev }
+
+@derive(Copy)
+pub struct SlideShowConfig {
+    pub mode: SlideMode = .Automatic
+    pub transition: SlideTransition = .Fade
+    pub loop_slides: bool = true
+    pub shuffle: bool = false
+    pub slide_time_ms: u64 = 8000u64
+    pub transition_time_ms: u64 = 700u64
+    pub seed: u64 = 1u64
+}
+
+@derive(Copy)
+pub struct SlideRenderState {
+    pub current_index: u64
+    pub next_index: u64
+    pub blend_progress: f32
+}
+
+pub struct SlideShow {
+    priv config: SlideShowConfig
+    pub playback: SlidePlayback
+    priv order: Vec<u64>
+    priv following_order: Vec<u64>
+    priv position: u64
+    priv previous: Option<u64>
+    priv blend_ms: u64
+    priv hold_ms: u64
+    priv random_state: u64
+}
+
+@overflow(wrap)
+priv fn next_random(mut state: u64) -> u64 {
+    state += 11400714819323198485u64
+    let mixed = state
+    mixed = (mixed ^ (mixed >> 30u64)) * 13787848793156543929u64
+    mixed = (mixed ^ (mixed >> 27u64)) * 10723151780598845931u64
+    mixed ^ (mixed >> 31u64)
+}
+
+priv fn slide_order(count: u64, shuffle: bool, mut state: u64, avoid_first: Option<u64>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for index in 0u64..count {
+        order.push(index)
+    }
+    if !shuffle || count < 2u64 {
+        return order
+    }
+    for offset in 0u64..count - 1u64 {
+        let last = count - 1u64 - offset
+        let pick = next_random(mut state) % (last + 1u64)
+        let held = order[last]
+        order[last] = order[pick]
+        order[pick] = held
+    }
+    if avoid_first is .Some(shown) && order[0] == shown {
+        let held = order[0]
+        order[0] = order[1]
+        order[1] = held
+    }
+    order
+}
+
+pub fn SlideShow.new(count: u64, config: SlideShowConfig) -> SlideShow fails { bobs.doc.Rejected } {
+    if count == 0u64 {
+        fail bobs.doc.Rejected { why: "slide show has no slides" }
+    }
+    if config.slide_time_ms < MIN_SLIDE_TIME_MS {
+        fail bobs.doc.Rejected { why: "slide time is too short" }
+    }
+    let random_state = config.seed
+    let order = slide_order(count, config.shuffle, mut random_state, .None)
+    let following_order = slide_order(count, config.shuffle, mut random_state, .Some(order[count - 1u64]))
+    SlideShow { config, playback: .Playing, order, following_order, position: 0u64, previous: .None, blend_ms: 0u64, hold_ms: 0u64, random_state }
+}
+
+priv fn effective_transition_ms(config: SlideShowConfig) -> u64 {
+    if config.transition == SlideTransition.Cut {
+        return 0u64
+    }
+    if config.mode == SlideMode.Automatic {
+        return std.num.min(config.transition_time_ms, config.slide_time_ms)
+    }
+    config.transition_time_ms
+}
+
+priv fn saturating_sum(left: u64, right: u64) -> u64 {
+    if right > std.u64.MAX - left { std.u64.MAX } else { left + right }
+}
+
+priv fn step_forward(mut show: SlideShow) -> bool {
+    let count = show.order.len()
+    let shown = show.order[show.position]
+    if count < 2u64 {
+        return false
+    }
+    if show.position + 1u64 < count {
+        show.position += 1u64
+    } else if show.config.loop_slides {
+        let upcoming = show.following_order.clone()
+        show.following_order = slide_order(count, show.config.shuffle, mut show.random_state, .Some(upcoming[count - 1u64]))
+        show.order = upcoming
+        show.position = 0u64
+    } else {
+        return false
+    }
+    show.previous = .Some(shown)
+    true
+}
+
+priv fn step_backward(mut show: SlideShow) -> bool {
+    let count = show.order.len()
+    let shown = show.order[show.position]
+    if count < 2u64 {
+        return false
+    }
+    if show.position > 0u64 {
+        show.position -= 1u64
+    } else if show.config.loop_slides {
+        show.position = count - 1u64
+    } else {
+        return false
+    }
+    show.previous = .Some(shown)
+    true
+}
+
+priv fn advance_on_timer(mut show: SlideShow, dt_ms: u64) {
+    show.hold_ms = saturating_sum(show.hold_ms, dt_ms)
+    let steps = show.hold_ms / show.config.slide_time_ms
+    if steps == 0u64 {
+        return
+    }
+    let remainder = show.hold_ms % show.config.slide_time_ms
+    let count = show.order.len()
+    let bounded_steps = if steps > count * 2u64 { steps % count + count } else { steps }
+    show.hold_ms = remainder
+    let taken: u64 = 0u64
+    for _ in 0u64..bounded_steps {
+        if !step_forward(mut show) {
+            break
+        }
+        taken += 1u64
+    }
+    if taken > 0u64 {
+        let since_last_change = if taken < bounded_steps { (steps - taken) * show.config.slide_time_ms } else { 0u64 }
+        show.blend_ms = remainder + since_last_change
+    }
+}
+
+pub fn SlideShow.render_state(show: SlideShow) -> SlideRenderState {
+    let count = show.order.len()
+    let shown = show.order[show.position]
+    let duration = effective_transition_ms(show.config)
+    if show.previous is .Some(outgoing) && show.blend_ms < duration {
+        let progress = (show.blend_ms.to_f64() / duration.to_f64()).to_f32()
+        return SlideRenderState { current_index: outgoing, next_index: shown, blend_progress: progress }
+    }
+    let upcoming = if show.position + 1u64 < count {
+        show.order[show.position + 1u64]
+    } else if show.config.loop_slides {
+        show.following_order[0]
+    } else {
+        shown
+    }
+    SlideRenderState { current_index: shown, next_index: upcoming, blend_progress: 0.0f32 }
+}
+
+pub fn SlideShow.tick(mut show: SlideShow, dt_ms: u64) -> SlideRenderState {
+    if show.playback == SlidePlayback.Playing {
+        show.blend_ms = saturating_sum(show.blend_ms, dt_ms)
+        if show.config.mode == SlideMode.Automatic {
+            advance_on_timer(mut show, dt_ms)
+        }
+    }
+    show.render_state()
+}
+
+priv fn rewind(mut show: SlideShow) {
+    show.position = 0u64
+    show.previous = .None
+    show.blend_ms = 0u64
+    show.hold_ms = 0u64
+}
+
+priv fn settle_manual_step(mut show: SlideShow) {
+    show.hold_ms = 0u64
+    show.blend_ms = if show.playback == SlidePlayback.Playing { 0u64 } else { effective_transition_ms(show.config) }
+}
+
+pub fn SlideShow.control(mut show: SlideShow, command: SlideCommand) {
+    match command {
+        .Play => show.playback = .Playing
+        .Pause => {
+            if show.playback == SlidePlayback.Playing {
+                show.playback = .Paused
+            }
+        }
+        .Stop => {
+            rewind(mut show)
+            show.playback = .Stopped
+        }
+        .Restart => {
+            rewind(mut show)
+            show.playback = .Playing
+        }
+        .Next => {
+            if step_forward(mut show) {
+                settle_manual_step(mut show)
+            }
+        }
+        .Prev => {
+            if step_backward(mut show) {
+                settle_manual_step(mut show)
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PacketKind { VideoKey, VideoDelta, Audio }
+
+pub struct DelayPacket {
+    pub arrival_ns: u64
+    pub kind: PacketKind
+    pub bytes: Vec<u8>
+}
+
+pub struct StreamDelayQueue {
+    pub delay_ns: u64
+    pub preserve_on_reconnect: bool
+    pub max_bytes: u64
+    pub queued_bytes: u64 = 0u64
+    pub dropped_packets: u64 = 0u64
+    priv packets: std.VecDeque<DelayPacket> = std.VecDeque.new()
+    priv added_delay_ns: u64 = 0u64
+    priv disconnected_at_ns: Option<u64> = .None
+    priv awaiting_keyframe: bool = false
+}
+
+pub fn StreamDelayQueue.new(delay_ns: u64, preserve_on_reconnect: bool, max_bytes: u64) -> StreamDelayQueue {
+    StreamDelayQueue { delay_ns, preserve_on_reconnect, max_bytes }
+}
+
+pub fn StreamDelayQueue.len(queue: StreamDelayQueue) -> u64 {
+    queue.packets.len()
+}
+
+pub fn StreamDelayQueue.effective_delay_ns(queue: StreamDelayQueue) -> u64 {
+    saturating_sum(queue.delay_ns, queue.added_delay_ns)
+}
+
+priv fn drop_front_packet(mut queue: StreamDelayQueue) {
+    if queue.packets.pop_front() is .Some(packet) {
+        queue.queued_bytes -= packet.bytes.len()
+        queue.dropped_packets += 1u64
+    }
+}
+
+priv fn has_later_keyframe(queue: StreamDelayQueue) -> bool {
+    for index in 1u64..queue.packets.len() {
+        if queue.packets.get(index) is .Some(packet) && packet.kind == PacketKind.VideoKey {
+            return true
+        }
+    }
+    false
+}
+
+priv fn holds_video(queue: StreamDelayQueue) -> bool {
+    for index in 0u64..queue.packets.len() {
+        if queue.packets.get(index) is .Some(packet) && packet.kind != PacketKind.Audio {
+            return true
+        }
+    }
+    false
+}
+
+priv fn front_is_keyframe(queue: StreamDelayQueue) -> bool {
+    if queue.packets.front() is .Some(packet) {
+        return packet.kind == PacketKind.VideoKey
+    }
+    true
+}
+
+priv fn drop_oldest_group(mut queue: StreamDelayQueue) {
+    if has_later_keyframe(queue) {
+        drop_front_packet(mut queue)
+        while !front_is_keyframe(queue) {
+            drop_front_packet(mut queue)
+        }
+    } else if holds_video(queue) {
+        while !queue.packets.is_empty() {
+            drop_front_packet(mut queue)
+        }
+        queue.awaiting_keyframe = true
+    } else {
+        drop_front_packet(mut queue)
+    }
+}
+
+pub fn StreamDelayQueue.push(mut queue: StreamDelayQueue, move packet: DelayPacket) -> u64 {
+    let dropped_before = queue.dropped_packets
+    if queue.awaiting_keyframe && packet.kind == PacketKind.VideoDelta {
+        queue.dropped_packets += 1u64
+        return 1u64
+    }
+    if packet.bytes.len() > queue.max_bytes {
+        if packet.kind != PacketKind.Audio {
+            queue.awaiting_keyframe = true
+        }
+        queue.dropped_packets += 1u64
+        return 1u64
+    }
+    if packet.kind == PacketKind.VideoKey {
+        queue.awaiting_keyframe = false
+    }
+    queue.queued_bytes += packet.bytes.len()
+    queue.packets.push_back(move packet)
+    while queue.queued_bytes > queue.max_bytes {
+        drop_oldest_group(mut queue)
+    }
+    queue.dropped_packets - dropped_before
+}
+
+pub fn StreamDelayQueue.pop_ready(mut queue: StreamDelayQueue, now_ns: u64) -> Option<DelayPacket> {
+    if queue.disconnected_at_ns.is_some() {
+        return .None
+    }
+    let delay = queue.effective_delay_ns()
+    let ready = if queue.packets.front() is .Some(packet) { saturating_sum(packet.arrival_ns, delay) <= now_ns } else { false }
+    if !ready {
+        return .None
+    }
+    let popped = queue.packets.pop_front()
+    if popped is .Some(packet) {
+        queue.queued_bytes -= packet.bytes.len()
+    }
+    popped
+}
+
+pub fn StreamDelayQueue.buffered_ns(queue: StreamDelayQueue) -> u64 {
+    if queue.packets.front() is .Some(oldest) && queue.packets.back() is .Some(newest) && newest.arrival_ns > oldest.arrival_ns {
+        return newest.arrival_ns - oldest.arrival_ns
+    }
+    0u64
+}
+
+pub fn StreamDelayQueue.flush_all(mut queue: StreamDelayQueue) -> Vec<DelayPacket> {
+    let flushed: Vec<DelayPacket> = []
+    while queue.packets.pop_front() is .Some(packet) {
+        flushed.push(packet)
+    }
+    queue.queued_bytes = 0u64
+    flushed
+}
+
+pub fn StreamDelayQueue.disconnect(mut queue: StreamDelayQueue, now_ns: u64) {
+    if queue.disconnected_at_ns.is_none() {
+        queue.disconnected_at_ns = .Some(now_ns)
+    }
+}
+
+pub fn StreamDelayQueue.reconnect(mut queue: StreamDelayQueue, now_ns: u64) {
+    let .Some(lost_at) = queue.disconnected_at_ns else {
+        return
+    }
+    queue.disconnected_at_ns = .None
+    if queue.preserve_on_reconnect {
+        if now_ns > lost_at {
+            queue.added_delay_ns = saturating_sum(queue.added_delay_ns, now_ns - lost_at)
+        }
+        return
+    }
+    queue.dropped_packets += queue.packets.len()
+    queue.packets.clear()
+    queue.queued_bytes = 0u64
+    queue.added_delay_ns = 0u64
+    queue.awaiting_keyframe = true
+}

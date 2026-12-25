@@ -1,0 +1,627 @@
+namespace bobs.studio;
+
+priv fn stream_input() -> AutoConfigInput {
+    AutoConfigInput {
+        goal: .StreamPrimary
+        display_w: 2560u32
+        display_h: 1440u32
+        cpu_cores: 12u32
+        ram_mb: 32768u64
+        upload_kbps: 20000u32
+        hw_encoders: HW_NVENC_H264
+        prefer_60fps: true
+        service_max_kbps: 0u32
+        service_supports_hevc: false
+        service_supports_av1: false
+    }
+}
+
+priv fn expect_tier(upload_kbps: u32, width: u32, height: u32, fps: u32) fails { bobs.doc.Rejected } {
+    let input = stream_input()
+    input.upload_kbps = upload_kbps
+    let result = auto_configure(input)?
+    assert result.output_w == width
+    assert result.output_h == height
+    assert result.fps_num == fps
+}
+
+test "bandwidth tiers pick resolution and frame rate at their boundaries" {
+    expect_tier(20000u32, 1920u32, 1080u32, 60u32)?
+    expect_tier(6000u32, 1920u32, 1080u32, 60u32)?
+    expect_tier(5999u32, 1280u32, 720u32, 60u32)?
+    expect_tier(3500u32, 1280u32, 720u32, 60u32)?
+    expect_tier(3499u32, 1280u32, 720u32, 30u32)?
+    expect_tier(2000u32, 1280u32, 720u32, 30u32)?
+    expect_tier(1999u32, 852u32, 480u32, 30u32)?
+}
+
+test "stream bitrate never exceeds the service or the uplink" {
+    for upload in [0u32, 100u32, 900u32, 2500u32, 4000u32, 6000u32, 50000u32] {
+        for limit in [0u32, 150u32, 2500u32, 6000u32] {
+            let input = stream_input()
+            input.upload_kbps = upload
+            input.service_max_kbps = limit
+            let result = auto_configure(input)?
+            assert limit == 0u32 || result.stream_bitrate_kbps <= limit
+            assert result.stream_bitrate_kbps <= std.num.max(upload, 200u32)
+            assert result.output_w <= input.display_w && result.output_h <= input.display_h
+        }
+    }
+}
+
+test "a service limit lowers the tier and is reported" {
+    let input = stream_input()
+    input.service_max_kbps = 3000u32
+    let result = auto_configure(input)?
+    assert result.output_h == 720u32
+    assert result.fps_num == 30u32
+    assert result.stream_bitrate_kbps == 3000u32
+    assert result.reason_code == AutoConfigReason.ServiceLimited
+}
+
+test "codec needs both a hardware encoder and service support" {
+    let input = stream_input()
+    input.hw_encoders = HW_NVENC_H264 | HW_NVENC_HEVC | HW_NVENC_AV1
+    input.service_supports_hevc = true
+    input.service_supports_av1 = true
+    assert auto_configure(input)?.video_codec == VideoCodec.Av1
+    input.service_supports_av1 = false
+    assert auto_configure(input)?.video_codec == VideoCodec.Hevc
+    input.hw_encoders = HW_NVENC_H264
+    assert auto_configure(input)?.video_codec == VideoCodec.H264
+    input.hw_encoders = HW_VT_H264 | HW_VT_HEVC
+    input.service_supports_av1 = true
+    let apple = auto_configure(input)?
+    assert apple.video_codec == VideoCodec.Hevc
+    assert apple.video_backend == VideoBackend.VideoToolbox
+}
+
+test "software encoding is capped by processor cores" {
+    let input = stream_input()
+    input.hw_encoders = 0u32
+    input.cpu_cores = 8u32
+    let strong = auto_configure(input)?
+    assert strong.output_h == 720u32 && strong.fps_num == 60u32
+    assert strong.video_backend == VideoBackend.Software
+    assert strong.reason_code == AutoConfigReason.SoftwareEncoderLimited
+    input.cpu_cores = 2u32
+    assert auto_configure(input)?.output_h == 480u32
+}
+
+test "low memory, small and portrait displays bound the output" {
+    let input = stream_input()
+    input.ram_mb = 2048u64
+    assert auto_configure(input)?.reason_code == AutoConfigReason.MemoryLimited
+    input.ram_mb = 32768u64
+    input.display_w = 1366u32
+    input.display_h = 768u32
+    let small = auto_configure(input)?
+    assert small.output_w == 1366u32 && small.output_h == 768u32
+    assert small.reason_code == AutoConfigReason.DisplayLimited
+    input.display_w = 1440u32
+    input.display_h = 2560u32
+    let portrait = auto_configure(input)?
+    assert portrait.output_w == 1080u32 && portrait.output_h == 1920u32
+    input.prefer_60fps = false
+    assert auto_configure(input)?.fps_num == 30u32
+}
+
+test "a zero display is rejected" {
+    let input = stream_input()
+    input.display_w = 0u32
+    let rejected = try {
+        let _ = auto_configure(input)?
+        false
+    } catch {
+        bobs.doc.Rejected { .. } => true
+    }
+    assert rejected
+}
+
+test "stream results write encoder and bitrate into the profile" {
+    let profile = bobs.doc.Profile.new("Auto")
+    let result = auto_configure(stream_input())?
+    result.apply_to(mut profile)
+    assert profile.base_w == 2560u32 && profile.output_w == 1920u32
+    assert profile.fps_num == 60u32
+    assert profile.stream.bitrate_kbps == 6000u32
+    assert profile.record.bitrate_kbps == 6000u32
+    assert profile.stream.encoder == bobs.doc.EncoderChoice.H264Hw
+    bobs.doc.require_profile(profile)?
+}
+
+test "record and virtual camera goals leave stream settings alone" {
+    let profile = bobs.doc.Profile.new("Auto")
+    profile.stream.bitrate_kbps = 1234u32
+    let input = stream_input()
+    input.goal = .RecordPrimary
+    input.hw_encoders = 0u32
+    let recording = auto_configure(input)?
+    assert recording.record_quality == RecordQuality.High
+    assert recording.rate_control == bobs.doc.RateControl.Crf
+    recording.apply_to(mut profile)
+    assert profile.record.encoder == bobs.doc.EncoderChoice.X264
+    input.goal = .VirtualCamOnly
+    let camera = auto_configure(input)?
+    assert camera.reason_code == AutoConfigReason.VirtualCamOutput
+    camera.apply_to(mut profile)
+    assert profile.record.encoder == bobs.doc.EncoderChoice.X264
+    assert profile.stream.bitrate_kbps == 1234u32
+}
+
+test "host backend bits map to hardware H.264 flags" {
+    assert hw_flags_from_caps(2u64) == HW_VT_H264
+    assert hw_flags_from_caps(4u64 | 32u64) == HW_NVENC_H264
+    assert hw_flags_from_caps(8u64 | 16u64) == HW_AMF_H264 | HW_QSV_H264
+    assert hw_flags_from_caps(64u64) == 0u32
+}
+
+test "a dirty marker restricts the next launch" {
+    let first = SafeModeGuard.boot(.None)
+    assert !first.prior_exit_dirty
+    assert first.policy() == SafeModePolicy.normal()
+    first.mark_running()?
+    let after_crash = SafeModeGuard.boot(.Some(first.marker()))
+    assert after_crash.prior_exit_dirty
+    assert after_crash.policy() == SafeModePolicy.restricted()
+    assert SafeModeGuard.boot(.Some(after_crash.marker())).prior_exit_dirty
+    assert SafeModeGuard.boot(.Some("garbage")).prior_exit_dirty
+    assert SafeModeGuard.boot(.Some("")).prior_exit_dirty
+    assert !SafeModeGuard.boot(.Some("clean\n")).prior_exit_dirty
+    first.mark_clean_shutdown()
+    assert !SafeModeGuard.boot(.Some(first.marker())).prior_exit_dirty
+    let restarted = try {
+        first.mark_running()?
+        true
+    } catch {
+        bobs.doc.Rejected { .. } => false
+    }
+    assert !restarted
+}
+
+test "a crash report is deterministic, bounded and free of secrets" {
+    let report = CrashReport.new("macOS 27", "0.1.0")
+    report.uptime_ms = 4200u64
+    report.active_scene = "Main\nScene"
+    report.active_outputs.push("rtmp://live.example.test/app/sk_abc123")
+    report.last_error = "open /Users/Jane Doe/Movies/a.mp4 failed stream key sk_secret_9 token=abc mail jane@example.test C:\\Users\\Bob\\x.txt"
+    for index in 0u64..40u64 {
+        report.leave_breadcrumb(index, "step ${index}")
+    }
+    let text = report.to_text()
+    assert text == report.to_text()
+    assert text.contains("active_scene: Main Scene")
+    assert text.contains("rtmp://<redacted>")
+    assert text.contains("/Users/~/Movies/a.mp4")
+    for leaked in ["Jane", "Doe", "Bob", "sk_abc123", "sk_secret_9", "token=abc", "example.test"] {
+        assert !text.contains(leaked)
+    }
+    assert report.breadcrumb_count() == MAX_BREADCRUMBS
+    assert !text.contains("breadcrumb: 7 step 7\n")
+    assert text.contains("breadcrumb: 8 step 8\n")
+    assert text.ends_with("breadcrumb: 39 step 39\n")
+}
+
+priv fn add_source(mut doc: bobs.doc.Document, name: str, move kind: bobs.doc.SourceKind) -> bobs.base.SourceId fails { bobs.doc.Rejected } {
+    let _ = doc.apply(bobs.doc.Cmd.AddSource { name: name.clone(), kind })?
+    bobs.base.SourceId { raw: doc.last_created }
+}
+
+priv fn add_scene(mut doc: bobs.doc.Document, name: str) -> bobs.base.SceneId fails { bobs.doc.Rejected } {
+    let _ = doc.apply(bobs.doc.Cmd.AddScene { name: name.clone() })?
+    bobs.base.SceneId { raw: doc.last_created }
+}
+
+priv fn add_item(mut doc: bobs.doc.Document, scene: bobs.base.SceneId, source: bobs.base.SourceId) fails { bobs.doc.Rejected } {
+    let _ = doc.apply(bobs.doc.Cmd.AddItem { scene, source })?
+}
+
+priv fn empty_document() -> bobs.doc.Document {
+    bobs.doc.Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+}
+
+test "missing files are found, relinked by name and applied to the document" {
+    let doc = empty_document()
+    let logo = add_source(mut doc, "Logo", bobs.doc.SourceKind.Image { path: "/old/art/logo.png" })?
+    let _ = add_source(mut doc, "Intro", bobs.doc.SourceKind.Media { path: "C:\\clips\\Intro.MP4", looping: true })?
+    let _ = add_source(mut doc, "Present", bobs.doc.SourceKind.Image { path: "file:///here/ok.png" })?
+    let _ = add_source(mut doc, "Network", bobs.doc.SourceKind.Media { path: "rtmp://host/app", looping: false })?
+    let _ = add_source(mut doc, "Empty", bobs.doc.SourceKind.Image { path: "" })?
+    let _ = doc.apply(bobs.doc.Cmd.AddFilter { source: logo, effect: "lut_3d" })?
+    let filter = bobs.base.FilterId { raw: doc.last_created }
+    let _ = doc.apply(bobs.doc.Cmd.SetFilterParam { filter, name: "image_path", value: "/old/luts/warm.cube" })?
+    let external: Vec<FileReference> = [FileReference { source_id: logo, source_name: "Stinger", field: "stinger_path", path: "/old/stinger.webm" }]
+    let missing = scan_missing_files(doc, ["/here/ok.png"], external)
+    assert missing.len() == 4u64
+    let available: Vec<str> = ["/new/logo.png", "/new/intro.mp4", "/new/warm.cube", "/a/stinger.webm", "/b/stinger.webm"]
+    assert relink_in_directory(mut missing, available) == 3u64
+    assert missing[3].replacement.is_none()
+    assert apply_replacements(mut doc, missing)? == 3u64
+    let after = scan_missing_files(doc, available, [])
+    assert after.len() == 1u64
+    assert after[0].source_name == "Present"
+    assert doc.sources[1].kind is .Media { looping: true, .. }
+}
+
+priv fn refused_update(mut manager: CanvasManager, id: CanvasId, move spec: CanvasSpec) -> bool {
+    try {
+        manager.update(id, move spec)?
+        false
+    } catch {
+        bobs.doc.Rejected { .. } => true
+    }
+}
+
+priv fn refused_removal(mut manager: CanvasManager, id: CanvasId) -> bool {
+    try {
+        manager.remove(id)?
+        false
+    } catch {
+        bobs.doc.Rejected { .. } => true
+    }
+}
+
+test "switching the main canvas switches linked canvases to their paired scene" {
+    let manager = CanvasManager.new(CanvasSpec.horizontal("Main"))?
+    let vertical = manager.create(CanvasSpec.vertical("Shorts"))?
+    let loose = manager.create(CanvasSpec { name: "Loose", width: 800u32, height: 600u32 })?
+    let wide = bobs.base.SceneId { raw: 1u32 }
+    let tall = bobs.base.SceneId { raw: 2u32 }
+    let other = bobs.base.SceneId { raw: 3u32 }
+    manager.pair_scenes(vertical, wide, tall)?
+    manager.pair_scenes(loose, wide, tall)?
+    assert manager.set_program(CanvasId.main(), wide)?.len() == 2u64
+    assert manager.canvases[1].program_scene is .Some(shown) && shown == tall
+    assert manager.canvases[2].program_scene.is_none()
+    assert manager.set_preview(CanvasId.main(), wide)?.len() == 2u64
+    assert manager.canvases[1].preview_scene.is_some()
+    assert manager.set_program(CanvasId.main(), other)?.len() == 1u64
+    assert manager.canvases[1].program_scene is .Some(kept) && kept == tall
+    assert manager.set_program(vertical, other)?.len() == 1u64
+    manager.forget_scene(tall)
+    assert manager.canvases[1].preview_scene.is_none()
+    assert manager.canvases[1].pairs.is_empty()
+}
+
+test "the main canvas stays and running outputs protect a canvas" {
+    let manager = CanvasManager.new(CanvasSpec.horizontal("Main"))?
+    let vertical = manager.create(CanvasSpec.vertical("Shorts"))?
+    assert refused_removal(mut manager, CanvasId.main())
+    manager.set_output(vertical, .Stream, true)?
+    manager.set_output(vertical, .Record, true)?
+    manager.set_output(vertical, .Stream, false)?
+    assert manager.canvases[1].outputs == CanvasOutputs { record: true }
+    assert !manager.canvases[0].outputs.any()
+    assert refused_removal(mut manager, vertical)
+    assert refused_update(mut manager, vertical, CanvasSpec.horizontal("Shorts"))
+    assert !refused_update(mut manager, vertical, CanvasSpec.vertical("Reels"))
+    manager.set_output(vertical, .Record, false)?
+    assert refused_update(mut manager, vertical, CanvasSpec.vertical("Main"))
+    assert refused_update(mut manager, vertical, CanvasSpec { name: "Odd", width: 801u32, height: 600u32 })
+    manager.remove(vertical)?
+    assert manager.canvases.len() == 1u64
+    assert refused_removal(mut manager, vertical)
+}
+
+test "canvases report the sources they share through nested scenes" {
+    let doc = empty_document()
+    let wide = doc.scenes[0].id
+    let tall = add_scene(mut doc, "Tall")?
+    let inner = add_scene(mut doc, "Inner")?
+    let camera = add_source(mut doc, "Cam", bobs.doc.SourceKind.Color { rgba: 1u32 })?
+    let only_wide = add_source(mut doc, "Wide only", bobs.doc.SourceKind.Color { rgba: 2u32 })?
+    let nested = add_source(mut doc, "Nested", bobs.doc.SourceKind.Nested { scene: inner })?
+    add_item(mut doc, inner, camera)?
+    add_item(mut doc, wide, camera)?
+    add_item(mut doc, wide, only_wide)?
+    add_item(mut doc, tall, nested)?
+    let manager = CanvasManager.new(CanvasSpec.horizontal("Main"))?
+    let vertical = manager.create(CanvasSpec.vertical("Shorts"))?
+    let _ = manager.set_program(CanvasId.main(), wide)?
+    let _ = manager.set_program(vertical, tall)?
+    assert manager.canvas_sources(doc, vertical)?.len() == 2u64
+    let shared = manager.shared_sources(doc)
+    assert shared.len() == 1u64 && shared[0] == camera
+}
+
+priv fn expect_state(state: SlideRenderState, current: u64, next: u64, progress: f32) {
+    assert state.current_index == current
+    assert state.next_index == next
+    assert state.blend_progress == progress
+}
+
+priv fn timed(mode: SlideMode, loop_slides: bool) -> SlideShowConfig {
+    SlideShowConfig { mode, loop_slides, slide_time_ms: 1000u64, transition_time_ms: 200u64 }
+}
+
+test "an automatic slide show holds, blends and loops" {
+    let show = SlideShow.new(3u64, timed(.Automatic, true))?
+    expect_state(show.tick(999u64), 0u64, 1u64, 0.0f32)
+    expect_state(show.tick(1u64), 0u64, 1u64, 0.0f32)
+    expect_state(show.tick(100u64), 0u64, 1u64, 0.5f32)
+    expect_state(show.tick(100u64), 1u64, 2u64, 0.0f32)
+    expect_state(show.tick(1800u64), 2u64, 0u64, 0.0f32)
+    expect_state(show.tick(1000000000u64), 0u64, 1u64, 0.0f32)
+}
+
+test "a huge step keeps the same slide as many small steps" {
+    let coarse = SlideShow.new(5u64, timed(.Automatic, true))?
+    let fine = SlideShow.new(5u64, timed(.Automatic, true))?
+    for _ in 0u64..137u64 {
+        let _ = fine.tick(500u64)
+    }
+    let jumped = coarse.tick(68500u64)
+    let walked = fine.render_state()
+    assert jumped.current_index == walked.current_index
+    assert jumped.next_index == walked.next_index
+    assert jumped.blend_progress == walked.blend_progress
+}
+
+test "a slide show without loop stops on the last slide" {
+    let show = SlideShow.new(2u64, timed(.Automatic, false))?
+    expect_state(show.tick(5000u64), 1u64, 1u64, 0.0f32)
+    show.control(.Next)
+    expect_state(show.tick(5000u64), 1u64, 1u64, 0.0f32)
+}
+
+test "manual mode, pause, stop and restart obey the commands" {
+    let show = SlideShow.new(3u64, timed(.Manual, true))?
+    expect_state(show.tick(60000u64), 0u64, 1u64, 0.0f32)
+    show.control(.Next)
+    expect_state(show.tick(50u64), 0u64, 1u64, 0.25f32)
+    show.control(.Pause)
+    expect_state(show.tick(5000u64), 0u64, 1u64, 0.25f32)
+    show.control(.Next)
+    expect_state(show.render_state(), 2u64, 0u64, 0.0f32)
+    show.control(.Play)
+    show.control(.Prev)
+    expect_state(show.tick(100u64), 2u64, 1u64, 0.5f32)
+    show.control(.Stop)
+    assert show.playback == SlidePlayback.Stopped
+    expect_state(show.tick(5000u64), 0u64, 1u64, 0.0f32)
+    show.control(.Prev)
+    expect_state(show.render_state(), 2u64, 0u64, 0.0f32)
+    show.control(.Restart)
+    assert show.playback == SlidePlayback.Playing
+    expect_state(show.render_state(), 0u64, 1u64, 0.0f32)
+}
+
+priv fn visit(mut show: SlideShow, count: u64) -> Vec<u64> {
+    let seen: Vec<u64> = []
+    for _ in 0u64..count {
+        seen.push(show.render_state().current_index)
+        show.control(.Next)
+        let _ = show.tick(1000u64)
+    }
+    seen
+}
+
+test "shuffle is seeded, visits every slide per cycle and never repeats across cycles" {
+    let config = SlideShowConfig { mode: .Manual, transition: .Cut, shuffle: true, seed: 7u64 }
+    let first = SlideShow.new(8u64, config)?
+    let again = SlideShow.new(8u64, config)?
+    let order = visit(mut first, 40u64)
+    assert order == visit(mut again, 40u64)
+    for cycle in 0u64..5u64 {
+        let seen: Set<u64> = []
+        for offset in 0u64..8u64 {
+            let _ = seen.insert(order[cycle * 8u64 + offset])
+        }
+        assert seen.len() == 8u64
+    }
+    for index in 1u64..order.len() {
+        assert order[index] != order[index - 1u64]
+    }
+    let other = SlideShowConfig { ..config }
+    other.seed = 8u64
+    let reseeded = SlideShow.new(8u64, other)?
+    assert visit(mut reseeded, 40u64) != order
+}
+
+test "an empty or too fast slide show is rejected" {
+    let empty = try {
+        let _ = SlideShow.new(0u64, SlideShowConfig {})?
+        false
+    } catch {
+        bobs.doc.Rejected { .. } => true
+    }
+    let rushed = try {
+        let _ = SlideShow.new(2u64, SlideShowConfig { slide_time_ms: 1u64 })?
+        false
+    } catch {
+        bobs.doc.Rejected { .. } => true
+    }
+    assert empty && rushed
+}
+
+priv fn packet(arrival_ns: u64, kind: PacketKind, size: u64) -> DelayPacket {
+    DelayPacket { arrival_ns, kind, bytes: std.Vec.zeroed_u8(size) }
+}
+
+priv fn drain(mut queue: StreamDelayQueue, now_ns: u64) -> Vec<u64> {
+    let arrivals: Vec<u64> = []
+    while queue.pop_ready(now_ns) is .Some(ready) {
+        arrivals.push(ready.arrival_ns)
+    }
+    arrivals
+}
+
+test "packets leave in order once the delay has passed" {
+    let queue = StreamDelayQueue.new(1000u64, false, 4096u64)
+    let _ = queue.push(packet(10u64, .VideoKey, 10u64))
+    let _ = queue.push(packet(20u64, .Audio, 5u64))
+    let _ = queue.push(packet(40u64, .VideoDelta, 7u64))
+    assert queue.buffered_ns() == 30u64
+    assert drain(mut queue, 1009u64).is_empty()
+    assert drain(mut queue, 1020u64) == [10u64, 20u64]
+    assert queue.queued_bytes == 7u64
+    assert queue.flush_all().len() == 1u64
+    assert queue.queued_bytes == 0u64 && queue.len() == 0u64
+}
+
+test "preserving reconnect keeps packets and grows the delay by the outage" {
+    let queue = StreamDelayQueue.new(1000u64, true, 4096u64)
+    let _ = queue.push(packet(0u64, .VideoKey, 10u64))
+    queue.disconnect(500u64)
+    let _ = queue.push(packet(2000u64, .VideoDelta, 10u64))
+    assert drain(mut queue, 5000u64).is_empty()
+    queue.reconnect(3500u64)
+    assert queue.effective_delay_ns() == 4000u64
+    assert drain(mut queue, 3999u64).is_empty()
+    assert drain(mut queue, 4000u64) == [0u64]
+    assert drain(mut queue, 6000u64) == [2000u64]
+}
+
+test "a plain reconnect discards the buffer and waits for a keyframe" {
+    let queue = StreamDelayQueue.new(1000u64, false, 4096u64)
+    let _ = queue.push(packet(0u64, .VideoKey, 10u64))
+    queue.disconnect(100u64)
+    queue.reconnect(200u64)
+    assert queue.len() == 0u64 && queue.queued_bytes == 0u64
+    assert queue.dropped_packets == 1u64
+    assert queue.push(packet(210u64, .VideoDelta, 10u64)) == 1u64
+    assert queue.push(packet(220u64, .VideoKey, 10u64)) == 0u64
+    assert queue.effective_delay_ns() == 1000u64
+}
+
+test "the memory cap drops whole groups from the oldest side" {
+    let queue = StreamDelayQueue.new(1000u64, false, 100u64)
+    let _ = queue.push(packet(1u64, .VideoKey, 40u64))
+    let _ = queue.push(packet(2u64, .VideoDelta, 20u64))
+    let _ = queue.push(packet(3u64, .VideoKey, 30u64))
+    assert queue.push(packet(4u64, .VideoDelta, 20u64)) == 2u64
+    assert queue.queued_bytes == 50u64
+    assert drain(mut queue, 2000u64) == [3u64, 4u64]
+}
+
+test "a group larger than the cap is abandoned until the next keyframe" {
+    let queue = StreamDelayQueue.new(1000u64, false, 100u64)
+    let _ = queue.push(packet(1u64, .VideoKey, 60u64))
+    assert queue.push(packet(2u64, .VideoDelta, 60u64)) == 2u64
+    assert queue.len() == 0u64
+    assert queue.push(packet(3u64, .VideoDelta, 1u64)) == 1u64
+    assert queue.push(packet(4u64, .Audio, 10u64)) == 0u64
+    assert queue.push(packet(5u64, .VideoKey, 500u64)) == 1u64
+    assert queue.push(packet(6u64, .VideoKey, 10u64)) == 0u64
+    assert queue.push(packet(7u64, .VideoDelta, 10u64)) == 0u64
+    assert drain(mut queue, 2000u64) == [4u64, 6u64, 7u64]
+}
+
+test "memory stays bounded over a long stream and audio-only queues trim one packet" {
+    let queue = StreamDelayQueue.new(1000000u64, false, 1000u64)
+    for index in 0u64..500u64 {
+        let kind = if index % 10u64 == 0u64 { PacketKind.VideoKey } else { PacketKind.VideoDelta }
+        let _ = queue.push(packet(index, kind, 30u64))
+        assert queue.queued_bytes <= 1000u64
+    }
+    let held = queue.flush_all()
+    assert held[0].kind == PacketKind.VideoKey
+    let audio = StreamDelayQueue.new(1000u64, false, 25u64)
+    let _ = audio.push(packet(1u64, .Audio, 10u64))
+    let _ = audio.push(packet(2u64, .Audio, 10u64))
+    assert audio.push(packet(3u64, .Audio, 10u64)) == 1u64
+    assert audio.len() == 2u64
+}
+
+test "every text key is translated in both locales" {
+    let english: Set<str> = []
+    for key in TEXT_KEYS {
+        let en = tr(.EnUs, key)
+        let ru = tr(.RuRu, key)
+        assert !en.is_empty() && !ru.is_empty()
+        assert en != ru
+        assert english.insert(en)
+    }
+    assert english.len() == TEXT_KEYS.len()
+    assert tr(.RuRu, .StartStreaming) == "Начать трансляцию"
+}
+
+test "translating does not allocate" {
+    let before = std.perf.heap_allocs()
+    let total: u64 = 0u64
+    for key in TEXT_KEYS {
+        total += tr(.EnUs, key).len() + tr(.RuRu, key).len()
+    }
+    let allocations = std.perf.heap_allocs() - before
+    assert total > 0u64
+    assert allocations == 0u64
+}
+
+priv fn plugin(id: str, needed: Vec<str>, builtin: bool) -> PluginManifest {
+    PluginManifest { id: id.clone(), name: id.clone(), version: "1.0.0", kind_mask: PluginKind.Source.bit(), r#requires: needed.clone(), builtin }
+}
+
+priv fn refused_manifest(mut manager: PluginManager, move manifest: PluginManifest) -> bool {
+    try {
+        manager.register(move manifest)?
+        false
+    } catch {
+        bobs.doc.Rejected { .. } => true
+    }
+}
+
+priv fn blocked_reason(plan: LoadPlan, id: str) -> Option<BlockReason> {
+    for blocked in plan.blocked {
+        if blocked.id == id {
+            return .Some(blocked.reason)
+        }
+    }
+    .None
+}
+
+test "registration refuses bad ABI, duplicates, bad masks and cycles" {
+    let manager = PluginManager.new()
+    manager.register(plugin("a", ["b"], false))?
+    let stale = plugin("old", [], false)
+    stale.abi_version = PLUGIN_ABI_VERSION + 1u32
+    assert refused_manifest(mut manager, stale)
+    let kindless = plugin("none", [], false)
+    kindless.kind_mask = 0u32
+    assert refused_manifest(mut manager, kindless)
+    assert refused_manifest(mut manager, plugin("a", [], false))
+    assert refused_manifest(mut manager, plugin("self", ["self"], false))
+    manager.register(plugin("b", ["c"], false))?
+    assert refused_manifest(mut manager, plugin("c", ["a"], false))
+    assert manager.manifest_count() == 2u64
+}
+
+test "load order puts dependencies first and safe mode keeps only built-ins" {
+    let manager = PluginManager.new()
+    manager.register(plugin("overlay", ["browser", "text"], false))?
+    manager.register(plugin("browser", ["core"], false))?
+    manager.register(plugin("text", ["core"], true))?
+    manager.register(plugin("core", [], true))?
+    manager.register(plugin("orphan", ["absent"], false))?
+    manager.register(plugin("child", ["orphan"], false))?
+    let plan = manager.resolve_load_order(false)
+    assert plan.order == ["core", "browser", "text", "overlay"]
+    assert blocked_reason(plan, "orphan") is .Some(.MissingDependency)
+    assert blocked_reason(plan, "child") is .Some(.BlockedDependency)
+    let safe = manager.resolve_load_order(true)
+    assert safe.order == ["core", "text"]
+    assert blocked_reason(safe, "overlay") is .Some(.SafeMode)
+    manager.set_enabled("browser", false)
+    let trimmed = manager.resolve_load_order(false)
+    assert blocked_reason(trimmed, "browser") is .Some(.Disabled)
+    assert blocked_reason(trimmed, "overlay") is .Some(.BlockedDependency)
+}
+
+test "plugin choices round-trip through JSON and survive late registration" {
+    let manager = PluginManager.new()
+    manager.set_enabled("zeta", false)
+    manager.set_enabled("alpha", true)
+    let text = manager.to_json()
+    let loaded = PluginManager.from_json(text)?
+    assert loaded.to_json() == text
+    loaded.register(plugin("zeta", [], false))?
+    assert !loaded.is_enabled("zeta")
+    assert loaded.is_enabled("alpha") && loaded.is_enabled("unknown")
+    let rejected = try {
+        let _ = PluginManager.from_json("{\"version\":9,\"plugins\":[]}")?
+        false
+    } catch {
+        bobs.doc.Rejected { .. } => true
+    }
+    assert rejected
+    assert PluginManifest.provides(plugin("x", [], false), .Source)
+}

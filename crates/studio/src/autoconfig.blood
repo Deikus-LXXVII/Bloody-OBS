@@ -1,0 +1,367 @@
+namespace bobs.studio;
+
+pub const HW_NVENC_H264: u32 = 1u32
+pub const HW_NVENC_HEVC: u32 = 2u32
+pub const HW_NVENC_AV1: u32 = 4u32
+pub const HW_VT_H264: u32 = 8u32
+pub const HW_VT_HEVC: u32 = 16u32
+pub const HW_AMF_H264: u32 = 32u32
+pub const HW_QSV_H264: u32 = 64u32
+
+priv const CAPS_VIDEOTOOLBOX_BIT: u64 = 2u64
+priv const CAPS_NVENC_BIT: u64 = 4u64
+priv const CAPS_AMF_BIT: u64 = 8u64
+priv const CAPS_QSV_BIT: u64 = 16u64
+
+priv const STREAM_AUDIO_KBPS: u32 = 160u32
+priv const LOW_STREAM_AUDIO_KBPS: u32 = 96u32
+priv const RECORD_AUDIO_KBPS: u32 = 192u32
+priv const MIN_VIDEO_KBPS: u32 = 200u32
+priv const LOW_MEMORY_MB: u64 = 4096u64
+
+priv const RANK_480P30: u32 = 0u32
+priv const RANK_720P30: u32 = 1u32
+priv const RANK_720P60: u32 = 2u32
+priv const RANK_1080P60: u32 = 3u32
+
+@derive(Copy, Eq)
+pub enum AutoConfigGoal { StreamPrimary, RecordPrimary, VirtualCamOnly }
+
+@derive(Copy, Eq)
+pub enum VideoCodec { H264, Hevc, Av1 }
+
+@derive(Copy, Eq)
+pub enum VideoBackend { VideoToolbox, Nvenc, Amf, Qsv, Software }
+
+@derive(Copy, Eq)
+pub enum RecordQuality { SameAsStream, High, Indistinguishable, Lossless }
+
+@derive(Copy, Eq)
+pub enum AutoConfigReason { Ideal, BandwidthLimited, ServiceLimited, DisplayLimited, SoftwareEncoderLimited, MemoryLimited, RecordingQuality, VirtualCamOutput }
+
+@derive(Copy)
+pub struct AutoConfigInput {
+    pub goal: AutoConfigGoal
+    pub display_w: u32
+    pub display_h: u32
+    pub cpu_cores: u32
+    pub ram_mb: u64
+    pub upload_kbps: u32
+    pub hw_encoders: u32
+    pub prefer_60fps: bool
+    pub service_max_kbps: u32
+    pub service_supports_hevc: bool
+    pub service_supports_av1: bool
+}
+
+@derive(Copy)
+pub struct AutoConfigResult {
+    pub goal: AutoConfigGoal
+    pub base_w: u32
+    pub base_h: u32
+    pub output_w: u32
+    pub output_h: u32
+    pub fps_num: u32
+    pub fps_den: u32
+    pub video_codec: VideoCodec
+    pub video_backend: VideoBackend
+    pub stream_bitrate_kbps: u32
+    pub record_quality: RecordQuality
+    pub rate_control: bobs.doc.RateControl
+    pub audio_bitrate_kbps: u32
+    pub reason_code: AutoConfigReason
+}
+
+@derive(Copy)
+priv struct FrameSize {
+    width: u32
+    height: u32
+}
+
+@derive(Copy)
+priv struct Encoder {
+    codec: VideoCodec
+    backend: VideoBackend
+}
+
+@derive(Copy)
+priv struct Tier {
+    long_side: u32
+    short_side: u32
+    fps: u32
+    video_ceiling_kbps: u32
+}
+
+pub fn hw_flags_from_caps(caps_encoders: u64) -> u32 {
+    let flags: u32 = 0u32
+    if (caps_encoders & CAPS_VIDEOTOOLBOX_BIT) != 0u64 {
+        flags |= HW_VT_H264
+    }
+    if (caps_encoders & CAPS_NVENC_BIT) != 0u64 {
+        flags |= HW_NVENC_H264
+    }
+    if (caps_encoders & CAPS_AMF_BIT) != 0u64 {
+        flags |= HW_AMF_H264
+    }
+    if (caps_encoders & CAPS_QSV_BIT) != 0u64 {
+        flags |= HW_QSV_H264
+    }
+    flags
+}
+
+priv fn has_flag(flags: u32, flag: u32) -> bool {
+    (flags & flag) != 0u32
+}
+
+priv fn av1_encoder(flags: u32) -> Option<Encoder> {
+    if has_flag(flags, HW_NVENC_AV1) {
+        return .Some(Encoder { codec: .Av1, backend: .Nvenc })
+    }
+    .None
+}
+
+priv fn hevc_encoder(flags: u32) -> Option<Encoder> {
+    if has_flag(flags, HW_NVENC_HEVC) {
+        return .Some(Encoder { codec: .Hevc, backend: .Nvenc })
+    }
+    if has_flag(flags, HW_VT_HEVC) {
+        return .Some(Encoder { codec: .Hevc, backend: .VideoToolbox })
+    }
+    .None
+}
+
+priv fn h264_encoder(flags: u32) -> Encoder {
+    let backend = if has_flag(flags, HW_NVENC_H264) {
+        VideoBackend.Nvenc
+    } else if has_flag(flags, HW_VT_H264) {
+        VideoBackend.VideoToolbox
+    } else if has_flag(flags, HW_AMF_H264) {
+        VideoBackend.Amf
+    } else if has_flag(flags, HW_QSV_H264) {
+        VideoBackend.Qsv
+    } else {
+        VideoBackend.Software
+    }
+    Encoder { codec: .H264, backend }
+}
+
+priv fn best_encoder(flags: u32, allow_hevc: bool, allow_av1: bool) -> Encoder {
+    if allow_av1 && av1_encoder(flags) is .Some(encoder) {
+        return encoder
+    }
+    if allow_hevc && hevc_encoder(flags) is .Some(encoder) {
+        return encoder
+    }
+    h264_encoder(flags)
+}
+
+priv fn tier_of(rank: u32) -> Tier {
+    if rank >= RANK_1080P60 {
+        return Tier { long_side: 1920u32, short_side: 1080u32, fps: 60u32, video_ceiling_kbps: 6000u32 }
+    }
+    if rank == RANK_720P60 {
+        return Tier { long_side: 1280u32, short_side: 720u32, fps: 60u32, video_ceiling_kbps: 4500u32 }
+    }
+    if rank == RANK_720P30 {
+        return Tier { long_side: 1280u32, short_side: 720u32, fps: 30u32, video_ceiling_kbps: 3000u32 }
+    }
+    Tier { long_side: 854u32, short_side: 480u32, fps: 30u32, video_ceiling_kbps: 1500u32 }
+}
+
+priv fn bandwidth_rank(kbps: u32) -> u32 {
+    if kbps >= 6000u32 {
+        RANK_1080P60
+    } else if kbps >= 3500u32 {
+        RANK_720P60
+    } else if kbps >= 2000u32 {
+        RANK_720P30
+    } else {
+        RANK_480P30
+    }
+}
+
+priv fn encoder_rank(backend: VideoBackend, cpu_cores: u32) -> u32 {
+    if backend != VideoBackend.Software {
+        RANK_1080P60
+    } else if cpu_cores >= 8u32 {
+        RANK_720P60
+    } else if cpu_cores >= 4u32 {
+        RANK_720P30
+    } else {
+        RANK_480P30
+    }
+}
+
+priv fn memory_rank(ram_mb: u64) -> u32 {
+    if ram_mb < LOW_MEMORY_MB { RANK_720P60 } else { RANK_1080P60 }
+}
+
+priv fn even_floor(value: u32) -> u32 {
+    std.num.max(value - value % 2u32, 2u32)
+}
+
+priv fn fit_inside(base: FrameSize, long_side: u32, short_side: u32) -> FrameSize {
+    let landscape = base.width >= base.height
+    let box_w = if landscape { long_side } else { short_side }
+    let box_h = if landscape { short_side } else { long_side }
+    if base.width <= box_w && base.height <= box_h {
+        return base
+    }
+    if box_w.to_u64() * base.height.to_u64() <= box_h.to_u64() * base.width.to_u64() {
+        let height = (base.height.to_u64() * box_w.to_u64() / base.width.to_u64()).to_u32()
+        return FrameSize { width: even_floor(box_w), height: even_floor(height) }
+    }
+    let width = (base.width.to_u64() * box_h.to_u64() / base.height.to_u64()).to_u32()
+    FrameSize { width: even_floor(width), height: even_floor(box_h) }
+}
+
+priv fn smaller_than_tier(base: FrameSize, tier: Tier) -> bool {
+    std.num.max(base.width, base.height) < tier.long_side && std.num.min(base.width, base.height) < tier.short_side
+}
+
+priv fn tier_fps(tier: Tier, prefer_60fps: bool) -> u32 {
+    if prefer_60fps { tier.fps } else { 30u32 }
+}
+
+priv fn service_ceiling(service_max_kbps: u32) -> u32 {
+    if service_max_kbps == 0u32 { std.u32.MAX } else { service_max_kbps }
+}
+
+priv fn stream_reason(input: AutoConfigInput, base: FrameSize, encoder: Encoder, rank: u32) -> AutoConfigReason {
+    if rank < RANK_1080P60 && memory_rank(input.ram_mb) == rank && input.ram_mb < LOW_MEMORY_MB {
+        return .MemoryLimited
+    }
+    if rank < RANK_1080P60 && encoder_rank(encoder.backend, input.cpu_cores) == rank && encoder.backend == VideoBackend.Software {
+        return .SoftwareEncoderLimited
+    }
+    if smaller_than_tier(base, tier_of(rank)) {
+        return .DisplayLimited
+    }
+    if rank < RANK_1080P60 && service_ceiling(input.service_max_kbps) < input.upload_kbps {
+        return .ServiceLimited
+    }
+    if rank < RANK_1080P60 {
+        return .BandwidthLimited
+    }
+    .Ideal
+}
+
+priv fn stream_plan(input: AutoConfigInput, base: FrameSize) -> AutoConfigResult {
+    let encoder = best_encoder(input.hw_encoders, input.service_supports_hevc, input.service_supports_av1)
+    let usable_kbps = std.num.min(input.upload_kbps, service_ceiling(input.service_max_kbps))
+    let rank = std.num.min(bandwidth_rank(usable_kbps), std.num.min(encoder_rank(encoder.backend, input.cpu_cores), memory_rank(input.ram_mb)))
+    let tier = tier_of(rank)
+    let output = fit_inside(base, tier.long_side, tier.short_side)
+    let audio = if usable_kbps >= 2000u32 { STREAM_AUDIO_KBPS } else { LOW_STREAM_AUDIO_KBPS }
+    let uplink_video = if input.upload_kbps > audio { input.upload_kbps - audio } else { 0u32 }
+    let wanted = std.num.max(std.num.min(tier.video_ceiling_kbps, uplink_video), MIN_VIDEO_KBPS)
+    AutoConfigResult {
+        goal: input.goal
+        base_w: base.width
+        base_h: base.height
+        output_w: output.width
+        output_h: output.height
+        fps_num: tier_fps(tier, input.prefer_60fps)
+        fps_den: 1u32
+        video_codec: encoder.codec
+        video_backend: encoder.backend
+        stream_bitrate_kbps: std.num.min(wanted, service_ceiling(input.service_max_kbps))
+        record_quality: .SameAsStream
+        rate_control: .Cbr
+        audio_bitrate_kbps: audio
+        reason_code: stream_reason(input, base, encoder, rank)
+    }
+}
+
+priv fn record_plan(input: AutoConfigInput, base: FrameSize) -> AutoConfigResult {
+    let encoder = best_encoder(input.hw_encoders, true, true)
+    let software = encoder.backend == VideoBackend.Software
+    let rank = std.num.min(encoder_rank(encoder.backend, input.cpu_cores), memory_rank(input.ram_mb))
+    let tier = tier_of(rank)
+    let output = if rank == RANK_1080P60 { fit_inside(base, 3840u32, 2160u32) } else { fit_inside(base, tier.long_side, tier.short_side) }
+    AutoConfigResult {
+        goal: input.goal
+        base_w: base.width
+        base_h: base.height
+        output_w: output.width
+        output_h: output.height
+        fps_num: tier_fps(tier, input.prefer_60fps)
+        fps_den: 1u32
+        video_codec: encoder.codec
+        video_backend: encoder.backend
+        stream_bitrate_kbps: 0u32
+        record_quality: .High
+        rate_control: if software { bobs.doc.RateControl.Crf } else { bobs.doc.RateControl.Cqp }
+        audio_bitrate_kbps: RECORD_AUDIO_KBPS
+        reason_code: .RecordingQuality
+    }
+}
+
+priv fn virtual_camera_plan(input: AutoConfigInput, base: FrameSize) -> AutoConfigResult {
+    let encoder = h264_encoder(input.hw_encoders)
+    let tier = tier_of(memory_rank(input.ram_mb))
+    let output = fit_inside(base, tier.long_side, tier.short_side)
+    AutoConfigResult {
+        goal: input.goal
+        base_w: base.width
+        base_h: base.height
+        output_w: output.width
+        output_h: output.height
+        fps_num: tier_fps(tier, input.prefer_60fps)
+        fps_den: 1u32
+        video_codec: encoder.codec
+        video_backend: encoder.backend
+        stream_bitrate_kbps: 0u32
+        record_quality: .SameAsStream
+        rate_control: .Cbr
+        audio_bitrate_kbps: STREAM_AUDIO_KBPS
+        reason_code: .VirtualCamOutput
+    }
+}
+
+pub fn auto_configure(input: AutoConfigInput) -> AutoConfigResult fails { bobs.doc.Rejected } {
+    if input.display_w < 2u32 || input.display_h < 2u32 {
+        fail bobs.doc.Rejected { why: "display size is too small" }
+    }
+    let base = FrameSize { width: even_floor(input.display_w), height: even_floor(input.display_h) }
+    match input.goal {
+        .StreamPrimary => stream_plan(input, base)
+        .RecordPrimary => record_plan(input, base)
+        .VirtualCamOnly => virtual_camera_plan(input, base)
+    }
+}
+
+priv fn encoder_choice(result: AutoConfigResult) -> bobs.doc.EncoderChoice {
+    if result.video_backend == VideoBackend.Software {
+        return .X264
+    }
+    match result.video_codec {
+        .H264 => .H264Hw
+        .Hevc => .HevcHw
+        .Av1 => .Av1Hw
+    }
+}
+
+pub fn AutoConfigResult.apply_to(result: AutoConfigResult, mut profile: bobs.doc.Profile) {
+    profile.base_w = result.base_w
+    profile.base_h = result.base_h
+    profile.output_w = result.output_w
+    profile.output_h = result.output_h
+    profile.fps_num = result.fps_num
+    profile.fps_den = result.fps_den
+    match result.goal {
+        .StreamPrimary => {
+            profile.stream.encoder = encoder_choice(result)
+            profile.stream.rate_control = result.rate_control
+            profile.stream.bitrate_kbps = result.stream_bitrate_kbps
+            profile.record.encoder = encoder_choice(result)
+            profile.record.rate_control = result.rate_control
+            profile.record.bitrate_kbps = result.stream_bitrate_kbps
+        }
+        .RecordPrimary => {
+            profile.record.encoder = encoder_choice(result)
+            profile.record.rate_control = result.rate_control
+        }
+        .VirtualCamOnly => {}
+    }
+}
