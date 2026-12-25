@@ -1,0 +1,185 @@
+namespace bobs.app;
+
+priv const SINGLE_TEXTURE: u32 = 1u32
+priv const BLENDED_TEXTURES: u32 = 2u32
+priv const HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+priv const HASH_PRIME: u64 = 0x0000_0100_0000_01b3u64
+
+@derive(Copy)
+pub struct LoadedEffect {
+    pub kind: bobs.fx.EffectKind
+    pub handle: bobs.port.Handle
+}
+
+pub struct FxCache {
+    pub os: bobs.base.Os
+    pub loaded: Vec<LoadedEffect>
+    refused: Vec<bobs.fx.EffectKind>
+}
+
+pub fn FxCache.new(os: bobs.base.Os) -> FxCache {
+    FxCache { os, loaded: [], refused: [] }
+}
+
+pub fn filter_kind(name: str) -> Option<bobs.fx.EffectKind> {
+    if name == "image_mask" {
+        return .Some(bobs.fx.EffectKind.ImageMaskBlend)
+    }
+    if name == "scale" {
+        return .Some(bobs.fx.EffectKind.ScalingAspect)
+    }
+    for kind in bobs.fx.EffectKind.all() {
+        if kind.id() == name {
+            return .Some(kind)
+        }
+    }
+    .None
+}
+
+priv fn color_channel(value: u64, shift: u64) -> f32 {
+    ((value >> shift) & 255u64).to_f32() / 255.0f32
+}
+
+priv fn parse_color(text: str, fallback: [f32; 4]) -> [f32; 4] {
+    if text.starts_with("#") && (text.len() == 7u64 || text.len() == 9u64) {
+        let digits = text[1u64..text.len()].clone()
+        let parsed: Option<u64> = try std.num.parse_u64_radix(digits, 16u8)
+        if parsed is .Some(value) {
+            let rgba = if text.len() == 7u64 { (value << 8u64) | 255u64 } else { value }
+            return [color_channel(rgba, 24u64), color_channel(rgba, 16u64), color_channel(rgba, 8u64), color_channel(rgba, 0u64)]
+        }
+        return fallback
+    }
+    let packed: Option<u64> = try std.num.parse_u64(text)
+    if packed is .Some(value) {
+        return [color_channel(value, 0u64), color_channel(value, 8u64), color_channel(value, 16u64), color_channel(value, 24u64)]
+    }
+    fallback
+}
+
+priv fn parameter_value(filter: bobs.doc.Filter, spec: bobs.fx.ParamSpec) -> [f32; 4] {
+    for param in filter.params {
+        if param.name == spec.name {
+            if spec.kind == bobs.fx.ParamType.Color {
+                return parse_color(param.value, spec.default)
+            }
+            let parsed: Option<f32> = try std.num.parse_f32(param.value)
+            if parsed is .Some(number) && std.f32.is_finite(number) {
+                return [number, 0.0f32, 0.0f32, 0.0f32]
+            }
+        }
+    }
+    spec.default
+}
+
+fn filter_uniforms(filter: bobs.doc.Filter) -> Option<Vec<u8>> {
+    let .Some(kind) = filter_kind(filter.effect) else {
+        return .None
+    }
+    let values: Vec<[f32; 4]> = []
+    for spec in kind.parameters() {
+        values.push(parameter_value(filter, spec))
+    }
+    let packed: Option<Vec<u8>> = try pack_sanitized(kind, values.view_of())
+    packed
+}
+
+priv fn pack_sanitized(kind: bobs.fx.EffectKind, values: [[f32; 4]]) -> Vec<u8> fails { bobs.fx.FxError } {
+    let sanitized = kind.sanitize(values)?
+    kind.pack_uniforms(sanitized.view_of())?
+}
+
+@overflow(wrap)
+priv fn source_hash(source: str) -> u64 {
+    let hash = HASH_OFFSET
+    let bytes: [u8] = source
+    for byte in bytes {
+        hash = (hash ^ byte.to_u64()) * HASH_PRIME
+    }
+    hash
+}
+
+priv fn effect_source(kind: bobs.fx.EffectKind, os: bobs.base.Os) -> str fails { bobs.fx.FxError } {
+    let compiled = bobs.fx.compile_effect(kind)?
+    match os {
+        .MacOs => compiled.to_metal()?
+        .Windows => compiled.to_hlsl()?
+    }
+}
+
+priv fn effect_textures(kind: bobs.fx.EffectKind) -> u32 {
+    match kind {
+        .ImageMaskBlend | .Lut3d => BLENDED_TEXTURES
+        _ => SINGLE_TEXTURE
+    }
+}
+
+pub fn FxCache.handle(cache: FxCache, kind: bobs.fx.EffectKind) -> Option<bobs.port.Handle> {
+    for effect in cache.loaded {
+        if effect.kind == kind {
+            return .Some(effect.handle)
+        }
+    }
+    .None
+}
+
+priv fn FxCache.is_refused(cache: FxCache, kind: bobs.fx.EffectKind) -> bool {
+    for refused in cache.refused {
+        if refused == kind {
+            return true
+        }
+    }
+    false
+}
+
+priv fn create_effect(cache_os: bobs.base.Os, kind: bobs.fx.EffectKind) -> bobs.port.Handle needs { bobs.port.Gfx } fails { bobs.fx.FxError, bobs.port.HostError } {
+    let source = effect_source(kind, cache_os)?
+    let desc = bobs.hostabi.BhEffectDesc { format: 0u32, uniform_bytes: kind.uniform_size().to_u32(), textures: effect_textures(kind), flags: 0u32, source_hash: source_hash(source) }
+    bobs.port.Gfx.create_effect(desc, std.bytes.of_str(source))?
+}
+
+pub fn FxCache.load(mut cache: FxCache, kind: bobs.fx.EffectKind) -> bool needs { bobs.port.Gfx } {
+    if cache.handle(kind) is .Some(_) {
+        return true
+    }
+    if cache.is_refused(kind) {
+        return false
+    }
+    try {
+        let handle = create_effect(cache.os, kind)?
+        cache.loaded.push(LoadedEffect { kind, handle })
+        true
+    } catch {
+        bobs.fx.FxError { .. } => {
+            cache.refused.push(kind)
+            false
+        }
+        bobs.port.HostError { .. } => {
+            cache.refused.push(kind)
+            false
+        }
+    }
+}
+
+pub fn FxCache.load_active(mut cache: FxCache, doc: bobs.doc.Document) -> u64 needs { bobs.port.Gfx } {
+    let unavailable: u64 = 0u64
+    for filter in doc.filters {
+        if !filter.enabled {
+            continue
+        }
+        if filter_kind(filter.effect) is .Some(kind) {
+            if filter_uniforms(filter).is_none() || !cache.load(kind) {
+                unavailable += 1u64
+            }
+        }
+    }
+    unavailable
+}
+
+pub fn FxCache.release_all(mut cache: FxCache) needs { bobs.port.Gfx } {
+    for effect in cache.loaded {
+        bobs.port.Gfx.release(effect.handle)
+    }
+    cache.loaded.clear()
+    cache.refused.clear()
+}
