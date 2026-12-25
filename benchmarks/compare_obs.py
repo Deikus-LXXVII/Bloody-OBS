@@ -212,7 +212,13 @@ def worst_gate_values(runs, metrics, scale):
     return [max(run["report"][metric] for metric in metrics) * scale for run in runs if all(metric in run["report"] for metric in metrics)]
 
 
-def app_measurements(app_idle, record):
+def directory_bytes(path):
+    if path.is_file():
+        return path.stat().st_size
+    return sum(item.stat().st_size for item in walk_files(path))
+
+
+def app_measurements(app_idle, record, app_bundle_bytes=None, windows_bundle_bytes=None):
     measured = {}
     if app_idle is not None:
         if "error" in app_idle:
@@ -220,7 +226,9 @@ def app_measurements(app_idle, record):
                 measured[key] = ([], f"app idle run failed: {app_idle['error']}")
         else:
             seconds = app_idle["seconds"]
-            measured["rss_mb_max"] = ([app_idle["resident_bytes"] / BYTES_PER_MB], f"bloody-obs idle window resident size; phys_footprint {app_idle['footprint_bytes'] / BYTES_PER_MB:.1f} MB")
+            mem_bytes = app_idle["footprint_bytes"] if sys.platform == "darwin" else app_idle["resident_bytes"]
+            mem_label = "phys_footprint" if sys.platform == "darwin" else "WorkingSetSize"
+            measured["rss_mb_max"] = ([mem_bytes / BYTES_PER_MB], f"bloody-obs idle window {mem_label}; resident {app_idle['resident_bytes'] / BYTES_PER_MB:.1f} MB")
             measured["idle_cpu_pct_one_core_max"] = ([app_idle["cpu_pct_one_core"]], f"bloody-obs idle window over {seconds:.0f} s")
             if app_idle["wakeups_per_sec"] is not None:
                 measured["static_ui_wakeups_per_sec_max"] = ([app_idle["wakeups_per_sec"]], f"process-wide pkg idle plus interrupt wakeups over {seconds:.0f} s; includes the render clock, so an upper bound for the UI thread")
@@ -230,6 +238,14 @@ def app_measurements(app_idle, record):
         else:
             values = [abs(record["av_offset_ms"])] if record["status"] == "measured" else []
             measured["av_offset_ms_max"] = (values, record["basis"])
+            report = record.get("report")
+            if isinstance(report, dict) and "frames" in report and "video_packets" in report:
+                dropped = max(0, int(report["frames"]) - int(report["video_packets"]))
+                measured["dropped_frames_max"] = ([float(dropped)], f"--record-test frames={report['frames']} video_packets={report['video_packets']}")
+    if app_bundle_bytes is not None:
+        measured["macos_bundle_mb_max"] = ([app_bundle_bytes / BYTES_PER_MB], "measured Bloody-OBS.app directory size on disk")
+    if windows_bundle_bytes is not None:
+        measured["windows_base_mb_max"] = ([windows_bundle_bytes / BYTES_PER_MB], "measured Windows portable bundle size on disk")
     return measured
 
 
@@ -294,15 +310,16 @@ def av_timing(ffmpeg, ffprobe, path):
     }
 
 
-def measure_record(app_bin, av_limit_ms):
+def measure_record(app_bin, av_limit_ms, frames=RECORD_CHECK_FRAMES):
     ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
     if ffmpeg is None or ffprobe is None:
         return {"status": "not_measured", "reason": "ffmpeg and ffprobe are not on PATH"}
+    timeout_s = max(RECORD_CHECK_TIMEOUT_S, int(frames / 30) + 120)
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "record-check.mp4"
         try:
-            command = [str(app_bin), "--record-test", str(path), "--frames", str(RECORD_CHECK_FRAMES)]
-            completed = subprocess.run(command, capture_output=True, timeout=RECORD_CHECK_TIMEOUT_S)
+            command = [str(app_bin), "--record-test", str(path), "--frames", str(frames)]
+            completed = subprocess.run(command, capture_output=True, timeout=timeout_s)
             report = json.loads(completed.stdout)
             if completed.returncode != 0 or report.get("ok") is not True:
                 return {"status": "failed", "basis": f"--record-test failed: {report}"}
@@ -313,7 +330,7 @@ def measure_record(app_bin, av_limit_ms):
         return {"status": "failed", "basis": "decoded audio starts mid-tone, so the priming trim removes real samples", "report": report, **timing}
     if timing["audio_tail_ms"] < 0.0:
         return {"status": "failed", "basis": f"audio ends {-timing['audio_tail_ms']:.1f} ms before the video", "report": report, **timing}
-    basis = f"tone onset against video start in a {RECORD_CHECK_FRAMES} frame --record-test file decoded by ffmpeg; limit {av_limit_ms} ms"
+    basis = f"tone onset against video start in a {frames} frame --record-test file decoded by ffmpeg; limit {av_limit_ms} ms"
     return {"status": "measured", "basis": basis, "report": report, **timing}
 
 
@@ -342,6 +359,7 @@ def mac_usage(pid):
     system.mach_timebase_info(ctypes.byref(timebase))
     return {
         "cpu_ns": (info.user_time + info.system_time) * timebase.numer / timebase.denom,
+        "child_cpu_ns": (info.child_user_time + info.child_system_time) * timebase.numer / timebase.denom,
         "wakeups": info.pkg_idle_wkups + info.interrupt_wkups,
         "resident_bytes": info.resident_size,
         "footprint_bytes": info.phys_footprint,
@@ -480,7 +498,10 @@ def measure_idle(command, seconds, environment=None):
             stop_spawned(process)
     elapsed = after_at - before_at
     common = [pid for pid in after if pid in before]
-    cpu_ns = sum(after[pid]["cpu_ns"] - before[pid]["cpu_ns"] for pid in common)
+    live_cpu_ns = sum(after[pid]["cpu_ns"] - before[pid]["cpu_ns"] for pid in common)
+    exited_child_cpu_ns = sum(after[pid].get("child_cpu_ns", 0.0) - before[pid].get("child_cpu_ns", 0.0) for pid in common)
+    new_child_cpu_ns = sum(after[pid]["cpu_ns"] for pid in after if pid not in before)
+    cpu_ns = live_cpu_ns + max(0.0, exited_child_cpu_ns) + new_child_cpu_ns
     wakeups = None
     if all(after[pid]["wakeups"] is not None for pid in common):
         wakeups = sum(after[pid]["wakeups"] - before[pid]["wakeups"] for pid in common) / elapsed
@@ -594,14 +615,19 @@ def parse_arguments():
     parser = argparse.ArgumentParser(description="Compare Bloody-OBS performance gates and disk size against OBS Studio.")
     parser.add_argument("--gate-bin", required=True, type=Path, help="built bobs.gate binary")
     parser.add_argument("--app-bin", type=Path, help="built bloody-obs app binary")
+    parser.add_argument("--app-bundle", type=Path, help="built macOS Bloody-OBS.app directory")
+    parser.add_argument("--windows-bundle", type=Path, help="built Windows portable bundle directory or archive")
     parser.add_argument("--runs", type=int, default=5, help="number of gate runs")
     parser.add_argument("--long-jitter", action="store_true", help="run the gate clock check for 3600 ticks")
     parser.add_argument("--record-check", action="store_true", help="record a short file with --app-bin and measure A/V offset with ffmpeg")
+    parser.add_argument("--record-frames", type=int, default=RECORD_CHECK_FRAMES, help="frame count for --record-check")
     parser.add_argument("--app-idle-seconds", type=float, default=0.0, help="measure the idle --app-bin window for this many seconds")
     parser.add_argument("--compare-obs", action="store_true", help="also measure an idle OBS window with an isolated profile")
     arguments = parser.parse_args()
     if arguments.runs < 1:
         parser.error("--runs must be at least 1")
+    if arguments.record_frames < 1:
+        parser.error("--record-frames must be at least 1")
     if arguments.app_bin is None and (arguments.record_check or arguments.app_idle_seconds > 0 or arguments.compare_obs):
         parser.error("--record-check, --app-idle-seconds and --compare-obs need --app-bin")
     if arguments.compare_obs and arguments.app_idle_seconds <= 0:
@@ -610,6 +636,10 @@ def parse_arguments():
         parser.error(f"gate binary not found: {arguments.gate_bin}")
     if arguments.app_bin is not None and not arguments.app_bin.is_file():
         parser.error(f"app binary not found: {arguments.app_bin}")
+    if arguments.app_bundle is not None and not arguments.app_bundle.exists():
+        parser.error(f"app bundle not found: {arguments.app_bundle}")
+    if arguments.windows_bundle is not None and not arguments.windows_bundle.exists():
+        parser.error(f"windows bundle not found: {arguments.windows_bundle}")
     return arguments
 
 
@@ -622,12 +652,14 @@ def main():
     gate_bytes = gate_bin.stat().st_size
     app_bin = None if arguments.app_bin is None else arguments.app_bin.resolve()
     app_bytes = None if app_bin is None else app_bin.stat().st_size
+    app_bundle_bytes = None if arguments.app_bundle is None else directory_bytes(arguments.app_bundle.resolve())
+    windows_bundle_bytes = None if arguments.windows_bundle is None else directory_bytes(arguments.windows_bundle.resolve())
     ticks = 3600 if arguments.long_jitter else 60
     runs = [run_gate_once(gate_bin, arguments.long_jitter) for _ in range(arguments.runs)]
-    record = measure_record(app_bin, budgets["phase1"]["av_offset_ms_max"]) if arguments.record_check else None
+    record = measure_record(app_bin, budgets["phase1"]["av_offset_ms_max"], arguments.record_frames) if arguments.record_check else None
     app_idle = measure_idle([str(app_bin)], arguments.app_idle_seconds) if arguments.app_idle_seconds > 0 else None
     obs_idle = measure_obs_idle(obs, arguments.app_idle_seconds) if arguments.compare_obs else None
-    rows = evaluate_budgets(budgets, runs, gate_bytes, app_bytes, app_measurements(app_idle, record), ticks)
+    rows = evaluate_budgets(budgets, runs, gate_bytes, app_bytes, app_measurements(app_idle, record, app_bundle_bytes, windows_bundle_bytes), ticks)
     passed = all(run["exit_code"] == 0 and run["report"].get("all_gates_passed") is True for run in runs) and not any(row["status"] == "fail" for row in rows)
     passed = passed and "error" not in (obs_idle or {})
     report = {
@@ -635,7 +667,7 @@ def main():
         "load_average": list(os.getloadavg()) if hasattr(os, "getloadavg") else None,
         "runs": arguments.runs,
         "obs": obs,
-        "bloody_obs": {"gate_binary_bytes": gate_bytes, "app_binary_bytes": app_bytes},
+        "bloody_obs": {"gate_binary_bytes": gate_bytes, "app_binary_bytes": app_bytes, "macos_bundle_bytes": app_bundle_bytes, "windows_bundle_bytes": windows_bundle_bytes},
         "process": {
             "first_run_wall_ms": runs[0]["wall_ms"],
             "wall_ms": summarize([run["wall_ms"] for run in runs]),
