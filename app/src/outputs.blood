@@ -371,15 +371,17 @@ pub fn Muxer.push_video(mut muxer: Muxer, data: [u8], dts_ns: i64, pts_ns: i64, 
             }
         }
     } else if !muxer.flv.is_empty() {
-        let unit = with_cached_parameter_sets(muxer.video.codec, mut muxer.parameter_sets, data)
-        if muxer.split_requested && keyframe && muxer.pushed_video > 0u64 {
-            muxer.flv[0u64] = bobs.mux.FlvMuxer.new(muxer.video, Option<bobs.mux.AudioConfig>.Some(muxer.audio))
-            muxer.split_requested = false
-            muxer.pushed_video = 0u64
-            muxer.flv[0u64].push_video(unit.view_of(), dts_ns, pts_ns, mut muxer.carried)?
-            finished = .Some([])
-        } else if keyframe {
-            muxer.flv[0u64].push_video(unit.view_of(), dts_ns, pts_ns, mut out)?
+        if keyframe {
+            let unit = with_cached_parameter_sets(muxer.video.codec, mut muxer.parameter_sets, data)
+            if muxer.split_requested && muxer.pushed_video > 0u64 {
+                muxer.flv[0u64] = bobs.mux.FlvMuxer.new(muxer.video, Option<bobs.mux.AudioConfig>.Some(muxer.audio))
+                muxer.split_requested = false
+                muxer.pushed_video = 0u64
+                muxer.flv[0u64].push_video(unit.view_of(), dts_ns, pts_ns, mut muxer.carried)?
+                finished = .Some([])
+            } else {
+                muxer.flv[0u64].push_video(unit.view_of(), dts_ns, pts_ns, mut out)?
+            }
         } else {
             muxer.flv[0u64].push_video(data, dts_ns, pts_ns, mut out)?
         }
@@ -583,7 +585,7 @@ linear struct RecordSink {
     meter: RateMeter
 }
 
-priv linear struct StreamSink {
+linear struct StreamSink {
     publisher: Vec<bobs.net.RtmpPublisher>
     srt: Vec<bobs.net.SrtSocket>
     rist: Vec<bobs.net.RistSocket>
@@ -631,6 +633,9 @@ pub struct OutputStats {
     pub stream_seconds: u32
 }
 
+@derive(Copy, Eq)
+priv enum AudioFeed { Attached, Detached, Unconfirmed }
+
 pub linear struct OutputManager {
     os: bobs.base.Os
     videos: Vec<VideoSession>
@@ -650,6 +655,8 @@ pub linear struct OutputManager {
     last_replay_path: str
     replay_saves: u64
     last_audio_pts_ns: Option<i64>
+    audio_feed: AudioFeed
+    pushed_audio_pts_ns: u64
     clock_ns: u64
 }
 
@@ -673,6 +680,8 @@ pub fn OutputManager.new(os: bobs.base.Os) -> OutputManager {
         last_replay_path: ""
         replay_saves: 0u64
         last_audio_pts_ns: .None
+        audio_feed: .Attached
+        pushed_audio_pts_ns: 0u64
         clock_ns: 0u64
     }
 }
@@ -735,7 +744,23 @@ pub fn OutputManager.is_active(manager: OutputManager) -> bool {
 }
 
 pub fn OutputManager.audio_encoder(manager: OutputManager) -> u64 {
-    if manager.audios.is_empty() { 0u64 } else { manager.audios[0u64].handle.raw }
+    if manager.audios.is_empty() || manager.audio_feed != AudioFeed.Attached { 0u64 } else { manager.audios[0u64].handle.raw }
+}
+
+pub fn OutputManager.detach_tail_audio(mut manager: OutputManager) -> bool {
+    if manager.records.is_empty() || manager.audios.is_empty() || manager.audios[0u64].users != 1u64 {
+        return false
+    }
+    manager.audio_feed = .Detached
+    true
+}
+
+pub fn OutputManager.note_pushed_audio(mut manager: OutputManager, pts_ns: u64) {
+    manager.pushed_audio_pts_ns = std.num.max(manager.pushed_audio_pts_ns, pts_ns)
+}
+
+pub fn OutputManager.block_audio_tail(mut manager: OutputManager) {
+    manager.audio_feed = .Unconfirmed
 }
 
 pub fn OutputManager.encode_targets(manager: OutputManager) -> Vec<bobs.compose.EncodeTarget> {
@@ -871,6 +896,8 @@ priv fn OutputManager.acquire(mut manager: OutputManager, shape: VideoShape) -> 
             .Ok(session) => {
                 manager.audios.push(session)
                 manager.last_audio_pts_ns = .None
+                manager.audio_feed = .Attached
+                manager.pushed_audio_pts_ns = 0u64
                 priming = aac_priming_samples(manager.os)
             }
             .Err(refused) => {
@@ -904,6 +931,7 @@ priv fn OutputManager.release_video(mut manager: OutputManager, handle: u64) {
 
 priv fn OutputManager.release(mut manager: OutputManager, video: u64) {
     manager.release_video(video)
+    manager.audio_feed = .Attached
     if manager.audios.is_empty() {
         return
     }
@@ -1209,6 +1237,9 @@ priv fn RecordSink.discard(move sink: RecordSink) needs { std.sys.Fs } {
     let never_written = (!file.is_empty() || !hls.is_empty()) && segment_bytes == 0u64
     if never_written {
         remove_if_present(path)
+        for take in hls {
+            take.remove_unused_initialization()
+        }
     }
     file.drain_with(|move fd| { std.sys.Fs.close_quiet(move fd) })
     if never_written {
@@ -1431,7 +1462,7 @@ priv fn OutputManager.flush_audio_tail(mut manager: OutputManager) needs { bobs.
     if manager.records.is_empty() || !manager.records[0u64].segment_has_video || manager.records[0u64].paused || manager.records[0u64].resume_pending {
         return
     }
-    if manager.audios.is_empty() || manager.audios[0u64].users != 1u64 {
+    if manager.audios.is_empty() || manager.audios[0u64].users != 1u64 || manager.audio_feed == AudioFeed.Unconfirmed {
         return
     }
     let .Some(last_pts_ns) = manager.last_audio_pts_ns else {
@@ -1439,7 +1470,9 @@ priv fn OutputManager.flush_audio_tail(mut manager: OutputManager) needs { bobs.
     }
     let frames = aac_block_ceiling(aac_flush_samples(manager.os) + bobs.mux.AAC_FRAME_SAMPLES)
     let silence: Vec<f32> = Vec.filled(frames * OUTPUT_AUDIO_CHANNELS.to_u64(), 0.0f32)
-    let next_pts_ns = last_pts_ns + (bobs.mux.AAC_FRAME_SAMPLES.to_i64() * NANOS_PER_SECOND_SIGNED / bobs.mix.SAMPLE_RATE_HZ.to_u64().to_i64())
+    let after_emitted_ns = last_pts_ns + (bobs.mux.AAC_FRAME_SAMPLES.to_i64() * NANOS_PER_SECOND_SIGNED / bobs.mix.SAMPLE_RATE_HZ.to_u64().to_i64())
+    let after_pushed_ns = if manager.pushed_audio_pts_ns == 0u64 { 0i64 } else { (manager.pushed_audio_pts_ns + bobs.engine.AUDIO_QUANTUM_NS).to_i64() }
+    let next_pts_ns = std.num.max(after_emitted_ns, after_pushed_ns)
     let _ = bobs.port.Encoders.push_audio(manager.audios[0u64].handle, silence.view_of(), std.num.max(next_pts_ns, 0i64).to_u64())
 }
 
@@ -1484,25 +1517,68 @@ priv fn after_last_at(text: str) -> str {
     text[start..text.len()].clone()
 }
 
+priv fn is_port_number(text: str) -> bool {
+    if text.is_empty() || text.len() > 5u64 {
+        return false
+    }
+    let number: u64 = 0u64
+    for index in 0u64..text.len() {
+        let digit = text.byte(index)
+        if digit < '0' || digit > '9' {
+            return false
+        }
+        number = number * 10u64 + (digit - '0').to_u64()
+    }
+    number >= 1u64 && number <= 65_535u64
+}
+
 priv fn has_numeric_port_or_none(host: str) -> bool {
     let colon = end_before(host, ":")
-    if colon == host.len() {
-        return true
+    colon == host.len() || is_port_number(host[colon + 1u64..host.len()].clone())
+}
+
+priv fn is_address_byte(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F') || byte == ':' || byte == '.'
+}
+
+priv fn is_bracketed_host(host: str) -> bool {
+    let close = end_before(host, "]")
+    if close == host.len() || close < 2u64 {
+        return false
     }
-    for index in colon + 1u64..host.len() {
-        if host.byte(index) < '0' || host.byte(index) > '9' {
+    for index in 1u64..close {
+        if !is_address_byte(host.byte(index)) {
             return false
         }
     }
-    colon + 1u64 < host.len()
+    let after = host[close + 1u64..host.len()].clone()
+    after.is_empty() || (after.starts_with(":") && is_port_number(after[1u64..after.len()].clone()))
+}
+
+priv fn has_valid_host_syntax(host: str) -> bool {
+    if host.starts_with("[") { is_bracketed_host(host) } else { has_numeric_port_or_none(host) }
 }
 
 priv fn looks_like_host(host: str) -> bool {
     if host.starts_with("[") {
-        return host.contains("]")
+        return is_bracketed_host(host)
     }
     let name = host[0u64..end_before(host, ":")].clone()
     has_numeric_port_or_none(host) && (name == "localhost" || name.contains("."))
+}
+
+priv fn count_at_signs(text: str) -> u64 {
+    let count: u64 = 0u64
+    for index in 0u64..text.len() {
+        if text.byte(index) == '@' {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn is_cut_off_password(head: str) -> bool {
+    !head.starts_with("[") && head.contains(":") && !has_numeric_port_or_none(head)
 }
 
 pub fn redact_stream_url(url: str) -> str {
@@ -1518,17 +1594,16 @@ pub fn redact_stream_url(url: str) -> str {
     let behind_last_at = after_last_at(before_query)
     if before_query.len() - behind_last_at.len() > head.len() + 1u64 {
         let later = behind_last_at[0u64..end_before(behind_last_at, "/")].clone()
-        let head_is_host = looks_like_host(shown)
         let later_is_host = looks_like_host(later)
-        if later_is_host && !head_is_host && (head.contains(":") || head.contains("@")) {
+        let path_follows = later.len() < behind_last_at.len()
+        if count_at_signs(before_query) == 1u64 && is_cut_off_password(head) && later_is_host && path_follows {
             shown = later
-        } else if !head_is_host || later_is_host {
+        } else if !looks_like_host(shown) || later_is_host {
             return "<redacted-url>"
         }
     }
     let dropped_at = rest[path_end..rest.len()].contains("@")
-    let bad_port = !shown.starts_with("[") && !has_numeric_port_or_none(shown)
-    if shown.is_empty() || bad_port || (dropped_at && !looks_like_host(shown)) {
+    if shown.is_empty() || !has_valid_host_syntax(shown) || (dropped_at && !looks_like_host(shown)) {
         return "<redacted-url>"
     }
     "${parts.before}://$shown"
@@ -1774,11 +1849,11 @@ priv fn StreamSink.audio(mut sink: StreamSink, frame: [u8], pts_ns: i64, arrival
     sink.send_audio(frame, pts_ns)
 }
 
-priv fn StreamSink.release_delayed(mut sink: StreamSink, now_ns: u64) needs { std.sys.Net, std.sys.Clock } {
+fn StreamSink.release_delayed(mut sink: StreamSink, now_ns: u64) needs { std.sys.Net, std.sys.Clock } {
     if sink.delay.is_empty() || !sink.has_transport() || !(sink.state is .Live { .. }) {
         return
     }
-    loop {
+    while !sink.publish_failed && sink.package_failure.is_none() && sink.ts_failure.is_none() {
         let .Some(packet) = sink.delay[0u64].pop_ready(now_ns) else {
             break
         }

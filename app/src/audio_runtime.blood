@@ -26,6 +26,11 @@ pub struct StripRequest {
     pub effects: StripEffects = StripEffects {}
 }
 
+pub struct HeldStrips {
+    pub held_ptt_strips: Vec<bobs.base.SourceId> = []
+    pub held_ptm_strips: Vec<bobs.base.SourceId> = []
+}
+
 pub struct AudioPlan {
     pub strips: Vec<StripRequest>
     pub encoder: u64
@@ -47,6 +52,7 @@ priv struct LoadedPlugin {
     filter: bobs.base.FilterId
     path: str
     strip: u64
+    settings: Vec<PluginSetting>
     plugin: bobs.port.AudioPlugin
 }
 
@@ -72,6 +78,8 @@ pub struct AudioRuntime {
     surround_encoder: u64
     capture: Vec<f32>
     stamp: bobs.hostabi.BhAudioStamp
+    third_party_plugins_disabled: bool
+    pushed_pts_ns: u64
     pub refused: u64
     pub plugins_refused: u64
 }
@@ -96,11 +104,10 @@ priv fn speaker_layout(layout: bobs.doc.ChannelLayout) -> bobs.mix.SpeakerLayout
     }
 }
 
-priv fn strip_controls(doc: bobs.doc.Document, source: bobs.base.SourceId, held: Vec<bobs.base.SourceId>) -> bobs.mix.StripControls {
+priv fn strip_controls(doc: bobs.doc.Document, source: bobs.base.SourceId, held: HeldStrips) -> bobs.mix.StripControls {
     let .Some(index) = doc.strip_index(source) else {
         return bobs.mix.StripControls {}
     }
-    let talking = held.contains(source)
     bobs.mix.StripControls {
         gain_db: doc.audio_strips[index].gain_db
         muted: doc.audio_strips[index].muted
@@ -110,10 +117,10 @@ priv fn strip_controls(doc: bobs.doc.Document, source: bobs.base.SourceId, held:
         track_mask: doc.audio_strips[index].tracks
         monitor_mode: mix_monitor(doc.audio_strips[index].monitor)
         ptt_enabled: doc.audio_strips[index].push_to_talk
-        ptt_active: talking
+        ptt_active: held.held_ptt_strips.contains(source)
         ptt_delay_ms: doc.audio_strips[index].ptt_delay_ms
         ptm_enabled: doc.audio_strips[index].push_to_mute
-        ptm_active: talking
+        ptm_active: held.held_ptm_strips.contains(source)
         ptm_delay_ms: doc.audio_strips[index].ptt_delay_ms
     }
 }
@@ -134,11 +141,11 @@ priv fn device_uid(uid: str) -> str {
     if uid == DEFAULT_DEVICE_UID { "" } else { uid.clone() }
 }
 
-priv fn push_request(mut strips: Vec<StripRequest>, doc: bobs.doc.Document, held: Vec<bobs.base.SourceId>, source: bobs.base.SourceId, kind: u32, uid: str, app: u64) {
+priv fn push_request(mut strips: Vec<StripRequest>, doc: bobs.doc.Document, held: HeldStrips, source: bobs.base.SourceId, kind: u32, uid: str, app: u64) {
     strips.push(StripRequest { source, kind, uid: device_uid(uid), app, controls: strip_controls(doc, source, held), loudness: strip_loudness_enabled(doc, source) })
 }
 
-priv fn push_passive(mut strips: Vec<StripRequest>, doc: bobs.doc.Document, held: Vec<bobs.base.SourceId>, source: bobs.base.SourceId, passive: Vec<PassiveAudio>) {
+priv fn push_passive(mut strips: Vec<StripRequest>, doc: bobs.doc.Document, held: HeldStrips, source: bobs.base.SourceId, passive: Vec<PassiveAudio>) {
     for feed in passive {
         if feed.source == source && feed.port != 0u64 {
             strips.push(StripRequest { source, kind: bobs.hostabi.AUDIO_CAPTURE, uid: "", app: 0u64, controls: strip_controls(doc, source, held), passive_port: feed.port, loudness: strip_loudness_enabled(doc, source) })
@@ -147,14 +154,14 @@ priv fn push_passive(mut strips: Vec<StripRequest>, doc: bobs.doc.Document, held
     }
 }
 
-priv fn push_device(mut strips: Vec<StripRequest>, doc: bobs.doc.Document, held: Vec<bobs.base.SourceId>, device: Option<str>, kind: u32, slot: u32) {
+priv fn push_device(mut strips: Vec<StripRequest>, doc: bobs.doc.Document, held: HeldStrips, device: Option<str>, kind: u32, slot: u32) {
     if device is .Some(uid) {
         let source = bobs.base.SourceId { raw: GLOBAL_STRIP_BASE + slot }
         push_request(mut strips, doc, held, source, kind, uid, 0u64)
     }
 }
 
-pub fn audio_plan(doc: bobs.doc.Document, profile: bobs.doc.Profile, encoder: u64, held: Vec<bobs.base.SourceId>, passive: Vec<PassiveAudio>) -> AudioPlan {
+pub fn audio_plan(doc: bobs.doc.Document, profile: bobs.doc.Profile, encoder: u64, held: HeldStrips, passive: Vec<PassiveAudio>) -> AudioPlan {
     let strips: Vec<StripRequest> = []
     for source in doc.sources {
         match source.kind {
@@ -199,11 +206,17 @@ pub fn AudioRuntime.new() -> AudioRuntime fails { bobs.mix.MixError } {
         applied_filters: []
         surround: []
         surround_encoder: 0u64
+        third_party_plugins_disabled: false
+        pushed_pts_ns: 0u64
         capture: Vec.filled(bobs.engine.AUDIO_READ_FRAMES * AUDIO_PORT_CHANNELS.to_u64(), 0.0f32)
         stamp: bobs.hostabi.BhAudioStamp { pts_ns: 0u64, frames_total: 0u64, rate: 0u32, dropped: 0u32 }
         refused: 0u64
         plugins_refused: 0u64
     }
+}
+
+pub fn AudioRuntime.apply_policy(mut runtime: AudioRuntime, policy: bobs.studio.SafeModePolicy) {
+    runtime.third_party_plugins_disabled = policy.disable_third_party_plugins
 }
 
 priv fn same_port(open: OpenStrip, request: StripRequest) -> bool {
@@ -335,10 +348,22 @@ priv fn open_plugin(path: str) -> bobs.port.AudioPlugin needs { bobs.port.AudioP
     }
 }
 
-priv fn AudioRuntime.kept_plugin(runtime: AudioRuntime, source: bobs.base.SourceId, request: PluginRequest) -> Option<bobs.port.AudioPlugin> {
-    for loaded in runtime.plugins {
-        if loaded.source == source && loaded.filter == request.filter && loaded.path == request.path {
-            return .Some(loaded.plugin)
+priv fn same_settings(left: Vec<PluginSetting>, right: Vec<PluginSetting>) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for index in 0u64..left.len() {
+        if left[index].index != right[index].index || std.f32.to_bits(left[index].value) != std.f32.to_bits(right[index].value) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn AudioRuntime.kept_plugin(runtime: AudioRuntime, source: bobs.base.SourceId, request: PluginRequest) -> Option<u64> {
+    for slot in 0u64..runtime.plugins.len() {
+        if runtime.plugins[slot].source == source && runtime.plugins[slot].filter == request.filter && runtime.plugins[slot].path == request.path {
+            return .Some(slot)
         }
     }
     .None
@@ -348,20 +373,31 @@ priv fn AudioRuntime.load_plugins(mut runtime: AudioRuntime, plan: AudioPlan) ne
     let next: Vec<LoadedPlugin> = []
     runtime.plugins_refused = 0u64
     for strip in 0u64..plan.strips.len() {
+        if runtime.third_party_plugins_disabled {
+            continue
+        }
         let source = plan.strips[strip].source
         for request in plan.strips[strip].effects.plugins {
+            let configured = false
             let plugin = match runtime.kept_plugin(source, request) {
-                .Some(kept) => kept
+                .Some(slot) => {
+                    configured = same_settings(runtime.plugins[slot].settings, request.settings)
+                    runtime.plugins[slot].plugin
+                }
                 .None => open_plugin(request.path)
             }
             if plugin.raw == 0u64 {
                 runtime.plugins_refused += 1u64
-            } else {
+            } else if !configured {
                 for setting in request.settings {
                     let _ = bobs.port.AudioPlugins.set_param(plugin, setting.index, setting.value)
                 }
             }
-            next.push(LoadedPlugin { source, filter: request.filter, path: request.path.clone(), strip, plugin })
+            let settings: Vec<PluginSetting> = []
+            for setting in request.settings {
+                settings.push(setting)
+            }
+            next.push(LoadedPlugin { source, filter: request.filter, path: request.path.clone(), strip, settings, plugin })
         }
     }
     for loaded in runtime.plugins {
@@ -498,6 +534,9 @@ priv fn AudioRuntime.fold_surround(mut runtime: AudioRuntime, pts_ns: u64) needs
 
 pub fn AudioRuntime.tick(mut runtime: AudioRuntime, pts_ns: u64) needs { bobs.port.AudioIo, bobs.port.AudioPlugins, bobs.port.Encoders } fails { bobs.mix.MixError, bobs.engine.AudioGraphError } {
     runtime.capture_processed()?
+    if !runtime.graph.encoders.is_empty() || runtime.surround_encoder != 0u64 {
+        runtime.pushed_pts_ns = pts_ns
+    }
     bobs.engine.audio_tick(runtime.graph, mut runtime.mixer[0u64], runtime.meters, mut runtime.scratch, runtime.control, pts_ns)?
     runtime.fold_surround(pts_ns)?
 }
@@ -629,6 +668,7 @@ pub struct AudioLink {
     pub plans: std.sync.Channel<AudioPlan>
     pub meters: MeterBoard
     pub acknowledged_plan: Atomic<u64>
+    pub pushed_pts_ns: Atomic<u64>
     pub refused: Atomic<u64>
     pub monitor_refused: Atomic<bool>
     pub plugins_refused: Atomic<u64>
@@ -637,7 +677,7 @@ pub struct AudioLink {
 }
 
 pub fn AudioLink.new() -> AudioLink {
-    AudioLink { plans: std.sync.Channel.new(PLAN_QUEUE), meters: MeterBoard.new(), acknowledged_plan: Atomic.new(0u64), refused: Atomic.new(0u64), monitor_refused: Atomic.new(false), plugins_refused: Atomic.new(0u64), xruns: Atomic.new(0u64), stop: Atomic.new(false) }
+    AudioLink { plans: std.sync.Channel.new(PLAN_QUEUE), meters: MeterBoard.new(), acknowledged_plan: Atomic.new(0u64), pushed_pts_ns: Atomic.new(0u64), refused: Atomic.new(0u64), monitor_refused: Atomic.new(false), plugins_refused: Atomic.new(0u64), xruns: Atomic.new(0u64), stop: Atomic.new(false) }
 }
 
 pub fn AudioLink.close(move link: AudioLink) {
@@ -660,12 +700,13 @@ priv fn AudioRuntime.is_idle(runtime: AudioRuntime) -> bool {
     runtime.ports.is_empty() && runtime.graph.encoders.is_empty() && runtime.surround_encoder == 0u64
 }
 
-pub fn audio_thread(link: AudioLink) -> bool needs { bobs.port.Clock, bobs.port.AudioIo, bobs.port.AudioPlugins, bobs.port.Encoders } {
+pub fn audio_thread(link: AudioLink, policy: bobs.studio.SafeModePolicy) -> bool needs { bobs.port.Clock, bobs.port.AudioIo, bobs.port.AudioPlugins, bobs.port.Encoders } {
     let runtime = try {
         AudioRuntime.new()?
     } catch {
         bobs.mix.MixError { .. } => return false
     }
+    runtime.apply_policy(policy)
     let healthy = true
     let origin_ns = bobs.port.Clock.now_ns()
     let quantum: u64 = 0u64
@@ -704,6 +745,7 @@ pub fn audio_thread(link: AudioLink) -> bool needs { bobs.port.Clock, bobs.port.
         if ticked.is_none() {
             healthy = false
         }
+        link.pushed_pts_ns.store(runtime.pushed_pts_ns, .Release)
         quantum += 1u64
         if quantum % REPORT_QUANTA == 0u64 {
             link.xruns.store(runtime.control.xruns.load(.Relaxed), .Release)

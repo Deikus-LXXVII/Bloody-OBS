@@ -40,6 +40,7 @@ priv const OUTPUT_WAIT_MS: u64 = 8u64
 priv const CONTROL_WAIT_MS: u64 = 16u64
 priv const EVENT_WAIT_MS: u64 = 33u64
 priv const METER_WAIT_MS: u64 = 50u64
+priv const AUDIO_QUIESCE_TIMEOUT_NS: u64 = 1_000_000_000u64
 priv const NANOS_PER_MILLI: u64 = 1_000_000u64
 priv const MAX_COLLECTION_BYTES: u64 = 16_777_216u64
 priv const MAX_REMUX_BYTES: u64 = 2_147_483_648u64
@@ -1126,12 +1127,12 @@ pub struct Desktop {
     pub shell: bobs.shell.ShellState
     pub requests: Vec<OutputRequest>
     pub edits: u64
-    pub held: Vec<bobs.base.SourceId>
+    pub held: HeldStrips
     pub passive_audio: Vec<PassiveAudio>
 }
 
 pub fn Desktop.new(move shell: bobs.shell.ShellState) -> Desktop {
-    Desktop { shell, requests: [], edits: 0u64, held: [], passive_audio: [] }
+    Desktop { shell, requests: [], edits: 0u64, held: HeldStrips {}, passive_audio: [] }
 }
 
 pub fn update_window(mut desktop: Desktop, move msg: bobs.shell.ShellMsg, mut cmds: ui.Cmds<bobs.shell.ShellMsg>) {
@@ -1199,12 +1200,32 @@ priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-priv fn unused_path(wanted: str) -> str needs { std.sys.Fs } {
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let exists: Option<bool> = try std.sys.Fs.exists(path)
+    exists ?? false
+}
+
+priv fn is_taken(candidate: str, hls: bool) -> bool needs { std.sys.Fs } {
+    if path_exists(candidate) {
+        return true
+    }
+    if !hls {
+        return false
+    }
+    let take = HlsTake.new(candidate)
+    for claimed in take.claimed_paths() {
+        if path_exists(claimed) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn unused_path(wanted: str, hls: bool) -> str needs { std.sys.Fs } {
     let attempt: u64 = 1u64
     loop {
         let candidate = segment_path(wanted, attempt)
-        let taken: Option<bool> = try std.sys.Fs.exists(candidate)
-        if !(taken ?? false) {
+        if !is_taken(candidate, hls) {
             return candidate
         }
         attempt += 1u64
@@ -1247,18 +1268,18 @@ priv fn record_directory(configured: str, fallback_dir: str) -> str needs { std.
     }
 }
 
-pub fn output_path(configured: str, fallback_dir: str, prefix: str, stamp: i64, format: bobs.doc.RecordFormat) -> str needs { std.sys.Fs } {
+pub fn output_path(configured: str, fallback_dir: str, prefix: str, stamp: i64, format: bobs.doc.RecordFormat, hls: bool) -> str needs { std.sys.Fs } {
     let name = "$prefix-$stamp.${extension_of(format)}"
     if configured.is_empty() {
-        return unused_path("$fallback_dir/$name")
+        return unused_path("$fallback_dir/$name", hls)
     }
     if ends_with_separator(configured) {
-        return unused_path("$configured$name")
+        return unused_path("$configured$name", hls)
     }
     if is_directory(configured) {
-        return unused_path("$configured/$name")
+        return unused_path("$configured/$name", hls)
     }
-    unused_path(configured)
+    unused_path(configured, hls)
 }
 
 priv fn ensure_directory(path: str) needs { std.sys.Fs } fails { OutputError } {
@@ -1277,7 +1298,7 @@ priv fn perform_request(mut manager: OutputManager, mut shell: bobs.shell.ShellS
         .StartRecord => {
             if !manager.is_recording() {
                 ensure_directory(record_directory(shell.profile.record.path, places.record_dir))?
-                let path = output_path(shell.profile.record.path, places.record_dir, "bloody-obs", stamp, shell.profile.record.format)
+                let path = output_path(shell.profile.record.path, places.record_dir, "bloody-obs", stamp, shell.profile.record.format, shell.profile.record.hls)
                 manager.start_recording(shell.profile, path)?
                 return "Recording to ${manager.progress(now_ns).record_path}"
             }
@@ -1305,7 +1326,7 @@ priv fn perform_request(mut manager: OutputManager, mut shell: bobs.shell.ShellS
             let format = if Muxer.supports(shell.profile.record.format) { shell.profile.record.format } else { bobs.doc.RecordFormat.HybridMp4 }
             let directory = record_directory(shell.profile.record.path, places.record_dir)
             ensure_directory(directory)?
-            let path = output_path("", directory, "replay", stamp, format)
+            let path = output_path("", directory, "replay", stamp, format, false)
             manager.save_replay(path, format)?
             return "Replay saved to $path"
         }
@@ -1429,7 +1450,7 @@ priv fn doc_wants_virtual_cam(doc: bobs.doc.Document) -> bool {
     false
 }
 
-priv struct LoopMarks {
+struct LoopMarks {
     last_ns: u64
     carried_ns: u64 = 0u64
     plan_rev: u64 = 0u64
@@ -1457,7 +1478,7 @@ priv fn LoopMarks.elapsed_ms(mut marks: LoopMarks, now_ns: u64) -> u64 {
     elapsed
 }
 
-priv fn send_audio_plan(mut marks: LoopMarks, desktop: Desktop, mut manager: OutputManager, link: AudioLink) {
+fn publish_audio_plan(mut marks: LoopMarks, desktop: Desktop, mut manager: OutputManager, link: AudioLink) {
     let encoder = manager.audio_encoder()
     if !(marks.plan_sent && marks.plan_rev == desktop.shell.doc.rev && marks.plan_edits == desktop.edits && marks.plan_encoder == encoder) {
         let plan = audio_plan(desktop.shell.doc, desktop.shell.profile, encoder, desktop.held, desktop.passive_audio)
@@ -1474,6 +1495,41 @@ priv fn send_audio_plan(mut marks: LoopMarks, desktop: Desktop, mut manager: Out
     if marks.plan_sent && marks.plan_encoder == encoder {
         manager.audio_plan_sent(marks.plan_sequence, encoder)
     }
+}
+
+priv fn quiesce_tail_audio(mut marks: LoopMarks, desktop: Desktop, mut manager: OutputManager, link: AudioLink) needs { std.sys.Clock } {
+    if !manager.detach_tail_audio() {
+        return
+    }
+    let deadline_ns = std.sys.Clock.now() + AUDIO_QUIESCE_TIMEOUT_NS
+    loop {
+        publish_audio_plan(mut marks, desktop, mut manager, link)
+        if marks.plan_sent && marks.plan_encoder == 0u64 && link.acknowledged_plan.load(.Acquire) >= marks.plan_sequence {
+            manager.note_pushed_audio(link.pushed_pts_ns.load(.Acquire))
+            return
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            manager.block_audio_tail()
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+fn run_window_requests(mut marks: LoopMarks, mut desktop: Desktop, mut manager: OutputManager, link: AudioLink, places: OutputPlaces, now_ns: u64) -> bool needs { bobs.port.Encoders, bobs.port.Packets, bobs.port.VirtualCam, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let requests = std.mem.take(mut desktop.requests)
+    let pending: Vec<OutputRequest> = []
+    let changed = false
+    for request in requests {
+        if request is .StopRecord {
+            if perform_requests(mut manager, mut desktop.shell, std.mem.take(mut pending), places, now_ns) {
+                changed = true
+            }
+            quiesce_tail_audio(mut marks, desktop, mut manager, link)
+        }
+        pending.push(request.clone())
+    }
+    perform_requests(mut manager, mut desktop.shell, pending, places, now_ns) || changed
 }
 
 priv fn receive_meters(mut marks: LoopMarks, mut shell: bobs.shell.ShellState, link: AudioLink) -> bool {
@@ -1754,9 +1810,9 @@ priv fn render_thread(link: bobs.engine.SnapshotLink, control: bobs.engine.LoopC
     }
 }
 
-priv fn audio_worker(link: AudioLink) -> bool needs { bobs.host.Sys, bobs.port.Clock, bobs.port.AudioIo, bobs.port.AudioPlugins, bobs.port.Encoders } {
+priv fn audio_worker(link: AudioLink, policy: bobs.studio.SafeModePolicy) -> bool needs { bobs.host.Sys, bobs.port.Clock, bobs.port.AudioIo, bobs.port.AudioPlugins, bobs.port.Encoders } {
     let _ = bobs.host.Sys.thread_promote(bobs.hostabi.ROLE_AUDIO)
-    audio_thread(link)
+    audio_thread(link, policy)
 }
 
 priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, audio: AudioLink, mut desktop: Desktop, mut manager: OutputManager, mut control: ControlRuntime, mut filters: FxCache, mut safety: SafetySession, mut events: HostEvents, places: OutputPlaces, os: bobs.base.Os, servo_installed: bool) needs { bobs.port.Events, bobs.port.Hotkeys, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx, bobs.port.Encoders, bobs.port.Packets, bobs.port.VirtualCam, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { AppError } {
@@ -1789,9 +1845,8 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         if events.tick(mut desktop, mut stage, flags, now_ns) {
             redraw = true
         }
-        let requests = std.mem.take(mut desktop.requests)
         manager.pump(now_ns)
-        if perform_requests(mut manager, mut desktop.shell, requests, places, now_ns) {
+        if run_window_requests(mut marks, mut desktop, mut manager, audio, places, now_ns) {
             redraw = true
         }
         for notice in control.take_notices() {
@@ -1802,7 +1857,7 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         if !manager.is_active() && sync_profile(mut desktop.shell) {
             redraw = true
         }
-        send_audio_plan(mut marks, desktop, mut manager, audio)
+        publish_audio_plan(mut marks, desktop, mut manager, audio)
         if receive_meters(mut marks, mut desktop.shell, audio) {
             redraw = true
         }
@@ -2041,11 +2096,12 @@ priv fn run_window(options: WindowOptions) needs { bobs.host.Sys, bobs.port.Even
     let manager = OutputManager.new(os)
     let filters = FxCache.new(os)
     let desktop = Desktop.new(move shell)
-    let events = HostEvents.new(os, servo_installed)
+    let events = HostEvents.new(os, servo_installed, safety.policy)
     let refusal = ""
+    let audio_policy = safety.policy
     let rendered = scope {
         let render = fork { render_thread(link, control_loop) }
-        let mixing = fork { audio_worker(audio) }
+        let mixing = fork { audio_worker(audio, audio_policy) }
         let driven = try drive_window(mut stage, link, control_loop, audio, mut desktop, mut manager, mut control, mut filters, mut safety, mut events, places, os, servo_installed)
         control_loop.request_stop()
         audio.stop.store(true, .Release)
@@ -2056,6 +2112,7 @@ priv fn run_window(options: WindowOptions) needs { bobs.host.Sys, bobs.port.Even
         }
         finished
     }
+    manager.note_pushed_audio(audio.pushed_pts_ns.load(.Acquire))
     audio.close()
     for notice in manager.close() {
         std.sys.Stdio.eprintln("bloody-obs: $notice")
