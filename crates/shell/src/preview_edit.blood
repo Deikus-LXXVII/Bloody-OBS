@@ -1,0 +1,450 @@
+namespace bobs.shell;
+
+pub const SNAP_THRESHOLD_PX: f32 = 10.0f32
+
+priv const MIN_RESIZED_PX: f32 = 8.0f32
+priv const CLICK_SLOP_PT: f32 = 3.0f32
+priv const GRIP_HIT: f32 = 16.0f32
+priv const GRIP_SIZE: f32 = 8.0f32
+priv const AXIS_EPSILON: f32 = 0.001f32
+
+@derive(Copy, Eq)
+pub enum ResizeHandle { TopLeft, Top, TopRight, Right, BottomRight, Bottom, BottomLeft, Left }
+
+priv const RESIZE_HANDLES: [ResizeHandle; 8] = [ResizeHandle.TopLeft, ResizeHandle.Top, ResizeHandle.TopRight, ResizeHandle.Right, ResizeHandle.BottomRight, ResizeHandle.Bottom, ResizeHandle.BottomLeft, ResizeHandle.Left]
+priv const GRIP_KEYS: [str; 8] = ["grip_top_left", "grip_top", "grip_top_right", "grip_right", "grip_bottom_right", "grip_bottom", "grip_bottom_left", "grip_left"]
+priv const ANCHOR_X: [f32; 8] = [1.0f32, 0.5f32, 0.0f32, 0.0f32, 0.0f32, 0.5f32, 1.0f32, 1.0f32]
+priv const ANCHOR_Y: [f32; 8] = [1.0f32, 1.0f32, 1.0f32, 0.5f32, 0.0f32, 0.0f32, 0.0f32, 0.5f32]
+
+@derive(Copy)
+pub struct SnapGuides {
+    pub vertical_px: Option<f32> = .None
+    pub horizontal_px: Option<f32> = .None
+}
+
+@derive(Copy)
+pub struct SnappedRect {
+    pub x: f32
+    pub y: f32
+    pub guides: SnapGuides
+}
+
+@derive(Copy)
+pub struct CanvasBox {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+pub struct PreviewDrag {
+    pub item: bobs.base.ItemId
+    pub handle: Option<ResizeHandle>
+    pub start: CanvasBox
+    pub start_transform: bobs.doc.Transform
+    pub total_dx: f32
+    pub total_dy: f32
+    pub recorded: bool
+}
+
+@derive(Copy)
+priv struct SnappedAxis {
+    origin: f32
+    line: Option<f32>
+}
+
+@derive(Copy)
+priv struct CanvasView {
+    x: f32
+    y: f32
+    factor: f32
+    edit_w: f32
+}
+
+priv fn snap_axis(origin: f32, extent: f32, canvas_extent: f32, threshold: f32) -> SnappedAxis {
+    let anchors: [f32; 3] = [0.0f32, extent * 0.5f32, extent]
+    let lines: [f32; 3] = [0.0f32, canvas_extent * 0.5f32, canvas_extent]
+    let order: [u64; 9] = [0u64, 8u64, 4u64, 1u64, 2u64, 3u64, 5u64, 6u64, 7u64]
+    let best = SnappedAxis { origin, line: .None }
+    let nearest = threshold
+    for pair in order {
+        let anchor = anchors[pair / 3u64]
+        let line = lines[pair % 3u64]
+        let distance = std.f32.abs(line - (origin + anchor))
+        if distance < nearest || (best.line.is_none() && distance <= nearest) {
+            nearest = distance
+            best = SnappedAxis { origin: line - anchor, line: .Some(line) }
+        }
+    }
+    best
+}
+
+pub fn snap_rect(x: f32, y: f32, w: f32, h: f32, canvas_w: f32, canvas_h: f32, threshold_px: f32) -> SnappedRect {
+    let across = snap_axis(x, w, canvas_w, threshold_px)
+    let down = snap_axis(y, h, canvas_h, threshold_px)
+    SnappedRect { x: across.origin, y: down.origin, guides: SnapGuides { vertical_px: across.line, horizontal_px: down.line } }
+}
+
+priv fn has_picture(doc: bobs.doc.Document, index: u64) -> bool {
+    let .Some(source_at) = doc.source_index(doc.items[index].source) else {
+        return false
+    }
+    match doc.sources[source_at].kind {
+        .AudioInput { .. } | .AudioOutput { .. } | .AppAudio { .. } | .Group => false
+        .Display { .. } | .Window { .. } | .Camera { .. } | .Image { .. } | .Color { .. } | .Text { .. } | .Media { .. } | .Browser { .. } | .Nested { .. } => true
+    }
+}
+
+priv fn item_source_size(doc: bobs.doc.Document, index: u64) -> ui.Size {
+    let measured_w = doc.items[index].source_w
+    let measured_h = doc.items[index].source_h
+    if measured_w > 0.0f32 && measured_h > 0.0f32 {
+        return ui.Size { w: measured_w, h: measured_h }
+    }
+    source_size(doc, doc.items[index].source)
+}
+
+priv fn item_extent(doc: bobs.doc.Document, index: u64) -> ui.Size {
+    let size = item_source_size(doc, index)
+    let crop = doc.items[index].crop
+    ui.Size { w: size.w * positive(1.0f32 - crop.left - crop.right), h: size.h * positive(1.0f32 - crop.top - crop.bottom) }
+}
+
+priv fn parent_frame(doc: bobs.doc.Document, index: u64) -> bobs.base.Affine {
+    if doc.items[index].parent_group is .Some(parent) && doc.item_index(parent) is .Some(parent_at) {
+        return doc.items[parent_at].xform
+    }
+    bobs.base.Affine.identity()
+}
+
+priv fn unmapped(frame: bobs.base.Affine, dx: f32, dy: f32) -> Option<ui.Size> {
+    let determinant = frame.a * frame.d - frame.b * frame.c
+    if determinant == 0.0f32 {
+        return .None
+    }
+    .Some(ui.Size { w: (frame.d * dx - frame.c * dy) / determinant, h: (frame.a * dy - frame.b * dx) / determinant })
+}
+
+priv fn box_of(xform: bobs.base.Affine, extent: ui.Size) -> CanvasBox {
+    let along_x = xform.a * extent.w
+    let along_y = xform.c * extent.h
+    let down_x = xform.b * extent.w
+    let down_y = xform.d * extent.h
+    let left = xform.tx + std.num.min(0.0f32, along_x) + std.num.min(0.0f32, along_y)
+    let top = xform.ty + std.num.min(0.0f32, down_x) + std.num.min(0.0f32, down_y)
+    CanvasBox { x: left, y: top, w: std.f32.abs(along_x) + std.f32.abs(along_y), h: std.f32.abs(down_x) + std.f32.abs(down_y) }
+}
+
+priv fn item_box(doc: bobs.doc.Document, index: u64) -> CanvasBox {
+    box_of(doc.items[index].xform, item_extent(doc, index))
+}
+
+priv fn item_covers(doc: bobs.doc.Document, index: u64, canvas_x: f32, canvas_y: f32) -> bool {
+    let xform = doc.items[index].xform
+    let .Some(local) = unmapped(xform, canvas_x - xform.tx, canvas_y - xform.ty) else {
+        return false
+    }
+    let extent = item_extent(doc, index)
+    local.w >= 0.0f32 && local.w <= extent.w && local.h >= 0.0f32 && local.h <= extent.h
+}
+
+priv fn pickable(doc: bobs.doc.Document, index: u64, scene: bobs.base.SceneId) -> bool {
+    doc.items[index].scene == scene && has_picture(doc, index) && doc.item_shown(index) && !doc.item_locked(index)
+}
+
+pub fn hit_test_item(doc: bobs.doc.Document, scene: bobs.base.SceneId, canvas_x: f32, canvas_y: f32) -> Option<bobs.base.ItemId> {
+    let count = doc.items.len()
+    for back in 0u64..count {
+        let index = count - 1u64 - back
+        if pickable(doc, index, scene) && item_covers(doc, index, canvas_x, canvas_y) {
+            return .Some(doc.items[index].id)
+        }
+    }
+    .None
+}
+
+priv fn selection_covers(s: ShellState, canvas_x: f32, canvas_y: f32) -> Option<u64> {
+    let .Some(item) = s.selected_item else {
+        return .None
+    }
+    let .Some(index) = s.doc.item_index(item) else {
+        return .None
+    }
+    if s.doc.item_shown(index) && has_picture(s.doc, index) && item_covers(s.doc, index, canvas_x, canvas_y) {
+        return .Some(index)
+    }
+    .None
+}
+
+priv fn press_canvas_point(mut s: ShellState, canvas_x: f32, canvas_y: f32) {
+    let held = selection_covers(s, canvas_x, canvas_y)
+    if held is .Some(index) && !s.doc.item_locked(index) {
+        return
+    }
+    let found = hit_test_item(s.doc, s.selected_scene, canvas_x, canvas_y)
+    if found.is_none() && held.is_some() {
+        return
+    }
+    s.selected_item = found
+}
+
+priv fn gesture_target(mut s: ShellState) -> Option<u64> {
+    if s.preview_locked {
+        s.status_notice = "Unlock the preview to move sources"
+        return .None
+    }
+    let .Some(item) = s.selected_item else {
+        s.status_notice = "Select a source first"
+        return .None
+    }
+    let .Some(index) = s.doc.item_index(item) else {
+        s.status_notice = "Select a source first"
+        return .None
+    }
+    if s.doc.item_locked(index) {
+        s.status_notice = "This source is locked"
+        return .None
+    }
+    if !has_picture(s.doc, index) {
+        s.status_notice = "This source has no picture"
+        return .None
+    }
+    .Some(index)
+}
+
+priv fn running_total(s: ShellState, handle: Option<ResizeHandle>) -> ui.Size {
+    if s.preview_drag is .Some(drag) && drag.handle == handle && s.selected_item == .Some(drag.item) {
+        return ui.Size { w: drag.total_dx, h: drag.total_dy }
+    }
+    ui.Size { w: 0.0f32, h: 0.0f32 }
+}
+
+priv fn gesture_for(mut s: ShellState, index: u64, handle: Option<ResizeHandle>) -> PreviewDrag {
+    let item = s.doc.items[index].id
+    if s.preview_drag is .Some(drag) && drag.item == item && drag.handle == handle {
+        return PreviewDrag { item, handle, start: drag.start, start_transform: drag.start_transform, total_dx: drag.total_dx, total_dy: drag.total_dy, recorded: drag.recorded }
+    }
+    let size = item_source_size(s.doc, index)
+    let crop = s.doc.items[index].crop
+    let transform = s.doc.items[index].transform
+    transform.crop_l = crop.left * size.w
+    transform.crop_r = crop.right * size.w
+    transform.crop_t = crop.top * size.h
+    transform.crop_b = crop.bottom * size.h
+    PreviewDrag { item, handle, start: item_box(s.doc, index), start_transform: transform, total_dx: 0.0f32, total_dy: 0.0f32, recorded: false }
+}
+
+priv fn commit_gesture(mut s: ShellState, index: u64, move drag: PreviewDrag, transform: bobs.doc.Transform) {
+    let size = item_source_size(s.doc, index)
+    if apply(mut s, bobs.doc.Cmd.SetItemTransform { item: drag.item, transform, source_w: size.w, source_h: size.h }) {
+        if drag.recorded {
+            merge_history(mut s, 1u64)
+        }
+        drag.recorded = true
+    }
+    s.preview_drag = .Some(move drag)
+}
+
+priv fn shifted(doc: bobs.doc.Document, index: u64, transform: bobs.doc.Transform, dx: f32, dy: f32) -> bobs.doc.Transform {
+    let local = unmapped(parent_frame(doc, index), dx, dy) ?? ui.Size { w: dx, h: dy }
+    let moved = transform
+    moved.pos_x += local.w
+    moved.pos_y += local.h
+    moved
+}
+
+priv fn move_selected_to(mut s: ShellState, total_dx: f32, total_dy: f32, snap: bool) {
+    let .Some(index) = gesture_target(mut s) else {
+        return
+    }
+    let drag = gesture_for(mut s, index, .None)
+    drag.total_dx = total_dx
+    drag.total_dy = total_dy
+    let start = drag.start
+    let target = SnappedRect { x: start.x + total_dx, y: start.y + total_dy, guides: SnapGuides {} }
+    if snap {
+        target = snap_rect(target.x, target.y, start.w, start.h, s.doc.canvas_w.to_f32(), s.doc.canvas_h.to_f32(), SNAP_THRESHOLD_PX)
+    }
+    s.snap_guides = target.guides
+    let transform = shifted(s.doc, index, drag.start_transform, target.x - start.x, target.y - start.y)
+    commit_gesture(mut s, index, move drag, transform)
+}
+
+priv fn drag_selected_by(mut s: ShellState, dx: f32, dy: f32, snap: bool) {
+    let total = running_total(s, .None)
+    move_selected_to(mut s, total.w + dx, total.h + dy, snap)
+}
+
+priv fn resize_selected_by(mut s: ShellState, handle: ResizeHandle, dx: f32, dy: f32, keep_aspect: bool) {
+    let total = running_total(s, .Some(handle))
+    resize_selected_to(mut s, handle, total.w + dx, total.h + dy, keep_aspect)
+}
+
+priv fn bounded_scale(scale: f32) -> f32 {
+    let magnitude = std.num.clamp(std.f32.abs(scale), MIN_SCALE, MAX_SCALE)
+    if scale < 0.0f32 { -magnitude } else { magnitude }
+}
+
+priv fn resize_factor(extent: f32, delta: f32, grow: f32) -> f32 {
+    std.num.max(MIN_RESIZED_PX, extent + delta * grow) / extent
+}
+
+priv fn resize_selected_to(mut s: ShellState, handle: ResizeHandle, total_dx: f32, total_dy: f32, keep_aspect: bool) {
+    let .Some(index) = gesture_target(mut s) else {
+        return
+    }
+    let drag = gesture_for(mut s, index, .Some(handle))
+    drag.total_dx = total_dx
+    drag.total_dy = total_dy
+    let start = drag.start
+    if !(start.w > 0.0f32 && start.h > 0.0f32) {
+        return
+    }
+    let slot = position_of(RESIZE_HANDLES, handle) ?? 0u64
+    let anchor_x = ANCHOR_X[slot]
+    let anchor_y = ANCHOR_Y[slot]
+    let grow_x = 1.0f32 - anchor_x * 2.0f32
+    let grow_y = 1.0f32 - anchor_y * 2.0f32
+    let across = resize_factor(start.w, total_dx, grow_x)
+    let down = resize_factor(start.h, total_dy, grow_y)
+    let world = s.doc.items[index].xform
+    let upright = std.f32.abs(world.b) < AXIS_EPSILON && std.f32.abs(world.c) < AXIS_EPSILON
+    let sideways = std.f32.abs(world.a) < AXIS_EPSILON && std.f32.abs(world.d) < AXIS_EPSILON
+    if keep_aspect || !(upright || sideways) {
+        let width_leads = grow_y == 0.0f32 || (grow_x != 0.0f32 && std.f32.abs(across - 1.0f32) >= std.f32.abs(down - 1.0f32))
+        let uniform = std.num.max(if width_leads { across } else { down }, MIN_RESIZED_PX / std.num.min(start.w, start.h))
+        across = uniform
+        down = uniform
+    }
+    let local_x = if sideways { down } else { across }
+    let local_y = if sideways { across } else { down }
+    let next = drag.start_transform
+    if next.bounds_type == bobs.doc.BoundsType.None {
+        next.scale_x = bounded_scale(next.scale_x * local_x)
+        next.scale_y = bounded_scale(next.scale_y * local_y)
+    } else {
+        next.bounds_w = std.num.max(1.0f32, next.bounds_w * local_x)
+        next.bounds_h = std.num.max(1.0f32, next.bounds_h * local_y)
+    }
+    let size = item_source_size(s.doc, index)
+    let grown = box_of(bobs.compose.affine_compose(parent_frame(s.doc, index), next.to_affine(size.w, size.h)), item_extent(s.doc, index))
+    let drift_x = start.x + start.w * anchor_x - (grown.x + grown.w * anchor_x)
+    let drift_y = start.y + start.h * anchor_y - (grown.y + grown.h * anchor_y)
+    s.snap_guides = SnapGuides {}
+    let transform = shifted(s.doc, index, next, drift_x, drift_y)
+    commit_gesture(mut s, index, move drag, transform)
+}
+
+priv fn canvas_view(s: ShellState, stage: ui.Rect) -> CanvasView {
+    let zoom = if s.preview_slot.is_some() { s.preview_zoom } else { std.num.min(1.0f32, s.preview_zoom) }
+    let surface = zoomed(stage, zoom)
+    let pane_w = if s.studio_mode { surface.w * 0.5f32 } else { surface.w }
+    let canvas_w = s.doc.canvas_w.to_f32()
+    let canvas_h = s.doc.canvas_h.to_f32()
+    let factor = std.num.min(pane_w / canvas_w, surface.h / canvas_h)
+    let edit_w = if s.studio_mode { std.num.clamp(surface.x - stage.x + pane_w, 0.0f32, stage.w) } else { stage.w }
+    CanvasView { x: surface.x - stage.x + (pane_w - canvas_w * factor) * 0.5f32, y: surface.y - stage.y + (surface.h - canvas_h * factor) * 0.5f32, factor, edit_w }
+}
+
+priv fn moved_past_slop(event: ui.DragEvent) -> bool {
+    std.f32.abs(event.dx) > CLICK_SLOP_PT || std.f32.abs(event.dy) > CLICK_SLOP_PT
+}
+
+priv fn surface_drag(event: ui.DragEvent, view: CanvasView, running: bool) -> Option<ShellMsg> {
+    let canvas_x = (event.start_x - event.rect.x - view.x) / view.factor
+    let canvas_y = (event.start_y - event.rect.y - view.y) / view.factor
+    let dragged = running || moved_past_slop(event)
+    match event.kind {
+        .Start => .Some(ShellMsg.PressCanvasPoint { canvas_x, canvas_y })
+        .Move => if dragged { .Some(ShellMsg.DragSelectedTo { total_dx: event.dx / view.factor, total_dy: event.dy / view.factor, snap: true }) } else { .None }
+        .End => if dragged { .Some(ShellMsg.ClearSnapGuides) } else { .Some(ShellMsg.SelectCanvasPoint { canvas_x, canvas_y }) }
+        .Cancel => .Some(ShellMsg.ClearSnapGuides)
+    }
+}
+
+priv fn grip_drag(event: ui.DragEvent, slot: u64, factor: f32, running: bool) -> Option<ShellMsg> {
+    let keep_aspect = ANCHOR_X[slot] != 0.5f32 && ANCHOR_Y[slot] != 0.5f32
+    match event.kind {
+        .Start => .None
+        .Move => if running || event.dx != 0.0f32 || event.dy != 0.0f32 { .Some(ShellMsg.ResizeSelectedTo { handle: RESIZE_HANDLES[slot], total_dx: event.dx / factor, total_dy: event.dy / factor, keep_aspect }) } else { .None }
+        .End | .Cancel => .Some(ShellMsg.ClearSnapGuides)
+    }
+}
+
+priv fn offset_style(x: f32, y: f32) -> ui.Style {
+    ui.Style { pad: ui.Insets { top: y, right: 0.0f32, bottom: 0.0f32, left: x } }
+}
+
+priv fn draw_placed(mut v: ui.View<ShellMsg>, key: str, x: f32, y: f32, w: f32, h: f32, style: ui.Style) {
+    v.col(key, ui.Box { w: .Fill, h: .Fill, style: v.style(offset_style(x, y)) }) { mut v =>
+        draw_fill(mut v, "mark", .Fixed { pt: w }, .Fixed { pt: h }, style)
+    }
+}
+
+priv fn draw_guides(s: ShellState, mut v: ui.View<ShellMsg>, stage: ui.Rect, view: CanvasView) {
+    let width = s.doc.canvas_w.to_f32() * view.factor
+    let height = s.doc.canvas_h.to_f32() * view.factor
+    if s.snap_guides.vertical_px is .Some(line) {
+        let x = std.num.clamp(view.x + line * view.factor, 0.0f32, positive(view.edit_w - HAIR))
+        let top = positive(view.y)
+        draw_placed(mut v, "guide_vertical", x, top, HAIR, std.num.min(height, positive(stage.h - top)), ground_style(PORPHYRY))
+    }
+    if s.snap_guides.horizontal_px is .Some(line) {
+        let y = std.num.clamp(view.y + line * view.factor, 0.0f32, positive(stage.h - HAIR))
+        let left = positive(view.x)
+        draw_placed(mut v, "guide_horizontal", left, y, std.num.min(width, positive(view.edit_w - left)), HAIR, ground_style(PORPHYRY))
+    }
+}
+
+priv fn draw_grips(s: ShellState, mut v: ui.View<ShellMsg>, stage: ui.Rect, frame: ui.Rect, view: CanvasView) {
+    let running = s.preview_drag.is_some()
+    for slot in 0u64..8u64 {
+        let x = std.num.clamp(frame.x + frame.w * (1.0f32 - ANCHOR_X[slot]) - GRIP_HIT * 0.5f32, 0.0f32, positive(view.edit_w - GRIP_HIT))
+        let y = std.num.clamp(frame.y + frame.h * (1.0f32 - ANCHOR_Y[slot]) - GRIP_HIT * 0.5f32, 0.0f32, positive(stage.h - GRIP_HIT))
+        v.col(GRIP_KEYS[slot], ui.Box { w: .Fill, h: .Fill, style: v.style(offset_style(x, y)) }) { mut v =>
+            v.col("hit", ui.Box { w: .Fixed { pt: GRIP_HIT }, h: .Fixed { pt: GRIP_HIT }, style: v.style(ui.Style { pad: ui.Insets.all((GRIP_HIT - GRIP_SIZE) * 0.5f32) }) }) { mut v =>
+                draw_fill(mut v, "mark", .Fixed { pt: GRIP_SIZE }, .Fixed { pt: GRIP_SIZE }, grip_style())
+            }
+            v.on_drag(|event: ui.DragEvent| -> Option<ShellMsg> { grip_drag(event, slot, view.factor, running) })
+        }
+    }
+}
+
+priv fn draw_selection(s: ShellState, mut v: ui.View<ShellMsg>, stage: ui.Rect, view: CanvasView) {
+    let .Some(item) = s.selected_item else {
+        return
+    }
+    let .Some(index) = s.doc.item_index(item) else {
+        return
+    }
+    if !has_picture(s.doc, index) || !s.doc.item_shown(index) {
+        return
+    }
+    let bounds = item_box(s.doc, index)
+    let left = std.num.clamp(view.x + bounds.x * view.factor, 0.0f32, view.edit_w)
+    let top = std.num.clamp(view.y + bounds.y * view.factor, 0.0f32, stage.h)
+    let right = std.num.clamp(view.x + (bounds.x + bounds.w) * view.factor, 0.0f32, view.edit_w)
+    let bottom = std.num.clamp(view.y + (bounds.y + bounds.h) * view.factor, 0.0f32, stage.h)
+    if !(right > left && bottom > top) {
+        return
+    }
+    let frame = ui.Rect.new(left, top, right - left, bottom - top)
+    draw_placed(mut v, "frame", frame.x, frame.y, frame.w, frame.h, selection_frame_style())
+    if !s.preview_locked && !s.doc.item_locked(index) {
+        draw_grips(s, mut v, stage, frame, view)
+    }
+}
+
+priv fn draw_preview_edit(s: ShellState, mut v: ui.View<ShellMsg>, stage: ui.Rect) {
+    let view = canvas_view(s, stage)
+    if !(view.factor > 0.0f32) {
+        return
+    }
+    let running = s.preview_drag.is_some()
+    v.stack("edit", ui.Box { w: .Fixed { pt: stage.w }, h: .Fixed { pt: stage.h } }) { mut v =>
+        draw_fill(mut v, "surface", .Fixed { pt: view.edit_w }, .Fixed { pt: stage.h }, ui.Style {})
+        v.on_drag(|event: ui.DragEvent| -> Option<ShellMsg> { surface_drag(event, view, running) })
+        draw_guides(s, mut v, stage, view)
+        draw_selection(s, mut v, stage, view)
+    }
+}
