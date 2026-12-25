@@ -1,0 +1,397 @@
+namespace bobs.engine;
+
+priv const CAMERA_MIC: u64 = 11u64
+priv const DESKTOP: u64 = 12u64
+priv const MONITOR: u64 = 13u64
+priv const AAC_MAIN: u64 = 21u64
+priv const AAC_SECOND: u64 = 22u64
+
+priv shareable service CaptureTape {
+    fn monitor_writes() -> u64;
+    fn reads() -> u64;
+}
+
+priv shareable service EncodeTape {
+    fn pushes(encoder: u64) -> u64;
+    fn last_pts(encoder: u64) -> u64;
+    fn left_right_match() -> bool;
+    fn peak_milli(encoder: u64) -> u64;
+}
+
+priv layer bobs.port.AudioIo.Studio: bobs.port.AudioIo, CaptureTape {
+    let read_calls: Atomic<u64> = Atomic.new(0u64)
+    let writes: Atomic<u64> = Atomic.new(0u64)
+
+    fn open(desc: bobs.hostabi.BhAudioDesc, device_uid: [u8]) -> bobs.port.Handle fails { bobs.port.HostError } {
+        let _ = desc
+        let _ = device_uid
+        bobs.port.Handle { raw: CAMERA_MIC }
+    }
+
+    fn read(port: bobs.port.Handle, mut pcm: [f32], mut stamp: bobs.hostabi.BhAudioStamp) -> u64 {
+        let _ = read_calls.fetch_add(1u64, .Relaxed)
+        let channels: u64 = if port.raw == CAMERA_MIC { 1u64 } else { 2u64 }
+        let taken = bobs.mix.QUANTUM_FRAMES * channels
+        for index in 0u64..taken {
+            pcm[index] = 0.25f32
+        }
+        stamp.rate = bobs.mix.SAMPLE_RATE_HZ
+        stamp.dropped = 0u32
+        taken
+    }
+
+    fn write(port: bobs.port.Handle, pcm: [f32], pts_ns: u64) -> u64 {
+        let _ = port
+        let _ = pts_ns
+        let _ = writes.fetch_add(1u64, .Relaxed)
+        pcm.len()
+    }
+
+    fn wait(deadline_ns: u64) -> bool {
+        let _ = deadline_ns
+        true
+    }
+
+    fn close(port: bobs.port.Handle) {
+        let _ = port
+    }
+
+    fn monitor_writes() -> u64 {
+        writes.load(.Relaxed)
+    }
+
+    fn reads() -> u64 {
+        read_calls.load(.Relaxed)
+    }
+}
+
+priv layer bobs.port.Encoders.Studio: bobs.port.Encoders, EncodeTape {
+    let main_pushes: Atomic<u64> = Atomic.new(0u64)
+    let main_pts: Atomic<u64> = Atomic.new(0u64)
+    let main_peak: Atomic<u64> = Atomic.new(0u64)
+    let main_matched: Atomic<bool> = Atomic.new(true)
+    let second_pushes: Atomic<u64> = Atomic.new(0u64)
+    let second_pts: Atomic<u64> = Atomic.new(0u64)
+    let second_peak: Atomic<u64> = Atomic.new(0u64)
+
+    fn open_video(desc: bobs.hostabi.BhVideoEncDesc) -> bobs.port.Handle fails { bobs.port.HostError } {
+        let _ = desc
+        fail bobs.port.HostError { code: 1u32 }
+    }
+
+    fn video_target(encoder: bobs.port.Handle) -> bobs.port.Handle fails { bobs.port.HostError } {
+        let _ = encoder
+        fail bobs.port.HostError { code: 1u32 }
+    }
+
+    fn control_video(encoder: bobs.port.Handle, op: u32, value: u64) -> bool {
+        let _ = encoder
+        let _ = op
+        let _ = value
+        false
+    }
+
+    fn open_audio(desc: bobs.hostabi.BhAudioEncDesc) -> bobs.port.Handle fails { bobs.port.HostError } {
+        let _ = desc
+        bobs.port.Handle { raw: AAC_MAIN }
+    }
+
+    fn push_audio(encoder: bobs.port.Handle, pcm: [f32], pts_ns: u64) -> bool {
+        let peak: u64 = 0u64
+        let matched = true
+        for frame in 0u64..pcm.len() / 2u64 {
+            let left = pcm[frame * 2u64]
+            matched = matched && left == pcm[frame * 2u64 + 1u64]
+            peak = std.num.max(peak, std.f32.round(std.f32.abs(left) * 1000.0f32).to_u64())
+        }
+        if encoder.raw == AAC_MAIN {
+            let _ = main_pushes.fetch_add(1u64, .Relaxed)
+            main_pts.store(pts_ns, .Relaxed)
+            main_peak.store(peak, .Relaxed)
+            main_matched.store(matched, .Relaxed)
+        } else {
+            let _ = second_pushes.fetch_add(1u64, .Relaxed)
+            second_pts.store(pts_ns, .Relaxed)
+            second_peak.store(peak, .Relaxed)
+        }
+        pcm.len() == bobs.mix.QUANTUM_SAMPLES
+    }
+
+    fn close(encoder: bobs.port.Handle) {
+        let _ = encoder
+    }
+
+    fn pushes(encoder: u64) -> u64 {
+        if encoder == AAC_MAIN { main_pushes.load(.Relaxed) } else { second_pushes.load(.Relaxed) }
+    }
+
+    fn last_pts(encoder: u64) -> u64 {
+        if encoder == AAC_MAIN { main_pts.load(.Relaxed) } else { second_pts.load(.Relaxed) }
+    }
+
+    fn left_right_match() -> bool {
+        main_matched.load(.Relaxed)
+    }
+
+    fn peak_milli(encoder: u64) -> u64 {
+        if encoder == AAC_MAIN { main_peak.load(.Relaxed) } else { second_peak.load(.Relaxed) }
+    }
+}
+
+priv const CLOCK_STEP_NS: u64 = 2500000u64
+
+priv layer bobs.port.Clock.Stepping: bobs.port.Clock {
+    let clock_ns: Atomic<u64> = Atomic.new(0u64)
+
+    fn open(rate: bobs.base.Rational) -> bobs.port.ClockId fails { bobs.port.HostError } {
+        let _ = rate
+        bobs.port.ClockId { raw: 1u64 }
+    }
+
+    fn wait(clock: bobs.port.ClockId) -> bobs.hostabi.BhTick {
+        let _ = clock
+        tick_at(0u64)
+    }
+
+    fn demand(clock: bobs.port.ClockId, consumers: u32) -> bool {
+        let _ = clock
+        let _ = consumers
+        true
+    }
+
+    fn follow(clock: bobs.port.ClockId, source: bobs.port.Handle, guard_ns: i64) -> bool {
+        let _ = clock
+        let _ = source
+        let _ = guard_ns
+        true
+    }
+
+    fn close(clock: bobs.port.ClockId) {
+        let _ = clock
+    }
+
+    fn now_ns() -> u64 {
+        clock_ns.fetch_add(CLOCK_STEP_NS, .AcqRel)
+    }
+}
+
+priv fn studio_graph() -> AudioGraph {
+    let graph = AudioGraph { strips: [], encoders: [], monitor: .Some(AudioMonitorBinding { port: bobs.port.Handle { raw: MONITOR }, track: 0u64 }) }
+    graph.strips.push(AudioStripBinding { port: bobs.port.Handle { raw: CAMERA_MIC }, strip: 0u64, channels: 1u32 })
+    graph.strips.push(AudioStripBinding { port: bobs.port.Handle { raw: DESKTOP }, strip: 1u64, channels: 2u32 })
+    graph.encoders.push(AudioEncoderBinding { encoder: bobs.port.Handle { raw: AAC_MAIN }, track: 0u64 })
+    graph.encoders.push(AudioEncoderBinding { encoder: bobs.port.Handle { raw: AAC_SECOND }, track: 1u64 })
+    graph
+}
+
+priv fn studio_mixer() -> bobs.mix.Mixer fails { bobs.mix.MixError } {
+    let mixer = bobs.mix.Mixer.new(2u64, 4800u64, bobs.mix.JitterPolicy {})?
+    mixer.set_controls(0u64, bobs.mix.StripControls { track_mask: 3u8 })?
+    mixer.set_controls(1u64, bobs.mix.StripControls { track_mask: 1u8 })?
+    mixer
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_audio_ticks(graph: AudioGraph, mut mixer: bobs.mix.Mixer, meters: bobs.mix.MeterBank, mut scratch: AudioScratch, control: AudioControl, count: u64) needs { bobs.port.AudioIo, bobs.port.Encoders } fails { bobs.mix.MixError, AudioGraphError } {
+    for index in 0u64..count {
+        audio_tick(graph, mut mixer, meters, mut scratch, control, index * AUDIO_QUANTUM_NS)?
+    }
+}
+
+test "audio ticks mix mono and stereo strips into every bound track and the monitor without allocating" {
+    provide { bobs.port.AudioIo.Studio, bobs.port.Encoders.Studio } {
+        let graph = studio_graph()
+        let mixer = studio_mixer()?
+        let meters = bobs.mix.MeterBank.new(2u64)
+        let scratch = AudioScratch.with_capacity(graph.strips.len())
+        let control = AudioControl.new()
+        warm_audio_ticks(graph, mut mixer, meters, mut scratch, control, 8u64)?
+        let before = std.perf.heap_allocs()
+        warm_audio_ticks(graph, mut mixer, meters, mut scratch, control, 500u64)?
+        assert std.perf.heap_allocs() - before == 0u64
+        assert control.quanta.load(.Acquire) == 508u64
+        assert EncodeTape.pushes(AAC_MAIN) == 508u64 && EncodeTape.pushes(AAC_SECOND) == 508u64
+        assert CaptureTape.monitor_writes() == 508u64
+        assert EncodeTape.last_pts(AAC_MAIN) == 499u64 * AUDIO_QUANTUM_NS
+        assert EncodeTape.left_right_match()
+        assert EncodeTape.peak_milli(AAC_MAIN) == 500u64
+        assert EncodeTape.peak_milli(AAC_SECOND) == 250u64
+        assert control.xruns.load(.Relaxed) == 0u64
+        assert control.encoder_rejects.load(.Relaxed) == 0u64 && control.monitor_shortfalls.load(.Relaxed) == 0u64
+        let peak_latency_ns = control.peak_latency_ns.load(.Relaxed)
+        assert peak_latency_ns >= 20000000u64 && peak_latency_ns <= 30000000u64
+    }
+}
+
+priv shareable service Dropouts {
+    fn starve(starving: bool);
+    fn drop_at_port(total: u32);
+}
+
+priv layer bobs.port.AudioIo.Flaky: bobs.port.AudioIo, Dropouts {
+    let starving_now: Atomic<bool> = Atomic.new(false)
+    let port_dropped: Atomic<u32> = Atomic.new(0u32)
+
+    fn open(desc: bobs.hostabi.BhAudioDesc, device_uid: [u8]) -> bobs.port.Handle fails { bobs.port.HostError } {
+        let _ = desc
+        let _ = device_uid
+        bobs.port.Handle { raw: CAMERA_MIC }
+    }
+
+    fn read(port: bobs.port.Handle, mut pcm: [f32], mut stamp: bobs.hostabi.BhAudioStamp) -> u64 {
+        let _ = port
+        stamp.dropped = port_dropped.load(.Relaxed)
+        if starving_now.load(.Relaxed) {
+            return 0u64
+        }
+        for index in 0u64..bobs.mix.QUANTUM_SAMPLES {
+            pcm[index] = 0.1f32
+        }
+        bobs.mix.QUANTUM_SAMPLES
+    }
+
+    fn write(port: bobs.port.Handle, pcm: [f32], pts_ns: u64) -> u64 {
+        let _ = port
+        let _ = pcm
+        let _ = pts_ns
+        0u64
+    }
+
+    fn wait(deadline_ns: u64) -> bool {
+        let _ = deadline_ns
+        true
+    }
+
+    fn close(port: bobs.port.Handle) {
+        let _ = port
+    }
+
+    fn starve(starving: bool) {
+        starving_now.store(starving, .Relaxed)
+    }
+
+    fn drop_at_port(total: u32) {
+        port_dropped.store(total, .Relaxed)
+    }
+}
+
+priv layer bobs.port.Encoders.Refusing: bobs.port.Encoders {
+    fn open_video(desc: bobs.hostabi.BhVideoEncDesc) -> bobs.port.Handle fails { bobs.port.HostError } {
+        let _ = desc
+        fail bobs.port.HostError { code: 1u32 }
+    }
+
+    fn video_target(encoder: bobs.port.Handle) -> bobs.port.Handle fails { bobs.port.HostError } {
+        let _ = encoder
+        fail bobs.port.HostError { code: 1u32 }
+    }
+
+    fn control_video(encoder: bobs.port.Handle, op: u32, value: u64) -> bool {
+        let _ = encoder
+        let _ = op
+        let _ = value
+        false
+    }
+
+    fn open_audio(desc: bobs.hostabi.BhAudioEncDesc) -> bobs.port.Handle fails { bobs.port.HostError } {
+        let _ = desc
+        fail bobs.port.HostError { code: 1u32 }
+    }
+
+    fn push_audio(encoder: bobs.port.Handle, pcm: [f32], pts_ns: u64) -> bool {
+        let _ = encoder
+        let _ = pcm
+        let _ = pts_ns
+        false
+    }
+
+    fn close(encoder: bobs.port.Handle) {
+        let _ = encoder
+    }
+}
+
+test "underruns, port drops, refused packets and short monitor writes are all counted" {
+    provide { bobs.port.AudioIo.Flaky, bobs.port.Encoders.Refusing } {
+        let graph = AudioGraph { strips: [], encoders: [], monitor: .Some(AudioMonitorBinding { port: bobs.port.Handle { raw: MONITOR }, track: 0u64 }) }
+        graph.strips.push(AudioStripBinding { port: bobs.port.Handle { raw: CAMERA_MIC }, strip: 0u64, channels: 2u32 })
+        graph.encoders.push(AudioEncoderBinding { encoder: bobs.port.Handle { raw: AAC_MAIN }, track: 0u64 })
+        let mixer = bobs.mix.Mixer.new(1u64, 4800u64, bobs.mix.JitterPolicy {})?
+        let meters = bobs.mix.MeterBank.new(1u64)
+        let scratch = AudioScratch.with_capacity(1u64)
+        let control = AudioControl.new()
+        warm_audio_ticks(graph, mut mixer, meters, mut scratch, control, 10u64)?
+        assert control.xruns.load(.Relaxed) == 0u64
+        Dropouts.drop_at_port(96u32)
+        warm_audio_ticks(graph, mut mixer, meters, mut scratch, control, 3u64)?
+        assert control.xruns.load(.Relaxed) == 1u64
+        Dropouts.starve(true)
+        warm_audio_ticks(graph, mut mixer, meters, mut scratch, control, 5u64)?
+        assert control.xruns.load(.Relaxed) == 2u64
+        assert control.encoder_rejects.load(.Relaxed) == 18u64
+        assert control.monitor_shortfalls.load(.Relaxed) == 18u64
+    }
+}
+
+priv fn loop_stopped_cleanly(control: AudioControl) -> bool needs { bobs.port.Clock, bobs.port.AudioIo, bobs.port.Encoders } {
+    try {
+        let graph = studio_graph()
+        let mixer = studio_mixer()?
+        let meters = bobs.mix.MeterBank.new(2u64)
+        audio_loop(graph, mut mixer, meters, control)?
+        true
+    } catch {
+        bobs.mix.MixError { .. } => false
+        AudioGraphError.UnknownTrack { .. } | AudioGraphError.UnsupportedChannels { .. } => false
+    }
+}
+
+test "the audio loop paces one quantum per deadline and stops on request" {
+    provide { std.tasks.PoolTasks, bobs.port.Clock.Stepping, bobs.port.AudioIo.Studio, bobs.port.Encoders.Studio } {
+        let control = AudioControl.new()
+        let finished = scope {
+            let task = fork { loop_stopped_cleanly(control) }
+            let deadline = std.perf.now_ns() + 5000000000u64
+            while control.quanta.load(.Acquire) < 50u64 && std.perf.now_ns() < deadline {}
+            control.stop.store(true, .Release)
+            task.join_ok()
+        }
+        assert finished
+        let quanta = control.quanta.load(.Acquire)
+        assert quanta >= 50u64
+        assert EncodeTape.pushes(AAC_MAIN) == quanta
+        assert EncodeTape.last_pts(AAC_MAIN) == (quanta - 1u64) * AUDIO_QUANTUM_NS
+        assert bobs.port.Clock.now_ns() >= quanta * AUDIO_QUANTUM_NS
+    }
+}
+
+test "an audio graph naming a missing track or an impossible channel count is refused" {
+    provide { bobs.port.AudioIo.Studio, bobs.port.Encoders.Studio } {
+        let mixer = studio_mixer()?
+        let meters = bobs.mix.MeterBank.new(2u64)
+        let scratch = AudioScratch.with_capacity(2u64)
+        let control = AudioControl.new()
+        let graph = studio_graph()
+        graph.encoders.push(AudioEncoderBinding { encoder: bobs.port.Handle { raw: AAC_MAIN }, track: bobs.mix.TRACK_COUNT })
+        let refused_track = try {
+            audio_tick(graph, mut mixer, meters, mut scratch, control, 0u64)?
+            false
+        } catch {
+            bobs.mix.MixError { .. } => false
+            AudioGraphError.UnknownTrack { track } => track == bobs.mix.TRACK_COUNT
+            AudioGraphError.UnsupportedChannels { .. } => false
+        }
+        assert refused_track
+        let silent = studio_graph()
+        silent.strips.push(AudioStripBinding { port: bobs.port.Handle { raw: DESKTOP }, strip: 0u64, channels: 0u32 })
+        let refused_channels = try {
+            audio_tick(silent, mut mixer, meters, mut scratch, control, 0u64)?
+            false
+        } catch {
+            bobs.mix.MixError { .. } => false
+            AudioGraphError.UnknownTrack { .. } => false
+            AudioGraphError.UnsupportedChannels { channels } => channels == 0u32
+        }
+        assert refused_channels
+        assert CaptureTape.reads() == 0u64 && control.quanta.load(.Relaxed) == 0u64
+    }
+}

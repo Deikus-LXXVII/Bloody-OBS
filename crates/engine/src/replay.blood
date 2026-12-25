@@ -1,0 +1,245 @@
+namespace bobs.engine;
+
+@derive(Copy, Eq)
+pub struct ReplayPacket {
+    pub size: u32
+    pub pts_ns: i64
+    pub dts_ns: i64
+    pub track: u8
+    pub keyframe: bool
+}
+
+@derive(Copy, Eq)
+pub struct ReplayEntry {
+    pub offset: u64
+    pub size: u32
+    pub pts_ns: i64
+    pub dts_ns: i64
+    pub track: u8
+    pub keyframe: bool
+}
+
+@derive(Copy)
+pub struct ReplayConfig {
+    pub max_file_bytes: u64
+    pub window_ns: i64
+    pub video_capacity: u64 = 20000u64
+    pub audio_capacity: u64 = 16000u64
+    pub video_track: u8 = 0u8
+}
+
+pub struct ReplaySavePlan {
+    pub start_pts_ns: i64
+    pub entries: Vec<ReplayEntry>
+}
+
+@derive(Copy)
+priv struct ReplaySlot {
+    entry: ReplayEntry
+    order: u64
+}
+
+priv struct SlotQueue {
+    slots: Vec<ReplaySlot>
+    first: u64 = 0u64
+    count: u64 = 0u64
+}
+
+pub struct ReplayRing {
+    priv config: ReplayConfig
+    priv video: SlotQueue
+    priv audio: SlotQueue
+    priv write_offset: u64 = 0u64
+    priv next_order: u64 = 0u64
+    priv newest_video_pts_ns: i64 = 0i64
+    priv awaiting_keyframe: bool = true
+}
+
+priv fn SlotQueue.with_capacity(capacity: u64) -> SlotQueue {
+    let empty = ReplaySlot { entry: ReplayEntry { offset: 0u64, size: 0u32, pts_ns: 0i64, dts_ns: 0i64, track: 0u8, keyframe: false }, order: 0u64 }
+    SlotQueue { slots: Vec.filled(capacity, empty) }
+}
+
+priv fn SlotQueue.at(queue: SlotQueue, position: u64) -> ReplaySlot {
+    queue.slots[(queue.first + position) % queue.slots.len()]
+}
+
+priv fn SlotQueue.front(queue: SlotQueue) -> Option<ReplaySlot> {
+    if queue.count == 0u64 { .None } else { .Some(queue.at(0u64)) }
+}
+
+priv fn SlotQueue.pop_front(mut queue: SlotQueue) {
+    if queue.count > 0u64 {
+        queue.first = (queue.first + 1u64) % queue.slots.len()
+        queue.count -= 1u64
+    }
+}
+
+priv fn SlotQueue.push_back(mut queue: SlotQueue, slot: ReplaySlot) {
+    let position = (queue.first + queue.count) % queue.slots.len()
+    queue.slots[position] = slot
+    queue.count += 1u64
+}
+
+priv fn SlotQueue.is_full(queue: SlotQueue) -> bool {
+    queue.count == queue.slots.len()
+}
+
+pub fn ReplayRing.with_config(config: ReplayConfig) -> ReplayRing requires config.video_capacity > 0u64 && config.audio_capacity > 0u64 && config.max_file_bytes > 0u64 && config.window_ns > 0i64 {
+    ReplayRing { config, video: SlotQueue.with_capacity(config.video_capacity), audio: SlotQueue.with_capacity(config.audio_capacity) }
+}
+
+pub fn ReplayRing.len(ring: ReplayRing) -> u64 {
+    ring.video.count + ring.audio.count
+}
+
+pub fn ReplayRing.index_bytes(ring: ReplayRing) -> u64 {
+    (ring.video.slots.len() + ring.audio.slots.len()) * std.mem.size_of<ReplaySlot>()
+}
+
+priv fn ReplayRing.drop_oldest_gop(mut ring: ReplayRing) {
+    ring.video.pop_front()
+    loop (draining: bool = true) {
+        if !draining {
+            break
+        }
+        match ring.video.front() {
+            .Some(slot) => {
+                if slot.entry.keyframe {
+                    continue(false)
+                }
+                ring.video.pop_front()
+                continue(true)
+            }
+            .None => {
+                ring.awaiting_keyframe = true
+                continue(false)
+            }
+        }
+    }
+}
+
+priv fn overlaps(entry: ReplayEntry, offset: u64, size: u64) -> bool {
+    entry.offset < offset + size && entry.offset + entry.size.to_u64() > offset
+}
+
+priv fn ReplayRing.evict_oldest_if_blocking(mut ring: ReplayRing, offset: u64, size: u64) -> bool {
+    let video = ring.video.front()
+    let audio = ring.audio.front()
+    let video_is_oldest = if video is .Some(video_slot) {
+        if audio is .Some(audio_slot) { video_slot.order < audio_slot.order } else { true }
+    } else {
+        false
+    }
+    let oldest = if video_is_oldest { video } else { audio }
+    let .Some(slot) = oldest else {
+        return false
+    }
+    if !overlaps(slot.entry, offset, size) {
+        return false
+    }
+    if video_is_oldest {
+        ring.drop_oldest_gop()
+    } else {
+        ring.audio.pop_front()
+    }
+    true
+}
+
+priv fn ReplayRing.clear_span(mut ring: ReplayRing, offset: u64, size: u64) {
+    while ring.evict_oldest_if_blocking(offset, size) {}
+}
+
+priv fn ReplayRing.make_room(mut ring: ReplayRing, size: u64) -> u64 {
+    let offset = ring.write_offset
+    if offset + size > ring.config.max_file_bytes {
+        ring.clear_span(offset, ring.config.max_file_bytes - offset)
+        offset = 0u64
+    }
+    ring.clear_span(offset, size)
+    offset
+}
+
+priv fn ReplayRing.expire(mut ring: ReplayRing) {
+    let horizon_ns = ring.newest_video_pts_ns - ring.config.window_ns
+    while ring.video.front() is .Some(slot) && slot.entry.pts_ns < horizon_ns {
+        ring.drop_oldest_gop()
+    }
+    while ring.audio.front() is .Some(slot) && slot.entry.pts_ns < horizon_ns {
+        ring.audio.pop_front()
+    }
+}
+
+pub fn ReplayRing.push(mut ring: ReplayRing, packet: ReplayPacket) -> Option<ReplayEntry> {
+    let video = packet.track == ring.config.video_track
+    let size = packet.size.to_u64()
+    let orphan = video && !packet.keyframe && ring.awaiting_keyframe
+    if size == 0u64 || size > ring.config.max_file_bytes || orphan {
+        if video {
+            ring.awaiting_keyframe = true
+        }
+        return .None
+    }
+    let offset = ring.make_room(size)
+    if video {
+        if ring.video.is_full() {
+            ring.drop_oldest_gop()
+        }
+        if !packet.keyframe && ring.awaiting_keyframe {
+            return .None
+        }
+    } else if ring.audio.is_full() {
+        ring.audio.pop_front()
+    }
+    let entry = ReplayEntry { offset, size: packet.size, pts_ns: packet.pts_ns, dts_ns: packet.dts_ns, track: packet.track, keyframe: packet.keyframe }
+    let slot = ReplaySlot { entry, order: ring.next_order }
+    ring.next_order += 1u64
+    ring.write_offset = offset + size
+    if video {
+        ring.video.push_back(slot)
+        ring.awaiting_keyframe = false
+        ring.newest_video_pts_ns = std.num.max(ring.newest_video_pts_ns, packet.pts_ns)
+    } else {
+        ring.audio.push_back(slot)
+    }
+    ring.expire()
+    .Some(entry)
+}
+
+priv fn ReplayRing.merge_from(ring: ReplayRing, video_from: u64, audio_floor_ns: i64, mut out: Vec<ReplayEntry>) {
+    loop (video_at: u64 = video_from, audio_at: u64 = 0u64) {
+        let video_left = video_at < ring.video.count
+        let audio_left = audio_at < ring.audio.count
+        if !video_left && !audio_left {
+            break
+        }
+        if video_left && (!audio_left || ring.video.at(video_at).order < ring.audio.at(audio_at).order) {
+            out.push(ring.video.at(video_at).entry)
+            continue(video_at + 1u64, audio_at)
+        }
+        let entry = ring.audio.at(audio_at).entry
+        if entry.pts_ns >= audio_floor_ns {
+            out.push(entry)
+        }
+        continue(video_at, audio_at + 1u64)
+    }
+}
+
+pub fn ReplayRing.entries(ring: ReplayRing) -> Vec<ReplayEntry> {
+    let out = Vec.with_capacity<ReplayEntry>(ring.len())
+    ring.merge_from(0u64, std.i64.MIN, mut out)
+    out
+}
+
+pub fn ReplayRing.extract_save_plan(ring: ReplayRing, now_ns: i64) -> Option<ReplaySavePlan> {
+    let horizon_ns = now_ns - ring.config.window_ns
+    for position in 0u64..ring.video.count {
+        let entry = ring.video.at(position).entry
+        if entry.keyframe && entry.pts_ns >= horizon_ns && entry.pts_ns <= now_ns {
+            let out = Vec.with_capacity<ReplayEntry>(ring.len())
+            ring.merge_from(position, entry.pts_ns, mut out)
+            return .Some(ReplaySavePlan { start_pts_ns: entry.pts_ns, entries: out })
+        }
+    }
+    .None
+}

@@ -316,26 +316,66 @@ pub fn LoopControl.new() -> LoopControl {
     LoopControl { stop: Atomic.new(false), ticks: Atomic.new(0u64), rendered: Atomic.new(0u64), skipped: Atomic.new(0u64), failed: Atomic.new(0u64), seen_rev: Atomic.new(0u64) }
 }
 
+pub const IDLE_GRACE_TICKS: u32 = 30u32
+
+@derive(Copy)
+pub struct DemandGate {
+    pub consumers: u32 = 1u32
+    pub idle_ticks: u32 = 0u32
+}
+
+priv fn live_consumers(targets: bobs.compose.RenderTargets) -> u32 {
+    let preview: u32 = if targets.preview != 0u64 { 1u32 } else { 0u32 }
+    targets.encoders.len().to_u32() + preview
+}
+
+pub fn DemandGate.observe(mut gate: DemandGate, targets: bobs.compose.RenderTargets, busy: bool) -> Option<u32> {
+    if busy || !targets.encoders.is_empty() {
+        gate.idle_ticks = 0u32
+    } else if gate.idle_ticks < IDLE_GRACE_TICKS {
+        gate.idle_ticks += 1u32
+    }
+    let consumers = if gate.idle_ticks < IDLE_GRACE_TICKS { std.num.max(live_consumers(targets), 1u32) } else { 0u32 }
+    if consumers == gate.consumers {
+        return .None
+    }
+    gate.consumers = consumers
+    .Some(consumers)
+}
+
+priv fn apply_demand(clock: bobs.port.ClockId, change: Option<u32>) needs { bobs.port.Clock } {
+    if change is .Some(consumers) {
+        let _ = bobs.port.Clock.demand(clock, consumers)
+    }
+}
+
 pub fn render_loop(link: SnapshotLink, control: LoopControl, capacity: bobs.compose.PlanCapacity) needs { bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx } fails { bobs.port.HostError } {
     let current = link.reader_buffer()
     let renderer = Renderer.with_capacity(capacity)
     let rate = current.rate
     let clock = bobs.port.Clock.open(rate)?
+    let gate = DemandGate {}
     loop (running: bool = true) {
         if !running {
             break
         }
         let stopping = control.stop.load(.Acquire)
         let tick = bobs.port.Clock.wait(clock)
-        let _ = latest_snapshot(link, mut current)
+        let changed = latest_snapshot(link, mut current)
         if current.rate != rate {
             bobs.port.Clock.close(clock)
             rate = current.rate
             clock = bobs.port.Clock.open(rate)?
+            gate = DemandGate {}
         }
+        if changed {
+            apply_demand(clock, gate.observe(current.targets, true))
+        }
+        let busy = changed
         try {
             match render_tick(current, mut renderer, tick)? {
                 .Render => {
+                    busy = true
                     let _ = control.rendered.fetch_add(1u64, .Relaxed)
                 }
                 .SkipUnchanged => {
@@ -344,9 +384,11 @@ pub fn render_loop(link: SnapshotLink, control: LoopControl, capacity: bobs.comp
             }
         } catch {
             bobs.port.HostError { .. } => {
+                busy = true
                 let _ = control.failed.fetch_add(1u64, .Relaxed)
             }
         }
+        apply_demand(clock, gate.observe(current.targets, busy))
         let _ = control.ticks.fetch_add(1u64, .Relaxed)
         control.seen_rev.store(current.rev, .Release)
         continue(!stopping)

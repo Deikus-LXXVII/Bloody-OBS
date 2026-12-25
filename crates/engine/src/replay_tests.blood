@@ -1,0 +1,181 @@
+namespace bobs.engine;
+
+priv const FRAME_NS: i64 = 16666667i64
+priv const AAC_BLOCK_NS: i64 = 21333333i64
+priv const SECOND_NS: i64 = 1000000000i64
+
+priv fn video_packet(size: u32, pts_ns: i64, keyframe: bool) -> ReplayPacket {
+    ReplayPacket { size, pts_ns, dts_ns: pts_ns, track: 0u8, keyframe }
+}
+
+priv fn audio_packet(size: u32, pts_ns: i64) -> ReplayPacket {
+    ReplayPacket { size, pts_ns, dts_ns: pts_ns, track: 1u8, keyframe: false }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn push_one(mut ring: ReplayRing, packet: ReplayPacket) -> Option<ReplayEntry> {
+    ring.push(packet)
+}
+
+priv fn record_stream(mut ring: ReplayRing, video_frames: u64, gop: u64, video_bytes: u32, audio_bytes: u32) -> u64 {
+    let audio_pushed: u64 = 0u64
+    for frame in 0u64..video_frames {
+        let pts_ns = frame.to_i64() * FRAME_NS
+        while audio_pushed.to_i64() * AAC_BLOCK_NS <= pts_ns {
+            let _ = push_one(mut ring, audio_packet(audio_bytes, audio_pushed.to_i64() * AAC_BLOCK_NS))
+            audio_pushed += 1u64
+        }
+        let _ = push_one(mut ring, video_packet(video_bytes, pts_ns, frame % gop == 0u64))
+    }
+    audio_pushed
+}
+
+priv fn video_entries(entries: Vec<ReplayEntry>) -> u64 {
+    let total: u64 = 0u64
+    for entry in entries {
+        if entry.track == 0u8 {
+            total += 1u64
+        }
+    }
+    total
+}
+
+priv fn oldest_video_is_keyframe(entries: Vec<ReplayEntry>) -> bool {
+    for entry in entries {
+        if entry.track == 0u8 {
+            return entry.keyframe
+        }
+    }
+    true
+}
+
+test "a five minute 60 fps replay index with AAC stays under 2 MB and pushes without allocating" {
+    let heap_before = std.perf.heap_bytes()
+    let ring = ReplayRing.with_config(ReplayConfig { max_file_bytes: 800000000u64, window_ns: 300i64 * SECOND_NS })
+    let heap_used = std.perf.heap_bytes() - heap_before
+    assert ring.index_bytes() < 2000000u64
+    assert heap_used < 2000000u64
+    let audio_pushed = record_stream(mut ring, 18000u64, 120u64, 41240u32, 427u32)
+    assert audio_pushed > 14000u64
+    assert ring.len() == 18000u64 + audio_pushed
+    let before = std.perf.heap_allocs()
+    let _ = record_stream(mut ring, 600u64, 120u64, 41240u32, 427u32)
+    assert std.perf.heap_allocs() - before == 0u64
+}
+
+test "the save plan starts at the earliest keyframe inside the window and keeps audio from that instant" {
+    let ring = ReplayRing.with_config(ReplayConfig { max_file_bytes: 100000000u64, window_ns: 60i64 * SECOND_NS, video_capacity: 8000u64, audio_capacity: 6000u64 })
+    let _ = record_stream(mut ring, 5400u64, 120u64, 1000u32, 100u32)
+    let newest_ns = 5399i64 * FRAME_NS
+    let now_ns = newest_ns + SECOND_NS / 2i64
+    let .Some(plan) = ring.extract_save_plan(now_ns) else {
+        assert false
+        return
+    }
+    let horizon_ns = now_ns - 60i64 * SECOND_NS
+    let gop_ns = 120i64 * FRAME_NS
+    assert plan.start_pts_ns >= horizon_ns && plan.start_pts_ns < horizon_ns + gop_ns
+    assert plan.start_pts_ns % gop_ns == 0i64
+    assert plan.entries[0u64].pts_ns >= plan.start_pts_ns
+    assert oldest_video_is_keyframe(plan.entries)
+    assert video_entries(plan.entries) == 5400u64 - (plan.start_pts_ns / FRAME_NS).to_u64()
+    let audio_from = (plan.start_pts_ns + AAC_BLOCK_NS - 1i64) / AAC_BLOCK_NS
+    let audio_last = newest_ns / AAC_BLOCK_NS
+    assert plan.entries.len() - video_entries(plan.entries) == (audio_last - audio_from + 1i64).to_u64()
+    for index in 1u64..plan.entries.len() {
+        assert plan.entries[index].pts_ns >= plan.start_pts_ns
+        assert plan.entries[index].offset > plan.entries[index - 1u64].offset
+    }
+    assert ring.extract_save_plan(newest_ns + 120i64 * SECOND_NS).is_none()
+}
+
+test "audio that was written before its keyframe is still saved with that keyframe" {
+    let ring = ReplayRing.with_config(ReplayConfig { max_file_bytes: 1000u64, window_ns: 10i64 * SECOND_NS, video_capacity: 16u64, audio_capacity: 16u64 })
+    let _ = ring.push(video_packet(10u32, 0i64, true))
+    let _ = ring.push(audio_packet(1u32, 90i64))
+    let _ = ring.push(audio_packet(1u32, 100i64))
+    let _ = ring.push(audio_packet(1u32, 110i64))
+    let _ = ring.push(video_packet(10u32, 100i64, true))
+    let .Some(plan) = ring.extract_save_plan(10i64 * SECOND_NS + 100i64) else {
+        assert false
+        return
+    }
+    assert plan.start_pts_ns == 100i64
+    assert plan.entries.len() == 3u64
+    assert plan.entries[0u64].pts_ns == 100i64 && plan.entries[0u64].track == 1u8
+    assert plan.entries[1u64].pts_ns == 110i64
+    assert plan.entries[2u64].keyframe && plan.entries[2u64].offset == 13u64
+}
+
+test "video deltas without a retained keyframe are never indexed" {
+    let ring = ReplayRing.with_config(ReplayConfig { max_file_bytes: 100u64, window_ns: SECOND_NS, video_capacity: 16u64, audio_capacity: 16u64 })
+    assert ring.push(video_packet(10u32, 0i64, false)).is_none()
+    assert ring.push(video_packet(10u32, 1i64, true)).is_some()
+    assert ring.push(video_packet(0u32, 2i64, false)).is_none()
+    assert ring.push(video_packet(10u32, 3i64, false)).is_none()
+    assert ring.push(video_packet(101u32, 4i64, true)).is_none()
+    assert ring.push(video_packet(10u32, 5i64, true)).is_some()
+    assert ring.push(video_packet(95u32, 6i64, false)).is_none()
+    assert ring.push(video_packet(10u32, 7i64, false)).is_none()
+    assert ring.len() == 0u64
+}
+
+priv fn next_random(seed: u64) -> u64 {
+    (seed % 2147483647u64) * 48271u64 % 2147483647u64
+}
+
+priv fn disk_holds_every_entry(disk: Vec<u64>, owners: Vec<u64>, entries: Vec<ReplayEntry>) -> bool {
+    for entry in entries {
+        let id = owners[entry.pts_ns.to_u64()]
+        for at in entry.offset..entry.offset + entry.size.to_u64() {
+            if at >= disk.len() || disk[at] != id {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "random traffic never leaves an indexed packet overwritten or a GOP without its keyframe" {
+    let deepest_video: u64 = 0u64
+    for trial in 1u64..=200u64 {
+        let seed = next_random(trial * 7919u64)
+        let file_bytes = 200u64 + seed % 800u64
+        seed = next_random(seed)
+        let video_capacity = 4u64 + seed % 24u64
+        seed = next_random(seed)
+        let window_ns = (50u64 + seed % 400u64).to_i64()
+        let ring = ReplayRing.with_config(ReplayConfig { max_file_bytes: file_bytes, window_ns, video_capacity, audio_capacity: 12u64 })
+        let disk = Vec.filled(file_bytes, 0u64)
+        let owners: Vec<u64> = []
+        let newest_video_ns: i64 = 0i64
+        for step in 0u64..600u64 {
+            seed = next_random(seed)
+            let audio = seed % 3u64 == 0u64
+            seed = next_random(seed)
+            let size = (1u64 + seed % (file_bytes / 4u64)).to_u32()
+            seed = next_random(seed)
+            let packet = if audio { audio_packet(size, step.to_i64()) } else { video_packet(size, step.to_i64(), seed % 5u64 == 0u64) }
+            owners.push(step + 1u64)
+            if ring.push(packet) is .Some(entry) {
+                assert entry.offset + entry.size.to_u64() <= file_bytes
+                if entry.track == 0u8 {
+                    newest_video_ns = entry.pts_ns
+                }
+                for at in entry.offset..entry.offset + entry.size.to_u64() {
+                    disk[at] = step + 1u64
+                }
+            }
+            let entries = ring.entries()
+            assert entries.len() == ring.len()
+            assert disk_holds_every_entry(disk, owners, entries)
+            assert oldest_video_is_keyframe(entries)
+            assert video_entries(entries) <= video_capacity
+            deepest_video = std.num.max(deepest_video, video_entries(entries))
+            for entry in entries {
+                assert entry.track != 0u8 || entry.pts_ns >= newest_video_ns - window_ns
+            }
+        }
+    }
+    assert deepest_video >= 8u64
+}
