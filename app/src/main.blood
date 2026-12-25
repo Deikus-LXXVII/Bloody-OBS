@@ -453,10 +453,19 @@ priv fn start_host() needs { bobs.host.Sys } fails { AppError } {
     }
 }
 
-priv fn host_os() -> bobs.base.Os needs { bobs.host.Sys } {
+priv fn host_caps() -> bobs.hostabi.BhCaps needs { bobs.host.Sys } {
     let caps = bobs.hostabi.BhCaps { os: 0u32, gfx_api: 0u32, encoders: 0u64, engines: 0u64, features: 0u64, max_texture: 0u32, reserved: 0u32 }
     let _ = bobs.host.Sys.caps(mut caps)
-    if caps.os == 2u32 { bobs.base.Os.Windows } else { bobs.base.Os.MacOs }
+    caps
+}
+
+priv fn host_os() -> bobs.base.Os needs { bobs.host.Sys } {
+    if host_caps().os == 2u32 { bobs.base.Os.Windows } else { bobs.base.Os.MacOs }
+}
+
+priv fn host_servo_installed() -> bool needs { bobs.host.Sys } {
+    let bit = 1u64 << bobs.hostabi.ENGINE_SERVO.to_u64()
+    (host_caps().engines & bit) != 0u64
 }
 
 priv fn record_to_file(path: str, frames: u64) -> RecordReport needs { bobs.host.Sys, bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx, bobs.port.Encoders, bobs.port.Packets, std.sys.Fs } fails { AppError } {
@@ -595,8 +604,11 @@ priv fn auto_browser_count(doc: bobs.doc.Document) -> u64 {
 }
 
 pub fn headless_ui_check() -> UiCheckReport needs { bobs.host.Sys, ui.WindowHost } {
+    let os = host_os()
+    let servo_installed = host_servo_installed()
     let state = demo_shell()
-    let engine = bobs.base.EngineChoice.resolve(.Auto, host_os(), false)
+    state.os = os
+    let engine = bobs.base.EngineChoice.resolve(.Auto, os, servo_installed)
 
     let scene = ui.Scene.open<bobs.shell.ShellMsg>(UI_NODES, WINDOW_W, WINDOW_H)
     scene.prefer(.Instant)
@@ -632,7 +644,9 @@ pub struct LiveSource {
 }
 
 priv enum CaptureRequest {
-    Display { width: u32, height: u32 }
+    Display { width: u32, height: u32, cursor: bool }
+    Window { width: u32, height: u32, cursor: bool, name: str }
+    Camera { width: u32, height: u32, rate: bobs.base.Rational, device: str }
     Browser { url: str, width: u32, height: u32, fps: u32, engine: u32 }
 }
 
@@ -644,17 +658,21 @@ priv fn engine_code(engine: bobs.base.Engine) -> u32 {
     }
 }
 
-priv fn capture_request(doc: bobs.doc.Document, kind: bobs.doc.SourceKind, os: bobs.base.Os) -> Option<CaptureRequest> {
+priv fn capture_request(doc: bobs.doc.Document, kind: bobs.doc.SourceKind, os: bobs.base.Os, servo_installed: bool) -> Option<CaptureRequest> {
     match kind {
-        .Display { .. } => .Some(CaptureRequest.Display { width: doc.canvas_w, height: doc.canvas_h })
-        .Browser { url, w, h, fps, engine, .. } => .Some(CaptureRequest.Browser { url: url.clone(), width: w, height: h, fps, engine: engine_code(bobs.base.EngineChoice.resolve(engine, os, false)) })
+        .Display { cursor, .. } => .Some(CaptureRequest.Display { width: doc.canvas_w, height: doc.canvas_h, cursor })
+        .Window { window, cursor } => .Some(CaptureRequest.Window { width: doc.canvas_w, height: doc.canvas_h, cursor, name: window.clone() })
+        .Camera { device, w, h, rate } => .Some(CaptureRequest.Camera { width: w, height: h, rate, device: device.clone() })
+        .Browser { url, w, h, fps, engine, .. } => .Some(CaptureRequest.Browser { url: url.clone(), width: w, height: h, fps, engine: engine_code(bobs.base.EngineChoice.resolve(engine, os, servo_installed)) })
         _ => .None
     }
 }
 
 priv fn signature_of(request: CaptureRequest) -> str {
     match request {
-        .Display { width, height } => "display:${width}x${height}"
+        .Display { width, height, cursor } => "display:${width}x${height}:${cursor}"
+        .Window { width, height, cursor, name } => "window:${width}x${height}:${cursor}:${name}"
+        .Camera { width, height, rate, device } => "camera:${width}x${height}@${rate.num}/${rate.den}:${device}"
         .Browser { url, width, height, fps, engine } => "browser:${width}x${height}@${fps}:${engine}:${url}"
     }
 }
@@ -662,9 +680,17 @@ priv fn signature_of(request: CaptureRequest) -> str {
 priv fn open_capture(request: CaptureRequest) -> bobs.port.Handle needs { bobs.port.Sources, bobs.port.Web } {
     try {
         match request {
-            .Display { width, height } => {
+            .Display { width, height, cursor } => {
                 let nothing: Vec<u8> = []
-                bobs.port.Sources.open(bobs.hostabi.BhSourceDesc { kind: bobs.hostabi.SRC_DISPLAY, flags: 0u32, w: width, h: height, fps_num: RECORD_FPS, fps_den: 1u32, device: 0u64 }, nothing)?
+                let flags = if cursor { 1u32 } else { 0u32 }
+                bobs.port.Sources.open(bobs.hostabi.BhSourceDesc { kind: bobs.hostabi.SRC_DISPLAY, flags, w: width, h: height, fps_num: RECORD_FPS, fps_den: 1u32, device: 0u64 }, nothing)?
+            }
+            .Window { width, height, cursor, name } => {
+                let flags = if cursor { 1u32 } else { 0u32 }
+                bobs.port.Sources.open(bobs.hostabi.BhSourceDesc { kind: bobs.hostabi.SRC_WINDOW, flags, w: width, h: height, fps_num: RECORD_FPS, fps_den: 1u32, device: 0u64 }, std.bytes.of_str(name))?
+            }
+            .Camera { width, height, rate, device } => {
+                bobs.port.Sources.open(bobs.hostabi.BhSourceDesc { kind: bobs.hostabi.SRC_CAMERA, flags: 0u32, w: width, h: height, fps_num: rate.num, fps_den: rate.den, device: 0u64 }, std.bytes.of_str(device))?
             }
             .Browser { url, width, height, fps, engine } => bobs.port.Web.open(bobs.hostabi.BhWebDesc { engine, w: width, h: height, fps, flags: 0u32, reserved: 0u32 }, std.bytes.of_str(url))?
         }
@@ -683,11 +709,11 @@ pub struct SourceChange {
     pub refused: bool
 }
 
-priv fn still_wanted(doc: bobs.doc.Document, live: LiveSource, os: bobs.base.Os) -> bool {
+priv fn still_wanted(doc: bobs.doc.Document, live: LiveSource, os: bobs.base.Os, servo_installed: bool) -> bool {
     let .Some(index) = doc.source_index(live.source) else {
         return false
     }
-    let .Some(request) = capture_request(doc, doc.sources[index].kind, os) else {
+    let .Some(request) = capture_request(doc, doc.sources[index].kind, os, servo_installed) else {
         return false
     }
     signature_of(request) == live.signature
@@ -702,11 +728,11 @@ priv fn SourceSet.holds(set: SourceSet, source: bobs.base.SourceId) -> bool {
     false
 }
 
-pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.base.Os, mut bindings: Vec<bobs.compose.SourceBinding>) -> SourceChange needs { bobs.port.Sources, bobs.port.Web } {
+pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.base.Os, servo_installed: bool, mut bindings: Vec<bobs.compose.SourceBinding>) -> SourceChange needs { bobs.port.Sources, bobs.port.Web } {
     let change = SourceChange { changed: false, refused: false }
     let kept: Vec<LiveSource> = []
     for live in set.open {
-        if still_wanted(doc, live, os) {
+        if still_wanted(doc, live, os, servo_installed) {
             kept.push(LiveSource { source: live.source, handle: live.handle, signature: live.signature.clone() })
         } else {
             if live.handle.raw != 0u64 {
@@ -720,7 +746,7 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.
         if set.holds(source.id) {
             continue
         }
-        let .Some(request) = capture_request(doc, source.kind, os) else {
+        let .Some(request) = capture_request(doc, source.kind, os, servo_installed) else {
             continue
         }
         let signature = signature_of(request)
@@ -774,9 +800,17 @@ priv fn draw_window(window: ui.app.Main, state: bobs.shell.ShellState, mut view:
     bobs.shell.draw_shell(state, mut view)
 }
 
+@derive(Copy)
+pub struct RetiredTarget {
+    pub handle: u64
+    pub retired_at_rev: u64
+}
+
 pub struct Stage {
     targets: bobs.compose.RenderTargets
-    retired_targets: Vec<u64>
+    canvas_w: u32
+    canvas_h: u32
+    retired_targets: Vec<RetiredTarget>
     bindings: Vec<bobs.compose.SourceBinding>
     sources: SourceSet
     preview: Option<bobs.port.Handle>
@@ -789,20 +823,56 @@ priv fn create_canvas(width: u32, height: u32) -> u64 needs { bobs.port.Gfx } fa
     bobs.port.Gfx.create_target(canvas_description(bobs.hostabi.TARGET_CANVAS, width, height))?.raw
 }
 
+priv fn create_scratch(width: u32, height: u32) -> u64 needs { bobs.port.Gfx } fails { bobs.port.HostError } {
+    bobs.port.Gfx.create_target(canvas_description(bobs.hostabi.TARGET_SCRATCH, width, height))?.raw
+}
+
 pub fn Stage.open(doc: bobs.doc.Document) -> Stage needs { bobs.port.Gfx } fails { bobs.port.HostError } {
     let targets = bobs.compose.RenderTargets.none()
     targets.canvas = create_canvas(doc.canvas_w, doc.canvas_h)?
-    Stage { targets, retired_targets: [], bindings: [], sources: SourceSet { open: [] }, preview: .None, preview_refused: false, published_rev: 0u64, stale: true }
+    Stage { targets, canvas_w: doc.canvas_w, canvas_h: doc.canvas_h, retired_targets: [], bindings: [], sources: SourceSet { open: [] }, preview: .None, preview_refused: false, published_rev: 0u64, stale: true }
 }
 
 priv fn animates(switch: bobs.doc.ProgramSwitch) -> bool {
     switch.kind != bobs.doc.TransitionKind.Cut && switch.dur_ns > 0u64
 }
 
+priv fn has_enabled_filters(doc: bobs.doc.Document) -> bool {
+    for filter in doc.filters {
+        if filter.enabled {
+            return true
+        }
+    }
+    false
+}
+
+priv fn retire_target(mut retired: Vec<RetiredTarget>, handle: u64, rev: u64) {
+    if handle != 0u64 {
+        retired.push(RetiredTarget { handle, retired_at_rev: rev })
+    }
+}
+
 priv fn Stage.fit_targets(mut stage: Stage, doc: bobs.doc.Document) needs { bobs.port.Gfx } fails { bobs.port.HostError } {
+    if stage.canvas_w != doc.canvas_w || stage.canvas_h != doc.canvas_h {
+        let next_canvas = create_canvas(doc.canvas_w, doc.canvas_h)?
+        retire_target(mut stage.retired_targets, stage.targets.canvas, doc.rev)
+        retire_target(mut stage.retired_targets, stage.targets.studio_canvas, doc.rev)
+        retire_target(mut stage.retired_targets, stage.targets.transition_from, doc.rev)
+        retire_target(mut stage.retired_targets, stage.targets.transition_to, doc.rev)
+        retire_target(mut stage.retired_targets, stage.targets.filter_scratch_a, doc.rev)
+        retire_target(mut stage.retired_targets, stage.targets.filter_scratch_b, doc.rev)
+        stage.targets.canvas = next_canvas
+        stage.targets.studio_canvas = 0u64
+        stage.targets.transition_from = 0u64
+        stage.targets.transition_to = 0u64
+        stage.targets.filter_scratch_a = 0u64
+        stage.targets.filter_scratch_b = 0u64
+        stage.canvas_w = doc.canvas_w
+        stage.canvas_h = doc.canvas_h
+    }
     if doc.preview_scene.is_none() {
         if stage.targets.studio_canvas != 0u64 {
-            stage.retired_targets.push(stage.targets.studio_canvas)
+            retire_target(mut stage.retired_targets, stage.targets.studio_canvas, doc.rev)
             stage.targets.studio_canvas = 0u64
         }
     } else if stage.targets.studio_canvas == 0u64 {
@@ -816,13 +886,29 @@ priv fn Stage.fit_targets(mut stage: Stage, doc: bobs.doc.Document) needs { bobs
             stage.targets.transition_to = create_canvas(doc.canvas_w, doc.canvas_h)?
         }
     }
+    if has_enabled_filters(doc) {
+        if stage.targets.filter_scratch_a == 0u64 {
+            stage.targets.filter_scratch_a = create_scratch(doc.canvas_w, doc.canvas_h)?
+        }
+        if stage.targets.filter_scratch_b == 0u64 {
+            stage.targets.filter_scratch_b = create_scratch(doc.canvas_w, doc.canvas_h)?
+        }
+    }
 }
 
-priv fn Stage.release_retired(mut stage: Stage) needs { bobs.port.Gfx } {
-    for target in stage.retired_targets {
-        bobs.port.Gfx.release(bobs.port.Handle { raw: target })
+pub fn Stage.reclaim_retired(mut stage: Stage, seen_rev: u64) needs { bobs.port.Gfx } {
+    if stage.retired_targets.is_empty() {
+        return
     }
-    stage.retired_targets.clear()
+    let pending: Vec<RetiredTarget> = []
+    for retired in stage.retired_targets {
+        if seen_rev >= retired.retired_at_rev {
+            bobs.port.Gfx.release(bobs.port.Handle { raw: retired.handle })
+        } else {
+            pending.push(retired)
+        }
+    }
+    stage.retired_targets = move pending
 }
 
 priv fn release_if_nonzero(raw: u64) needs { bobs.port.Gfx } {
@@ -833,18 +919,26 @@ priv fn release_if_nonzero(raw: u64) needs { bobs.port.Gfx } {
 
 priv fn Stage.release_all(mut stage: Stage) needs { bobs.port.Gfx, bobs.port.Sources } {
     stage.sources.close_all()
-    stage.release_retired()
+    for retired in stage.retired_targets {
+        bobs.port.Gfx.release(bobs.port.Handle { raw: retired.handle })
+    }
+    stage.retired_targets.clear()
     release_if_nonzero(stage.targets.canvas)
     release_if_nonzero(stage.targets.studio_canvas)
     release_if_nonzero(stage.targets.transition_from)
     release_if_nonzero(stage.targets.transition_to)
+    release_if_nonzero(stage.targets.filter_scratch_a)
+    release_if_nonzero(stage.targets.filter_scratch_b)
     stage.targets.canvas = 0u64
     stage.targets.studio_canvas = 0u64
     stage.targets.transition_from = 0u64
     stage.targets.transition_to = 0u64
+    stage.targets.filter_scratch_a = 0u64
+    stage.targets.filter_scratch_b = 0u64
 }
 
-priv fn sync_stage(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, window: ui.Size, scale: f32, ui_host: u64, os: bobs.base.Os) -> bool needs { bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx } {
+priv fn sync_stage(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, seen_rev: u64, window: ui.Size, scale: f32, ui_host: u64, os: bobs.base.Os, servo_installed: bool) -> bool needs { bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx } {
+    stage.reclaim_retired(seen_rev)
     let redraw = false
     let moved = state.place_preview(window, scale)
     if stage.preview is .Some(preview) {
@@ -868,7 +962,7 @@ priv fn sync_stage(mut stage: Stage, mut state: bobs.shell.ShellState, link: bob
         }
     }
     if state.doc.rev != stage.published_rev {
-        let change = stage.sources.reconcile(state.doc, os, mut stage.bindings)
+        let change = stage.sources.reconcile(state.doc, os, servo_installed, mut stage.bindings)
         if change.refused {
             state.status_notice = "A source could not be opened"
             redraw = true
@@ -886,11 +980,14 @@ priv fn sync_stage(mut stage: Stage, mut state: bobs.shell.ShellState, link: bob
         }
         state.size_preview_target(mut stage.targets)
         if link.publish(state.doc, stage.bindings, stage.targets) {
-            stage.release_retired()
             stage.published_rev = state.doc.rev
             stage.stale = false
         }
     }
+    let stats = bobs.port.Gfx.stats()
+    state.stats.gpu_ms = stats.gpu_ns_p50.to_f32() / 1_000_000.0f32
+    state.stats.readback_bytes = stats.readback_bytes
+    state.stats.dropped_frames = stats.skipped + stats.late
     redraw
 }
 
@@ -904,7 +1001,7 @@ priv fn render_thread(link: bobs.engine.SnapshotLink, control: bobs.engine.LoopC
     }
 }
 
-priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, mut state: bobs.shell.ShellState, os: bobs.base.Os) needs { bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx, ui.WindowHost } fails { AppError } {
+priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control: bobs.engine.LoopControl, mut state: bobs.shell.ShellState, os: bobs.base.Os, servo_installed: bool) needs { bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx, ui.WindowHost } fails { AppError } {
     let runner = ui.app.Runner.open<ui.app.Main, bobs.shell.ShellMsg>()
     defer runner.close()
     runner.wake_now()
@@ -913,7 +1010,8 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, mut state
         if runner.window(ui.app.MAIN) is .Some(info) {
             opened = true
             let size = ui.Size { w: info.w, h: info.h }
-            if sync_stage(mut stage, mut state, link, size, info.scale, runner.window_handle(ui.app.MAIN), os) {
+            let seen_rev = control.seen_rev.load(.Acquire)
+            if sync_stage(mut stage, mut state, link, seen_rev, size, info.scale, runner.window_handle(ui.app.MAIN), os, servo_installed) {
                 runner.invalidate(ui.app.MAIN)
                 runner.wake_now()
             }
@@ -932,7 +1030,9 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, mut state
 
 priv fn run_window() needs { bobs.host.Sys, bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx, bobs.port.Web, bobs.port.Preview, ui.WindowHost, std.tasks.Tasks } fails { AppError } {
     let os = host_os()
+    let servo_installed = host_servo_installed()
     let state = bobs.shell.ShellState.new()
+    state.os = os
     let stage = try {
         Stage.open(state.doc)?
     } catch {
@@ -943,7 +1043,7 @@ priv fn run_window() needs { bobs.host.Sys, bobs.port.Clock, bobs.port.Sources, 
     let control = bobs.engine.LoopControl.new()
     let rendered = scope {
         let render = fork { render_thread(link, control) }
-        let driven = try drive_window(mut stage, link, mut state, os)
+        let driven = try drive_window(mut stage, link, control, mut state, os, servo_installed)
         control.stop.store(true, .Release)
         let finished = render.join_ok()
         stage.release_all()
