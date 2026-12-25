@@ -7,6 +7,7 @@ priv const CLICK_SLOP_PT: f32 = 3.0f32
 priv const GRIP_HIT: f32 = 16.0f32
 priv const GRIP_SIZE: f32 = 8.0f32
 priv const AXIS_EPSILON: f32 = 0.001f32
+priv const EDGE_SLACK: f32 = 0.5f32
 
 @derive(Copy, Eq)
 pub enum ResizeHandle { TopLeft, Top, TopRight, Right, BottomRight, Bottom, BottomLeft, Left }
@@ -236,10 +237,15 @@ priv fn gesture_for(mut s: ShellState, index: u64, handle: Option<ResizeHandle>)
 
 priv fn commit_gesture(mut s: ShellState, index: u64, move drag: PreviewDrag, transform: bobs.doc.Transform) {
     let size = item_source_size(s.doc, index)
-    if apply(mut s, bobs.doc.Cmd.SetItemTransform { item: drag.item, transform, source_w: size.w, source_h: size.h }) {
-        if drag.recorded {
+    let before_gesture: Option<bobs.doc.History> = if drag.recorded { (try s.doc.undo_stack.pop()).ok() } else { .None }
+    let applied = apply(mut s, bobs.doc.Cmd.SetItemTransform { item: drag.item, transform, source_w: size.w, source_h: size.h })
+    if before_gesture is .Some(snapshot) {
+        if applied {
             merge_history(mut s, 1u64)
         }
+        s.doc.undo_stack.push(move snapshot)
+    }
+    if applied {
         drag.recorded = true
     }
     s.preview_drag = .Some(move drag)
@@ -280,9 +286,22 @@ priv fn resize_selected_by(mut s: ShellState, handle: ResizeHandle, dx: f32, dy:
     resize_selected_to(mut s, handle, total.w + dx, total.h + dy, keep_aspect)
 }
 
-priv fn bounded_scale(scale: f32) -> f32 {
-    let magnitude = std.num.clamp(std.f32.abs(scale), MIN_SCALE, MAX_SCALE)
+priv fn bounded_scale(scale: f32, extent: f32) -> f32 {
+    let magnitude = std.num.clamp(std.f32.abs(scale), scale_floor(extent), MAX_SCALE)
     if scale < 0.0f32 { -magnitude } else { magnitude }
+}
+
+priv fn shared_scale_factor(wanted: f32, transform: bobs.doc.Transform, extent: ui.Size) -> f32 {
+    let base_x = std.f32.abs(transform.scale_x)
+    let base_y = std.f32.abs(transform.scale_y)
+    let lowest = std.num.max(scale_floor(extent.w) / base_x, scale_floor(extent.h) / base_y)
+    let highest = std.num.min(MAX_SCALE / base_x, MAX_SCALE / base_y)
+    std.num.min(std.num.max(wanted, lowest), highest)
+}
+
+priv fn shown_size(transform: bobs.doc.Transform, source: ui.Size, extent: ui.Size) -> ui.Size {
+    let placed = transform.to_affine(source.w, source.h)
+    ui.Size { w: std.f32.sqrt(placed.a * placed.a + placed.b * placed.b) * extent.w, h: std.f32.sqrt(placed.c * placed.c + placed.d * placed.d) * extent.h }
 }
 
 priv fn resize_factor(extent: f32, delta: f32, grow: f32) -> f32 {
@@ -310,24 +329,36 @@ priv fn resize_selected_to(mut s: ShellState, handle: ResizeHandle, total_dx: f3
     let world = s.doc.items[index].xform
     let upright = std.f32.abs(world.b) < AXIS_EPSILON && std.f32.abs(world.c) < AXIS_EPSILON
     let sideways = std.f32.abs(world.a) < AXIS_EPSILON && std.f32.abs(world.d) < AXIS_EPSILON
-    if keep_aspect || !(upright || sideways) {
+    let next = drag.start_transform
+    let size = item_source_size(s.doc, index)
+    let extent = item_extent(s.doc, index)
+    let scaled = next.bounds_type == bobs.doc.BoundsType.None
+    let fitted = !scaled && next.bounds_type != bobs.doc.BoundsType.Stretch
+    let locked_aspect = keep_aspect || fitted || !(upright || sideways)
+    if locked_aspect {
         let width_leads = grow_y == 0.0f32 || (grow_x != 0.0f32 && std.f32.abs(across - 1.0f32) >= std.f32.abs(down - 1.0f32))
         let uniform = std.num.max(if width_leads { across } else { down }, MIN_RESIZED_PX / std.num.min(start.w, start.h))
+        if scaled {
+            uniform = shared_scale_factor(uniform, next, extent)
+        }
         across = uniform
         down = uniform
     }
     let local_x = if sideways { down } else { across }
     let local_y = if sideways { across } else { down }
-    let next = drag.start_transform
-    if next.bounds_type == bobs.doc.BoundsType.None {
-        next.scale_x = bounded_scale(next.scale_x * local_x)
-        next.scale_y = bounded_scale(next.scale_y * local_y)
+    if scaled {
+        next.scale_x *= local_x
+        next.scale_y *= local_y
+        if !locked_aspect {
+            next.scale_x = bounded_scale(next.scale_x, extent.w)
+            next.scale_y = bounded_scale(next.scale_y, extent.h)
+        }
     } else {
-        next.bounds_w = std.num.max(1.0f32, next.bounds_w * local_x)
-        next.bounds_h = std.num.max(1.0f32, next.bounds_h * local_y)
+        let resized = if fitted { shown_size(next, size, extent) } else { ui.Size { w: next.bounds_w, h: next.bounds_h } }
+        next.bounds_w = std.num.max(1.0f32, resized.w * local_x)
+        next.bounds_h = std.num.max(1.0f32, resized.h * local_y)
     }
-    let size = item_source_size(s.doc, index)
-    let grown = box_of(bobs.compose.affine_compose(parent_frame(s.doc, index), next.to_affine(size.w, size.h)), item_extent(s.doc, index))
+    let grown = box_of(bobs.compose.affine_compose(parent_frame(s.doc, index), next.to_affine(size.w, size.h)), extent)
     let drift_x = start.x + start.w * anchor_x - (grown.x + grown.w * anchor_x)
     let drift_y = start.y + start.h * anchor_y - (grown.y + grown.h * anchor_y)
     s.snap_guides = SnapGuides {}
@@ -336,8 +367,7 @@ priv fn resize_selected_to(mut s: ShellState, handle: ResizeHandle, total_dx: f3
 }
 
 priv fn canvas_view(s: ShellState, stage: ui.Rect) -> CanvasView {
-    let zoom = if s.preview_slot.is_some() { s.preview_zoom } else { std.num.min(1.0f32, s.preview_zoom) }
-    let surface = zoomed(stage, zoom)
+    let surface = zoomed(stage, preview_scale(s))
     let pane_w = if s.studio_mode { surface.w * 0.5f32 } else { surface.w }
     let canvas_w = s.doc.canvas_w.to_f32()
     let canvas_h = s.doc.canvas_h.to_f32()
@@ -396,17 +426,57 @@ priv fn draw_guides(s: ShellState, mut v: ui.View<ShellMsg>, stage: ui.Rect, vie
     }
 }
 
+priv fn within_span(value: f32, limit: f32) -> bool {
+    value >= -EDGE_SLACK && value <= limit + EDGE_SLACK
+}
+
 priv fn draw_grips(s: ShellState, mut v: ui.View<ShellMsg>, stage: ui.Rect, frame: ui.Rect, view: CanvasView) {
     let running = s.preview_drag.is_some()
+    let held: Option<ResizeHandle> = if s.preview_drag is .Some(drag) { drag.handle } else { .None }
     for slot in 0u64..8u64 {
-        let x = std.num.clamp(frame.x + frame.w * (1.0f32 - ANCHOR_X[slot]) - GRIP_HIT * 0.5f32, 0.0f32, positive(view.edit_w - GRIP_HIT))
-        let y = std.num.clamp(frame.y + frame.h * (1.0f32 - ANCHOR_Y[slot]) - GRIP_HIT * 0.5f32, 0.0f32, positive(stage.h - GRIP_HIT))
+        let centre_x = frame.x + frame.w * (1.0f32 - ANCHOR_X[slot])
+        let centre_y = frame.y + frame.h * (1.0f32 - ANCHOR_Y[slot])
+        let dragged = held == .Some(RESIZE_HANDLES[slot])
+        if !dragged && !(within_span(centre_x, view.edit_w) && within_span(centre_y, stage.h)) {
+            continue
+        }
+        let x = std.num.clamp(centre_x - GRIP_HIT * 0.5f32, 0.0f32, positive(view.edit_w - GRIP_HIT))
+        let y = std.num.clamp(centre_y - GRIP_HIT * 0.5f32, 0.0f32, positive(stage.h - GRIP_HIT))
         v.col(GRIP_KEYS[slot], ui.Box { w: .Fill, h: .Fill, style: v.style(offset_style(x, y)) }) { mut v =>
             v.col("hit", ui.Box { w: .Fixed { pt: GRIP_HIT }, h: .Fixed { pt: GRIP_HIT }, style: v.style(ui.Style { pad: ui.Insets.all((GRIP_HIT - GRIP_SIZE) * 0.5f32) }) }) { mut v =>
                 draw_fill(mut v, "mark", .Fixed { pt: GRIP_SIZE }, .Fixed { pt: GRIP_SIZE }, grip_style())
             }
             v.on_drag(|event: ui.DragEvent| -> Option<ShellMsg> { grip_drag(event, slot, view.factor, running) })
         }
+    }
+}
+
+priv fn draw_frame(mut v: ui.View<ShellMsg>, frame: ui.Rect, port: ui.Size) {
+    let right = frame.x + frame.w
+    let bottom = frame.y + frame.h
+    let span_left = std.num.max(0.0f32, frame.x)
+    let span_top = std.num.max(0.0f32, frame.y)
+    let span_w = std.num.min(port.w, right) - span_left
+    let span_h = std.num.min(port.h, bottom) - span_top
+    let whole = within_span(frame.x, port.w) && within_span(right, port.w) && within_span(frame.y, port.h) && within_span(bottom, port.h)
+    if whole {
+        draw_placed(mut v, "frame", span_left, span_top, positive(span_w), positive(span_h), selection_frame_style())
+        return
+    }
+    let last_x = positive(port.w - HAIR)
+    let last_y = positive(port.h - HAIR)
+    let edge = ground_style(PORPHYRY_HI)
+    if span_w > 0.0f32 && within_span(frame.y, port.h) {
+        draw_placed(mut v, "frame_top", span_left, std.num.clamp(frame.y, 0.0f32, last_y), span_w, HAIR, edge)
+    }
+    if span_w > 0.0f32 && within_span(bottom, port.h) {
+        draw_placed(mut v, "frame_bottom", span_left, std.num.clamp(bottom - HAIR, 0.0f32, last_y), span_w, HAIR, edge)
+    }
+    if span_h > 0.0f32 && within_span(frame.x, port.w) {
+        draw_placed(mut v, "frame_left", std.num.clamp(frame.x, 0.0f32, last_x), span_top, HAIR, span_h, edge)
+    }
+    if span_h > 0.0f32 && within_span(right, port.w) {
+        draw_placed(mut v, "frame_right", std.num.clamp(right - HAIR, 0.0f32, last_x), span_top, HAIR, span_h, edge)
     }
 }
 
@@ -421,15 +491,8 @@ priv fn draw_selection(s: ShellState, mut v: ui.View<ShellMsg>, stage: ui.Rect, 
         return
     }
     let bounds = item_box(s.doc, index)
-    let left = std.num.clamp(view.x + bounds.x * view.factor, 0.0f32, view.edit_w)
-    let top = std.num.clamp(view.y + bounds.y * view.factor, 0.0f32, stage.h)
-    let right = std.num.clamp(view.x + (bounds.x + bounds.w) * view.factor, 0.0f32, view.edit_w)
-    let bottom = std.num.clamp(view.y + (bounds.y + bounds.h) * view.factor, 0.0f32, stage.h)
-    if !(right > left && bottom > top) {
-        return
-    }
-    let frame = ui.Rect.new(left, top, right - left, bottom - top)
-    draw_placed(mut v, "frame", frame.x, frame.y, frame.w, frame.h, selection_frame_style())
+    let frame = ui.Rect.new(view.x + bounds.x * view.factor, view.y + bounds.y * view.factor, bounds.w * view.factor, bounds.h * view.factor)
+    draw_frame(mut v, frame, ui.Size { w: view.edit_w, h: stage.h })
     if !s.preview_locked && !s.doc.item_locked(index) {
         draw_grips(s, mut v, stage, frame, view)
     }
