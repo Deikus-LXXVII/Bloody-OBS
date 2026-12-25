@@ -1,12 +1,25 @@
 namespace bobs.shell;
 
-priv const BALANCE_STEP: f32 = 0.1f32
 priv const NANOS_PER_MS: i64 = 1_000_000i64
-priv const TRACK_KEYS: [str; 6] = ["track1", "track2", "track3", "track4", "track5", "track6"]
-priv const TRACK_LABELS: [str; 6] = ["1", "2", "3", "4", "5", "6"]
-priv const MONITOR_KEYS: [str; 3] = ["off", "monitor", "both"]
-priv const MONITOR_LABELS: [str; 3] = ["Off", "Mon", "Both"]
-priv const MONITOR_CHOICES: [bobs.doc.MonitorMode; 3] = [bobs.doc.MonitorMode.Off, bobs.doc.MonitorMode.MonitorOnly, bobs.doc.MonitorMode.MonitorAndOutput]
+priv const METER_WARN_DB: f32 = -20.0f32
+priv const METER_ERROR_DB: f32 = -9.0f32
+priv const SCALE_LABELS: [str; 9] = ["-60", "-50", "-40", "-30", "-20", "-15", "-10", "-5", "0"]
+priv const SCALE_LEVELS_DB: [f32; 9] = [-60.0f32, -50.0f32, -40.0f32, -30.0f32, -20.0f32, -15.0f32, -10.0f32, -5.0f32, 0.0f32]
+
+@derive(Copy)
+priv struct GainEdit {
+    source: bobs.base.SourceId
+    rev: u64
+}
+
+priv struct MeterZone {
+    key: str
+    top_db: f32
+    unlit: u32
+    lit: u32
+}
+
+priv const METER_ZONES: [MeterZone; 3] = [MeterZone { key: "nominal", top_db: METER_WARN_DB, unlit: GREEN_BG, lit: GREEN_HI }, MeterZone { key: "warning", top_db: METER_ERROR_DB, unlit: YELLOW_BG, lit: YELLOW }, MeterZone { key: "error", top_db: 0.0f32, unlit: RED_BG, lit: RED_HI }]
 
 pub fn meter_fraction(level_db: f32) -> f32 {
     std.num.clamp((level_db - METER_FLOOR_DB) / (0.0f32 - METER_FLOOR_DB), 0.0f32, 1.0f32)
@@ -28,11 +41,27 @@ priv fn toggle_strip_mute(mut s: ShellState, source: bobs.base.SourceId) {
     }
 }
 
-priv fn set_strip_gain(mut s: ShellState, source: bobs.base.SourceId, gain_db: f32) {
-    if s.doc.strip_index(source) is .Some(index) {
-        let strip = s.doc.audio_strips[index]
-        let bounded = std.num.clamp(gain_db, bobs.doc.MIN_GAIN_DB, bobs.doc.MAX_GAIN_DB)
-        let _ = apply(mut s, bobs.doc.Cmd.SetStrip { source, gain_db: bounded, muted: strip.muted, tracks: strip.tracks, sync_ns: strip.sync_ns })
+priv fn set_strip_gain(mut s: ShellState, source: bobs.base.SourceId, gain_db: f32, previous: Option<GainEdit>) {
+    let .Some(index) = s.doc.strip_index(source) else {
+        return
+    }
+    let strip = s.doc.audio_strips[index]
+    let bounded = std.num.clamp(gain_db, bobs.doc.MIN_GAIN_DB, bobs.doc.MAX_GAIN_DB)
+    let continues = previous is .Some(edit) && edit.source == source && edit.rev == s.doc.rev
+    if bounded == strip.gain_db {
+        s.gain_edit = if continues { previous } else { .None }
+        return
+    }
+    let before_edit: Option<bobs.doc.History> = if continues { (try s.doc.undo_stack.pop()).ok() } else { .None }
+    let applied = apply(mut s, bobs.doc.Cmd.SetStrip { source, gain_db: bounded, muted: strip.muted, tracks: strip.tracks, sync_ns: strip.sync_ns })
+    if before_edit is .Some(snapshot) {
+        if applied {
+            merge_history(mut s, 1u64)
+        }
+        s.doc.undo_stack.push(move snapshot)
+    }
+    if applied {
+        s.gain_edit = .Some(GainEdit { source, rev: s.doc.rev })
     }
 }
 
@@ -94,12 +123,15 @@ priv fn toggle_strip_track(mut s: ShellState, source: bobs.base.SourceId, track:
 }
 
 priv fn draw_mixer(s: ShellState, mut v: ui.View<ShellMsg>, inner_w: f32) {
-    draw_text(mut v, "heading", tr(s.ui_locale, "Audio mixer"), MARBLE, heading_font())
-    draw_switch(mut v, "advanced", tr(s.ui_locale, "Advanced audio"), SwitchCaption.Shown, s.advanced_audio, .Fill, ShellMsg.ToggleAdvancedAudio)
-    v.scroll("strips", ui.Box { h: .Fill, gap: SPACE_3 }) { mut v =>
+    let locale = s.ui_locale
+    let strip_w = positive(inner_w - SEAM * 2.0f32 - SPACE_1 * 2.0f32)
+    v.scroll("strips", ui.Box { h: .Fill, gap: SEAM, style: v.style(list_well_style()) }) { mut v =>
         for index in 0u64..s.doc.audio_strips.len() {
-            draw_strip(s, mut v, s.doc.audio_strips[index], inner_w)
+            draw_strip(s, mut v, s.doc.audio_strips[index], strip_w)
         }
+    }
+    draw_toolbar(mut v) { mut v =>
+        draw_icon_button(mut v, "advanced", tr(locale, "Advanced Audio Properties"), Icon.Gear, IconLook {}, ShellMsg.ToggleAdvancedAudio)
     }
 }
 
@@ -108,53 +140,36 @@ priv fn draw_strip(s: ShellState, mut v: ui.View<ShellMsg>, strip: bobs.doc.Audi
         return
     }
     let locale = s.ui_locale
-    v.col_ix(strip.source.raw.to_u64(), ui.Box { gap: SPACE_1 }) { mut v =>
-        v.row("caption", ui.Box { gap: SPACE_2 }) { mut v =>
-            draw_text(mut v, "name", s.doc.sources[source_at].name, MARBLE, control_font())
+    let source = strip.source
+    let name = s.doc.sources[source_at].name
+    let meter = meter_of(s, source)
+    v.col_ix(source.raw.to_u64(), ui.Box { gap: SEAM, style: v.style(strip_style()) }) { mut v =>
+        v.row("caption", ui.Box { gap: SPACE_2, align: ui.Align.Center }) { mut v =>
+            let gain = "${one_decimal(strip.gain_db)} dB"
+            let room = positive(inner_w - v.measure_text(gain, small_font()) - SPACE_2 * 2.0f32)
+            draw_text(mut v, "name", ellipsized(mut v, name, room, control_font()), TEXT, control_font())
             v.spacer("push", .Fill, .Fixed { pt: HAIR })
-            draw_text(mut v, "gain", "${one_decimal(strip.gain_db)} dB", MUTE, small_font())
+            draw_text(mut v, "gain", gain, TEXT_MUTED, small_font())
         }
-        draw_meter(mut v, meter_of(s, strip.source), strip.muted, inner_w)
         if strip.loudness_enabled {
-            draw_loudness(mut v, meter_of(s, strip.source))
+            draw_loudness(mut v, meter)
         }
-        v.row("actions", ui.Box { gap: SPACE_2 }) { mut v =>
-            draw_button(mut v, "lower", tr(locale, "Lower"), .Fill, secondary_button_style(), ShellMsg.SetStripGainDb { source: strip.source, gain_db: strip.gain_db - GAIN_STEP_DB })
-            draw_button(mut v, "raise", tr(locale, "Raise"), .Fill, secondary_button_style(), ShellMsg.SetStripGainDb { source: strip.source, gain_db: strip.gain_db + GAIN_STEP_DB })
-        }
-        draw_switch(mut v, "mute", tr(locale, "Mute"), SwitchCaption.Shown, strip.muted, .Fill, ShellMsg.ToggleStripMute { source: strip.source })
-        if s.advanced_audio {
-            draw_strip_advanced(mut v, strip, inner_w, locale)
+        draw_meter(mut v, meter, strip.muted, inner_w)
+        draw_scale(mut v, inner_w)
+        v.row("actions", ui.Box { gap: SPACE_1, align: ui.Align.Center }) { mut v =>
+            let position = meter_fraction(strip.gain_db)
+            let slider_w = positive(inner_w - (TOOL_BUTTON + SPACE_1) * 2.0f32)
+            let lower = ShellMsg.SetStripGainDb { source, gain_db: std.num.max(strip.gain_db - GAIN_STEP_DB, std.num.min(METER_FLOOR_DB, strip.gain_db)) }
+            let higher = ShellMsg.SetStripGainDb { source, gain_db: std.num.min(strip.gain_db + GAIN_STEP_DB, std.num.max(0.0f32, strip.gain_db)) }
+            draw_slider(mut v, "volume", "${tr(locale, "Volume")} ${name}", position, slider_w, if strip.muted { BG_HOVER } else { PRIMARY_HOVER }, |pos: f32| -> ShellMsg { ShellMsg.SetStripGainDb { source, gain_db: slider_gain(pos) } }, move lower, move higher)
+            draw_icon_button(mut v, "mute", "${tr(locale, "Mute")} ${name}", if strip.muted { Icon.SpeakerMuted } else { Icon.Speaker }, IconLook { rgb: if strip.muted { RED_HI } else { TEXT } }, ShellMsg.ToggleStripMute { source })
+            draw_icon_button(mut v, "properties", "${tr(locale, "Advanced Audio Properties")} ${name}", Icon.Gear, IconLook {}, ShellMsg.ShowPanel { panel: ActivePanel.AdvancedAudio })
         }
     }
 }
 
-priv fn draw_strip_advanced(mut v: ui.View<ShellMsg>, strip: bobs.doc.AudioStrip, inner_w: f32, locale: UiLocale) {
-    let source = strip.source
-    let tenths = strip.balance * 10.0f32
-    let lower = std.f32.round(tenths - 1.0f32) * BALANCE_STEP
-    let higher = std.f32.round(tenths + 1.0f32) * BALANCE_STEP
-    draw_stepper(mut v, "balance", tr(locale, "Balance"), one_decimal(strip.balance), NARROW_STEP_VALUE_W, ShellMsg.SetStripBalance { source, balance: lower }, ShellMsg.SetStripBalance { source, balance: higher })
-    draw_switch(mut v, "mono", tr(locale, "Mono"), SwitchCaption.Shown, strip.mono, .Fill, ShellMsg.ToggleStripMono { source })
-    draw_switch(mut v, "loudness_switch", tr(locale, "Loudness (LUFS)"), SwitchCaption.Shown, strip.loudness_enabled, .Fill, ShellMsg.ToggleStripLoudness { source })
-    draw_switch(mut v, "push_to_talk", tr(locale, "Push to talk"), SwitchCaption.Shown, strip.push_to_talk, .Fill, ShellMsg.ToggleStripPushToTalk { source })
-    draw_switch(mut v, "push_to_mute", tr(locale, "Push to mute"), SwitchCaption.Shown, strip.push_to_mute, .Fill, ShellMsg.ToggleStripPushToMute { source })
-    let monitor: u64 = match strip.monitor {
-        .Off => 0u64
-        .MonitorOnly => 1u64
-        .MonitorAndOutput => 2u64
-    }
-    draw_segmented(mut v, "monitor", inner_w, SEGMENT_MIN_W, MONITOR_KEYS, MONITOR_LABELS, locale, .Some(monitor), |index: u64| -> ShellMsg { ShellMsg.SetStripMonitor { source, monitor: MONITOR_CHOICES[index] } })
-    let sync_ms = strip.sync_ns / NANOS_PER_MS
-    draw_stepper(mut v, "sync", tr(locale, "Sync ms"), "${sync_ms}", NARROW_STEP_VALUE_W, ShellMsg.SetStripSyncMs { source, ms: sync_ms - SYNC_STEP_MS }, ShellMsg.SetStripSyncMs { source, ms: sync_ms + SYNC_STEP_MS })
-    v.row("tracks", ui.Box { gap: SEAM }) { mut v =>
-        for index in 0u64..AUDIO_TRACKS.to_u64() {
-            let track = (index + 1u64).to_u8()
-            let routed = (strip.tracks & track_bit(track)) != 0u8
-            draw_button(mut v, TRACK_KEYS[index], TRACK_LABELS[index], .Fill, toggle_style(routed), ShellMsg.ToggleStripTrack { source, track })
-            v.describe_switch(routed)
-        }
-    }
+priv fn slider_gain(position: f32) -> f32 {
+    std.f32.round(METER_FLOOR_DB * (1.0f32 - position) * 10.0f32) / 10.0f32
 }
 
 priv fn loudness_reading(reading: Option<f32>) -> str {
@@ -167,33 +182,74 @@ priv fn loudness_reading(reading: Option<f32>) -> str {
 priv fn draw_loudness(mut v: ui.View<ShellMsg>, meter: StripMeter) {
     let over_limit = meter.true_peak_db is .Some(peak) && peak - peak == 0.0f32 && peak > TRUE_PEAK_LIMIT_DBTP && peak <= 200.0f32
     v.row("loudness", ui.Box { gap: SPACE_2 }) { mut v =>
-        draw_text(mut v, "momentary", "M ${loudness_reading(meter.momentary_lufs)}", MUTE, small_font())
-        draw_text(mut v, "integrated", "I ${loudness_reading(meter.integrated_lufs)} LUFS", MARBLE, small_font())
+        draw_text(mut v, "momentary", "M ${loudness_reading(meter.momentary_lufs)}", TEXT_MUTED, small_font())
+        draw_text(mut v, "integrated", "I ${loudness_reading(meter.integrated_lufs)} LUFS", TEXT_SECONDARY, small_font())
         v.spacer("push", .Fill, .Fixed { pt: HAIR })
-        draw_text(mut v, "true_peak", "TP ${loudness_reading(meter.true_peak_db)}", if over_limit { PORPHYRY_INK } else { MUTE }, small_font())
+        draw_text(mut v, "true_peak", "TP ${loudness_reading(meter.true_peak_db)}", if over_limit { RED_HI } else { TEXT_MUTED }, small_font())
     }
 }
 
-priv fn draw_meter(mut v: ui.View<ShellMsg>, meter: StripMeter, muted: bool, inner_w: f32) {
-    let edge = if meter.clipped { ink(PORPHYRY_HI) } else { line_color(CUT, LINE_HI_ALPHA) }
-    let frame = v.style(ui.Style { pad: ui.Insets.all(HAIR), border: .Some(edge), radius: RADIUS_SMALL, ..well_style() })
-    v.col("meter", ui.Box { h: .Fixed { pt: METER_H }, style: frame }) { mut v =>
-        let span = positive(inner_w - HAIR * 2.0f32)
-        let lane = positive(span - CLIP_W - HOLD_TICK_W)
-        let peak_ink = if muted { FAINT } else if meter.peak_db > METER_HOT_DB { PORPHYRY_HI } else { MARBLE }
-        let rms_ink = if muted { FAINT } else { MUTE }
-        let bar = ui.Sizing.Fixed { pt: METER_BAR_H }
-        draw_fill(mut v, "peak", .Fixed { pt: lane * meter_fraction(meter.peak_db) }, bar, ground_style(peak_ink))
-        draw_fill(mut v, "rms", .Fixed { pt: lane * meter_fraction(meter.rms_db) }, bar, ground_style(rms_ink))
-        draw_fill(mut v, "magnitude", .Fixed { pt: lane * meter_fraction(meter.magnitude_db) }, bar, ground_style(FAINT))
-        v.row("marks", ui.Box { h: bar }) { mut v =>
-            v.spacer("lead", .Fixed { pt: lane * meter_fraction(meter.peak_hold_db) }, bar)
-            if meter.peak_hold_db > METER_FLOOR_DB {
-                draw_fill(mut v, "hold", .Fixed { pt: HOLD_TICK_W }, bar, ground_style(if muted { FAINT } else { LIT }))
+priv fn meter_lane(width: f32) -> f32 {
+    positive(width - CLIP_W - HOLD_TICK_W)
+}
+
+priv fn draw_zones(mut v: ui.View<ShellMsg>, key: str, lane: f32, level_db: f32, lit: bool, muted: bool) {
+    v.row(key, ui.Box { h: .Fill }) { mut v =>
+        let floor_db = METER_FLOOR_DB
+        for zone in METER_ZONES {
+            let covered = std.num.min(level_db, zone.top_db)
+            if covered > floor_db {
+                let rgb = if muted && lit { MUTED_METER_FG } else if muted { MUTED_METER_BG } else if lit { zone.lit } else { zone.unlit }
+                draw_fill(mut v, zone.key, .Fixed { pt: lane * (meter_fraction(covered) - meter_fraction(floor_db)) }, .Fill, ground_style(rgb))
             }
-            v.spacer("push", .Fill, bar)
+            floor_db = zone.top_db
+        }
+    }
+}
+
+priv fn draw_meter(mut v: ui.View<ShellMsg>, meter: StripMeter, muted: bool, width: f32) {
+    let lane = meter_lane(width)
+    v.stack("meter", ui.Box { h: .Fixed { pt: METER_H } }) { mut v =>
+        draw_zones(mut v, "unlit", lane, 0.0f32, false, muted)
+        draw_zones(mut v, "level", lane, meter.peak_db, true, muted)
+        v.row("average", ui.Box { h: .Fill }) { mut v =>
+            v.spacer("lead", .Fixed { pt: lane * meter_fraction(meter.magnitude_db) }, .Fill)
+            if meter.magnitude_db > METER_FLOOR_DB {
+                draw_fill(mut v, "magnitude", .Fixed { pt: HOLD_TICK_W }, .Fill, ground_style(BG_WINDOW))
+            }
+        }
+        v.row("marks", ui.Box { h: .Fill }) { mut v =>
+            v.spacer("lead", .Fixed { pt: lane * meter_fraction(meter.peak_hold_db) }, .Fill)
+            if meter.peak_hold_db > METER_FLOOR_DB {
+                draw_fill(mut v, "hold", .Fixed { pt: HOLD_TICK_W }, .Fill, ground_style(if muted { MUTED_METER_FG } else { TEXT }))
+            }
+            v.spacer("push", .Fill, .Fill)
             if meter.clipped {
-                draw_fill(mut v, "clip", .Fixed { pt: CLIP_W }, bar, ground_style(PORPHYRY))
+                draw_fill(mut v, "clip", .Fixed { pt: CLIP_W }, .Fill, ground_style(RED_HI))
+            }
+        }
+        v.col("channels", ui.Box { h: .Fill, justify: ui.Justify.Center }) { mut v =>
+            draw_fill(mut v, "split", .Fill, .Fixed { pt: SEAM }, ground_style(BG_BASE))
+        }
+    }
+}
+
+priv fn draw_scale(mut v: ui.View<ShellMsg>, width: f32) {
+    let lane = meter_lane(width)
+    v.stack("scale", ui.Box { h: .Fixed { pt: METER_TICK_H + METER_SCALE_H } }) { mut v =>
+        for index in 0u64..9u64 {
+            let at = lane * meter_fraction(SCALE_LEVELS_DB[index])
+            let label_w = v.measure_text(SCALE_LABELS[index], scale_font())
+            let left = std.num.clamp(at - label_w * 0.5f32, 0.0f32, positive(width - label_w))
+            v.col_ix(index, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.row("tick", ui.Box { h: .Fixed { pt: METER_TICK_H } }) { mut v =>
+                    v.spacer("lead", .Fixed { pt: at }, .Fixed { pt: HAIR })
+                    draw_fill(mut v, "mark", .Fixed { pt: HAIR }, .Fill, ground_style(BORDER_HOVER))
+                }
+                v.row("label", ui.Box { h: .Fixed { pt: METER_SCALE_H } }) { mut v =>
+                    v.spacer("lead", .Fixed { pt: left }, .Fixed { pt: HAIR })
+                    draw_text(mut v, "level", SCALE_LABELS[index], TEXT_MUTED, scale_font())
+                }
             }
         }
     }
