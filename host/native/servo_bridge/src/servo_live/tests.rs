@@ -1,6 +1,13 @@
-use super::script_string_literal;
+use super::{
+    input_events, script_string_literal, survive_panics, Mailbox, PageEvents, ServoBackend,
+    ServoView, MAILBOX_STATE_CAPACITY,
+};
 use crate::abi::*;
+use crate::backend::{BrowserView, Command, InputKind};
 use crate::test_harness::{CapturedFrame, Harness};
+use servo::{InputEvent, Key, NamedKey};
+use std::ops::ControlFlow;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const WIDTH: u32 = 200;
@@ -407,6 +414,285 @@ fn unusable_urls_do_not_open_and_shutdown_allows_a_new_engine() {
     let mut harness = Harness::start(WIDTH, HEIGHT);
     let view = harness.open(&showcase(), 60);
     await_pixel(&mut harness, view, 20, 20, RED);
+}
+
+fn key_input(kind: u32, key: u32, mods: u32) -> BhInput {
+    BhInput {
+        kind,
+        mods,
+        x: 0.0,
+        y: 0.0,
+        dx: 0.0,
+        dy: 0.0,
+        key,
+        text_utf32: 0,
+    }
+}
+
+fn keys_of(event: &BhInput) -> Vec<Key> {
+    let kind = InputKind::parse(event).expect("known input kind");
+    input_events(kind, event)
+        .into_iter()
+        .map(|input| match input {
+            InputEvent::Keyboard(keyboard) => keyboard.event.key.clone(),
+            other => panic!("not a keyboard event: {other:?}"),
+        })
+        .collect()
+}
+
+fn queued_codes(mailbox: &Mutex<Mailbox>) -> Vec<u32> {
+    let mailbox = super::lock(mailbox);
+    mailbox.states.iter().map(|state| state.0).collect()
+}
+
+#[test]
+fn a_full_mailbox_drops_the_oldest_ordinary_state_and_keeps_terminal_ones() {
+    let mut mailbox = Mailbox::default();
+    mailbox.push_state(WEB_STATE_CRASHED, Vec::new());
+    mailbox.push_state(WEB_STATE_FAILED, Vec::new());
+    for index in 0..200u32 {
+        mailbox.push_state(WEB_STATE_LOADING, index.to_ne_bytes().to_vec());
+    }
+    assert_eq!(mailbox.states.len(), MAILBOX_STATE_CAPACITY);
+    assert_eq!(mailbox.states[0].0, WEB_STATE_CRASHED);
+    assert_eq!(mailbox.states[1].0, WEB_STATE_FAILED);
+    assert_eq!(
+        mailbox.states.last().expect("newest").1,
+        199u32.to_ne_bytes()
+    );
+}
+
+#[test]
+fn a_restart_keeps_the_crash_flag_when_the_embedder_is_gone() {
+    let (requests, inbox) = mpsc::channel();
+    let mailbox = Arc::new(Mutex::new(Mailbox {
+        crashed: true,
+        ..Mailbox::default()
+    }));
+    let mut view = ServoView {
+        page: 0,
+        requests,
+        mailbox: Arc::clone(&mailbox),
+        suspended: false,
+    };
+    drop(inbox);
+    assert!(!view.apply(Command::Reload));
+    assert!(super::lock(&mailbox).crashed);
+}
+
+#[test]
+fn a_suspended_view_does_not_wake_the_embedder_when_ticked() {
+    let (requests, inbox) = mpsc::channel();
+    let mut view = ServoView {
+        page: 0,
+        requests,
+        mailbox: Arc::new(Mutex::new(Mailbox::default())),
+        suspended: false,
+    };
+    let mut outbox = Vec::new();
+    assert!(view.apply(Command::SetSuspended(true)));
+    assert_eq!(inbox.try_iter().count(), 1);
+    assert!(view.tick(0, &mut outbox));
+    assert_eq!(inbox.try_iter().count(), 0);
+    assert!(view.apply(Command::SetSuspended(false)));
+    assert!(view.tick(0, &mut outbox));
+    assert_eq!(inbox.try_iter().count(), 2);
+}
+
+#[test]
+fn a_crash_raises_the_flag_and_queues_the_state_together() {
+    let mailbox = Arc::new(Mutex::new(Mailbox::default()));
+    let events = PageEvents::new(Arc::clone(&mailbox), "https://page.test/".to_owned());
+    events.begin_load();
+    events.record_crash();
+    events.record_crash();
+    assert!(super::lock(&mailbox).crashed);
+    assert!(super::lock(&mailbox).frame.is_none());
+    assert_eq!(
+        queued_codes(&mailbox),
+        [WEB_STATE_LOADING, WEB_STATE_CRASHED]
+    );
+}
+
+#[test]
+fn readiness_is_withheld_while_suspended_and_restated_on_resume() {
+    let mailbox = Arc::new(Mutex::new(Mailbox::default()));
+    let events = PageEvents::new(Arc::clone(&mailbox), "https://page.test/".to_owned());
+    events.begin_load();
+    events.suspend();
+    events.resume();
+    events.suspend();
+    events.complete_load();
+    events.resume();
+    assert_eq!(
+        queued_codes(&mailbox),
+        [
+            WEB_STATE_LOADING,
+            WEB_STATE_SUSPENDED,
+            WEB_STATE_LOADING,
+            WEB_STATE_SUSPENDED,
+            WEB_STATE_READY
+        ]
+    );
+}
+
+#[test]
+fn printable_keys_carry_a_character_only_for_shortcuts_and_text() {
+    let unidentified = Key::Named(NamedKey::Unidentified);
+    for virtual_key in [32, 48, 57, 65, 90] {
+        for mods in [0, 1] {
+            let event = key_input(WEB_INPUT_KEY_DOWN, virtual_key, mods);
+            assert_eq!(
+                keys_of(&event),
+                std::slice::from_ref(&unidentified),
+                "{virtual_key}"
+            );
+        }
+    }
+    let character = |text: &str| Key::Character(text.to_owned());
+    for (virtual_key, mods, expected) in [
+        (65, 2, "a"),
+        (90, 3, "Z"),
+        (48, 4, "0"),
+        (57, 8, "9"),
+        (32, 2, " "),
+    ] {
+        let event = key_input(WEB_INPUT_KEY_UP, virtual_key, mods);
+        assert_eq!(keys_of(&event), [character(expected)], "{virtual_key}");
+    }
+    for (virtual_key, expected) in [
+        (20, NamedKey::CapsLock),
+        (112, NamedKey::F1),
+        (123, NamedKey::F12),
+    ] {
+        let event = key_input(WEB_INPUT_KEY_DOWN, virtual_key, 0);
+        assert_eq!(keys_of(&event), [Key::Named(expected)]);
+    }
+    assert!(keys_of(&text_input('\u{1}')).is_empty());
+    let surrogate = BhInput {
+        text_utf32: 0xd800,
+        ..text_input('a')
+    };
+    assert!(keys_of(&surrogate).is_empty());
+}
+
+#[test]
+fn the_embedder_loop_keeps_turning_after_a_panic() {
+    let mut turns = 0;
+    survive_panics(|| {
+        turns += 1;
+        assert!(turns != 1, "first turn panics on purpose");
+        if turns < 3 {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    });
+    assert_eq!(turns, 3);
+}
+
+#[test]
+fn typed_text_appears_once_and_shortcuts_select_it() {
+    let mut harness = Harness::start(WIDTH, HEIGHT);
+    let url = page(
+        "<body>\
+<input id=\"field\" style=\"left:0;top:50px;width:80px;height:30px\">\
+<div id=\"typed\" style=\"left:100px;top:50px;width:40px;height:40px;background:#ffffff\"></div>\
+<div id=\"named\" style=\"left:150px;top:50px;width:40px;height:40px;background:#ffffff\"></div>\
+<script>\
+const field=document.getElementById('field');\
+const paint=(id,colour)=>document.getElementById(id).style.background=colour;\
+const show=()=>paint('typed',field.value==='aQ'?'#00ff00':field.value==='z'?'#0000ff':'#9b2c3f');\
+field.addEventListener('input',show);\
+const seen=[];\
+document.addEventListener('keydown',event=>{seen.push(event.key);if(seen.includes('F5')&&seen.includes('CapsLock'))paint('named','#00ff00');});\
+</script></body>",
+    );
+    let view = harness.open(&url, 60);
+    await_state(&mut harness, view, WEB_STATE_READY, 1);
+    await_pixel(&mut harness, view, 120, 70, WHITE);
+    for kind in [WEB_INPUT_MOVE, WEB_INPUT_DOWN, WEB_INPUT_UP] {
+        assert_eq!(harness.input(view, kind, 40.0, 65.0), 1);
+    }
+    settle(&mut harness, view, 10);
+
+    for (virtual_key, mods, character) in [(65, 0, 'a'), (81, 1, 'Q')] {
+        let down = key_input(WEB_INPUT_KEY_DOWN, virtual_key, mods);
+        assert_eq!(harness.send_input(view, down), 1);
+        let typed = BhInput {
+            mods,
+            ..text_input(character)
+        };
+        assert_eq!(harness.send_input(view, typed), 1);
+        let up = key_input(WEB_INPUT_KEY_UP, virtual_key, mods);
+        assert_eq!(harness.send_input(view, up), 1);
+    }
+    await_pixel(&mut harness, view, 120, 70, GREEN);
+    assert_eq!(harness.send_input(view, text_input('\u{1}')), 0);
+
+    let shortcut_modifier = if cfg!(target_os = "macos") { 8 } else { 2 };
+    let select_all = key_input(WEB_INPUT_KEY_DOWN, 65, shortcut_modifier);
+    assert_eq!(harness.send_input(view, select_all), 1);
+    assert_eq!(harness.send_input(view, text_input('z')), 1);
+    await_pixel(&mut harness, view, 120, 70, BLUE);
+
+    for virtual_key in [116, 20] {
+        let down = key_input(WEB_INPUT_KEY_DOWN, virtual_key, 0);
+        assert_eq!(harness.send_input(view, down), 1);
+    }
+    await_pixel(&mut harness, view, 170, 70, GREEN);
+}
+
+#[test]
+fn custom_css_ignores_page_elements_and_leaves_no_global() {
+    let mut harness = Harness::start(WIDTH, HEIGHT);
+    let url = page(
+        "<body><div id=\"__bobs_custom_css\" style=\"left:100px;top:0;width:1px;height:1px\"></div>\
+<div id=\"box\" style=\"left:0;top:0;width:40px;height:40px;background:#ffffff\"></div></body>",
+    );
+    let view = harness.open(&url, 60);
+    await_state(&mut harness, view, WEB_STATE_READY, 1);
+    await_pixel(&mut harness, view, 20, 20, WHITE);
+    let green = b"#box{background:#00ff00 !important}";
+    assert_eq!(harness.command(view, WEB_CMD_SET_CSS, green), 1);
+    await_pixel(&mut harness, view, 20, 20, GREEN);
+    let blue = b"#box{background:#0000ff !important}";
+    assert_eq!(harness.command(view, WEB_CMD_SET_CSS, blue), 1);
+    await_pixel(&mut harness, view, 20, 20, BLUE);
+    let report = b"const clean=window.__bobsCustomCss===undefined&&document.querySelectorAll('style#__bobs_custom_css').length===1;const box=document.getElementById('box');document.querySelector('style#__bobs_custom_css').remove();box.style.background=clean?'#9b2c3f':'#ffffff'";
+    assert_eq!(harness.command(view, WEB_CMD_EVAL_JS, report), 1);
+    await_pixel(&mut harness, view, 20, 20, RED);
+}
+
+#[test]
+fn a_late_reset_from_an_older_backend_keeps_newer_views() {
+    let mut harness = Harness::start(WIDTH, HEIGHT);
+    let view = harness.open(&showcase(), 60);
+    await_pixel(&mut harness, view, 20, 20, RED);
+    drop(ServoBackend { generation: 0 });
+    let recolour = b"document.getElementById('red').style.background='#0000ff'";
+    assert_eq!(harness.command(view, WEB_CMD_EVAL_JS, recolour), 1);
+    await_pixel(&mut harness, view, 20, 20, BLUE);
+}
+
+#[test]
+fn navigating_while_suspended_reports_ready_only_after_resume() {
+    let mut harness = Harness::start(WIDTH, HEIGHT);
+    let view = harness.open(&showcase(), 60);
+    await_state(&mut harness, view, WEB_STATE_READY, 1);
+    await_pixel(&mut harness, view, 20, 20, RED);
+    assert_eq!(harness.command(view, WEB_CMD_SET_SUSPENDED, &[1]), 1);
+    await_state(&mut harness, view, WEB_STATE_SUSPENDED, 1);
+    let next = page(
+        "<body><div style=\"left:0;top:0;width:40px;height:40px;background:#00ff00\"></div></body>",
+    );
+    assert_eq!(harness.command(view, WEB_CMD_NAVIGATE, next.as_bytes()), 1);
+    await_state(&mut harness, view, WEB_STATE_LOADING, 2);
+    settle(&mut harness, view, 30);
+    assert_eq!(state_count(&harness, view, WEB_STATE_READY), 1);
+    assert_eq!(harness.command(view, WEB_CMD_SET_SUSPENDED, &[0]), 1);
+    await_state(&mut harness, view, WEB_STATE_READY, 2);
+    await_pixel(&mut harness, view, 20, 20, GREEN);
 }
 
 #[test]

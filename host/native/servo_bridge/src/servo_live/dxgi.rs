@@ -22,10 +22,10 @@ use windows::Win32::Graphics::Dxgi::{
 const BYTES_PER_PIXEL: u32 = 4;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(1);
 
-#[derive(Clone)]
-struct Gpu {
+pub struct Gpu {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    uploaded: ID3D11Query,
 }
 
 fn primary_adapter() -> Option<IDXGIAdapter1> {
@@ -65,14 +65,51 @@ fn create_gpu() -> Option<Gpu> {
         )
     }
     .ok()?;
+    let device = device?;
+    let query = D3D11_QUERY_DESC {
+        Query: D3D11_QUERY_EVENT,
+        MiscFlags: 0,
+    };
+    let mut uploaded = None;
+    unsafe { device.CreateQuery(&query, Some(&mut uploaded)) }.ok()?;
     Some(Gpu {
-        device: device?,
+        device,
         context: context?,
+        uploaded: uploaded?,
     })
+}
+
+impl Gpu {
+    fn wait_for_upload(&self) -> bool {
+        let deadline = Instant::now() + UPLOAD_TIMEOUT;
+        while Instant::now() < deadline {
+            let mut finished = BOOL(0);
+            let polled = unsafe {
+                self.context.GetData(
+                    &self.uploaded,
+                    Some(std::ptr::from_mut(&mut finished).cast::<c_void>()),
+                    size_of::<BOOL>() as u32,
+                    0,
+                )
+            };
+            if polled.is_err() {
+                return false;
+            }
+            if finished.as_bool() {
+                return true;
+            }
+            std::thread::yield_now();
+        }
+        false
+    }
 }
 
 thread_local! {
     static GPU: Option<Gpu> = create_gpu();
+}
+
+pub fn with_producer_gpu<T>(operation: impl FnOnce(&Gpu) -> T) -> Option<T> {
+    GPU.with(|gpu| gpu.as_ref().map(operation))
 }
 
 fn texture_description(width: u32, height: u32) -> D3D11_TEXTURE2D_DESC {
@@ -94,9 +131,7 @@ fn texture_description(width: u32, height: u32) -> D3D11_TEXTURE2D_DESC {
 }
 
 pub struct SharedSurface {
-    gpu: Gpu,
     texture: ID3D11Texture2D,
-    uploaded: ID3D11Query,
     handle: HANDLE,
     width: u32,
     height: u32,
@@ -107,25 +142,16 @@ unsafe impl Sync for SharedSurface {}
 
 impl SharedSurface {
     pub fn create(width: u32, height: u32) -> Option<Self> {
-        let gpu = GPU.with(Clone::clone)?;
         let mut texture = None;
-        let mut uploaded = None;
-        let query = D3D11_QUERY_DESC {
-            Query: D3D11_QUERY_EVENT,
-            MiscFlags: 0,
-        };
-        unsafe {
-            gpu.device
-                .CreateTexture2D(
-                    &texture_description(width, height),
-                    None,
-                    Some(&mut texture),
-                )
-                .ok()?;
-            gpu.device.CreateQuery(&query, Some(&mut uploaded)).ok()?;
-        }
+        with_producer_gpu(|gpu| unsafe {
+            gpu.device.CreateTexture2D(
+                &texture_description(width, height),
+                None,
+                Some(&mut texture),
+            )
+        })?
+        .ok()?;
         let texture = texture?;
-        let uploaded = uploaded?;
         let handle = unsafe {
             texture.cast::<IDXGIResource1>().ok()?.CreateSharedHandle(
                 None,
@@ -135,50 +161,29 @@ impl SharedSurface {
         }
         .ok()?;
         Some(Self {
-            gpu,
             texture,
-            uploaded,
             handle,
             width,
             height,
         })
     }
 
-    pub fn upload_rgba(&self, pixels: &[u8]) -> bool {
+    pub fn in_use(&self) -> bool {
+        false
+    }
+
+    pub fn upload_rgba(&self, gpu: &Gpu, pixels: &[u8]) -> bool {
         let stride = self.width * BYTES_PER_PIXEL;
         if pixels.len() != stride as usize * self.height as usize {
             return false;
         }
-        let context = &self.gpu.context;
+        let context = &gpu.context;
         unsafe {
             context.UpdateSubresource(&self.texture, 0, None, pixels.as_ptr().cast(), stride, 0);
-            context.End(&self.uploaded);
+            context.End(&gpu.uploaded);
             context.Flush();
         }
-        self.wait_for_upload()
-    }
-
-    fn wait_for_upload(&self) -> bool {
-        let deadline = Instant::now() + UPLOAD_TIMEOUT;
-        while Instant::now() < deadline {
-            let mut finished = BOOL(0);
-            let polled = unsafe {
-                self.gpu.context.GetData(
-                    &self.uploaded,
-                    Some(std::ptr::from_mut(&mut finished).cast::<c_void>()),
-                    size_of::<BOOL>() as u32,
-                    0,
-                )
-            };
-            if polled.is_err() {
-                return false;
-            }
-            if finished.as_bool() {
-                return true;
-            }
-            std::thread::yield_now();
-        }
-        false
+        gpu.wait_for_upload()
     }
 
     pub fn descriptor(&self) -> BhSurface {
