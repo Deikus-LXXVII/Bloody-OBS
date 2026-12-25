@@ -3,6 +3,7 @@ namespace bobs.host;
 extern service MacHost {
     fn enumerate(kind: u32, mut out: [bobs.hostabi.BhDevice]) -> u64 = "bh_enum";
     fn permission(kind: u32, request: u32) -> u32 = "bh_permission";
+    fn measure_effect_state(effect: u64, out: u64, capacity: u64) -> u64 = "bh_fx_save_state";
 }
 
 const NS_PER_SECOND: u64 = 1_000_000_000u64
@@ -10,6 +11,8 @@ const LOAD_CLEAR: u32 = 1u32
 const PERMISSION_SCREEN: u32 = 1u32
 const PERMISSION_MICROPHONE: u32 = 2u32
 const PERMISSION_CAMERA: u32 = 3u32
+const OVERSIZED_GIF_EDGE: u16 = 12_000u16
+const SPARSE_GIF_COMMENT_BLOCKS: u64 = 2_048u64
 const ENUM_AUDIO_INPUT: u32 = 257u32
 const VENC_FLUSH: u32 = 3u32
 const PACKET_KEYFRAME: u32 = 1u32
@@ -2153,6 +2156,59 @@ test "mac image source composites partial gif frames and restores disposed pixel
     }
 }
 
+fn sparse_gif(canvas_edge: u16, disposal: Option<u8>) -> Vec<u8> {
+    let low = (canvas_edge % 256u16).to_u8()
+    let high = (canvas_edge / 256u16).to_u8()
+    let bytes: Vec<u8> = [71u8, 73u8, 70u8, 56u8, 57u8, 97u8, low, high, low, high, 128u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 255u8, 33u8, 254u8]
+    for _ in 0u64..SPARSE_GIF_COMMENT_BLOCKS {
+        bytes.push(255u8)
+        for _ in 0u64..255u64 {
+            bytes.push(65u8)
+        }
+    }
+    bytes.push(0u8)
+    for edge in [2u16, canvas_edge] {
+        if disposal is .Some(method) {
+            for byte in [33u8, 249u8, 4u8, method * 4u8, 4u8, 0u8, 0u8, 0u8] {
+                bytes.push(byte)
+            }
+        }
+        let edge_low = (edge % 256u16).to_u8()
+        let edge_high = (edge / 256u16).to_u8()
+        for byte in [44u8, 0u8, 0u8, 0u8, 0u8, edge_low, edge_high, edge_low, edge_high, 0u8, 2u8, 2u8, 132u8, 81u8, 0u8] {
+            bytes.push(byte)
+        }
+    }
+    bytes.push(59u8)
+    bytes
+}
+
+test "mac image source refuses a gif whose single frame exceeds the memory cap" {
+    provide { Sys, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let accepted = "${workspace.path()}/small.gif"
+            write_bytes(accepted, two_frame_gif())
+            let clock = Sys.clock_open(120u32, 1u32)
+            let source = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$accepted")
+            assert source != 0u64
+            let refused = "${workspace.path()}/oversized.gif"
+            let disposals: Vec<Option<u8>> = [.Some(1u8), .None]
+            for disposal in disposals {
+                write_bytes(refused, sparse_gif(OVERSIZED_GIF_EDGE, disposal))
+                assert open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$refused") == 0u64
+                assert source_update_with(source, "path=$refused") == 0u32
+            }
+            let kept = color_seq(clock, source, 0u8, 255u8, 0u64)
+            assert kept.width == 2u32 && kept.height == 2u32
+            Sys.source_close(source)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
 fn big_endian_u32(bytes: [u8], at: u64) -> u64 {
     bytes[at].to_u64() * 16_777_216u64 + bytes[at + 1u64].to_u64() * 65_536u64 + bytes[at + 2u64].to_u64() * 256u64 + bytes[at + 3u64].to_u64()
 }
@@ -2748,7 +2804,7 @@ test "mac text files never block on a fifo and keep whole characters when clippe
     }
 }
 
-const COUNTING_PLUGIN_SOURCE: str = "#include <stdio.h>\n#include \"bloody_plugin.h\"\nstatic void note(const char *mark) { FILE *log = fopen(LIFECYCLE_LOG, \"a\"); if (log) { fputs(mark, log); fclose(log); } }\nstatic void *create(uint32_t rate, uint32_t channels) { static int filter; (void)rate; (void)channels; return &filter; }\nstatic void process(void *filter, float *samples, size_t frames) { (void)filter; (void)samples; (void)frames; }\nstatic void destroy(void *filter) { (void)filter; }\nstatic void finish(void) { note(\"S\"); }\nstatic const BobsAudioFilterVtable table = { .create = create, .process_interleaved_f32 = process, .destroy = destroy };\nBOBS_PLUGIN_EXPORT uint32_t bobs_plugin_entry(const BobsPluginHost *host, BobsPluginExport *out) { (void)host; out->manifest.abi_version = BOBS_PLUGIN_ABI_VERSION; out->audio_filter = &table; out->shutdown = finish; note(\"E\"); return 1; }\n"
+const COUNTING_PLUGIN_SOURCE: str = "#include <stdio.h>\n#include \"bloody_plugin.h\"\nstatic void note(const char *mark) { FILE *log = fopen(LIFECYCLE_LOG, \"a\"); if (log) { fputs(mark, log); fclose(log); } }\nstatic void *create(uint32_t rate, uint32_t channels) { static int filter; (void)rate; (void)channels; return &filter; }\nstatic void process(void *filter, float *samples, size_t frames) { (void)filter; (void)samples; (void)frames; }\nstatic void destroy(void *filter) { (void)filter; }\nstatic void finish(void) { note(\"S\"); }\nstatic const BobsAudioFilterVtable table = { .create = create, .process_interleaved_f32 = process, .destroy = destroy };\nBOBS_PLUGIN_EXPORT uint32_t bobs_plugin_entry(const BobsPluginHost *host, BobsPluginExport *out) { (void)host; out->manifest.abi_version = BOBS_PLUGIN_ABI_VERSION; out->manifest.kind_mask = BOBS_PLUG_AUDIO_FILTER; out->audio_filter = &table; out->shutdown = finish; note(\"E\"); return 1; }\n"
 
 fn lifecycle_is(path: str, expected: str) -> bool needs { std.sys.Fs } {
     let read = try std.sys.Fs.read(path)
@@ -2793,6 +2849,47 @@ test "mac plugin cache shares one library across symlinked, dotted and real path
             assert again != 0u64
             close_effect(again)
             assert lifecycle_is(log, "ESES")
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+const REFUSED_PLUGIN_SOURCE: str = "#include <stdio.h>\n#include \"bloody_plugin.h\"\nstatic void *create(uint32_t rate, uint32_t channels) { static int filter; (void)rate; (void)channels; return &filter; }\nstatic void process(void *filter, float *samples, size_t frames) { (void)filter; (void)samples; (void)frames; }\nstatic size_t save(const void *filter, uint8_t *out, size_t capacity) { (void)filter; (void)out; return capacity; }\nstatic void destroy(void *filter) { (void)filter; }\nstatic void finish(void) { FILE *log = fopen(LIFECYCLE_LOG, \"a\"); if (log) { fputs(\"S\", log); fclose(log); } }\nstatic const BobsAudioFilterVtable table = { .create = create, .process_interleaved_f32 = process, .save_state = save, .destroy = destroy };\nBOBS_PLUGIN_EXPORT uint32_t bobs_plugin_entry(const BobsPluginHost *host, BobsPluginExport *out) { (void)host; out->struct_size = EXPORT_SIZE; out->manifest.abi_version = EXPORT_ABI; out->manifest.kind_mask = EXPORT_KIND; out->audio_filter = &table; out->shutdown = finish; return 1; }\n"
+
+fn compile_export(directory: str, name: str, size: str, abi: str, kind: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let source = "$directory/export.c"
+    let library = "$directory/$name.dylib"
+    make_file(source, REFUSED_PLUGIN_SOURCE)
+    let build: Vec<str> = ["-Wall", "-Wextra", "-Werror", "-I", "host/include", "-DLIFECYCLE_LOG=\"$directory/$name.log\"", "-DEXPORT_SIZE=$size", "-DEXPORT_ABI=$abi", "-DEXPORT_KIND=$kind", "-dynamiclib", source.clone(), "-o", library.clone()]
+    run_clean("clang", build)
+    library
+}
+
+test "mac refuses plugins with a short export, a foreign abi or no audio filter kind" {
+    provide { Sys, MacHost, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
+            let full = "sizeof(*out)"
+            let current = "BOBS_PLUGIN_ABI_VERSION"
+            let audio = "BOBS_PLUG_AUDIO_FILTER"
+            let refusal = "not a loadable Bloody-OBS audio filter plugin"
+            assert open_plugin(compile_export(directory, "short", "8", current, audio)) == 0u64
+            assert last_error_is(refusal)
+            assert lifecycle_is("$directory/short.log", "")
+            assert open_plugin(compile_export(directory, "foreign", full, "99u", audio)) == 0u64
+            assert last_error_is(refusal)
+            assert lifecycle_is("$directory/foreign.log", "")
+            assert open_plugin(compile_export(directory, "video", full, current, "BOBS_PLUG_VIDEO_FILTER")) == 0u64
+            assert last_error_is(refusal)
+            assert lifecycle_is("$directory/video.log", "S")
+            let sound = open_plugin(compile_export(directory, "sound", full, current, audio))
+            assert sound != 0u64
+            let state = zero_bytes(64u64)
+            assert save_effect(sound, mut state) == 64u64
+            assert MacHost.measure_effect_state(sound, 0u64, 64u64) == 0u64
+            close_effect(sound)
             Sys.shutdown()
             discard_workspace(workspace)?
         }

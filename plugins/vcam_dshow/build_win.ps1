@@ -5,7 +5,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repository = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
-$library = Join-Path $OutputDirectory 'vcam_dshow.dll'
+$library = Join-Path $OutputDirectory 'bloody_vcam_dshow.dll'
 $arguments = @(
     '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-shared', '-fuse-ld=lld',
     '-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX', '-DUNICODE', '-D_UNICODE',

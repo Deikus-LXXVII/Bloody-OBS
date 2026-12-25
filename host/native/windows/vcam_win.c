@@ -138,7 +138,7 @@ static bool bh_vcam_current_user_only(SECURITY_ATTRIBUTES *security, BYTE *sid_s
         return false;
     }
     wchar_t rule[256];
-    swprintf(rule, 256, L"D:P(A;;GA;;;%ls)", sid);
+    swprintf(rule, 256, L"O:%lsD:P(A;;GA;;;%ls)", sid, sid);
     LocalFree(sid);
     memset(security, 0, sizeof(*security));
     security->nLength = sizeof(*security);
@@ -168,6 +168,12 @@ static bool bh_vcam_claim(BhVcamActive *active) {
     }
 }
 
+static uint64_t bh_vcam_next_generation(BhVcamActive *active, BhVcamRing *ring) {
+    uint64_t announced = atomic_load_explicit(&active->generation, memory_order_acquire);
+    uint64_t published = atomic_load_explicit(&ring->generation, memory_order_acquire);
+    return (announced > published ? announced : published) + 1u;
+}
+
 static bool bh_vcam_publish_secured(BhVcam *vcam, SECURITY_ATTRIBUTES *security, PSID current_user) {
     wchar_t ring_name[64];
     swprintf(ring_name, 64, BH_VCAM_RING_PREFIX L"%lu", (unsigned long)GetCurrentProcessId());
@@ -191,8 +197,10 @@ static bool bh_vcam_publish_secured(BhVcam *vcam, SECURITY_ATTRIBUTES *security,
         return false;
     }
     BhVcamRing *ring = vcam->ring;
+    uint64_t generation = bh_vcam_next_generation(vcam->active, ring);
     atomic_store_explicit(&ring->magic, 0u, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&ring->generation, generation, memory_order_relaxed);
     atomic_store_explicit(&ring->front, 0u, memory_order_relaxed);
     atomic_store_explicit(&ring->sequence, 0u, memory_order_relaxed);
     atomic_store_explicit(&ring->pts_ns[0], 0u, memory_order_relaxed);
@@ -204,6 +212,7 @@ static bool bh_vcam_publish_secured(BhVcam *vcam, SECURITY_ATTRIBUTES *security,
     ring->stride = vcam->stride;
     ring->buffer_bytes = vcam->buffer_bytes;
     atomic_store_explicit(&ring->magic, BH_VCAM_MAGIC, memory_order_release);
+    atomic_store_explicit(&vcam->active->generation, generation, memory_order_relaxed);
     vcam->active->version = BH_VCAM_VERSION;
     vcam->active->width = vcam->width;
     vcam->active->height = vcam->height;
@@ -259,13 +268,13 @@ static void bh_vcam_write(BhVcam *vcam, const D3D11_MAPPED_SUBRESOURCE *mapped, 
     BhVcamRing *ring = vcam->ring;
     uint32_t back = vcam->front ^ 1u;
     uint8_t *pixels = (uint8_t *)ring + sizeof(BhVcamRing) + (size_t)back * vcam->buffer_bytes;
-    atomic_store_explicit(&ring->sequence, vcam->sequence + 1u, memory_order_relaxed);
-    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&ring->sequence, vcam->sequence + 1u, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
     for (uint32_t row = 0; row < vcam->height; ++row) {
         memcpy(pixels + (size_t)row * vcam->stride, (const uint8_t *)mapped->pData + (size_t)row * mapped->RowPitch, vcam->stride);
     }
     atomic_store_explicit(&ring->pts_ns[back], pts_ns, memory_order_relaxed);
-    atomic_store_explicit(&ring->front, back, memory_order_relaxed);
+    atomic_store_explicit(&ring->front, back, memory_order_release);
     vcam->front = back;
     vcam->sequence += 2u;
     atomic_store_explicit(&ring->sequence, vcam->sequence, memory_order_release);

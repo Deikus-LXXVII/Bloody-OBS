@@ -83,8 +83,8 @@ static BhGifPlacement bh_gif_placement(IWICBitmapFrameDecode *frame) {
     return placement;
 }
 
-static HRESULT bh_image_pixels(IWICImagingFactory *factory, IWICBitmapFrameDecode *frame, uint8_t **pixels_out, uint32_t *width_out,
-                               uint32_t *height_out) {
+static HRESULT bh_image_pixels(IWICImagingFactory *factory, IWICBitmapFrameDecode *frame, uint64_t max_bytes, uint8_t **pixels_out,
+                               uint32_t *width_out, uint32_t *height_out) {
     IWICFormatConverter *converter = NULL;
     UINT width = 0u;
     UINT height = 0u;
@@ -100,11 +100,14 @@ static HRESULT bh_image_pixels(IWICImagingFactory *factory, IWICBitmapFrameDecod
                               height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)) {
         result = E_BOUNDS;
     }
+    uint64_t bytes = (uint64_t)width * height * 4u;
+    if (SUCCEEDED(result) && bytes > max_bytes) {
+        result = E_OUTOFMEMORY;
+    }
     uint8_t *pixels = NULL;
     if (SUCCEEDED(result)) {
-        size_t bytes = (size_t)width * height * 4u;
-        pixels = (uint8_t *)malloc(bytes);
-        result = pixels != NULL && bytes <= UINT_MAX
+        pixels = (uint8_t *)malloc((size_t)bytes);
+        result = pixels != NULL
                      ? IWICFormatConverter_CopyPixels(converter, NULL, width * 4u, (UINT)bytes, pixels)
                      : E_OUTOFMEMORY;
     }
@@ -129,7 +132,11 @@ static HRESULT bh_gif_canvas_open(IWICBitmapDecoder *decoder, BhGifCanvas *canva
         canvas->height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
         return E_BOUNDS;
     }
-    canvas->bytes = (size_t)canvas->width * canvas->height * 4u;
+    uint64_t bytes = (uint64_t)canvas->width * canvas->height * 4u;
+    if (bytes > BH_ANIMATION_MAX_BYTES) {
+        return E_OUTOFMEMORY;
+    }
+    canvas->bytes = (size_t)bytes;
     canvas->pixels = (uint8_t *)calloc(1, canvas->bytes);
     return canvas->pixels != NULL ? S_OK : E_OUTOFMEMORY;
 }
@@ -137,6 +144,11 @@ static HRESULT bh_gif_canvas_open(IWICBitmapDecoder *decoder, BhGifCanvas *canva
 static void bh_gif_canvas_close(BhGifCanvas *canvas) {
     free(canvas->pixels);
     free(canvas->before_frame);
+}
+
+static bool bh_gif_affords(const BhGifCanvas *canvas, const BhGifPlacement *placement, uint32_t frames) {
+    bool needs_scratch = canvas->before_frame != NULL || placement->disposal == BH_GIF_DISPOSE_PREVIOUS;
+    return ((uint64_t)frames + (needs_scratch ? 1u : 0u)) * canvas->bytes <= BH_ANIMATION_MAX_BYTES;
 }
 
 static HRESULT bh_gif_remember(BhGifCanvas *canvas) {
@@ -205,7 +217,9 @@ static HRESULT bh_gif_add_frame(IWICImagingFactory *factory, IWICBitmapDecoder *
     HRESULT result = IWICBitmapDecoder_GetFrame(decoder, index, &frame);
     if (SUCCEEDED(result)) {
         placement = bh_gif_placement(frame);
-        result = bh_image_pixels(factory, frame, &pixels, &width, &height);
+        result = bh_gif_affords(canvas, &placement, index + 1u)
+                     ? bh_image_pixels(factory, frame, BH_ANIMATION_MAX_BYTES, &pixels, &width, &height)
+                     : E_OUTOFMEMORY;
     }
     if (SUCCEEDED(result) && placement.disposal == BH_GIF_DISPOSE_PREVIOUS) {
         result = bh_gif_remember(canvas);
@@ -232,9 +246,7 @@ static HRESULT bh_gif_decode(IWICImagingFactory *factory, IWICBitmapDecoder *dec
         result = bh_gif_canvas_open(decoder, &canvas);
     }
     if (SUCCEEDED(result)) {
-        uint64_t affordable = BH_ANIMATION_MAX_BYTES / canvas.bytes;
-        uint32_t limit = affordable == 0u ? 1u : affordable < BH_ANIMATION_MAX_FRAMES ? (uint32_t)affordable : BH_ANIMATION_MAX_FRAMES;
-        uint32_t wanted = available < limit ? available : limit;
+        uint32_t wanted = available < BH_ANIMATION_MAX_FRAMES ? available : BH_ANIMATION_MAX_FRAMES;
         animation->width = canvas.width;
         animation->height = canvas.height;
         animation->frames = (BhAnimationFrame *)calloc(wanted > 0u ? wanted : 1u, sizeof(BhAnimationFrame));
@@ -257,8 +269,28 @@ static HRESULT bh_gif_decode(IWICImagingFactory *factory, IWICBitmapDecoder *dec
     return FAILED(result) ? result : WINCODEC_ERR_FRAMEMISSING;
 }
 
-static bool bh_image_show_locked(BhImage *image, uint32_t index, uint64_t now) {
-    const BhAnimation *animation = &image->animation;
+static bool bh_image_fit_publisher(BhPublisher *publisher, uint32_t width, uint32_t height) {
+    AcquireSRWLockExclusive(&publisher->lock);
+    bool fits = publisher->texture != 0u && publisher->width == width && publisher->height == height;
+    if (!fits && !publisher->retired) {
+        uint64_t texture = bh_gfx_add_texture(BH_GFX_TEXTURE, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, NULL, publisher->flags);
+        if (texture != 0u) {
+            bh_common_mailbox_clear(publisher->slot);
+            bh_gfx_release(publisher->texture);
+            publisher->texture = texture;
+            publisher->width = width;
+            publisher->height = height;
+            fits = true;
+        }
+    }
+    ReleaseSRWLockExclusive(&publisher->lock);
+    return fits;
+}
+
+static bool bh_image_show_locked(BhImage *image, const BhAnimation *animation, uint32_t index, uint64_t now) {
+    if (!bh_image_fit_publisher(&image->publisher, animation->width, animation->height)) {
+        return false;
+    }
     ID3D11Texture2D *target = bh_publisher_begin(&image->publisher, animation->width, animation->height);
     if (target == NULL) {
         return false;
@@ -272,16 +304,19 @@ static bool bh_image_show_locked(BhImage *image, uint32_t index, uint64_t now) {
 static bool bh_image_play(BhImage *image, BhAnimation *animation) {
     uint64_t now = bh_now_ns();
     AcquireSRWLockExclusive(&image->playback);
-    BhAnimation replaced = image->animation;
-    image->animation = *animation;
-    image->started_ns = now;
-    image->paused_at_ns = image->paused_at_ns != 0u ? now : 0u;
-    bool shown = bh_image_show_locked(image, 0u, now);
-    if (image->animation.count == 1u) {
-        bh_animation_free(&image->animation);
+    bool shown = bh_image_show_locked(image, animation, 0u, now);
+    if (shown) {
+        BhAnimation replaced = image->animation;
+        image->animation = *animation;
+        *animation = replaced;
+        image->started_ns = now;
+        image->paused_at_ns = image->paused_at_ns != 0u ? now : 0u;
+        if (image->animation.count == 1u) {
+            bh_animation_free(&image->animation);
+        }
     }
     ReleaseSRWLockExclusive(&image->playback);
-    bh_animation_free(&replaced);
+    bh_animation_free(animation);
     return shown;
 }
 
@@ -292,12 +327,16 @@ static HRESULT bh_image_load_still(BhImage *image, IWICImagingFactory *factory, 
     uint32_t height = 0u;
     HRESULT result = IWICBitmapDecoder_GetFrame(decoder, 0, &frame);
     if (SUCCEEDED(result)) {
-        result = bh_image_pixels(factory, frame, &pixels, &width, &height);
+        result = bh_image_pixels(factory, frame, UINT_MAX, &pixels, &width, &height);
     }
     if (SUCCEEDED(result)) {
         AcquireSRWLockExclusive(&image->playback);
-        bh_animation_free(&image->animation);
-        result = bh_publisher_pixels(&image->publisher, pixels, width * 4u, width, height) ? S_OK : E_FAIL;
+        bool shown = bh_image_fit_publisher(&image->publisher, width, height) &&
+                     bh_publisher_pixels(&image->publisher, pixels, width * 4u, width, height);
+        if (shown) {
+            bh_animation_free(&image->animation);
+        }
+        result = shown ? S_OK : E_FAIL;
         ReleaseSRWLockExclusive(&image->playback);
     }
     free(pixels);
@@ -367,7 +406,7 @@ static void bh_image_poll(void *impl) {
     if (image->animation.count > 1u && image->paused_at_ns == 0u && now > image->started_ns) {
         uint32_t due = bh_image_frame_due(image, now);
         if (due != image->shown) {
-            bh_image_show_locked(image, due, now);
+            bh_image_show_locked(image, &image->animation, due, now);
         }
     }
     ReleaseSRWLockExclusive(&image->playback);

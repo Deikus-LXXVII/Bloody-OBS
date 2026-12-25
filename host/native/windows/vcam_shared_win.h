@@ -29,6 +29,7 @@ typedef struct BhVcamActive {
     uint32_t width;
     uint32_t height;
     uint32_t format;
+    BhVcamAtomic64 generation;
 } BhVcamActive;
 
 typedef struct BhVcamRing {
@@ -42,14 +43,16 @@ typedef struct BhVcamRing {
     BhVcamAtomic32 front;
     BhVcamAtomic64 sequence;
     BhVcamAtomic64 pts_ns[2];
-    uint64_t reserved;
+    BhVcamAtomic64 generation;
 } BhVcamRing;
 
-static_assert(sizeof(BhVcamActive) == 24, "BhVcamActive: size");
+static_assert(sizeof(BhVcamActive) == 32, "BhVcamActive: size");
 static_assert(offsetof(BhVcamActive, process) == 8, "BhVcamActive: process");
+static_assert(offsetof(BhVcamActive, generation) == 24, "BhVcamActive: generation");
 static_assert(sizeof(BhVcamRing) == 64, "BhVcamRing: size");
 static_assert(offsetof(BhVcamRing, front) == 28, "BhVcamRing: front");
 static_assert(offsetof(BhVcamRing, sequence) == 32, "BhVcamRing: sequence");
 static_assert(offsetof(BhVcamRing, pts_ns) == 40, "BhVcamRing: pts_ns");
+static_assert(offsetof(BhVcamRing, generation) == 56, "BhVcamRing: generation");
 
 #endif

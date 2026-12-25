@@ -69,6 +69,14 @@ static void bh_mac_plugin_log(void *context, uint32_t level, const char *message
     }
 }
 
+static bool bh_mac_plugin_refuse(void *image) {
+    if (image != NULL) {
+        dlclose(image);
+    }
+    bh_common_set_error("not a loadable Bloody-OBS audio filter plugin");
+    return false;
+}
+
 static bool bh_mac_plugin_load(BhMacPluginLibrary *library) {
     static const BobsPluginHost host = {
         .struct_size = sizeof(BobsPluginHost),
@@ -80,18 +88,18 @@ static bool bh_mac_plugin_load(BhMacPluginLibrary *library) {
     BobsPluginEntryFn entry = image != NULL ? (BobsPluginEntryFn)dlsym(image, BOBS_PLUGIN_ENTRY_SYMBOL) : NULL;
     library->image = image;
     library->exported.struct_size = sizeof(library->exported);
-    bool entered = entry != NULL && entry(&host, &library->exported) != 0u;
-    const BobsAudioFilterVtable *filter = entered ? library->exported.audio_filter : NULL;
-    if (!entered || library->exported.manifest.abi_version != BOBS_PLUGIN_ABI_VERSION || filter == NULL
+    if (entry == NULL || entry(&host, &library->exported) == 0u
+        || library->exported.struct_size < sizeof(BobsPluginExport)
+        || library->exported.manifest.abi_version != BOBS_PLUGIN_ABI_VERSION) {
+        return bh_mac_plugin_refuse(image);
+    }
+    const BobsAudioFilterVtable *filter = library->exported.audio_filter;
+    if ((library->exported.manifest.kind_mask & BOBS_PLUG_AUDIO_FILTER) == 0u || filter == NULL
         || filter->create == NULL || filter->process_interleaved_f32 == NULL || filter->destroy == NULL) {
-        if (entered && library->exported.shutdown != NULL) {
+        if (library->exported.shutdown != NULL) {
             library->exported.shutdown();
         }
-        if (image != NULL) {
-            dlclose(image);
-        }
-        bh_common_set_error("not a loadable Bloody-OBS audio filter plugin");
-        return false;
+        return bh_mac_plugin_refuse(image);
     }
     return true;
 }
@@ -450,7 +458,7 @@ uint64_t bh_fx_save_state(uint64_t handle, uint8_t *out, size_t cap) {
             }
             if (effect->unit == NULL) {
                 const BobsAudioFilterVtable *table = effect->library->exported.audio_filter;
-                return table->save_state != NULL ? table->save_state(effect->filter, out, cap) : 0u;
+                return table->save_state != NULL ? table->save_state(effect->filter, out, out != NULL ? cap : 0u) : 0u;
             }
             CFPropertyListRef state = NULL;
             UInt32 size = sizeof(state);

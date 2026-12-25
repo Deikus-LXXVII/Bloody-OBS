@@ -227,6 +227,8 @@ static uint32_t bh_web_load_servo(const uint8_t *path, size_t len) {
 #define BH_WV2_QUEUE_TIMEOUT_MS 1000u
 #define BH_WV2_PAINT_CALLBACK_TIMEOUT_MS 2000u
 #define BH_WV2_PAINT_FRAME_TIMEOUT_MS 500u
+#define BH_WV2_SETTLED_OPACITY 1.0f
+#define BH_WV2_RECOMPOSE_OPACITY 0.9999f
 #define BH_ASYNC_STATUS_STARTED 0
 #define BH_WV2_DEFAULT_FPS 30u
 #define BH_WV2_MAX_FPS 60u
@@ -257,6 +259,7 @@ static uint32_t bh_web_load_servo(const uint8_t *path, size_t len) {
 #define BH_SLOT_NAVIGATION_ARGS_GET_IS_SUCCESS 3u
 #define BH_SLOT_COMPOSITOR_CREATE_CONTAINER_VISUAL 9u
 #define BH_SLOT_VISUAL_PUT_IS_VISIBLE 19u
+#define BH_SLOT_VISUAL_PUT_OPACITY 23u
 #define BH_SLOT_VISUAL_PUT_SIZE 36u
 #define BH_SLOT_CAPTURE_STATICS_CREATE_FROM_VISUAL 6u
 #define BH_SLOT_CLOSABLE_CLOSE 6u
@@ -314,6 +317,7 @@ typedef HRESULT(STDMETHODCALLTYPE *BhMethod)(void *self);
 typedef HRESULT(STDMETHODCALLTYPE *BhMethodBool)(void *self, BOOL value);
 typedef HRESULT(STDMETHODCALLTYPE *BhMethodByte)(void *self, BYTE value);
 typedef HRESULT(STDMETHODCALLTYPE *BhMethodInt)(void *self, int value);
+typedef HRESULT(STDMETHODCALLTYPE *BhMethodFloat)(void *self, float value);
 typedef HRESULT(STDMETHODCALLTYPE *BhMethodDouble)(void *self, double value);
 typedef HRESULT(STDMETHODCALLTYPE *BhMethodGet)(void *self, void **out);
 typedef HRESULT(STDMETHODCALLTYPE *BhMethodGetBool)(void *self, BOOL *out);
@@ -498,13 +502,13 @@ static HRESULT STDMETHODCALLTYPE bh_wv2_completed(BhWv2Handler *handler, HRESULT
 static void bh_wv2_apply_css(const BhWv2View *view);
 static void bh_wv2_request_paint(BhWv2View *view);
 static void bh_wv2_forget_paint(BhWv2View *view);
+static void bh_wv2_await_painted_frame(BhWv2View *view);
 
 static HRESULT STDMETHODCALLTYPE bh_wv2_painted(BhWv2Handler *handler, HRESULT status, PCWSTR evaluation) {
     BhWv2View *view = handler->view;
     if (SUCCEEDED(status) && evaluation != NULL && wcsstr(evaluation, L"\"exceptionDetails\"") == NULL && !view->closing &&
         view->paint == BH_WV2_PAINT_AWAITS_CALLBACK && handler->navigation == view->navigation) {
-        view->paint = BH_WV2_PAINT_AWAITS_FRAME;
-        view->paint_deadline_ms = GetTickCount64() + BH_WV2_PAINT_FRAME_TIMEOUT_MS;
+        bh_wv2_await_painted_frame(view);
     }
     return S_OK;
 }
@@ -866,8 +870,9 @@ static void bh_wv2_apply_css(const BhWv2View *view) {
     free(script);
 }
 
-static void bh_wv2_devtools(const BhWv2View *view, const wchar_t *method, const wchar_t *parameters, BhWv2Handler *handler) {
-    ((BhMethodDevTools)bh_com_method(view->webview, BH_SLOT_WEBVIEW_CALL_DEVTOOLS))(view->webview, method, parameters, handler);
+static HRESULT bh_wv2_devtools(const BhWv2View *view, const wchar_t *method, const wchar_t *parameters, BhWv2Handler *handler) {
+    return ((BhMethodDevTools)bh_com_method(view->webview, BH_SLOT_WEBVIEW_CALL_DEVTOOLS))(view->webview, method, parameters,
+                                                                                          handler);
 }
 
 static void bh_wv2_forget_paint(BhWv2View *view) {
@@ -875,17 +880,34 @@ static void bh_wv2_forget_paint(BhWv2View *view) {
     view->paint = BH_WV2_PAINT_SETTLED;
 }
 
+static void bh_wv2_set_opacity(const BhWv2View *view, float opacity) {
+    ((BhMethodFloat)bh_com_method(view->visual, BH_SLOT_VISUAL_PUT_OPACITY))(view->visual, opacity);
+}
+
+static void bh_wv2_await_painted_frame(BhWv2View *view) {
+    bh_wv2_poll_frames(view);
+    bh_wv2_set_opacity(view, BH_WV2_RECOMPOSE_OPACITY);
+    view->paint = BH_WV2_PAINT_AWAITS_FRAME;
+    view->paint_deadline_ms = GetTickCount64() + BH_WV2_PAINT_FRAME_TIMEOUT_MS;
+}
+
 static void bh_wv2_request_paint(BhWv2View *view) {
+    bh_wv2_set_opacity(view, BH_WV2_SETTLED_OPACITY);
     view->navigation += 1u;
     view->paint = BH_WV2_PAINT_AWAITS_CALLBACK;
     view->paint_deadline_ms = GetTickCount64() + BH_WV2_PAINT_CALLBACK_TIMEOUT_MS;
     BhWv2Handler *handler = bh_wv2_handler(&bh_wv2_painted_table, &bh_iid_devtools_completed, view);
+    HRESULT requested = E_OUTOFMEMORY;
     if (handler != NULL) {
-        bh_wv2_devtools(view, L"Runtime.evaluate",
-                        L"{\"expression\":\"new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(1))))\","
-                        L"\"awaitPromise\":true,\"returnByValue\":true}",
-                        handler);
+        requested = bh_wv2_devtools(
+            view, L"Runtime.evaluate",
+            L"{\"expression\":\"new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(1))))\","
+            L"\"awaitPromise\":true,\"returnByValue\":true}",
+            handler);
         bh_wv2_handler_release(handler);
+    }
+    if (FAILED(requested)) {
+        bh_wv2_await_painted_frame(view);
     }
 }
 
@@ -896,6 +918,7 @@ static void bh_wv2_settle_paint(BhWv2View *view, bool copied_frame) {
     bool presented = view->paint == BH_WV2_PAINT_AWAITS_FRAME && copied_frame;
     if (presented || GetTickCount64() >= view->paint_deadline_ms) {
         view->paint = BH_WV2_PAINT_SETTLED;
+        bh_wv2_set_opacity(view, BH_WV2_SETTLED_OPACITY);
         bh_wv2_emit(view, BH_WEB_STATE_READY);
     }
 }
