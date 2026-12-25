@@ -1,0 +1,143 @@
+namespace bobs.mux;
+
+priv const ENHANCED_HEADER_FLAG: u8 = 0x80u8
+priv const ENHANCED_SEQUENCE_START: u8 = 0u8
+priv const ENHANCED_CODED_FRAMES: u8 = 1u8
+priv const FLV_FRAME_KEY: u8 = 1u8
+priv const FLV_FRAME_INTER: u8 = 2u8
+priv const HLS_MIN_LIVE_SEGMENTS: u64 = 3u64
+priv const NANOS_PER_MILLISECOND: i64 = 1_000_000i64
+
+priv fn enhanced_fourcc(codec: VideoCodec) -> str {
+    match codec {
+        .H264 => "avc1"
+        .Hevc => "hvc1"
+        .Av1 => "av01"
+    }
+}
+
+priv fn enhanced_fourcc_value(fourcc: str) -> u32 {
+    let value: u32 = 0u32
+    for index in 0u64..fourcc.len() {
+        value = (value << 8u32) | fourcc.byte(index).to_u32()
+    }
+    value
+}
+
+priv fn push_enhanced_header(mut body: std.bytes.Bytes, frame_type: u8, packet_type: u8, codec: VideoCodec) {
+    body.push_byte(ENHANCED_HEADER_FLAG | (frame_type << 4u8) | packet_type)
+    body.push_str(enhanced_fourcc(codec))
+}
+
+priv fn push_sequence_start_header(mut body: std.bytes.Bytes, codec: VideoCodec) {
+    if codec == VideoCodec.H264 {
+        body.push_byte(0x17u8)
+        body.push_byte(0u8)
+        body.push_u24_be(0u32)
+    } else {
+        push_enhanced_header(mut body, FLV_FRAME_KEY, ENHANCED_SEQUENCE_START, codec)
+    }
+}
+
+priv fn push_coded_frame_header(mut body: std.bytes.Bytes, codec: VideoCodec, keyframe: bool, composition_ms: i32) {
+    let composition = composition_ms.to_u32() & 0xff_ffffu32
+    let frame_type = if keyframe { FLV_FRAME_KEY } else { FLV_FRAME_INTER }
+    match codec {
+        .H264 => {
+            body.push_byte((frame_type << 4u8) | 7u8)
+            body.push_byte(1u8)
+            body.push_u24_be(composition)
+        }
+        .Hevc => {
+            push_enhanced_header(mut body, frame_type, ENHANCED_CODED_FRAMES, codec)
+            body.push_u24_be(composition)
+        }
+        .Av1 => push_enhanced_header(mut body, frame_type, ENHANCED_CODED_FRAMES, codec)
+    }
+}
+
+pub struct HlsSegment {
+    pub uri: str
+    pub duration_ns: i64
+}
+
+pub struct HlsPlaylist {
+    priv init_uri: str
+    priv target_seconds: u64
+    priv window: u64 = 0u64
+    priv segments: Vec<HlsSegment> = []
+    priv media_sequence: u64 = 0u64
+    priv ended: bool = false
+}
+
+pub fn HlsPlaylist.event(move init_uri: str, target_seconds: u32) -> HlsPlaylist {
+    HlsPlaylist { init_uri, target_seconds: target_seconds.to_u64() }
+}
+
+pub fn HlsPlaylist.live(move init_uri: str, target_seconds: u32, window: u64) -> HlsPlaylist {
+    HlsPlaylist { init_uri, target_seconds: target_seconds.to_u64(), window: std.num.max(window, HLS_MIN_LIVE_SEGMENTS) }
+}
+
+priv fn rounded_milliseconds(duration_ns: i64) -> u64 {
+    if duration_ns <= 0i64 {
+        return 0u64
+    }
+    ((duration_ns + NANOS_PER_MILLISECOND / 2i64) / NANOS_PER_MILLISECOND).to_u64()
+}
+
+pub fn HlsPlaylist.add_segment(mut playlist: HlsPlaylist, move uri: str, duration_ns: i64) -> Option<str> {
+    if playlist.ended {
+        return Option<str>.None
+    }
+    let rounded_seconds = (rounded_milliseconds(duration_ns) + 500u64) / 1_000u64
+    playlist.target_seconds = std.num.max(playlist.target_seconds, rounded_seconds)
+    playlist.segments.push(HlsSegment { uri, duration_ns })
+    if playlist.window == 0u64 || playlist.segments.len() <= playlist.window {
+        return Option<str>.None
+    }
+    let kept: Vec<HlsSegment> = []
+    for index in 1u64..playlist.segments.len() {
+        kept.push(HlsSegment { uri: playlist.segments[index].uri.clone(), duration_ns: playlist.segments[index].duration_ns })
+    }
+    let expired = playlist.segments[0u64].uri.clone()
+    playlist.segments = move kept
+    playlist.media_sequence += 1u64
+    Option<str>.Some(move expired)
+}
+
+pub fn HlsPlaylist.finish(mut playlist: HlsPlaylist) {
+    playlist.ended = true
+}
+
+priv fn playlist_seconds(duration_ns: i64) -> str {
+    let milliseconds = rounded_milliseconds(duration_ns)
+    let fraction = milliseconds % 1_000u64
+    let padding = if fraction < 10u64 { "00" } else if fraction < 100u64 { "0" } else { "" }
+    "${milliseconds / 1_000u64}.$padding$fraction"
+}
+
+pub fn HlsPlaylist.render(playlist: HlsPlaylist) -> str {
+    let text = std.bytes.Bytes.new()
+    text.push_str("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:")
+    text.push_u64(playlist.target_seconds)
+    text.push_str("\n#EXT-X-MEDIA-SEQUENCE:")
+    text.push_u64(playlist.media_sequence)
+    text.push_str("\n")
+    if playlist.window == 0u64 {
+        text.push_str("#EXT-X-PLAYLIST-TYPE:EVENT\n")
+    }
+    text.push_str("#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"")
+    text.push_str(playlist.init_uri)
+    text.push_str("\"\n")
+    for segment in playlist.segments {
+        text.push_str("#EXTINF:")
+        text.push_str(playlist_seconds(segment.duration_ns))
+        text.push_str(",\n")
+        text.push_str(segment.uri)
+        text.push_str("\n")
+    }
+    if playlist.ended {
+        text.push_str("#EXT-X-ENDLIST\n")
+    }
+    text.to_str() ?? ""
+}
