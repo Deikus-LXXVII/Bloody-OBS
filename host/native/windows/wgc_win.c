@@ -5,6 +5,9 @@
 #define BH_WGC_BUFFERS 2
 #define BH_WGC_PIXEL_FORMAT_BGRA8 87
 
+#define BH_WGC_RETRY_NS 250000000ull
+#define BH_WGC_BACKOFF_LIMIT_NS 8000000000ull
+
 #define BH_SLOT_FRAME_POOL_STATICS_CREATE_FREE_THREADED 6u
 #define BH_SLOT_FRAME_POOL_TRY_GET_NEXT_FRAME 7u
 #define BH_SLOT_FRAME_POOL_CREATE_CAPTURE_SESSION 10u
@@ -12,7 +15,9 @@
 #define BH_SLOT_FRAME_GET_CONTENT_SIZE 8u
 #define BH_SLOT_ITEM_GET_SIZE 7u
 #define BH_SLOT_INTEROP_CREATE_FOR_WINDOW 3u
+#define BH_SLOT_INTEROP_CREATE_FOR_MONITOR 4u
 #define BH_SLOT_SESSION_START_CAPTURE 6u
+#define BH_SLOT_SESSION2_PUT_CURSOR_ENABLED 7u
 #define BH_SLOT_SESSION3_PUT_BORDER_REQUIRED 7u
 #define BH_SLOT_CLOSABLE_CLOSE 6u
 #define BH_SLOT_DXGI_ACCESS_GET_INTERFACE 3u
@@ -20,6 +25,7 @@
 static const GUID bh_iid_item_interop = {0x3628e81b, 0x3cac, 0x4c60, {0xb7, 0xf4, 0x23, 0xce, 0x0e, 0x0c, 0x33, 0x56}};
 static const GUID bh_iid_capture_item = {0x79c3f95b, 0x31f7, 0x4ec2, {0xa4, 0x64, 0x63, 0x2e, 0xf5, 0xd3, 0x07, 0x60}};
 static const GUID bh_iid_frame_pool_statics2 = {0x589b103f, 0x6bbc, 0x5df5, {0xa9, 0x91, 0x02, 0xe2, 0x8b, 0x3b, 0x66, 0xd5}};
+static const GUID bh_iid_session2 = {0x2c39ae40, 0x7d2e, 0x5044, {0x80, 0x4e, 0x8b, 0x67, 0x99, 0xd4, 0xcf, 0x9e}};
 static const GUID bh_iid_session3 = {0xf2cdd966, 0x22ae, 0x5ea1, {0x95, 0x96, 0x3a, 0x28, 0x93, 0x44, 0xc3, 0xbe}};
 static const GUID bh_iid_closable = {0x30d5a829, 0x7fa4, 0x4026, {0x83, 0xbb, 0xd7, 0x5b, 0xae, 0x4e, 0xa9, 0x9e}};
 static const GUID bh_iid_winrt_device = {0xa37624ab, 0x8d5f, 0x4650, {0x9d, 0x3e, 0x9e, 0xae, 0x3d, 0x9b, 0xc6, 0x70}};
@@ -35,6 +41,7 @@ typedef HRESULT(STDMETHODCALLTYPE *BhWgcGet)(void *self, void **out);
 typedef HRESULT(STDMETHODCALLTYPE *BhWgcGetSize)(void *self, BhSizeInt32 *out);
 typedef HRESULT(STDMETHODCALLTYPE *BhWgcPutByte)(void *self, BYTE value);
 typedef HRESULT(STDMETHODCALLTYPE *BhWgcCreateForWindow)(void *self, HWND window, REFIID iid, void **item);
+typedef HRESULT(STDMETHODCALLTYPE *BhWgcCreateForMonitor)(void *self, HMONITOR monitor, REFIID iid, void **item);
 typedef HRESULT(STDMETHODCALLTYPE *BhWgcCreatePool)(void *self, void *device, int format, INT32 buffers, BhSizeInt32 size,
                                                      void **pool);
 typedef HRESULT(STDMETHODCALLTYPE *BhWgcCreateSession)(void *self, void *item, void **session);
@@ -120,6 +127,17 @@ HRESULT bh_wgc_item_for_window(HWND window, void **item) {
     return result;
 }
 
+HRESULT bh_wgc_item_for_monitor(HMONITOR monitor, void **item) {
+    void *interop = NULL;
+    HRESULT result = bh_winrt_factory(L"Windows.Graphics.Capture.GraphicsCaptureItem", &bh_iid_item_interop, &interop);
+    if (SUCCEEDED(result)) {
+        result = ((BhWgcCreateForMonitor)bh_wgc_method(interop, BH_SLOT_INTEROP_CREATE_FOR_MONITOR))(interop, monitor,
+                                                                                                &bh_iid_capture_item, item);
+    }
+    bh_wgc_release(&interop);
+    return result;
+}
+
 static HRESULT bh_wgc_winrt_device(ID3D11Device *device, void **winrt_device) {
     const BhWgcRuntime *runtime = bh_wgc_runtime();
     if (runtime == NULL) {
@@ -139,7 +157,15 @@ static HRESULT bh_wgc_winrt_device(ID3D11Device *device, void **winrt_device) {
     return result;
 }
 
-HRESULT bh_wgc_start(BhWgc *capture, ID3D11Device *device) {
+static void bh_wgc_session_option(const BhWgc *capture, const GUID *iid, uint32_t slot, bool enabled) {
+    void *options = NULL;
+    if (SUCCEEDED(bh_wgc_query(capture->session, iid, &options))) {
+        ((BhWgcPutByte)bh_wgc_method(options, slot))(options, enabled ? 1u : 0u);
+        bh_wgc_release(&options);
+    }
+}
+
+HRESULT bh_wgc_start(BhWgc *capture, ID3D11Device *device, bool show_cursor) {
     HRESULT result = S_OK;
     if (capture->size.width <= 0 || capture->size.height <= 0) {
         result = ((BhWgcGetSize)bh_wgc_method(capture->item, BH_SLOT_ITEM_GET_SIZE))(capture->item, &capture->size);
@@ -163,12 +189,9 @@ HRESULT bh_wgc_start(BhWgc *capture, ID3D11Device *device) {
         result = ((BhWgcCreateSession)bh_wgc_method(capture->pool, BH_SLOT_FRAME_POOL_CREATE_CAPTURE_SESSION))(
             capture->pool, capture->item, &capture->session);
     }
-    void *borderless = NULL;
-    if (SUCCEEDED(result) && SUCCEEDED(bh_wgc_query(capture->session, &bh_iid_session3, &borderless))) {
-        ((BhWgcPutByte)bh_wgc_method(borderless, BH_SLOT_SESSION3_PUT_BORDER_REQUIRED))(borderless, 0u);
-        bh_wgc_release(&borderless);
-    }
     if (SUCCEEDED(result)) {
+        bh_wgc_session_option(capture, &bh_iid_session2, BH_SLOT_SESSION2_PUT_CURSOR_ENABLED, show_cursor);
+        bh_wgc_session_option(capture, &bh_iid_session3, BH_SLOT_SESSION3_PUT_BORDER_REQUIRED, false);
         result = ((BhWgcCall)bh_wgc_method(capture->session, BH_SLOT_SESSION_START_CAPTURE))(capture->session);
     }
     return result;
@@ -215,4 +238,26 @@ void bh_wgc_stop(BhWgc *capture) {
     bh_wgc_release(&capture->item);
     bh_wgc_release(&capture->device);
     memset(capture, 0, sizeof(*capture));
+}
+
+bool bh_wgc_resized(const BhWgc *capture, BhSizeInt32 content) {
+    return content.width > 0 && content.height > 0 &&
+           (content.width != capture->size.width || content.height != capture->size.height);
+}
+
+bool bh_wgc_retry_due(const BhWgcRetry *retry) {
+    return bh_now_ns() >= retry->at_ns;
+}
+
+bool bh_wgc_settle(BhWgc *capture, BhWgcRetry *retry, HRESULT result) {
+    if (SUCCEEDED(result)) {
+        *retry = (BhWgcRetry){0};
+        return true;
+    }
+    bh_wgc_stop(capture);
+    bh_win_fail("graphics capture", result);
+    uint64_t backoff_ns = retry->backoff_ns != 0u ? retry->backoff_ns * 2u : BH_WGC_RETRY_NS;
+    retry->backoff_ns = backoff_ns < BH_WGC_BACKOFF_LIMIT_NS ? backoff_ns : BH_WGC_BACKOFF_LIMIT_NS;
+    retry->at_ns = bh_now_ns() + retry->backoff_ns;
+    return false;
 }

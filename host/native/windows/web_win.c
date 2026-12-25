@@ -369,6 +369,7 @@ typedef struct BhWv2View {
     BhWv2Paint paint;
     uint64_t navigation;
     ULONGLONG paint_deadline_ms;
+    BhWgcRetry capture_retry;
     BhRegistrationToken navigation_token;
     BhRegistrationToken process_token;
     ID3D11Device *device;
@@ -758,12 +759,7 @@ static bool bh_wv2_configure(BhWv2View *view) {
     return bh_wv2_step(view, "event subscription", result);
 }
 
-static bool bh_wv2_start_capture(BhWv2View *view) {
-    view->texture = bh_gfx_add_texture(BH_GFX_TEXTURE, view->width, view->height, DXGI_FORMAT_B8G8R8A8_UNORM, NULL,
-                                       BH_TEXTURE_PREMULTIPLIED);
-    if (view->texture == 0u) {
-        return bh_wv2_step(view, "web texture", E_OUTOFMEMORY);
-    }
+static HRESULT bh_wv2_open_capture(BhWv2View *view) {
     void *statics = NULL;
     HRESULT result = bh_winrt_factory(L"Windows.Graphics.Capture.GraphicsCaptureItem", &bh_iid_capture_item_statics, &statics);
     if (SUCCEEDED(result)) {
@@ -773,9 +769,27 @@ static bool bh_wv2_start_capture(BhWv2View *view) {
     bh_com_release(&statics);
     if (SUCCEEDED(result)) {
         view->capture.size = (BhSizeInt32){(INT32)view->width, (INT32)view->height};
-        result = bh_wgc_start(&view->capture, view->device);
+        result = bh_wgc_start(&view->capture, view->device, false);
     }
-    return bh_wv2_step(view, "graphics capture", result);
+    return result;
+}
+
+static bool bh_wv2_start_capture(BhWv2View *view) {
+    view->texture = bh_gfx_add_texture(BH_GFX_TEXTURE, view->width, view->height, DXGI_FORMAT_B8G8R8A8_UNORM, NULL,
+                                       BH_TEXTURE_PREMULTIPLIED);
+    if (view->texture == 0u) {
+        return bh_wv2_step(view, "web texture", E_OUTOFMEMORY);
+    }
+    return bh_wv2_step(view, "graphics capture", bh_wv2_open_capture(view));
+}
+
+static bool bh_wv2_capturing(BhWv2View *view) {
+    if (view->suspended) {
+        return false;
+    }
+    return view->capture.session != NULL ||
+           (bh_wgc_retry_due(&view->capture_retry) &&
+            bh_wgc_settle(&view->capture, &view->capture_retry, bh_wv2_open_capture(view)));
 }
 
 static bool bh_wv2_copy_frame(BhWv2View *view, void *frame) {
@@ -806,8 +820,11 @@ static bool bh_wv2_copy_frame(BhWv2View *view, void *frame) {
 }
 
 static bool bh_wv2_poll_frames(BhWv2View *view) {
+    if (!bh_wv2_capturing(view)) {
+        return false;
+    }
     void *latest = bh_wgc_latest_frame(&view->capture);
-    bool copied = latest != NULL && !view->suspended && bh_wv2_copy_frame(view, latest);
+    bool copied = latest != NULL && bh_wv2_copy_frame(view, latest);
     bh_wgc_close_frame(&latest);
     return copied;
 }
@@ -1025,9 +1042,13 @@ static void bh_wv2_apply(BhWv2View *view, BhWv2Command *command) {
             ((BhMethodBool)bh_com_method(view->controller, BH_SLOT_CONTROLLER_PUT_IS_VISIBLE))(view->controller,
                                                                                               !view->suspended);
             if (view->suspended) {
+                bh_wgc_stop(&view->capture);
                 bh_wv2_emit(view, BH_WEB_STATE_SUSPENDED);
-            } else if (view->paint != BH_WV2_PAINT_SETTLED) {
-                bh_wv2_request_paint(view);
+            } else {
+                bh_wv2_capturing(view);
+                if (view->paint != BH_WV2_PAINT_SETTLED) {
+                    bh_wv2_request_paint(view);
+                }
             }
             break;
         case BH_WEB_CMD_PROBE_ALPHA:
