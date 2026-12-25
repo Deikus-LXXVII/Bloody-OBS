@@ -1359,3 +1359,193 @@ test "whip withholds the bearer token from a cross origin resource" {
         assert settle_whip(mut client) == .Ended
     }
 }
+
+priv fn reaped_before_close_deadline(mut server: WsServer, mut state: bobs.ctl.State, move first: SocketClient, move second: SocketClient) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    assert server.client_count() == 2u64
+    let earliest_deadline = std.num.min(server.peers[0u64].deadline_ns, server.peers[1u64].deadline_ns)
+    send_bytes(first, std.bytes.of_str("trailing bytes").view_of())
+    hang_up(move first)
+    hang_up(move second)
+    let started = std.sys.Clock.now()
+    while server.client_count() != 0u64 && still_waiting(started) {
+        let _ = server.poll_once(mut state)
+    }
+    assert server.client_count() == 0u64
+    assert std.sys.Clock.now() < earliest_deadline
+}
+
+priv fn rejected_client(mut server: WsServer, mut state: bobs.ctl.State) -> SocketClient needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let client = dial_server(server.port())
+    send_bytes(client, std.bytes.of_str("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").view_of())
+    assert read_response_head(mut server, mut state, mut client).starts_with("HTTP/1.1 400 ")
+    client
+}
+
+priv fn closed_client(mut server: WsServer, mut state: bobs.ctl.State) -> SocketClient needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let client = greeted_client(mut server, mut state)
+    let normal: [u8; 2] = [0x03u8, 0xe8u8]
+    send_frame(client, true, 8u8, normal)
+    assert next_frame(mut server, mut state, mut client).code == 1000u64
+    client
+}
+
+test "a closing peer that hangs up frees its slot before the close timeout" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_clients: 2u64, close_timeout_ms: 800u64 })?
+        let first_rejected = rejected_client(mut server, mut state)
+        let second_rejected = rejected_client(mut server, mut state)
+        reaped_before_close_deadline(mut server, mut state, move first_rejected, move second_rejected)
+        let first_closed = closed_client(mut server, mut state)
+        let second_closed = closed_client(mut server, mut state)
+        reaped_before_close_deadline(mut server, mut state, move first_closed, move second_closed)
+        let welcome = greeted_client(mut server, mut state)
+        hang_up(move welcome)
+        server.close()
+    }
+}
+
+test "whip rejects bare line breaks and unnamed or malformed trailer fields" {
+    let head = "HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let malformed: Vec<str> = [
+        "3;x=a\nb\r\nv=0\r\n0\r\n\r\n",
+        "3;x=a\rb\r\nv=0\r\n0\r\n\r\n",
+        "3\r\nv=0\r\n0;x\n\r\n\r\n",
+        "3\r\nv=0\r\n0\r\nX-A: 1\nX-B: 2\r\n\r\n",
+        "3\r\nv=0\r\n0\r\nX-A: 1\rX-B: 2\r\n\r\n",
+        "3\r\nv=0\r\n0\r\n:val\r\n\r\n",
+        "3\r\nv=0\r\n0\r\nX A: 1\r\n\r\n",
+        "3\r\nv=0\r\n0\r\nX-A : 1\r\n\r\n",
+    ]
+    for body in malformed {
+        let outcome = try reply_of("$head$body", true)
+        assert outcome.is_err()
+    }
+    assert reply_of("${head}3;name=value\r\nv=0\r\n0;last\r\nX-Check.sum_1~:\r\n\r\n", false)?.is_some()
+}
+
+test "upgrade requests with a malformed host or repeated single value headers are refused" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.Some(PASSWORD), WsServerOptions { close_timeout_ms: 50u64 })?
+        let identity = "Sec-WebSocket-Key: $CLIENT_NONCE\r\nSec-WebSocket-Version: 13\r\n"
+        let line = "GET / HTTP/1.1"
+        let hostile_hosts: Vec<str> = ["local host", "127.0.0.1\tx", "\u{c}127.0.0.1", "a/b", "user@127.0.0.1", "127.0.0.1:", "127.0.0.1:0", "127.0.0.1:99999", "127.0.0.1:+80", "127.0.0.1:80:80", "::1", "[127.0.0.1]", "[::1", "[::1]x", "a%2"]
+        for host in hostile_hosts {
+            assert refused_head(mut server, mut state, request_with_lines(line, "Host: $host\r\n$identity")).starts_with("HTTP/1.1 400 ")
+        }
+        let hostile_headers: Vec<str> = [
+            "Host: 127.0.0.1\r\nhost: 127.0.0.1\r\n",
+            "Host: 127.0.0.1\r\nHost : evil.example\r\n",
+            "Host: 127.0.0.1\r\nUpgrade: h2c\r\n",
+        ]
+        for headers in hostile_headers {
+            assert refused_head(mut server, mut state, request_with_lines(line, "$headers$identity")).starts_with("HTTP/1.1 400 ")
+        }
+        let split_lists = "GET / HTTP/1.1\r\nHost: studio.example:4455\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: chat\r\nSec-WebSocket-Protocol: obswebsocket.json\r\n$identity\r\n"
+        assert accepted_head(mut server, mut state, split_lists).starts_with("HTTP/1.1 101 ")
+        server.close()
+    }
+}
+
+test "a passwordless server only answers to a loopback host name" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { close_timeout_ms: 50u64 })?
+        let identity = "Sec-WebSocket-Key: $CLIENT_NONCE\r\nSec-WebSocket-Version: 13\r\n"
+        let line = "GET / HTTP/1.1"
+        let rebound: Vec<str> = ["evil.example", "127.0.0.1.evil.example", "localhost.evil.example:4455", "10.0.0.1", "[::2]"]
+        for host in rebound {
+            assert refused_head(mut server, mut state, request_with_lines(line, "Host: $host\r\n$identity")).starts_with("HTTP/1.1 403 ")
+        }
+        let loopback: Vec<str> = ["localhost:4455", "LocalHost", "127.0.0.1:4455", "[::1]:4455", "[::1]"]
+        for host in loopback {
+            assert accepted_head(mut server, mut state, request_with_lines(line, "Host: $host\r\n$identity")).starts_with("HTTP/1.1 101 ")
+        }
+        server.close()
+    }
+}
+
+test "a close reason that is not utf-8 closes with 1007" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { close_timeout_ms: 50u64 })?
+        let garbled = greeted_client(mut server, mut state)
+        let invalid_reason: [u8; 4] = [0x03u8, 0xe8u8, 0xffu8, 0xfeu8]
+        send_frame(garbled, true, 8u8, invalid_reason)
+        expect_close(mut server, mut state, mut garbled, 1007u64)
+        hang_up(move garbled)
+        let reserved = greeted_client(mut server, mut state)
+        let invalid_code: [u8; 4] = [0x03u8, 0xedu8, 0xffu8, 0xfeu8]
+        send_frame(reserved, true, 8u8, invalid_code)
+        expect_close(mut server, mut state, mut reserved, 1002u64)
+        hang_up(move reserved)
+        server.close()
+    }
+}
+
+test "origins carrying a path, query or fragment are foreign" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { close_timeout_ms: 50u64 })?
+        let decorated: Vec<str> = ["http://localhost:3000/path?q=1#f", "http://localhost/", "http://localhost/path", "http://localhost?q=1", "http://localhost#f", "http://localhost:", "ws://localhost", "localhost"]
+        for origin in decorated {
+            assert refused_head(mut server, mut state, upgrade_request("Origin: $origin\r\n")).starts_with("HTTP/1.1 403 ")
+        }
+        server.close()
+    }
+}
+
+priv fn serve_buffered_within_backlog(mut server: WsServer, mut state: bobs.ctl.State, expected_bytes: u64, frames: u64) needs { std.sys.Net, std.sys.Clock, std.test.Asserts } {
+    let started = std.sys.Clock.now()
+    while server.peers[0u64].inbound.len() < expected_bytes && still_waiting(started) {
+        read_peer(mut server.peers[0u64], server.options)
+    }
+    assert server.peers[0u64].inbound.len() == expected_bytes
+    let actions: Vec<bobs.ctl.Action> = []
+    for _ in 0u64..frames {
+        let _ = serve_frame(mut server.peers[0u64], mut state, mut actions, server.options, std.sys.Clock.now())
+        assert server.peers[0u64].outbox.len() <= server.options.max_backlog_bytes
+    }
+}
+
+priv fn push_client_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8]) {
+    let mask: [u8; 4] = [0x1fu8, 0x2eu8, 0x3du8, 0x4cu8]
+    http.ws_encode_frame_into(mut out, true, opcode, payload, Option<[u8; 4]>.Some(mask))
+}
+
+priv fn assert_condemned_by(batch: std.bytes.Bytes, frames: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { NetError } {
+    let state = studio_state()
+    let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 1_024u64 })?
+    let client = identified_client(mut server, mut state)
+    send_bytes(client, batch.view_of())
+    serve_buffered_within_backlog(mut server, mut state, batch.len(), frames)
+    assert server.peers[0u64].stage == .Dead
+    assert server.peers[0u64].outbox.is_empty()
+    let _ = server.poll_once(mut state)
+    assert server.client_count() == 0u64
+    hang_up(move client)
+    server.close()
+}
+
+test "pongs, replies and close frames never grow a peer past the backlog limit" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let payload = std.bytes.of_str(repeated_letters(125u64))
+        let pings = std.bytes.Bytes.new()
+        for _ in 0u64..9u64 {
+            push_client_frame(mut pings, 9u8, payload.view_of())
+        }
+        assert_condemned_by(pings, 9u64)?
+
+        let request = std.bytes.Bytes.new()
+        push_client_frame(mut request, 1u8, std.bytes.of_str(r#"{"op":6,"d":{"requestType":"GetVersion","requestId":"big"}}"#).view_of())
+        assert_condemned_by(request, 1u64)?
+
+        let pings_then_close = std.bytes.Bytes.new()
+        for _ in 0u64..8u64 {
+            push_client_frame(mut pings_then_close, 9u8, payload.view_of())
+        }
+        push_client_frame(mut pings_then_close, 2u8, std.bytes.of_str("x").view_of())
+        assert_condemned_by(pings_then_close, 9u64)?
+    }
+}

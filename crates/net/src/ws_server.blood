@@ -10,8 +10,12 @@ priv const FRAMES_PER_POLL: u64 = 64u64
 priv const NANOS_PER_SECOND: u64 = 1_000_000_000u64
 priv const MAX_PAUSE_NS: u64 = 10_000_000_000_000u64
 priv const LOCAL_ORIGIN_HOSTS: [str; 3] = ["localhost", "127.0.0.1", "[::1]"]
+priv const REG_NAME_PUNCTUATION: str = r"-._~!$&'()*+,;="
+priv const SINGLE_VALUE_HEADERS: [str; 3] = ["Upgrade", "Sec-WebSocket-Key", "Sec-WebSocket-Version"]
+priv const HANG_UP_PROBE_BYTES: u64 = 4_096u64
 
 priv const FINAL_TEXT_HEADER: u8 = 0x81u8
+priv const FINAL_CLOSE_HEADER: u8 = 0x88u8
 priv const OPCODE_CONTINUATION: u8 = 0u8
 priv const OPCODE_TEXT: u8 = 1u8
 priv const OPCODE_BINARY: u8 = 2u8
@@ -50,7 +54,7 @@ priv fn parse_head(data: [u8], end: u64) -> HttpHead fails { NetError } {
     let values: Vec<str> = []
     let first = true
     for line in text.split("\r\n") {
-        if line.contains("\r") || line.contains("\n") {
+        if line.contains("\r") || line.contains("\n") || line.contains("\u{c}") {
             fail .ProtocolViolation
         }
         if first {
@@ -86,9 +90,31 @@ priv fn head_count(head: HttpHead, name: str) -> u64 {
 }
 
 priv fn head_lists_token(head: HttpHead, name: str, token: str) -> bool {
-    let value = head_value(head, name) ?? ""
-    for part in value.split(",") {
-        if std.text.eq_ignore_ascii_case(part.trim(), token) {
+    for index in 0u64..head.names.len() {
+        if !std.text.eq_ignore_ascii_case(head.names[index], name) {
+            continue
+        }
+        for part in head.values[index].split(",") {
+            if std.text.eq_ignore_ascii_case(part.trim(), token) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_only_token_names(head: HttpHead) -> bool {
+    for index in 0u64..head.names.len() {
+        if !is_token(std.bytes.of_str(head.names[index]).view_of()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn repeats_single_value_header(head: HttpHead) -> bool {
+    for index in 0u64..SINGLE_VALUE_HEADERS.len() {
+        if head_count(head, SINGLE_VALUE_HEADERS[index]) > 1u64 {
             return true
         }
     }
@@ -125,15 +151,88 @@ priv fn is_upgrade_request_line(line: str) -> bool {
     parts.len() == 3u64 && parts[0u64] == "GET" && is_visible_ascii(parts[1u64]) && parts[2u64] == "HTTP/1.1"
 }
 
-priv fn is_local_origin(origin: str) -> bool {
-    let parsed = try parse_web_url(origin)
-    let .Ok(url) = move parsed else { return false }
+priv fn is_reg_name(host: str) -> bool {
+    let index: u64 = 0u64
+    while index < host.len() {
+        if host.byte(index) == '%' {
+            if index + 2u64 >= host.len() || hex_value(host.byte(index + 1u64)).is_none() || hex_value(host.byte(index + 2u64)).is_none() {
+                return false
+            }
+            index += 3u64
+        } else if is_alphanumeric_or_any_of(host.byte(index), REG_NAME_PUNCTUATION) {
+            index += 1u64
+        } else {
+            return false
+        }
+    }
+    !host.is_empty()
+}
+
+priv fn is_port_suffix(suffix: str) -> bool {
+    if !suffix.starts_with(":") {
+        return false
+    }
+    let digits = suffix[1u64..suffix.len()].clone()
+    for index in 0u64..digits.len() {
+        if digits.byte(index) < '0' || digits.byte(index) > '9' {
+            return false
+        }
+    }
+    let port = try parse_port(digits)
+    port.is_ok()
+}
+
+priv fn authority_host(authority: str) -> Option<str> {
+    let host: str = ""
+    let port_suffix: str = ""
+    if authority.starts_with("[") {
+        let parts = try std.text.split_once(authority[1u64..authority.len()], "]")
+        let .Ok(pair) = parts else { return Option<str>.None }
+        let literal = pair.before.clone()
+        let address = try std.sys.IpAddr.parse(literal)
+        if !literal.contains(":") || address.is_err() {
+            return Option<str>.None
+        }
+        host = "[$literal]"
+        port_suffix = pair.after.clone()
+    } else {
+        let parts = try std.text.split_once(authority, ":")
+        match parts {
+            .Ok(pair) => {
+                host = pair.before.clone()
+                port_suffix = ":${pair.after}"
+            }
+            .Err(_) => {
+                host = authority.clone()
+            }
+        }
+        if !is_reg_name(host) {
+            return Option<str>.None
+        }
+    }
+    if !port_suffix.is_empty() && !is_port_suffix(port_suffix) {
+        return Option<str>.None
+    }
+    Option<str>.Some(host)
+}
+
+priv fn is_loopback_host(host: str) -> bool {
     for index in 0u64..LOCAL_ORIGIN_HOSTS.len() {
-        if url.host == LOCAL_ORIGIN_HOSTS[index] {
+        if std.text.eq_ignore_ascii_case(host, LOCAL_ORIGIN_HOSTS[index]) {
             return true
         }
     }
     false
+}
+
+priv fn is_local_origin(origin: str) -> bool {
+    let parts = try std.text.split_once(origin, "://")
+    let .Ok(pair) = parts else { return false }
+    if !std.text.eq_ignore_ascii_case(pair.before, "http") && !std.text.eq_ignore_ascii_case(pair.before, "https") {
+        return false
+    }
+    let .Some(host) = authority_host(pair.after) else { return false }
+    is_loopback_host(host)
 }
 
 priv fn has_foreign_origin(head: HttpHead) -> bool {
@@ -146,13 +245,11 @@ priv fn has_foreign_origin(head: HttpHead) -> bool {
 }
 
 priv fn answer_upgrade(head: HttpHead, local_origins_only: bool) -> UpgradeAnswer {
-    if !is_upgrade_request_line(head.start_line) || (head_value(head, "Host") ?? "").is_empty() {
+    if !is_upgrade_request_line(head.start_line) || !has_only_token_names(head) || head_count(head, "Host") != 1u64 || repeats_single_value_header(head) {
         return refused("400 Bad Request")
     }
-    if head_count(head, "Sec-WebSocket-Key") > 1u64 || head_count(head, "Sec-WebSocket-Version") > 1u64 {
-        return refused("400 Bad Request")
-    }
-    if local_origins_only && has_foreign_origin(head) {
+    let .Some(host) = authority_host(head_value(head, "Host") ?? "") else { return refused("400 Bad Request") }
+    if local_origins_only && (!is_loopback_host(host) || has_foreign_origin(head)) {
         return refused("403 Forbidden")
     }
     if !head_lists_token(head, "Upgrade", "websocket") || !head_lists_token(head, "Connection", "Upgrade") {
@@ -207,6 +304,7 @@ priv linear struct WsPeer {
     peer_closed: bool
     write_closed: bool
     deadline_ns: u64
+    backlog_limit: u64
     local_origins_only: bool
     pauses: Vec<PendingPause>
 }
@@ -301,6 +399,7 @@ priv fn admit(mut server: WsServer, platform: bobs.ctl.Platform, move fd: std.os
                 peer_closed: false,
                 write_closed: false,
                 deadline_ns: deadline_after(now, server.options.handshake_timeout_ms),
+                backlog_limit: server.options.max_backlog_bytes,
                 local_origins_only: server.password.is_none(),
                 pauses: [],
             })
@@ -319,8 +418,30 @@ priv fn accept_pending(mut server: WsServer, platform: bobs.ctl.Platform, now: u
     }
 }
 
+priv fn probe_for_hang_up(mut peer: WsPeer) needs { std.sys.Net } {
+    let discarded = std.bytes.Bytes.with_capacity(HANG_UP_PROBE_BYTES)
+    let received = try std.sys.Net.recv_upto(peer.fd, mut discarded, HANG_UP_PROBE_BYTES)
+    match received {
+        .Ok(count) => {
+            peer.peer_closed = count == 0u64
+        }
+        .Err(error) => {
+            peer.peer_closed = !would_block(error)
+        }
+    }
+}
+
 priv fn read_peer(mut peer: WsPeer, options: WsServerOptions) needs { std.sys.Net } {
-    if peer.stage == .Dead || peer.stage == .Closing || peer.peer_closed || peer.inbound.len() > options.max_message_bytes + FRAME_HEADER_LIMIT {
+    if peer.stage == .Dead || peer.peer_closed {
+        return
+    }
+    if peer.stage == .Closing {
+        if peer.outbox.is_empty() {
+            probe_for_hang_up(mut peer)
+        }
+        return
+    }
+    if peer.inbound.len() > options.max_message_bytes + FRAME_HEADER_LIMIT {
         return
     }
     let received = try read_available(peer.fd, mut peer.inbound)
@@ -334,7 +455,24 @@ priv fn read_peer(mut peer: WsPeer, options: WsServerOptions) needs { std.sys.Ne
     }
 }
 
+priv fn condemn(mut peer: WsPeer) {
+    peer.stage = .Dead
+    peer.outbox = std.bytes.Bytes.new()
+}
+
+priv fn server_frame_bytes(payload_bytes: u64) -> u64 {
+    let header_bytes: u64 = if payload_bytes < 126u64 { 2u64 } else if payload_bytes <= 65_535u64 { 4u64 } else { 10u64 }
+    header_bytes + payload_bytes
+}
+
 priv fn queue_frame(mut peer: WsPeer, opcode: u8, payload: [u8]) {
+    if peer.stage == .Dead {
+        return
+    }
+    if peer.outbox.len() + server_frame_bytes(payload.len()) > peer.backlog_limit {
+        condemn(mut peer)
+        return
+    }
     http.ws_encode_frame_into(mut peer.outbox, true, opcode, payload, Option<[u8; 4]>.None)
 }
 
@@ -354,7 +492,9 @@ priv fn start_close(mut peer: WsPeer, code: u16, reason: str, options: WsServerO
     payload.push_u16_be(code)
     payload.push_str(reason)
     queue_frame(mut peer, OPCODE_CLOSE, payload.view_of())
-    enter_closing(mut peer, options, now)
+    if peer.stage != .Dead {
+        enter_closing(mut peer, options, now)
+    }
 }
 
 priv fn upgrade_peer(mut peer: WsPeer, options: WsServerOptions, now: u64) -> bool {
@@ -533,6 +673,22 @@ priv fn is_well_formed_text_header(data: [u8]) -> bool {
     length >= shortest
 }
 
+priv fn is_close_with_invalid_reason(data: [u8]) -> bool {
+    if data.len() < 2u64 || data[0u64] != FINAL_CLOSE_HEADER || (data[1u64] & 0x80u8) == 0u8 {
+        return false
+    }
+    let length = (data[1u64] & 0x7fu8).to_u64()
+    if length < 2u64 || length > CONTROL_PAYLOAD_LIMIT || data.len() < 6u64 + length {
+        return false
+    }
+    let payload = std.bytes.Bytes.new()
+    for index in 0u64..length {
+        payload.push_byte(data[6u64 + index] ^ data[2u64 + index % 4u64])
+    }
+    let code = (payload.view_of()[0u64].to_u16() << 8u16) | payload.view_of()[1u64].to_u16()
+    http.WsClose.is_valid_send_code(code) && !std.bytes.is_valid_utf8(payload.view_of()[2u64..length])
+}
+
 priv fn serve_frame(mut peer: WsPeer, mut state: bobs.ctl.State, mut actions: Vec<bobs.ctl.Action>, options: WsServerOptions, now: u64) -> Served {
     if peer.stage == .Upgrading {
         let upgraded = upgrade_peer(mut peer, options, now)
@@ -550,7 +706,8 @@ priv fn serve_frame(mut peer: WsPeer, mut state: bobs.ctl.State, mut actions: Ve
             Served { advanced: false, events: [] }
         }
         .Malformed => {
-            let code = if is_well_formed_text_header(peer.inbound.view_of()) { CLOSE_INVALID_PAYLOAD } else { CLOSE_PROTOCOL_ERROR }
+            let invalid_utf8 = is_well_formed_text_header(peer.inbound.view_of()) || is_close_with_invalid_reason(peer.inbound.view_of())
+            let code = if invalid_utf8 { CLOSE_INVALID_PAYLOAD } else { CLOSE_PROTOCOL_ERROR }
             start_close(mut peer, code, "malformed frame", options, now)
             Served { advanced: false, events: [] }
         }
@@ -576,20 +733,12 @@ priv fn serve_frame(mut peer: WsPeer, mut state: bobs.ctl.State, mut actions: Ve
     }
 }
 
-priv fn condemn_if_congested(mut peer: WsPeer, backlog_limit: u64) {
-    if peer.outbox.len() > backlog_limit {
-        peer.stage = .Dead
-        peer.outbox = std.bytes.Bytes.new()
-    }
-}
-
-priv fn publish_to(mut peers: Vec<WsPeer>, events: Vec<bobs.ctl.Event>, backlog_limit: u64) {
+priv fn publish_to(mut peers: Vec<WsPeer>, events: Vec<bobs.ctl.Event>) {
     for event_index in 0u64..events.len() {
         for index in 0u64..peers.len() {
             if peers[index].stage == .Open {
                 if peers[index].session.publish(events[event_index]) is .Some(message) {
                     queue_text(mut peers[index], message)
-                    condemn_if_congested(mut peers[index], backlog_limit)
                 }
             }
         }
@@ -645,7 +794,7 @@ priv fn flush_peer(mut peer: WsPeer, options: WsServerOptions, now: u64) needs {
 }
 
 priv fn close_peer(move peer: WsPeer) needs { std.sys.Net } {
-    let WsPeer { fd, session: _, hello: _, stage: _, inbound: _, outbox: _, fragments: _, fragmented: _, peer_closed: _, write_closed: _, deadline_ns: _, local_origins_only: _, pauses: _ } = move peer
+    let WsPeer { fd, session: _, hello: _, stage: _, inbound: _, outbox: _, fragments: _, fragmented: _, peer_closed: _, write_closed: _, deadline_ns: _, backlog_limit: _, local_origins_only: _, pauses: _ } = move peer
     std.sys.Net.close_quiet(move fd)
 }
 
@@ -673,14 +822,14 @@ pub fn WsServer.poll_once(mut server: WsServer, mut state: bobs.ctl.State) -> Ve
         read_peer(mut server.peers[index], server.options)
         for _ in 0u64..FRAMES_PER_POLL {
             let served = serve_frame(mut server.peers[index], mut state, mut actions, server.options, now)
-            publish_to(mut server.peers, served.events, server.options.max_backlog_bytes)
+            publish_to(mut server.peers, served.events)
             if !served.advanced {
                 break
             }
         }
         for _ in 0u64..FRAMES_PER_POLL {
             let resumed = resume_due(mut server.peers[index], mut state, mut actions, server.options, now)
-            publish_to(mut server.peers, resumed.events, server.options.max_backlog_bytes)
+            publish_to(mut server.peers, resumed.events)
             if !resumed.advanced {
                 break
             }
@@ -692,7 +841,7 @@ pub fn WsServer.poll_once(mut server: WsServer, mut state: bobs.ctl.State) -> Ve
 
 pub fn WsServer.broadcast(mut server: WsServer, event: bobs.ctl.Event) {
     let events: Vec<bobs.ctl.Event> = [bobs.ctl.Event { kind: event.kind.clone(), intent: event.intent, data: event.data.clone() }]
-    publish_to(mut server.peers, events, server.options.max_backlog_bytes)
+    publish_to(mut server.peers, events)
 }
 
 pub fn WsServer.close(move server: WsServer) needs { std.sys.Net, std.sys.Clock } {
