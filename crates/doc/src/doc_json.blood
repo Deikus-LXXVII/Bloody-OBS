@@ -1,6 +1,7 @@
 namespace bobs.doc;
 
 pub const COLLECTION_VERSION: u32 = 1u32
+pub const PROFILE_VERSION: u32 = 1u32
 
 @derive(std.Json, Copy)
 pub enum WireEngine { Auto, WebKit, Servo, Chrome }
@@ -45,7 +46,7 @@ pub struct WireScene { pub id: u32, pub name: str }
 @derive(std.Json)
 pub struct WireSource { pub id: u32, pub name: str, pub kind: WireSourceKind }
 
-@derive(std.Json, Copy)
+@derive(std.Json)
 pub struct WireItem {
     pub id: u32
     pub scene: u32
@@ -64,6 +65,9 @@ pub struct WireItem {
     pub blend: WireBlend
     pub scale: WireScale
     pub visible: bool
+    pub transform: Option<Transform> = .None
+    pub locked: bool = false
+    pub parent_group: Option<u32> = .None
 }
 
 @derive(std.Json)
@@ -73,7 +77,18 @@ pub struct WireParam { pub name: str, pub value: str }
 pub struct WireFilter { pub id: u32, pub source: u32, pub effect: str, pub enabled: bool, pub params: Vec<WireParam> }
 
 @derive(std.Json, Copy)
-pub struct WireStrip { pub source: u32, pub gain_db: f32, pub muted: bool, pub tracks: u8, pub sync_ns: i64 }
+pub struct WireStrip {
+    pub source: u32
+    pub gain_db: f32
+    pub muted: bool
+    pub tracks: u8
+    pub sync_ns: i64
+    pub balance: f32 = 0.0f32
+    pub mono: bool = false
+    pub monitor: MonitorMode = .Off
+    pub hidden: bool = false
+    pub pinned: bool = false
+}
 
 @derive(std.Json)
 pub struct WireOutput { pub id: u32, pub name: str, pub kind: WireOutputKind }
@@ -96,6 +111,28 @@ pub struct WireCollection {
     pub filters: Vec<WireFilter>
     pub audio_strips: Vec<WireStrip>
     pub outputs: Vec<WireOutput>
+    pub devices: GlobalAudioDevices = GlobalAudioDevices {}
+}
+
+@derive(std.Json)
+pub struct WireProfile {
+    pub version: u32
+    pub profile: Profile
+}
+
+pub fn Profile.to_json(p: Profile) -> str {
+    std.json.encode(WireProfile { version: PROFILE_VERSION, profile: p.clone() })
+}
+
+pub fn Profile.from_json(text: str) -> Profile fails { Rejected } {
+    let file = std.json.decode<WireProfile>(text) catch {
+        std.json.Bad { .. } => fail Rejected { why: "profile is not valid JSON" }
+    }
+    if file.version != PROFILE_VERSION {
+        fail Rejected { why: "profile version is unsupported" }
+    }
+    require_profile(file.profile)?
+    file.profile.clone()
 }
 
 pub fn Document.to_json(d: Document) -> str {
@@ -114,8 +151,9 @@ pub fn Document.to_json(d: Document) -> str {
         sources: [WireSource { id: source.id.raw, name: source.name.clone(), kind: kind_to_wire(source.kind) } for source in d.sources]
         items: [item_to_wire(item) for item in d.items]
         filters: [filter_to_wire(filter) for filter in d.filters]
-        audio_strips: [WireStrip { source: strip.source.raw, gain_db: strip.gain_db, muted: strip.muted, tracks: strip.tracks, sync_ns: strip.sync_ns } for strip in d.audio_strips]
+        audio_strips: [strip_to_wire(strip) for strip in d.audio_strips]
         outputs: [WireOutput { id: output.id.raw, name: output.name.clone(), kind: output_to_wire(output.kind) } for output in d.outputs]
+        devices: d.devices.clone()
     }
     std.json.encode(file)
 }
@@ -157,9 +195,16 @@ pub fn Document.from_json(text: str) -> Document fails { Rejected } {
         require_xform(item.xform)?
         require_crop(item.crop)?
         require_opacity(item.opacity)?
+        require_transform(item.transform)?
         d.items.push(item)
     }
+    require_grouping(d)?
     require_acyclic(d)?
+    for index in 0u64..file.items.len() {
+        if file.items[index].transform is .None {
+            derive_transform(mut d, index)
+        }
+    }
     for wire in file.filters {
         claim_id(mut used, mut highest, wire.id)?
         let source = bobs.base.SourceId { raw: wire.source }
@@ -183,8 +228,10 @@ pub fn Document.from_json(text: str) -> Document fails { Rejected } {
             fail Rejected { why: "audio strip does not match a source" }
         }
         require_strip_levels(wire.gain_db, wire.tracks)?
-        d.audio_strips.push(AudioStrip { source, gain_db: wire.gain_db, muted: wire.muted, tracks: wire.tracks, sync_ns: wire.sync_ns })
+        require_balance(wire.balance)?
+        d.audio_strips.push(strip_from_wire(wire))
     }
+    d.devices = file.devices.clone()
     for wire in file.outputs {
         claim_id(mut used, mut highest, wire.id)?
         if wire.name.is_empty() {
@@ -222,6 +269,51 @@ priv fn claim_id(mut used: Set<u32>, mut highest: u32, id: u32) fails { Rejected
         fail Rejected { why: "object id is invalid or repeated" }
     }
     highest = std.num.max(highest, id)
+}
+
+priv fn require_grouping(d: Document) fails { Rejected } {
+    for index in 0u64..d.items.len() {
+        if d.items[index].parent_group is .Some(parent) {
+            require_group_target(d, index, parent)?
+        }
+    }
+}
+
+priv fn derive_transform(mut d: Document, index: u64) {
+    let frame = parent_frame(d, d.items[index].parent_group)
+    if invert_affine(frame) is .Some(undo_frame) {
+        d.items[index].transform = Transform.from_affine(compose_affine(undo_frame, d.items[index].xform))
+    }
+}
+
+priv fn strip_to_wire(strip: AudioStrip) -> WireStrip {
+    WireStrip {
+        source: strip.source.raw
+        gain_db: strip.gain_db
+        muted: strip.muted
+        tracks: strip.tracks
+        sync_ns: strip.sync_ns
+        balance: strip.balance
+        mono: strip.mono
+        monitor: strip.monitor
+        hidden: strip.hidden
+        pinned: strip.pinned
+    }
+}
+
+priv fn strip_from_wire(wire: WireStrip) -> AudioStrip {
+    AudioStrip {
+        source: bobs.base.SourceId { raw: wire.source }
+        gain_db: wire.gain_db
+        muted: wire.muted
+        tracks: wire.tracks
+        sync_ns: wire.sync_ns
+        balance: wire.balance
+        mono: wire.mono
+        monitor: wire.monitor
+        hidden: wire.hidden
+        pinned: wire.pinned
+    }
 }
 
 priv fn require_acyclic(d: Document) fails { Rejected } {
@@ -262,6 +354,23 @@ priv fn item_to_wire(item: Item) -> WireItem {
         blend: blend_to_wire(item.blend)
         scale: scale_to_wire(item.scale)
         visible: item.visible
+        transform: .Some(item.transform)
+        locked: item.locked
+        parent_group: group_to_wire(item.parent_group)
+    }
+}
+
+priv fn group_to_wire(group: Option<bobs.base.ItemId>) -> Option<u32> {
+    match group {
+        .Some(item) => .Some(item.raw)
+        .None => .None
+    }
+}
+
+priv fn group_from_wire(group: Option<u32>) -> Option<bobs.base.ItemId> {
+    match group {
+        .Some(raw) => .Some(bobs.base.ItemId { raw })
+        .None => .None
     }
 }
 
@@ -276,6 +385,9 @@ priv fn item_from_wire(wire: WireItem) -> Item {
         blend: blend_from_wire(wire.blend)
         scale: scale_from_wire(wire.scale)
         visible: wire.visible
+        transform: wire.transform ?? Transform {}
+        locked: wire.locked
+        parent_group: group_from_wire(wire.parent_group)
     }
 }
 

@@ -73,7 +73,6 @@ pub fn Crop.none() -> Crop {
     Crop { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
 }
 
-@derive(Copy)
 pub struct Item {
     pub id: bobs.base.ItemId
     pub scene: bobs.base.SceneId
@@ -84,6 +83,9 @@ pub struct Item {
     pub blend: bobs.base.BlendMode
     pub scale: bobs.base.ScaleFilter
     pub visible: bool
+    pub transform: Transform = Transform {}
+    pub locked: bool = false
+    pub parent_group: Option<bobs.base.ItemId> = .None
 }
 
 pub struct FilterParam {
@@ -99,6 +101,9 @@ pub struct Filter {
     pub params: Vec<FilterParam>
 }
 
+@derive(std.Json, Copy, Eq)
+pub enum MonitorMode { Off, MonitorOnly, MonitorAndOutput }
+
 @derive(Copy)
 pub struct AudioStrip {
     pub source: bobs.base.SourceId
@@ -106,6 +111,11 @@ pub struct AudioStrip {
     pub muted: bool
     pub tracks: u8
     pub sync_ns: i64
+    pub balance: f32 = 0.0f32
+    pub mono: bool = false
+    pub monitor: MonitorMode = .Off
+    pub hidden: bool = false
+    pub pinned: bool = false
 }
 
 pub enum OutputKind {
@@ -159,6 +169,7 @@ pub struct Document {
     pub last_created: u32
     pub undo_stack: Vec<History>
     pub redo_stack: Vec<History>
+    pub devices: GlobalAudioDevices = GlobalAudioDevices {}
 }
 
 pub enum Cmd {
@@ -185,6 +196,19 @@ pub enum Cmd {
     SetFilterEnabled { filter: bobs.base.FilterId, enabled: bool }
     SetFilterParam { filter: bobs.base.FilterId, name: str, value: str }
     SetStrip { source: bobs.base.SourceId, gain_db: f32, muted: bool, tracks: u8, sync_ns: i64 }
+    SetItemTransform { item: bobs.base.ItemId, transform: Transform, source_w: f32, source_h: f32 }
+    ResetItemTransform { item: bobs.base.ItemId, source_w: f32, source_h: f32 }
+    FitItemToCanvas { item: bobs.base.ItemId, source_w: f32, source_h: f32 }
+    SetItemLocked { item: bobs.base.ItemId, locked: bool }
+    DuplicateItem { item: bobs.base.ItemId, duplicate_source: bool }
+    SetItemGroup { item: bobs.base.ItemId, group: Option<bobs.base.ItemId> }
+    SetAudioBalance { source: bobs.base.SourceId, balance: f32 }
+    SetAudioMono { source: bobs.base.SourceId, mono: bool }
+    SetAudioMonitor { source: bobs.base.SourceId, monitor: MonitorMode }
+    SetAudioHidden { source: bobs.base.SourceId, hidden: bool }
+    SetAudioPinned { source: bobs.base.SourceId, pinned: bool }
+    SetAudioTracks { source: bobs.base.SourceId, tracks: u8 }
+    SetAudioSyncNs { source: bobs.base.SourceId, sync_ns: i64 }
     AddOutput { name: str, kind: OutputKind }
     RemoveOutput { output: bobs.base.OutputId }
     SetOutput { output: bobs.base.OutputId, on: bool }
@@ -365,6 +389,19 @@ priv fn require_output(d: Document, id: bobs.base.OutputId) -> u64 fails { Rejec
     index
 }
 
+priv fn require_strip(d: Document, id: bobs.base.SourceId) -> u64 fails { Rejected } {
+    let .Some(index) = d.strip_index(id) else {
+        fail Rejected { why: "source has no audio strip" }
+    }
+    index
+}
+
+pub fn require_balance(balance: f32) fails { Rejected } {
+    if !(balance >= -1.0f32 && balance <= 1.0f32) {
+        fail Rejected { why: "balance is out of range" }
+    }
+}
+
 priv fn require_scene_name(d: Document, name: str, owner: Option<bobs.base.SceneId>) fails { Rejected } {
     if name.is_empty() {
         fail Rejected { why: "scene name is empty" }
@@ -539,18 +576,21 @@ priv fn reduce(mut d: Document, move cmd: Cmd) fails { Rejected } {
             d.items.push(Item { id, scene, source, xform: bobs.base.Affine.identity(), crop: Crop.none(), opacity: 1.0f32, blend: bobs.base.BlendMode.Normal, scale: bobs.base.ScaleFilter.Bilinear, visible: true })
         }
         .RemoveItem { item } => {
-            let index = require_item(d, item)?
-            let _ = d.items.try_remove(index)
+            let _ = require_item(d, item)?
+            d.items.retain { other => other.id != item }
+            drop_orphaned_items(mut d)
         }
         .MoveItem { item, position } => move_item(mut d, item, position)?
         .SetItemXform { item, xform } => {
             require_xform(xform)?
             let index = require_item(d, item)?
-            d.items[index].xform = xform
+            require_unlocked(d, index)?
+            set_world_xform(mut d, index, xform)?
         }
         .SetItemCrop { item, crop } => {
             require_crop(crop)?
             let index = require_item(d, item)?
+            require_unlocked(d, index)?
             d.items[index].crop = crop
         }
         .SetItemBlend { item, blend, opacity } => {
@@ -592,10 +632,66 @@ priv fn reduce(mut d: Document, move cmd: Cmd) fails { Rejected } {
         }
         .SetStrip { source, gain_db, muted, tracks, sync_ns } => {
             require_strip_levels(gain_db, tracks)?
-            let .Some(index) = d.strip_index(source) else {
-                fail Rejected { why: "source has no audio strip" }
-            }
-            d.audio_strips[index] = AudioStrip { source, gain_db, muted, tracks, sync_ns }
+            let index = require_strip(d, source)?
+            d.audio_strips[index].gain_db = gain_db
+            d.audio_strips[index].muted = muted
+            d.audio_strips[index].tracks = tracks
+            d.audio_strips[index].sync_ns = sync_ns
+        }
+        .SetItemTransform { item, transform, source_w, source_h } => {
+            require_transform(transform)?
+            require_source_size(source_w, source_h)?
+            let index = require_item(d, item)?
+            require_unlocked(d, index)?
+            apply_transform(mut d, index, transform, source_w, source_h)?
+        }
+        .ResetItemTransform { item, source_w, source_h } => {
+            require_source_size(source_w, source_h)?
+            let index = require_item(d, item)?
+            require_unlocked(d, index)?
+            apply_transform(mut d, index, Transform.identity(), source_w, source_h)?
+        }
+        .FitItemToCanvas { item, source_w, source_h } => {
+            require_source_size(source_w, source_h)?
+            let index = require_item(d, item)?
+            require_unlocked(d, index)?
+            fit_to_canvas(mut d, index, source_w, source_h)?
+        }
+        .SetItemLocked { item, locked } => {
+            let index = require_item(d, item)?
+            d.items[index].locked = locked
+        }
+        .DuplicateItem { item, duplicate_source } => duplicate_item(mut d, item, duplicate_source)?
+        .SetItemGroup { item, group } => set_item_group(mut d, item, group)?
+        .SetAudioBalance { source, balance } => {
+            require_balance(balance)?
+            let index = require_strip(d, source)?
+            d.audio_strips[index].balance = balance
+        }
+        .SetAudioMono { source, mono } => {
+            let index = require_strip(d, source)?
+            d.audio_strips[index].mono = mono
+        }
+        .SetAudioMonitor { source, monitor } => {
+            let index = require_strip(d, source)?
+            d.audio_strips[index].monitor = monitor
+        }
+        .SetAudioHidden { source, hidden } => {
+            let index = require_strip(d, source)?
+            d.audio_strips[index].hidden = hidden
+        }
+        .SetAudioPinned { source, pinned } => {
+            let index = require_strip(d, source)?
+            d.audio_strips[index].pinned = pinned
+        }
+        .SetAudioTracks { source, tracks } => {
+            let index = require_strip(d, source)?
+            require_strip_levels(d.audio_strips[index].gain_db, tracks)?
+            d.audio_strips[index].tracks = tracks
+        }
+        .SetAudioSyncNs { source, sync_ns } => {
+            let index = require_strip(d, source)?
+            d.audio_strips[index].sync_ns = sync_ns
         }
         .AddOutput { name, kind } => {
             if name.is_empty() {
@@ -652,37 +748,9 @@ priv fn set_source_kind(mut d: Document, source: bobs.base.SourceId, move kind: 
     d.sources[index].kind = kind
 }
 
-priv fn move_item(mut d: Document, item: bobs.base.ItemId, position: u64) fails { Rejected } {
-    let index = require_item(d, item)?
-    let moved = d.items[index]
-    let siblings: u64 = 0u64
-    for other in d.items {
-        if other.scene == moved.scene {
-            siblings += 1u64
-        }
-    }
-    if position >= siblings {
-        fail Rejected { why: "position is out of range" }
-    }
-    let _ = d.items.try_remove(index)
-    let seen: u64 = 0u64
-    let insert_at = d.items.len()
-    for other_at in 0u64..d.items.len() {
-        if d.items[other_at].scene == moved.scene {
-            if seen == position {
-                insert_at = other_at
-                break
-            }
-            seen += 1u64
-        }
-    }
-    d.items.insert(insert_at, moved) catch {
-        std.NotFound { .. } => fail Rejected { why: "position is out of range" }
-    }
-}
-
 priv fn remove_source(mut d: Document, source: bobs.base.SourceId) {
     d.items.retain { item => item.source != source }
+    drop_orphaned_items(mut d)
     d.filters.retain { filter => filter.source != source }
     d.audio_strips.retain { strip => strip.source != source }
     d.sources.retain { other => other.id != source }
