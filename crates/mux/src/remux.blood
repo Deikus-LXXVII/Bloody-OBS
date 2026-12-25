@@ -58,6 +58,7 @@ struct SourceTrack {
     priming: u64 = 0u64
     delay_ns: i64 = 0i64
     skip_ticks: i64 = 0i64
+    invalid_timeline: bool = false
     packets: Vec<SourcePacket> = []
 }
 
@@ -154,8 +155,26 @@ priv fn opus_source_entry(head: [u8]) -> std.bytes.Bytes fails { MuxError } {
     if head.len() < 19u64 {
         fail refusal(MuxErrorKind.UnsupportedAudioConfig)
     }
+    if !has_prefix_at(head, 0u64, "OpusHead") || head[8u64] != 1u8 {
+        fail malformed()
+    }
     let channels = head[9u64].to_u32()
     require_source_audio(channels, OPUS_TIMESCALE)?
+    let mapping_family = head[18u64]
+    let dops_end: u64 = if mapping_family == 0u8 {
+        19u64
+    } else {
+        let required = 21u64 + channels.to_u64()
+        if head.len() < required {
+            fail malformed()
+        }
+        let stream_count = head[19u64].to_u32()
+        let coupled_count = head[20u64].to_u32()
+        if stream_count == 0u32 || coupled_count > stream_count || stream_count + coupled_count > 255u32 {
+            fail malformed()
+        }
+        required
+    }
     let out = std.bytes.Bytes.new()
     let entry = open_sound_entry(mut out, "Opus", channels, 16u32, OPUS_TIMESCALE)
     let dops = open_box(mut out, "dOps")
@@ -169,7 +188,7 @@ priv fn opus_source_entry(head: [u8]) -> std.bytes.Bytes fails { MuxError } {
     out.push_byte(head[12u64])
     out.push_byte(head[17u64])
     out.push_byte(head[16u64])
-    out.push_bytes(head[18u64..head.len()])
+    out.push_bytes(head[18u64..dops_end])
     close_box(mut out, dops)
     close_box(mut out, entry)
     out
@@ -206,16 +225,27 @@ priv fn source_frame_ticks(codec: AudioCodec, channels: u32, timescale: u32, fra
 priv fn snap_audio(mut track: SourceTrack, tolerance: i64) {
     let samples: Vec<IndexedSample> = Vec.with_capacity(track.packets.len())
     for packet in track.packets {
-        samples.push(IndexedSample { ticks: packet.dts, size: 0u32, duration: std.num.clamp(packet.duration, 0i64, 0xffff_ffffi64).to_u64().to_u32() })
+        if packet.duration < 0i64 || packet.duration > UINT32_LIMIT.to_i64() {
+            track.invalid_timeline = true
+            return
+        }
+        samples.push(IndexedSample { ticks: packet.dts, size: 0u32, duration: packet.duration.to_u64().to_u32() })
     }
-    let timeline = audio_timeline(samples, tolerance)
-    let position = timeline.start_ticks
-    for index in 0u64..track.packets.len() {
-        let duration = timeline.durations[index].to_u64().to_i64()
-        track.packets[index].dts = position
-        track.packets[index].pts = position
-        track.packets[index].duration = duration
-        position += duration
+    let computed = try audio_timeline(samples, tolerance)
+    match move computed {
+        .Ok(timeline) => {
+            let position = timeline.start_ticks
+            for index in 0u64..track.packets.len() {
+                let duration = timeline.durations[index].to_u64().to_i64()
+                track.packets[index].dts = position
+                track.packets[index].pts = position
+                track.packets[index].duration = duration
+                position += duration
+            }
+        }
+        .Err(_) => {
+            track.invalid_timeline = true
+        }
     }
 }
 
@@ -274,6 +304,9 @@ priv fn present_untrimmed(mut track: SourceTrack) {
 }
 
 priv fn output_track(track: SourceTrack, source: u64) -> OutputTrack fails { MuxError } {
+    if track.invalid_timeline {
+        fail malformed()
+    }
     let output = OutputTrack { source, index: TrackIndex {} }
     let first_dts = track.packets[0u64].dts
     let earliest = earliest_presented(track.packets)
@@ -432,7 +465,7 @@ priv fn push_remux_track(mut out: std.bytes.Bytes, source: SourceTrack, track: O
     close_box(mut out, trak)
 }
 
-priv fn push_remux_movie(mut out: std.bytes.Bytes, mut chapter_data: std.bytes.Bytes, movie: SourceMovie, tracks: Vec<OutputTrack>, chapters: Vec<Chapter>, zero_ns: i64, data_start: u64, media_bytes: u64) {
+priv fn push_remux_movie(mut out: std.bytes.Bytes, mut chapter_data: std.bytes.Bytes, movie: SourceMovie, tracks: Vec<OutputTrack>, chapters: Vec<Chapter>, zero_ns: i64, data_start: u64, media_bytes: u64) fails { MuxError } {
     let movie_ms = 0u64
     for track in tracks {
         movie_ms = std.num.max(movie_ms, movie_ticks(track.start_ns - zero_ns) + movie_ticks(track.presented_ns))
@@ -447,7 +480,7 @@ priv fn push_remux_movie(mut out: std.bytes.Bytes, mut chapter_data: std.bytes.B
         push_remux_track(mut out, movie.tracks[tracks[index].source], tracks[index], (index + 1u64).to_u32(), movie_ticks(tracks[index].start_ns - zero_ns), chapter_track, data_start)
     }
     if !chapters.is_empty() {
-        push_chapter_track(mut out, chapter_id, chapters, chapter_samples, movie_ms)
+        push_chapter_track(mut out, chapter_id, chapters, chapter_samples, movie_ms)?
         push_chapter_index(mut out, chapters)
     }
     close_box(mut out, moov)
@@ -523,7 +556,7 @@ priv fn write_remux(movie: SourceMovie, input: [u8], format: RemuxSourceFormat) 
     let chapters = movie_chapters(movie.chapters, zero_ns)
     let chapter_data = std.bytes.Bytes.new()
     let measured = std.bytes.Bytes.new()
-    push_remux_movie(mut measured, mut chapter_data, movie, tracks, chapters, zero_ns, 0u64, media_bytes)
+    push_remux_movie(mut measured, mut chapter_data, movie, tracks, chapters, zero_ns, 0u64, media_bytes)?
     let payload_bytes = media_bytes + chapter_data.len()
     let large = payload_bytes > COMPACT_BOX_LIMIT
     let header_bytes: u64 = if large { 16u64 } else { 8u64 }
@@ -531,7 +564,7 @@ priv fn write_remux(movie: SourceMovie, input: [u8], format: RemuxSourceFormat) 
     let out = std.bytes.Bytes.new()
     push_remux_file_type(mut out, movie)
     let data_start = out.len() + measured.len() + header_bytes
-    push_remux_movie(mut out, mut chapter_data, movie, tracks, chapters, zero_ns, data_start, media_bytes)
+    push_remux_movie(mut out, mut chapter_data, movie, tracks, chapters, zero_ns, data_start, media_bytes)?
     if large {
         out.push_u32_be(LARGE_BOX_MARKER)
         out.push_str("mdat")
