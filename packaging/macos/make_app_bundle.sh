@@ -49,6 +49,12 @@ install -m 755 "$app_bin" "$contents/MacOS/bloody-obs"
 if [[ -n "$servo_dylib" ]]; then
     install -m 755 "$servo_dylib" "$contents/Frameworks/$servo_name"
     ln -s "../Frameworks/$servo_name" "$contents/MacOS/$servo_name"
+    install_name_tool -id "@rpath/$servo_name" "$contents/Frameworks/$servo_name"
+    install_names="$(otool -D "$contents/Frameworks/$servo_name" | grep -v ':$' | sort -u)"
+    if [[ "$install_names" != "@rpath/$servo_name" ]]; then
+        echo "error: unexpected install name for $servo_name: $install_names" >&2
+        exit 1
+    fi
 fi
 
 codesign --force --deep -s - "$bundle"

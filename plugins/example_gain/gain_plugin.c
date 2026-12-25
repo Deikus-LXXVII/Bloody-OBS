@@ -1,5 +1,6 @@
 #include <float.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 
 #include "bloody_plugin.h"
@@ -13,8 +14,7 @@
 
 typedef struct GainFilter {
     uint32_t channels;
-    float gain_db;
-    float gain_linear;
+    _Atomic float gain_db;
 } GainFilter;
 
 typedef union FloatBits {
@@ -23,10 +23,34 @@ typedef union FloatBits {
 } FloatBits;
 
 static BobsPluginHost g_host;
+static atomic_flag g_host_lock = ATOMIC_FLAG_INIT;
+
+static void gain_lock_host(void) {
+    while (atomic_flag_test_and_set_explicit(&g_host_lock, memory_order_acquire)) {
+    }
+}
+
+static void gain_unlock_host(void) {
+    atomic_flag_clear_explicit(&g_host_lock, memory_order_release);
+}
+
+static void gain_store_host(BobsPluginHost host) {
+    gain_lock_host();
+    g_host = host;
+    gain_unlock_host();
+}
+
+static BobsPluginHost gain_load_host(void) {
+    gain_lock_host();
+    BobsPluginHost host = g_host;
+    gain_unlock_host();
+    return host;
+}
 
 static void gain_log(uint32_t level, const char *message) {
-    if (g_host.log != NULL) {
-        g_host.log(level, message);
+    BobsPluginHost host = gain_load_host();
+    if (host.log != NULL) {
+        host.log(host.ctx, level, message);
     }
 }
 
@@ -55,8 +79,7 @@ static uint32_t gain_set_db(GainFilter *filter, float gain_db) {
     if (isnan(gain_db)) {
         return 0u;
     }
-    filter->gain_db = fminf(fmaxf(gain_db, GAIN_MIN_DB), GAIN_MAX_DB);
-    filter->gain_linear = powf(10.0f, filter->gain_db / 20.0f);
+    atomic_store_explicit(&filter->gain_db, fminf(fmaxf(gain_db, GAIN_MIN_DB), GAIN_MAX_DB), memory_order_relaxed);
     return 1u;
 }
 
@@ -70,18 +93,20 @@ static void *gain_create(uint32_t sample_rate, uint32_t channels) {
         gain_log(BOBS_LOG_ERROR, "gain: out of memory");
         return NULL;
     }
-    *filter = (GainFilter){.channels = channels, .gain_db = 0.0f, .gain_linear = 1.0f};
+    filter->channels = channels;
+    atomic_init(&filter->gain_db, 0.0f);
     return filter;
 }
 
 static void gain_process(void *instance, float *samples, size_t frame_count) {
-    const GainFilter *filter = instance;
-    if (filter == NULL || samples == NULL) {
+    GainFilter *filter = instance;
+    if (filter == NULL || samples == NULL || frame_count > SIZE_MAX / filter->channels) {
         return;
     }
+    float gain_linear = powf(10.0f, atomic_load_explicit(&filter->gain_db, memory_order_relaxed) / 20.0f);
     size_t sample_count = frame_count * filter->channels;
     for (size_t i = 0u; i < sample_count; i++) {
-        samples[i] = finite_sample(samples[i] * filter->gain_linear);
+        samples[i] = finite_sample(samples[i] * gain_linear);
     }
 }
 
@@ -93,12 +118,12 @@ static uint32_t gain_set_param(void *instance, uint32_t param_id, float value) {
 }
 
 static size_t gain_save_state(const void *instance, uint8_t *out, size_t capacity) {
-    const GainFilter *filter = instance;
+    GainFilter *filter = (GainFilter *)instance;
     if (filter == NULL) {
         return 0u;
     }
     if (out != NULL && capacity >= GAIN_STATE_SIZE) {
-        FloatBits gain = {.value = filter->gain_db};
+        FloatBits gain = {.value = atomic_load_explicit(&filter->gain_db, memory_order_relaxed)};
         write_u32_le(out, GAIN_STATE_MAGIC);
         write_u32_le(out + 4, gain.bits);
     }
@@ -110,6 +135,9 @@ static uint32_t gain_restore_state(void *instance, const uint8_t *state, size_t 
         return 0u;
     }
     FloatBits gain = {.bits = read_u32_le(state + 4)};
+    if (!isfinite(gain.value) || gain.value < GAIN_MIN_DB || gain.value > GAIN_MAX_DB) {
+        return 0u;
+    }
     return gain_set_db(instance, gain.value);
 }
 
@@ -119,7 +147,7 @@ static void gain_destroy(void *instance) {
 
 static void gain_shutdown(void) {
     gain_log(BOBS_LOG_INFO, "gain: shutdown");
-    g_host = (BobsPluginHost){0};
+    gain_store_host((BobsPluginHost){0});
 }
 
 static const BobsAudioFilterVtable gain_vtable = {
@@ -132,11 +160,13 @@ static const BobsAudioFilterVtable gain_vtable = {
 };
 
 uint32_t bobs_plugin_entry(const BobsPluginHost *host, BobsPluginExport *out) {
-    if (host == NULL || out == NULL || host->abi_version != BOBS_PLUGIN_ABI_VERSION) {
+    if (host == NULL || out == NULL || host->struct_size < sizeof(*host) || out->struct_size < sizeof(*out)
+        || host->abi_version != BOBS_PLUGIN_ABI_VERSION) {
         return 0u;
     }
-    g_host = *host;
+    gain_store_host(*host);
     *out = (BobsPluginExport){
+        .struct_size = sizeof(*out),
         .manifest = {
             .abi_version = BOBS_PLUGIN_ABI_VERSION,
             .kind_mask = BOBS_PLUG_AUDIO_FILTER,
