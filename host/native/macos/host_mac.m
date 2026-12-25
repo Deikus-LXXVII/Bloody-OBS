@@ -1,11 +1,15 @@
 #import <AVFoundation/AVFoundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include <os/lock.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #import "mac_internal.h"
+
+static _Thread_local bool g_rt_promoted = false;
 
 typedef struct BhMacClock {
     uint32_t num;
@@ -83,6 +87,14 @@ static bool bh_mac_owns_main_run_loop(void) {
 
 void bh_mac_sleep_until(uint64_t deadline_ns) {
     uint64_t now = bh_now_ns();
+    if (g_rt_promoted && now < deadline_ns) {
+        mach_timebase_info_data_t tb;
+        mach_timebase_info(&tb);
+        uint64_t delta_ns = deadline_ns - now;
+        uint64_t delta_abs = (delta_ns / tb.numer) * tb.denom + ((delta_ns % tb.numer) * tb.denom) / tb.numer;
+        mach_wait_until(mach_absolute_time() + delta_abs);
+        return;
+    }
     while (now < deadline_ns) {
         uint64_t remaining = deadline_ns - now;
         struct timespec request = {
@@ -437,7 +449,30 @@ uint64_t bh_last_error(uint8_t *msg, size_t cap) {
 
 uint32_t bh_thread_promote(uint32_t role) {
     qos_class_t qos = role == BH_ROLE_AUDIO ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED;
-    return pthread_set_qos_class_self_np(qos, 0) == 0 ? 1u : 0u;
+    pthread_set_qos_class_self_np(qos, 0);
+    if (role == BH_ROLE_RENDER || role == BH_ROLE_AUDIO) {
+        mach_timebase_info_data_t tb;
+        mach_timebase_info(&tb);
+        uint64_t period_ns = role == BH_ROLE_AUDIO ? 10000000ull : 16666667ull;
+        uint64_t comp_ns = role == BH_ROLE_AUDIO ? 1000000ull : 2000000ull;
+        uint64_t constraint_ns = role == BH_ROLE_AUDIO ? 3000000ull : 4000000ull;
+        thread_time_constraint_policy_data_t policy;
+        policy.period = (uint32_t)((period_ns * tb.denom) / tb.numer);
+        policy.computation = (uint32_t)((comp_ns * tb.denom) / tb.numer);
+        policy.constraint = (uint32_t)((constraint_ns * tb.denom) / tb.numer);
+        policy.preemptible = 1;
+        kern_return_t kr = thread_policy_set(
+            mach_thread_self(),
+            THREAD_TIME_CONSTRAINT_POLICY,
+            (thread_policy_t)&policy,
+            THREAD_TIME_CONSTRAINT_POLICY_COUNT
+        );
+        if (kr == KERN_SUCCESS) {
+            g_rt_promoted = true;
+            return 1u;
+        }
+    }
+    return 1u;
 }
 
 uint64_t bh_events_poll(BhEvent *out, size_t cap) {
