@@ -43,7 +43,7 @@ test "stream bitrate never exceeds the service or the uplink" {
             input.service_max_kbps = limit
             let result = auto_configure(input)?
             assert limit == 0u32 || result.stream_bitrate_kbps <= limit
-            assert result.stream_bitrate_kbps <= std.num.max(upload, 200u32)
+            assert result.stream_bitrate_kbps + result.audio_bitrate_kbps <= upload
             assert result.output_w <= input.display_w && result.output_h <= input.display_h
         }
     }
@@ -151,9 +151,126 @@ test "record and virtual camera goals leave stream settings alone" {
 
 test "host backend bits map to hardware H.264 flags" {
     assert hw_flags_from_caps(2u64) == HW_VT_H264
-    assert hw_flags_from_caps(4u64 | 32u64) == HW_NVENC_H264
+    assert hw_flags_from_caps(4u64 | 32u64) == HW_NVENC_H264 | HW_MF_H264
     assert hw_flags_from_caps(8u64 | 16u64) == HW_AMF_H264 | HW_QSV_H264
     assert hw_flags_from_caps(64u64) == 0u32
+}
+
+test "a very low uplink is split between audio and video without overflow" {
+    for upload in [0u32, 1u32, 96u32, 100u32, 295u32, 296u32, 297u32, 360u32, 2000u32] {
+        let input = stream_input()
+        input.upload_kbps = upload
+        let result = auto_configure(input)?
+        assert result.stream_bitrate_kbps + result.audio_bitrate_kbps <= upload
+    }
+    let input = stream_input()
+    input.upload_kbps = 100u32
+    let starved = auto_configure(input)?
+    assert starved.audio_bitrate_kbps == 32u32 && starved.stream_bitrate_kbps == 68u32
+    input.upload_kbps = 296u32
+    let enough = auto_configure(input)?
+    assert enough.audio_bitrate_kbps == 96u32 && enough.stream_bitrate_kbps == 200u32
+}
+
+test "a service limit outranks a small display as the reported reason" {
+    let input = stream_input()
+    input.display_w = 1024u32
+    input.display_h = 576u32
+    input.service_max_kbps = 3000u32
+    assert auto_configure(input)?.reason_code == AutoConfigReason.ServiceLimited
+    input.service_max_kbps = 0u32
+    assert auto_configure(input)?.reason_code == AutoConfigReason.DisplayLimited
+}
+
+test "a Media Foundation only host encodes in hardware and a vendor backend wins over it" {
+    let input = stream_input()
+    input.hw_encoders = hw_flags_from_caps(32u64)
+    assert input.hw_encoders == HW_MF_H264
+    let generic = auto_configure(input)?
+    assert generic.video_backend == VideoBackend.MediaFoundation
+    assert generic.output_h == 1080u32
+    let profile = bobs.doc.Profile.new("Auto")
+    generic.apply_to(mut profile)
+    assert profile.stream.encoder == bobs.doc.EncoderChoice.H264Hw
+    input.hw_encoders = hw_flags_from_caps(16u64 | 32u64)
+    assert auto_configure(input)?.video_backend == VideoBackend.Qsv
+}
+
+priv fn scrubbed(message: str) -> str {
+    let report = CrashReport.new("os", "1")
+    report.last_error = message.clone()
+    let text = report.to_text()
+    let parts = text.split("last_error: ")
+    parts[1].trim().clone()
+}
+
+priv fn expect_scrubbed(message: str, expected: str) needs { std.test.Asserts } {
+    std.test.assert_eq(message, scrubbed(message), expected.clone())
+}
+
+test "crash scrubbing redacts every secret pair inside one token" {
+    expect_scrubbed("foo=bar&token=SEC1", "foo=bar&token=<redacted>")
+    expect_scrubbed("/cb?a=1&stream_key=SEC1&b=2", "/cb?a=1&stream_key=<redacted>&b=2")
+    expect_scrubbed("/cb?token=SEC1", "/cb?token=<redacted>")
+    expect_scrubbed("password=SEC1&SEC2", "password=<redacted>&<redacted>")
+    expect_scrubbed("mode=a,api_key=SEC1", "mode=a,api_key=<redacted>")
+    expect_scrubbed("token=SEC1&next=http://host/x", "token=<redacted>&next=http://<redacted>")
+    expect_scrubbed("{\"accessToken\":\"SEC1\"}", "{\"accessToken\":<redacted>")
+    expect_scrubbed("oauth:SEC1", "oauth:<redacted>")
+}
+
+test "crash scrubbing carries past auth schemes and split assignments" {
+    expect_scrubbed("Authorization: Bearer SEC1 done", "Authorization: Bearer <redacted> done")
+    expect_scrubbed("authorization: basic SEC1", "authorization: basic <redacted>")
+    expect_scrubbed("Authorization= SEC1", "Authorization= <redacted>")
+    expect_scrubbed("X-Auth: SEC1", "X-Auth: <redacted>")
+    expect_scrubbed("X-Auth:SEC1", "X-Auth:<redacted>")
+    expect_scrubbed("Authorization=Bearer SEC1", "Authorization=<redacted> <redacted>")
+    expect_scrubbed("Authorization:Basic SEC1", "Authorization:<redacted> <redacted>")
+    expect_scrubbed("token = SEC1", "token = <redacted>")
+    expect_scrubbed("\"password\": SEC1", "\"password\": <redacted>")
+    expect_scrubbed("Bearer SEC1", "Bearer <redacted>")
+}
+
+test "crash scrubbing hides home folders in any letter case" {
+    expect_scrubbed("/users/Jane/a.mp4", "/users/~/a.mp4")
+    expect_scrubbed("/USERS/Jane/a.mp4", "/USERS/~/a.mp4")
+    expect_scrubbed("C:\\users\\Jane\\a.txt", "C:\\users\\~\\a.txt")
+    expect_scrubbed("C:\\USERS\\Jane\\a.txt", "C:\\USERS\\~\\a.txt")
+    expect_scrubbed("Ünï /Users/Jane/a /users/Bob/b", "Ünï /Users/~/a /users/~/b")
+}
+
+test "crash scrubbing finds stream keys behind quotes and punctuation" {
+    for message in ["\"live_SEC1\"", "'sk_SEC1'", "(sk_SEC1)", "[live_SEC1],", "value=sk_SEC1", "app/live_SEC1"] {
+        expect_scrubbed(message, "<redacted>")
+    }
+    expect_scrubbed("desk_lamp alive_check", "desk_lamp alive_check")
+}
+
+test "crash scrubbing leaves ordinary words that only contain a secret name" {
+    for message in ["keyboard disconnected", "hotkey F9", "keyframe missing", "monkey=banana", "author: Jane", "tokenizer failed", "secretary called", "Basic settings loaded"] {
+        expect_scrubbed(message, message)
+    }
+    for name in ["key", "stream_key", "api_key", "apikey", "auth_key", "secret", "token", "password", "passwd", "authorization", "auth"] {
+        expect_scrubbed("${name}=SEC1", "${name}=<redacted>")
+        expect_scrubbed("${name} SEC1", "${name} <redacted>")
+    }
+}
+
+test "lookup tables and masks report missing files and Windows file URLs resolve" {
+    for effect in ["lut_3d", "image_mask", "image_mask_blend"] {
+        let doc = empty_document()
+        let logo = add_source(mut doc, "Logo", bobs.doc.SourceKind.Color { rgba: 1u32 })?
+        let _ = doc.apply(bobs.doc.Cmd.AddFilter { source: logo, effect: effect.clone() })?
+        let filter = bobs.base.FilterId { raw: doc.last_created }
+        let _ = doc.apply(bobs.doc.Cmd.SetFilterParam { filter, name: "image_path", value: "/gone/mask.png" })?
+        assert scan_missing_files(doc, [], []).len() == 1u64
+    }
+    let doc = empty_document()
+    let _ = add_source(mut doc, "Slash", bobs.doc.SourceKind.Image { path: "file:///C:/art/logo.png" })?
+    let _ = add_source(mut doc, "Backslash", bobs.doc.SourceKind.Image { path: "file:///d:\\art\\logo.png" })?
+    let _ = add_source(mut doc, "Posix", bobs.doc.SourceKind.Image { path: "file:///art/logo.png" })?
+    assert scan_missing_files(doc, ["C:/art/logo.png", "d:\\art\\logo.png", "/art/logo.png"], []).is_empty()
 }
 
 test "a dirty marker restricts the next launch" {
@@ -523,6 +640,25 @@ test "memory stays bounded over a long stream and audio-only queues trim one pac
     assert audio.len() == 2u64
 }
 
+test "a byte count near the u64 limit trims before adding" {
+    let queue = StreamDelayQueue.new(1000u64, false, std.u64.MAX)
+    let _ = queue.push(packet(1u64, .Audio, 10u64))
+    queue.queued_bytes = std.u64.MAX - 5u64
+    assert queue.push(packet(2u64, .Audio, 10u64)) == 1u64
+    assert queue.len() == 1u64
+    assert queue.queued_bytes == std.u64.MAX - 5u64
+}
+
+test "flushing forgets the keyframe wait and the disconnect" {
+    let queue = StreamDelayQueue.new(1000u64, false, 100u64)
+    let _ = queue.push(packet(1u64, .VideoKey, 60u64))
+    let _ = queue.push(packet(2u64, .VideoDelta, 60u64))
+    queue.disconnect(3u64)
+    let _ = queue.flush_all()
+    assert queue.push(packet(4u64, .VideoDelta, 10u64)) == 0u64
+    assert drain(mut queue, 2000u64) == [4u64]
+}
+
 test "every text key is translated in both locales" {
     let english: Set<str> = []
     for key in TEXT_KEYS {
@@ -604,6 +740,28 @@ test "load order puts dependencies first and safe mode keeps only built-ins" {
     let trimmed = manager.resolve_load_order(false)
     assert blocked_reason(trimmed, "browser") is .Some(.Disabled)
     assert blocked_reason(trimmed, "overlay") is .Some(.BlockedDependency)
+}
+
+test "plugin kind bits match the C plugin header" {
+    let kinds: Vec<PluginKind> = [.Source, .AudioFilter, .VideoFilter, .Transition, .Encoder, .Output, .Tool]
+    let header_bits: Vec<u32> = [1u32, 2u32, 4u32, 8u32, 16u32, 32u32, 64u32]
+    let manager = PluginManager.new()
+    for index in 0u64..kinds.len() {
+        assert kinds[index].bit() == header_bits[index]
+        let manifest = plugin("kind${index}", [], false)
+        manifest.kind_mask = header_bits[index]
+        assert manifest.provides(kinds[index])
+        for other in 0u64..kinds.len() {
+            assert manifest.provides(kinds[other]) == (other == index)
+        }
+        manager.register(move manifest)?
+    }
+    let everything = plugin("everything", [], false)
+    everything.kind_mask = 127u32
+    manager.register(move everything)?
+    let beyond = plugin("beyond", [], false)
+    beyond.kind_mask = 128u32
+    assert refused_manifest(mut manager, beyond)
 }
 
 test "plugin choices round-trip through JSON and survive late registration" {

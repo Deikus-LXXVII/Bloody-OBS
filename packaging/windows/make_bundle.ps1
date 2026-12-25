@@ -18,6 +18,21 @@ foreach ($inputFile in @($AppExe, $ServoDll) + $Plugins) {
 $releaseDir = Join-Path $OutDir 'Bloody-OBS'
 $archive = Join-Path $OutDir 'Bloody-OBS-windows-x64.zip'
 
+$releasePrefix = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($releaseDir).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+foreach ($inputFile in @($AppExe, $ServoDll) + $Plugins) {
+    if ($inputFile -and (Convert-Path -LiteralPath $inputFile).StartsWith($releasePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "input file is inside the release directory: $inputFile"
+    }
+}
+
+$pluginNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($plugin in $Plugins) {
+    $pluginName = Split-Path -Path $plugin -Leaf
+    if (-not $pluginNames.Add($pluginName)) {
+        throw "duplicate plugin file name: $pluginName"
+    }
+}
+
 if (Test-Path -LiteralPath $releaseDir) {
     Remove-Item -LiteralPath $releaseDir -Recurse -Force
 }

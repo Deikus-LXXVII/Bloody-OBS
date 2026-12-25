@@ -8,6 +8,7 @@ priv const SENTINEL_CLEAN: str = "clean"
 priv const REDACTED: str = "<redacted>"
 priv const LUT_EFFECT: str = "lut_3d"
 priv const MASK_EFFECT: str = "image_mask"
+priv const MASK_BLEND_EFFECT: str = "image_mask_blend"
 priv const FILE_URL_PREFIX: str = "file://"
 
 @derive(Copy, Eq)
@@ -120,11 +121,15 @@ priv fn push_line(mut text: str, label: str, value: str) {
 
 priv fn scrub(value: str) -> str {
     let flat = value.replace("\r", " ").replace("\n", " ").replace("\t", " ")
-    let homeless = hide_home(hide_home(hide_home(flat, "/Users/"), "/home/"), "\\Users\\")
+    let homeless = hide_home(hide_home(hide_home(flat, "/users/"), "/home/"), "\\users\\")
     let kept: Vec<str> = []
     let hide_next = false
     for word in homeless.split(" ") {
         if word.is_empty() {
+            continue
+        }
+        if hide_next && (is_auth_scheme(word) || word == "=" || word == ":") {
+            kept.push(word.clone())
             continue
         }
         kept.push(if hide_next { REDACTED.clone() } else { scrub_word(word) })
@@ -133,17 +138,22 @@ priv fn scrub(value: str) -> str {
     std.text.join(kept, " ")
 }
 
-priv fn hide_home(text: str, marker: str) -> str {
-    let parts = text.split(marker)
+priv fn hide_home(text: str, lowercase_marker: str) -> str {
+    let parts = ascii_lower(text).split(lowercase_marker)
     let hidden: str = ""
+    let at = 0u64
     for index in 0u64..parts.len() {
+        let length = parts[index].len()
         if index == 0u64 {
-            hidden.push(parts[index])
+            hidden.push(text[..length].clone())
+            at = length
             continue
         }
-        hidden.push(marker)
+        let tail_start = at + lowercase_marker.len()
+        hidden.push(text[at..tail_start].clone())
         hidden.push("~")
-        hidden.push(after_first_separator(parts[index]))
+        hidden.push(after_first_separator(text[tail_start..tail_start + length].clone()))
+        at = tail_start + length
     }
     hidden
 }
@@ -162,7 +172,7 @@ priv fn ascii_lower(text: str) -> str {
     let lowered = std.bytes.Bytes.new()
     for at in 0u64..text.len() {
         let byte = text.byte(at)
-        if byte >= 'A' && byte <= 'Z' {
+        if is_upper(byte) {
             lowered.push_byte(byte + 32u8)
         } else {
             lowered.push_byte(byte)
@@ -173,37 +183,154 @@ priv fn ascii_lower(text: str) -> str {
     }
 }
 
-priv fn names_secret(word: str) -> bool {
-    let lowered = ascii_lower(word)
-    lowered.contains("key") || lowered.contains("token") || lowered.contains("password") || lowered.contains("secret") || lowered.contains("auth") || lowered.contains("bearer")
+priv fn is_upper(byte: u8) -> bool {
+    byte >= 'A' && byte <= 'Z'
+}
+
+priv fn is_lower(byte: u8) -> bool {
+    byte >= 'a' && byte <= 'z'
+}
+
+priv fn is_letter(byte: u8) -> bool {
+    is_upper(byte) || is_lower(byte)
+}
+
+priv fn is_alphanumeric(byte: u8) -> bool {
+    is_letter(byte) || (byte >= '0' && byte <= '9')
+}
+
+priv fn is_assignment(byte: u8) -> bool {
+    byte == '=' || byte == ':'
+}
+
+priv fn is_name_boundary(byte: u8) -> bool {
+    is_assignment(byte) || byte == ',' || byte == ';' || byte == '?'
+}
+
+priv fn is_wrapper(byte: u8) -> bool {
+    byte == '"' || byte == '\'' || byte == '`' || byte == '(' || byte == ')' || byte == '[' || byte == ']' || byte == '{' || byte == '}' || byte == ',' || byte == ';' || byte == '.'
+}
+
+priv fn is_auth_scheme(word: str) -> bool {
+    match ascii_lower(word.trim_bytes(is_wrapper)) {
+        "bearer" | "basic" | "digest" | "token" => true
+        _ => false
+    }
+}
+
+priv fn is_secret_segment(segment: str) -> bool {
+    match ascii_lower(segment) {
+        "key" | "streamkey" | "apikey" | "authkey" | "secret" | "clientsecret" | "token" | "accesstoken" | "authtoken" | "password" | "passwd" | "authorization" | "auth" | "oauth" | "bearer" => true
+        _ => false
+    }
+}
+
+priv fn names_secret(name: str) -> bool {
+    let start = 0u64
+    for at in 0u64..name.len() {
+        let byte = name.byte(at)
+        if !is_alphanumeric(byte) {
+            if at > start && is_secret_segment(name[start..at].clone()) {
+                return true
+            }
+            start = at + 1u64
+        } else if at > start && is_upper(byte) && is_lower(name.byte(at - 1u64)) {
+            if is_secret_segment(name[start..at].clone()) {
+                return true
+            }
+            start = at
+        }
+    }
+    name.len() > start && is_secret_segment(name[start..].clone())
+}
+
+priv fn name_start(text: str, end: u64) -> u64 {
+    let start = 0u64
+    for at in 0u64..end {
+        if is_name_boundary(text.byte(at)) {
+            start = at + 1u64
+        }
+    }
+    start
+}
+
+priv fn has_assignment(text: str) -> bool {
+    for at in 0u64..text.len() {
+        if is_assignment(text.byte(at)) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn announces_secret(word: str) -> bool {
-    names_secret(word) && word_separator(word).is_none()
+    let pairs = word.split("&")
+    let last = pairs[pairs.len() - 1u64].trim_bytes(is_wrapper)
+    let end = last.len()
+    while end > 0u64 && is_assignment(last.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    if end < last.len() {
+        return names_secret(last[name_start(last, end)..end].clone())
+    }
+    if !has_assignment(last) {
+        return names_secret(last)
+    }
+    let value_start = name_start(last, end)
+    value_start > 0u64 && is_auth_scheme(last[value_start..].clone()) && names_secret(last[name_start(last, value_start - 1u64)..value_start - 1u64].clone())
 }
 
-priv fn word_separator(word: str) -> Option<u64> {
-    for at in 0u64..word.len() {
-        let byte = word.byte(at)
-        if (byte == '=' || byte == ':') && at + 1u64 < word.len() {
-            return .Some(at)
+priv fn secret_value_start(pair: str) -> Option<u64> {
+    let start = 0u64
+    for at in 0u64..pair.len() {
+        let byte = pair.byte(at)
+        if is_assignment(byte) && at + 1u64 < pair.len() && names_secret(pair[start..at].clone()) {
+            return .Some(at + 1u64)
+        }
+        if is_name_boundary(byte) {
+            start = at + 1u64
         }
     }
     .None
 }
 
+priv fn holds_key_literal(word: str) -> bool {
+    for at in 0u64..word.len() {
+        if at > 0u64 && (is_alphanumeric(word.byte(at - 1u64)) || word.byte(at - 1u64) == '_') {
+            continue
+        }
+        if std.text.matches_at(word, at, "live_") || std.text.matches_at(word, at, "sk_") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scrub_pairs(word: str) -> str {
+    if word.contains("@") || holds_key_literal(word) {
+        return REDACTED.clone()
+    }
+    let shown: Vec<str> = []
+    let hiding = false
+    for pair in word.split("&") {
+        if secret_value_start(pair) is .Some(at) {
+            shown.push("${pair[..at]}${REDACTED}")
+            hiding = true
+        } else if hiding && !pair.is_empty() && !has_assignment(pair) {
+            shown.push(REDACTED.clone())
+        } else {
+            shown.push(pair.clone())
+        }
+    }
+    std.text.join(shown, "&")
+}
+
 priv fn scrub_word(word: str) -> str {
     if word.contains("://") {
         let pieces = word.split("://")
-        return "${pieces[0]}://${REDACTED}"
+        return "${scrub_pairs(pieces[0])}://${REDACTED}"
     }
-    if word.contains("@") || word.starts_with("live_") {
-        return REDACTED.clone()
-    }
-    if word_separator(word) is .Some(at) && names_secret(word[..at].clone()) {
-        return "${word[..at + 1u64]}${REDACTED}"
-    }
-    word.clone()
+    scrub_pairs(word)
 }
 
 @derive(Copy, Eq)
@@ -229,9 +356,14 @@ pub struct MissingFile {
     pub target: MissingTarget
 }
 
+priv fn is_slashed_drive_path(path: str) -> bool {
+    path.len() >= 4u64 && path.byte(0u64) == '/' && is_letter(path.byte(1u64)) && path.byte(2u64) == ':' && (path.byte(3u64) == '/' || path.byte(3u64) == '\\')
+}
+
 priv fn local_path(path: str) -> Option<str> {
     if path.starts_with(FILE_URL_PREFIX) {
-        return .Some(path[FILE_URL_PREFIX.len()..].clone())
+        let local = path[FILE_URL_PREFIX.len()..].clone()
+        return .Some(if is_slashed_drive_path(local) { local[1u64..].clone() } else { local })
     }
     if path.is_empty() || path.contains("://") {
         return .None
@@ -247,7 +379,7 @@ priv fn is_missing(present: Set<str>, path: str) -> bool {
 }
 
 priv fn is_file_param(effect: str, param: str) -> bool {
-    (effect == LUT_EFFECT || effect == MASK_EFFECT) && (param == "image_path" || param == "path")
+    (effect == LUT_EFFECT || effect == MASK_EFFECT || effect == MASK_BLEND_EFFECT) && (param == "image_path" || param == "path")
 }
 
 priv fn source_file(kind: bobs.doc.SourceKind) -> Option<str> {

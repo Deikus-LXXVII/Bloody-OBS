@@ -12,7 +12,11 @@ extern "C" {
 #define BOBS_PLUGIN_ENTRY_SYMBOL "bobs_plugin_entry"
 
 #if defined(_WIN32)
+#ifdef BOBS_PLUGIN_BUILD
 #define BOBS_PLUGIN_EXPORT __declspec(dllexport)
+#else
+#define BOBS_PLUGIN_EXPORT
+#endif
 #else
 #define BOBS_PLUGIN_EXPORT __attribute__((visibility("default")))
 #endif
@@ -41,8 +45,10 @@ typedef struct BobsPluginManifest {
 } BobsPluginManifest;
 
 typedef struct BobsPluginHost {
+    size_t struct_size;
     uint32_t abi_version;
-    void (*log)(uint32_t level, const char *message);
+    void *ctx;
+    void (*log)(void *ctx, uint32_t level, const char *message);
     uint64_t (*now_ns)(void);
 } BobsPluginHost;
 
@@ -63,6 +69,7 @@ typedef struct BobsVideoFilterVtable {
 } BobsVideoFilterVtable;
 
 typedef struct BobsPluginExport {
+    size_t struct_size;
     BobsPluginManifest manifest;
     const BobsAudioFilterVtable *audio_filter;
     const BobsVideoFilterVtable *video_filter;
