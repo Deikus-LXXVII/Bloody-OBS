@@ -1,0 +1,248 @@
+namespace bobs.engine;
+
+priv const DELAY_FPS_60: bobs.base.Rational = bobs.base.Rational { num: 60u32, den: 1u32 }
+priv const DELAY_FRAME_NS: u64 = 16_666_667u64
+priv const DELAY_MILLI_NS: u64 = 1_000_000u64
+
+priv fn target(seq: u64) -> DelayedTarget {
+    DelayedTarget { target_handle: 1_000u64 + seq, pts_ns: seq * DELAY_FRAME_NS, seq }
+}
+
+priv fn camera_frame(seq: u64, pts_ns: u64) -> bobs.hostabi.BhSourceFrame {
+    bobs.hostabi.BhSourceFrame { source: 7u64, texture: 2_000u64 + seq, pts_ns, seq, width: 1920u32, height: 1080u32, format: 0u32, color: 0u32, flags: 0u32, rotation: 0u32 }
+}
+
+priv fn popped_seq(frame: Option<bobs.hostabi.BhSourceFrame>) -> u64 {
+    match frame {
+        .Some(value) => value.seq
+        .None => 0u64
+    }
+}
+
+test "render delay depth follows the frame rate and stays within its caps" {
+    assert render_delay_frames(0u32, DELAY_FPS_60) == 0u64
+    assert render_delay_frames(1u32, DELAY_FPS_60) == 1u64
+    assert render_delay_frames(100u32, DELAY_FPS_60) == 6u64
+    assert render_delay_frames(500u32, DELAY_FPS_60) == 30u64
+    assert render_delay_frames(9_000u32, DELAY_FPS_60) == 30u64
+    assert render_delay_frames(500u32, bobs.base.Rational { num: 30_000u32, den: 1_001u32 }) == 15u64
+    assert render_delay_frames(500u32, bobs.base.Rational { num: 240u32, den: 1u32 }) == MAX_RENDER_DELAY_SLOTS
+    assert render_delay_frames(500u32, bobs.base.Rational { num: 60u32, den: 0u32 }) == 0u64
+    assert render_delay_frames(500u32, bobs.base.Rational { num: 0u32, den: 1u32 }) == 0u64
+}
+
+test "a zero render delay passes every frame straight through and holds nothing" {
+    let ring = RenderDelayRing.new(0u32, DELAY_FPS_60)
+    for seq in 1u64..=5u64 {
+        assert ring.push_and_pop(target(seq)) == Option<DelayedTarget>.Some(target(seq))
+        assert ring.held() == 0u64
+    }
+}
+
+test "render delay releases each frame exactly depth pushes later across many wraps" {
+    let ring = RenderDelayRing.new(100u32, DELAY_FPS_60)
+    assert ring.depth() == 6u64
+    for seq in 1u64..=6u64 {
+        assert ring.push_and_pop(target(seq)).is_none()
+    }
+    for seq in 7u64..=400u64 {
+        assert ring.push_and_pop(target(seq)) == Option<DelayedTarget>.Some(target(seq - 6u64))
+        assert ring.held() == 6u64
+    }
+}
+
+test "shrinking a render delay retires the oldest handles and growing keeps them" {
+    let ring = RenderDelayRing.new(100u32, DELAY_FPS_60)
+    for seq in 1u64..=10u64 {
+        let _ = ring.push_and_pop(target(seq))
+    }
+    let retired = ring.set_delay_ms(50u32, DELAY_FPS_60)
+    assert retired.len() == 3u64 && retired[0u64] == 1_005u64 && retired[2u64] == 1_007u64
+    assert ring.push_and_pop(target(11u64)) == Option<DelayedTarget>.Some(target(8u64))
+    assert ring.set_delay_ms(100u32, DELAY_FPS_60).is_empty()
+    for seq in 12u64..=14u64 {
+        assert ring.push_and_pop(target(seq)).is_none()
+    }
+    assert ring.push_and_pop(target(15u64)) == Option<DelayedTarget>.Some(target(9u64))
+    let drained = ring.set_delay_ms(0u32, DELAY_FPS_60)
+    assert drained.len() == 6u64 && drained[0u64] == 1_010u64 && drained[5u64] == 1_015u64
+    assert ring.push_and_pop(target(16u64)) == Option<DelayedTarget>.Some(target(16u64))
+    assert ring.clear().is_empty()
+}
+
+test "every handle given to the render delay comes back exactly once and in order" {
+    let ring = RenderDelayRing.new(100u32, DELAY_FPS_60)
+    let returned: Vec<u64> = []
+    let state: u64 = 12_345u64
+    let pushed: u64 = 0u64
+    for _ in 0u64..3_000u64 {
+        state = (state * 75u64 + 74u64) % 65_537u64
+        if state % 17u64 == 0u64 {
+            let delay_ms = (state % 600u64).to_u32()
+            for handle in ring.set_delay_ms(delay_ms, DELAY_FPS_60) {
+                returned.push(handle)
+            }
+        } else if state % 97u64 == 0u64 {
+            for handle in ring.clear() {
+                returned.push(handle)
+            }
+        } else {
+            pushed += 1u64
+            if ring.push_and_pop(target(pushed)) is .Some(released) {
+                returned.push(released.target_handle)
+            }
+        }
+        assert returned.len() + ring.held() == pushed
+        assert ring.held() <= ring.depth()
+    }
+    for handle in ring.clear() {
+        returned.push(handle)
+    }
+    assert returned.len() == pushed && pushed > 2_000u64
+    for index in 0u64..returned.len() {
+        assert returned[index] == 1_001u64 + index
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_render_delay(mut ring: RenderDelayRing, first: u64, count: u64) -> u64 {
+    let released: u64 = 0u64
+    for seq in first..first + count {
+        if ring.push_and_pop(target(seq)).is_some() {
+            released += 1u64
+        }
+    }
+    released
+}
+
+test "a warm render delay ring never allocates" {
+    let ring = RenderDelayRing.new(500u32, DELAY_FPS_60)
+    assert warm_render_delay(mut ring, 1u64, 64u64) == 34u64
+    let before = std.perf.heap_allocs()
+    let released = warm_render_delay(mut ring, 65u64, 1_000u64)
+    assert std.perf.heap_allocs() - before == 0u64
+    assert released == 1_000u64
+}
+
+test "async delay releases a frame only once its delay has passed" {
+    let queue = AsyncVideoDelay.new(100u32)
+    assert queue.push(camera_frame(1u64, 1_000u64))
+    assert queue.pop_ready(0u64).is_none()
+    assert queue.pop_ready(100u64 * DELAY_MILLI_NS + 999u64).is_none()
+    assert popped_seq(queue.pop_ready(100u64 * DELAY_MILLI_NS + 1_000u64)) == 1u64
+    assert queue.pop_ready(200u64 * DELAY_MILLI_NS).is_none()
+    assert queue.held() == 0u64 && queue.superseded() == 0u64
+}
+
+test "async delay returns the latest due frame and counts the ones it skips" {
+    let queue = AsyncVideoDelay.new(50u32)
+    for seq in 1u64..=6u64 {
+        assert queue.push(camera_frame(seq, seq * 10u64 * DELAY_MILLI_NS))
+    }
+    assert popped_seq(queue.pop_ready(90u64 * DELAY_MILLI_NS)) == 4u64
+    assert queue.superseded() == 3u64 && queue.held() == 2u64
+    assert popped_seq(queue.pop_ready(120u64 * DELAY_MILLI_NS)) == 6u64
+    assert queue.superseded() == 4u64 && queue.held() == 0u64
+}
+
+test "async delay ignores repeated sequences and timestamps that go backwards" {
+    let queue = AsyncVideoDelay.new(0u32)
+    assert queue.push(camera_frame(5u64, 500u64))
+    assert !queue.push(camera_frame(5u64, 600u64))
+    assert !queue.push(camera_frame(6u64, 499u64))
+    assert queue.push(camera_frame(6u64, 500u64))
+    assert queue.held() == 2u64
+    assert popped_seq(queue.pop_ready(500u64)) == 6u64
+    assert !queue.push(camera_frame(6u64, 700u64))
+    assert !queue.push(camera_frame(7u64, 400u64))
+    assert queue.held() == 0u64 && queue.overruns() == 0u64
+}
+
+test "a full async delay queue drops its oldest frame and counts the overrun" {
+    let queue = AsyncVideoDelay.new(2_000u32)
+    for seq in 1u64..=MAX_ASYNC_DELAY_FRAMES + 3u64 {
+        assert queue.push(camera_frame(seq, seq))
+    }
+    assert queue.held() == MAX_ASYNC_DELAY_FRAMES && queue.overruns() == 3u64
+    assert popped_seq(queue.pop_ready(2_000u64 * DELAY_MILLI_NS + 4u64)) == 4u64
+    assert queue.superseded() == 0u64
+}
+
+test "async delay clamps to two seconds and follows a changed delay" {
+    let queue = AsyncVideoDelay.new(60_000u32)
+    assert queue.delay_ns() == 2_000u64 * DELAY_MILLI_NS
+    assert queue.push(camera_frame(1u64, 0u64))
+    assert queue.pop_ready(1_999u64 * DELAY_MILLI_NS).is_none()
+    queue.set_delay_ms(10u32)
+    assert popped_seq(queue.pop_ready(10u64 * DELAY_MILLI_NS)) == 1u64
+}
+
+test "flushing an async delay accepts a restarted source and keeps its counters" {
+    let queue = AsyncVideoDelay.new(2_000u32)
+    for seq in 1u64..=MAX_ASYNC_DELAY_FRAMES + 1u64 {
+        let _ = queue.push(camera_frame(seq, 9_000u64 + seq))
+    }
+    queue.flush()
+    assert queue.held() == 0u64 && queue.overruns() == 1u64
+    assert queue.pop_ready(10_000u64 * DELAY_MILLI_NS).is_none()
+    assert queue.push(camera_frame(1u64, 1u64))
+    assert popped_seq(queue.pop_ready(2_000u64 * DELAY_MILLI_NS + 1u64)) == 1u64
+}
+
+priv struct DelayModel {
+    frames: Vec<u64>
+    taken: u64
+}
+
+priv fn model_pop(mut model: DelayModel, due_pts_ns: u64, pts_of: [u64]) -> u64 {
+    let latest: u64 = 0u64
+    while model.taken < model.frames.len() && pts_of[model.frames[model.taken] - 1u64] <= due_pts_ns {
+        latest = model.frames[model.taken]
+        model.taken += 1u64
+    }
+    latest
+}
+
+test "async delay matches an unbounded reference queue while it never overflows" {
+    let queue = AsyncVideoDelay.new(100u32)
+    let model = DelayModel { frames: [], taken: 0u64 }
+    let pts_of: Vec<u64> = []
+    let state: u64 = 977u64
+    let now_ns: u64 = 0u64
+    for _ in 0u64..2_000u64 {
+        state = (state * 75u64 + 74u64) % 65_537u64
+        now_ns += (state % 20u64) * DELAY_MILLI_NS
+        let seq = pts_of.len() + 1u64
+        pts_of.push(now_ns)
+        model.frames.push(seq)
+        assert queue.push(camera_frame(seq, now_ns))
+        if state % 3u64 == 0u64 {
+            let expected = if now_ns < 100u64 * DELAY_MILLI_NS { 0u64 } else { model_pop(mut model, now_ns - 100u64 * DELAY_MILLI_NS, pts_of.view_of()) }
+            assert popped_seq(queue.pop_ready(now_ns)) == expected
+        }
+        assert queue.held() == model.frames.len() - model.taken
+    }
+    assert queue.overruns() == 0u64 && queue.superseded() > 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_async_delay(mut queue: AsyncVideoDelay, first: u64, count: u64) -> u64 {
+    let released: u64 = 0u64
+    for seq in first..first + count {
+        let _ = queue.push(camera_frame(seq, seq * DELAY_FRAME_NS))
+        if queue.pop_ready(seq * DELAY_FRAME_NS).is_some() {
+            released += 1u64
+        }
+    }
+    released
+}
+
+test "a warm async delay queue never allocates" {
+    let queue = AsyncVideoDelay.new(500u32)
+    let primed = warm_async_delay(mut queue, 1u64, 200u64)
+    assert primed > 0u64
+    let before = std.perf.heap_allocs()
+    let released = warm_async_delay(mut queue, 201u64, 1_000u64)
+    assert std.perf.heap_allocs() - before == 0u64
+    assert released == 1_000u64
+}

@@ -4,10 +4,13 @@ import hashlib
 import http.server
 import json
 import socketserver
+import subprocess
+import sys
 import threading
 import time
 from urllib.parse import urlparse
 
+GATE_TIMEOUT_SECONDS = 300
 
 def overlay_html(title, body, extra_css="", script=""):
     return (
@@ -203,6 +206,7 @@ OVERLAYS = build_overlays()
 class SuiteHandler(http.server.BaseHTTPRequestHandler):
     seq = 0
     lock = threading.Lock()
+    timeout = 30
 
     def log_message(self, format, *args):
         return
@@ -252,7 +256,7 @@ class SuiteHandler(http.server.BaseHTTPRequestHandler):
             if name in OVERLAYS:
                 self.send_body(200, "text/html; charset=utf-8", OVERLAYS[name])
                 return
-        self.send_body(404, "text/plain; charset=utf-8", "not found")
+        self.send_body(404, "text/plain; charset=utf-8", "")
 
 
 def self_test():
@@ -278,12 +282,54 @@ def self_test():
     print(json.dumps({"ok": True, "overlays": len(OVERLAYS)}))
 
 
+class GateServer(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+
+
+def slugs_match(report_text):
+    try:
+        report = json.loads(report_text)
+    except ValueError:
+        return False
+    if "results" not in report:
+        return True
+    return sorted(result["slug"] for result in report["results"]) == sorted(OVERLAYS)
+
+
+def run_gate(gate_bin, engine, library):
+    with GateServer(("127.0.0.1", 0), SuiteHandler) as httpd:
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        command = [gate_bin, "--browser-suite", f"http://127.0.0.1:{httpd.server_address[1]}"]
+        if engine:
+            command += ["--engine", engine]
+        if library:
+            command += ["--lib", library]
+        try:
+            completed = subprocess.run(command, stdout=subprocess.PIPE, text=True, timeout=GATE_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            print(f"gate did not finish within {GATE_TIMEOUT_SECONDS}s", file=sys.stderr)
+            return 124
+        finally:
+            httpd.shutdown()
+    print(completed.stdout, end="", flush=True)
+    if not slugs_match(completed.stdout):
+        print("gate overlay list does not match the suite overlays", file=sys.stderr)
+        return 1
+    return completed.returncode
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--run-gate", metavar="GATE_BIN")
+    parser.add_argument("--engine", choices=["webkit", "servo", "chrome"])
+    parser.add_argument("--lib")
     args = parser.parse_args()
+    if args.run_gate:
+        sys.exit(run_gate(args.run_gate, args.engine, args.lib))
     if args.list:
         print(json.dumps(sorted(OVERLAYS.keys())))
         return
