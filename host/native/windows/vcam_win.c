@@ -4,40 +4,10 @@
 #include "win_internal.h"
 #include <aclapi.h>
 #include <sddl.h>
+#include "vcam_shared_win.h"
 
-#define BH_VCAM_MAGIC 0x53424f42u
-#define BH_VCAM_VERSION 1u
-#define BH_VCAM_MAX_WIDTH 3840u
-#define BH_VCAM_MAX_HEIGHT 2160u
-#define BH_VCAM_ACTIVE_NAME L"Local\\BloodyOBS_VCam_Active"
-#define BH_VCAM_RING_PREFIX L"Local\\BloodyOBS_VCam_"
 #define BH_VCAM_STAGING 2
 #define BH_VCAM_RETRY_NS 500000ull
-
-typedef struct BhVcamActive {
-    _Atomic uint32_t magic;
-    uint32_t version;
-    _Atomic uint32_t process;
-    uint32_t width;
-    uint32_t height;
-    uint32_t format;
-} BhVcamActive;
-
-typedef struct BhVcamRing {
-    _Atomic uint32_t magic;
-    uint32_t version;
-    uint32_t width;
-    uint32_t height;
-    uint32_t format;
-    uint32_t stride;
-    uint32_t buffer_bytes;
-    _Atomic uint32_t front;
-    _Atomic uint64_t sequence;
-    _Atomic uint64_t pts_ns[2];
-    uint64_t reserved;
-} BhVcamRing;
-
-_Static_assert(sizeof(BhVcamRing) == 64, "BhVcamRing: size");
 
 struct BhVcam {
     BhWorker worker;

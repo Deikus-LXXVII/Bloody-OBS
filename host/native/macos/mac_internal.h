@@ -18,6 +18,8 @@
 #define BH_MAC_FRAME_FLIP_Y 2u
 #define BH_MAC_CODEC_PRORES BH_CODEC_PRORES
 #define BH_MAC_EV_HOTKEY BH_EV_HOTKEY
+#define BH_PASS_PROBE_TEXEL 0x80000000u
+#define BH_EV_TEXEL_PROBE 0x100u
 
 enum {
     BH_MAC_PACKET_KEYFRAME = 1,
@@ -39,13 +41,6 @@ enum {
 enum {
     BH_MAC_ENUM_AUDIO_INPUT = 0x100 + BH_AUDIO_CAPTURE,
     BH_MAC_ENUM_AUDIO_OUTPUT = 0x100 + BH_AUDIO_RENDER
-};
-
-enum {
-    BH_MAC_RACE_TOGGLE_SOURCE = 1,
-    BH_MAC_RACE_CLOSE = 2,
-    BH_MAC_RACE_DEMAND_CLOCK = 3,
-    BH_MAC_RACE_WAIT_CLOCK = 4
 };
 
 @interface BhMacFrame : NSObject {
@@ -81,6 +76,7 @@ enum {
     void (^closeHandler)(void);
     void (^activeHandler)(BOOL active);
     BOOL (^updateHandler)(NSDictionary<NSString *, NSString *> *settings);
+    void (^tickHandler)(uint64_t nowNs);
     BOOL closed;
 }
 - (void)publishPixelBuffer:(CVPixelBufferRef)buffer ptsNs:(uint64_t)ptsNs flags:(uint32_t)flags;
@@ -115,8 +111,6 @@ enum {
     NSView *view;
     NSWindow *window;
     _Atomic uint32_t visible;
-    _Atomic uint32_t acquiredDrawables;
-    _Atomic uint32_t presentedDrawables;
 }
 @end
 
@@ -156,6 +150,7 @@ bool bh_mac_source_install(
     dispatch_block_t close,
     BOOL (^update)(NSDictionary<NSString *, NSString *> *settings)
 );
+void bh_mac_source_on_tick(BhMacSource *source, void (^tick)(uint64_t nowNs));
 void bh_mac_source_close_all(void);
 
 bool bh_mac_gfx_start(void);
@@ -163,16 +158,6 @@ id<MTLDevice> bh_mac_device(void);
 BhMacTexture *bh_mac_texture_from_surface(IOSurfaceRef surface);
 void bh_mac_count_readback(uint64_t bytes);
 void bh_mac_gfx_release_scratch(void);
-uint32_t bh_mac_probe_texel(uint64_t object, uint32_t x, uint32_t y);
-uint64_t bh_mac_probe_preview(uint64_t preview);
-void bh_mac_probe_race(uint32_t action, uint64_t object, uint32_t rounds, uint64_t delay_ns);
-uint64_t bh_mac_probe_race_pending(void);
-uint64_t bh_mac_probe_race_stamp(void);
-uint32_t bh_mac_probe_hotkey_identifier(uint64_t handle);
-uint32_t bh_mac_probe_hotkey_post(uint32_t identifier, uint32_t pressed);
-uint32_t bh_mac_probe_hotkey_deliver(uint32_t identifier, uint32_t pressed);
-int32_t bh_mac_probe_fx_supply(uint64_t handle, uint32_t buffers, uint32_t frames, uint32_t capacity, float *out,
-                               size_t length);
 
 typedef void (^BhMacPcmSink)(const float *pcm, size_t frames, uint64_t pts_ns);
 typedef void (^BhMacStop)(void);

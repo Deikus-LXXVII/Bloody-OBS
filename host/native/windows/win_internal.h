@@ -265,16 +265,8 @@ void bh_audio_close_all(void);
 
 void bh_clocks_close_all(void);
 
-uint64_t bh_win_hotkey_register(uint32_t keycode, uint32_t mods);
-uint32_t bh_win_hotkey_unregister(uint64_t handle);
 void bh_win_hotkey_close_all(void);
 
-uint64_t bh_win_fx_open_plugin(const uint8_t *path, size_t len, uint32_t rate, uint32_t channels);
-uint32_t bh_win_fx_set_param(uint64_t handle, uint32_t parameter, float value);
-uint32_t bh_win_fx_process(uint64_t handle, float *pcm, uint32_t frames);
-uint64_t bh_win_fx_save_state(uint64_t handle, uint8_t *out, size_t cap);
-uint32_t bh_win_fx_load_state(uint64_t handle, const uint8_t *state, size_t len);
-void bh_win_fx_close(uint64_t handle);
 void bh_win_fx_close_all(void);
 
 uint32_t bh_win_av1_has_sequence_header(const uint8_t *data, size_t size);

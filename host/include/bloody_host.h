@@ -207,6 +207,16 @@ uint32_t bh_web_input(uint64_t source, const BhInput *event);
 uint64_t bh_vcam_open(const BhTargetDesc *desc);
 void bh_vcam_close(uint64_t vcam);
 
+uint64_t bh_hotkey_register(uint32_t keycode, uint32_t modifiers);
+uint32_t bh_hotkey_unregister(uint64_t handle);
+
+uint64_t bh_fx_open_plugin(const uint8_t *path, size_t len, uint32_t rate, uint32_t channels);
+uint32_t bh_fx_set_param(uint64_t handle, uint32_t parameter, float value);
+uint32_t bh_fx_process(uint64_t handle, float *pcm, size_t frames);
+uint64_t bh_fx_save_state(uint64_t handle, uint8_t *out, size_t cap);
+uint32_t bh_fx_restore_state(uint64_t handle, const uint8_t *state, size_t len);
+void bh_fx_close(uint64_t handle);
+
 typedef struct BhWebHost {
     uint32_t abi;
     uint32_t reserved;

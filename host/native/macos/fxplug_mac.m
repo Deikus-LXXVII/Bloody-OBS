@@ -309,7 +309,7 @@ uint64_t bh_mac_fx_open_unit(uint32_t type, uint32_t subtype, uint32_t manufactu
     }
 }
 
-uint64_t bh_mac_fx_open_plugin(const uint8_t *path, size_t length, uint32_t rate, uint32_t channels) {
+uint64_t bh_fx_open_plugin(const uint8_t *path, size_t length, uint32_t rate, uint32_t channels) {
     @autoreleasepool {
         NSString *location = path != NULL && length > 0u && memchr(path, '\0', length) == NULL
             ? [[NSString alloc] initWithBytes:path length:length encoding:NSUTF8StringEncoding]
@@ -369,7 +369,7 @@ uint64_t bh_mac_fx_list_units(BhDevice *out, size_t cap) {
     }
 }
 
-uint32_t bh_mac_fx_set_param(uint64_t handle, uint32_t parameter, float value) {
+uint32_t bh_fx_set_param(uint64_t handle, uint32_t parameter, float value) {
     @autoreleasepool {
         BhMacEffectUnit *effect = bh_mac_lookup(handle, BhMacEffectUnit.class);
         @synchronized(effect) {
@@ -419,14 +419,13 @@ static bool bh_mac_fx_render(BhMacEffectUnit *effect, float *pcm, UInt32 frames)
     return true;
 }
 
-uint32_t bh_mac_fx_process(uint64_t handle, float *pcm, size_t samples) {
+uint32_t bh_fx_process(uint64_t handle, float *pcm, size_t frames) {
     @autoreleasepool {
         BhMacEffectUnit *effect = bh_mac_lookup(handle, BhMacEffectUnit.class);
         @synchronized(effect) {
-            if (effect == nil || effect->closed || pcm == NULL || samples % effect->channels != 0u) {
+            if (effect == nil || effect->closed || pcm == NULL) {
                 return 0u;
             }
-            size_t frames = samples / effect->channels;
             if (effect->unit == NULL) {
                 effect->library->exported.audio_filter->process_interleaved_f32(effect->filter, pcm, frames);
                 return 1u;
@@ -442,7 +441,7 @@ uint32_t bh_mac_fx_process(uint64_t handle, float *pcm, size_t samples) {
     }
 }
 
-uint64_t bh_mac_fx_save_state(uint64_t handle, uint8_t *out, size_t cap) {
+uint64_t bh_fx_save_state(uint64_t handle, uint8_t *out, size_t cap) {
     @autoreleasepool {
         BhMacEffectUnit *effect = bh_mac_lookup(handle, BhMacEffectUnit.class);
         @synchronized(effect) {
@@ -471,7 +470,7 @@ uint64_t bh_mac_fx_save_state(uint64_t handle, uint8_t *out, size_t cap) {
     }
 }
 
-uint32_t bh_mac_fx_restore_state(uint64_t handle, const uint8_t *state, size_t length) {
+uint32_t bh_fx_restore_state(uint64_t handle, const uint8_t *state, size_t length) {
     @autoreleasepool {
         BhMacEffectUnit *effect = bh_mac_lookup(handle, BhMacEffectUnit.class);
         @synchronized(effect) {
@@ -496,7 +495,7 @@ uint32_t bh_mac_fx_restore_state(uint64_t handle, const uint8_t *state, size_t l
     }
 }
 
-void bh_mac_fx_close(uint64_t handle) {
+void bh_fx_close(uint64_t handle) {
     @autoreleasepool {
         [(BhMacEffectUnit *)bh_mac_claim(handle, BhMacEffectUnit.class) close];
     }
@@ -504,41 +503,6 @@ void bh_mac_fx_close(uint64_t handle) {
 
 void bh_mac_fx_close_all(void) {
     for (BhMacEffectUnit *effect in bh_mac_objects(BhMacEffectUnit.class)) {
-        bh_mac_fx_close(effect->handle);
-    }
-}
-
-int32_t bh_mac_probe_fx_supply(uint64_t handle, uint32_t buffers, uint32_t frames, uint32_t capacity, float *out,
-                               size_t length) {
-    @autoreleasepool {
-        BhMacEffectUnit *effect = bh_mac_lookup(handle, BhMacEffectUnit.class);
-        if (effect == nil || out == NULL || length < (size_t)buffers * frames) {
-            return kAudio_ParamError;
-        }
-        NSMutableData *storage = [NSMutableData dataWithLength:offsetof(AudioBufferList, mBuffers)
-                                                              + (size_t)buffers * sizeof(AudioBuffer)];
-        AudioBufferList *list = storage.mutableBytes;
-        list->mNumberBuffers = buffers;
-        for (uint32_t channel = 0; channel < buffers; ++channel) {
-            list->mBuffers[channel] = (AudioBuffer){
-                .mNumberChannels = 1,
-                .mDataByteSize = capacity * (UInt32)sizeof(float),
-                .mData = capacity > 0u ? out + (size_t)channel * frames : NULL
-            };
-        }
-        NSMutableData *input = [NSMutableData dataWithLength:(size_t)frames * effect->channels * sizeof(float)];
-        float *samples = input.mutableBytes;
-        for (size_t index = 0; index < (size_t)frames * effect->channels; ++index) {
-            samples[index] = (float)(index + 1u);
-        }
-        effect->input = samples;
-        effect->inputFrames = frames;
-        AudioUnitRenderActionFlags flags = 0;
-        AudioTimeStamp time = {0};
-        OSStatus status = bh_mac_fx_supply((__bridge void *)effect, &flags, &time, 0u, frames,
-                                           buffers > 0u ? list : NULL);
-        effect->input = NULL;
-        effect->inputFrames = 0u;
-        return status;
+        bh_fx_close(effect->handle);
     }
 }

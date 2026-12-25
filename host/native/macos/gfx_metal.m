@@ -823,6 +823,59 @@ static BhMacEncodeJob *bh_mac_encode_pass(
     return job;
 }
 
+@interface BhMacTexelProbe : NSObject {
+@public
+    uint64_t target;
+    id<MTLBuffer> staging;
+}
+@end
+
+@implementation BhMacTexelProbe
+@end
+
+static BhMacTexelProbe *bh_mac_schedule_texel_probe(id<MTLCommandBuffer> commands, BhMacTexture *target, const BhTargetPass *pass) {
+    uint32_t x = pass->reserved & 0xffffu;
+    uint32_t y = pass->reserved >> 16;
+    id<MTLBuffer> staging = x < target->width && y < target->height
+        ? [g_device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared]
+        : nil;
+    if (staging == nil) {
+        return nil;
+    }
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    [blit copyFromTexture:target->primary
+                 sourceSlice:0
+                 sourceLevel:0
+                sourceOrigin:MTLOriginMake(x, y, 0)
+                  sourceSize:MTLSizeMake(1, 1, 1)
+                    toBuffer:staging
+           destinationOffset:0
+      destinationBytesPerRow:sizeof(uint32_t)
+    destinationBytesPerImage:sizeof(uint32_t)];
+    [blit endEncoding];
+    BhMacTexelProbe *probe = [[BhMacTexelProbe alloc] init];
+    probe->target = pass->target;
+    probe->staging = staging;
+    return probe;
+}
+
+static void bh_mac_report_texels(id<MTLCommandBuffer> commands, NSArray<BhMacTexelProbe *> *probes) {
+    if (probes.count == 0u) {
+        return;
+    }
+    [commands waitUntilCompleted];
+    if (commands.status != MTLCommandBufferStatusCompleted) {
+        return;
+    }
+    for (BhMacTexelProbe *probe in probes) {
+        uint32_t bgra = 0u;
+        memcpy(&bgra, probe->staging.contents, sizeof(bgra));
+        uint32_t rgba = (bgra & 0xff00ff00u) | ((bgra >> 16) & 0xffu) | ((bgra & 0xffu) << 16);
+        bh_mac_count_readback(sizeof(bgra));
+        bh_mac_push_event(BH_EV_TEXEL_PROBE, 0u, probe->target, rgba, 0u);
+    }
+}
+
 static bool bh_mac_pass_in_range(const BhTargetPass *pass, size_t n_items) {
     return (uint64_t)pass->first_item + pass->item_count <= n_items;
 }
@@ -853,9 +906,7 @@ static BhMacPreviewFrame *bh_mac_preview_frame(BhMacPreview *preview, NSMutableA
     BhMacPreviewFrame *frame = [[BhMacPreviewFrame alloc] init];
     frame->preview = preview;
     frame->drawable = [preview->layer nextDrawable];
-    if (frame->drawable != nil) {
-        atomic_fetch_add_explicit(&preview->acquiredDrawables, 1u, memory_order_relaxed);
-    } else {
+    if (frame->drawable == nil) {
         atomic_fetch_add_explicit(&g_skipped, 1u, memory_order_relaxed);
     }
     [frames addObject:frame];
@@ -866,7 +917,6 @@ static void bh_mac_present_frames(id<MTLCommandBuffer> commands, NSArray<BhMacPr
     for (BhMacPreviewFrame *frame in frames) {
         if (frame->drawable != nil) {
             [commands presentDrawable:frame->drawable];
-            atomic_fetch_add_explicit(&frame->preview->presentedDrawables, 1u, memory_order_relaxed);
         }
     }
 }
@@ -955,6 +1005,7 @@ uint64_t bh_gfx_submit(
         BhMacUniformBytes uniform_bytes = {.bytes = uniforms, .length = uniforms != NULL ? n_uniforms : 0u};
         NSMutableArray<BhMacPreviewFrame *> *previews = [NSMutableArray array];
         NSMutableArray<BhMacCameraFrame *> *cameras = [NSMutableArray array];
+        NSMutableArray<BhMacTexelProbe *> *probes = nil;
         g_scratch_used = 0u;
         for (size_t index = 0; index < n_passes; ++index) {
             const BhTargetPass *pass = &passes[index];
@@ -992,6 +1043,13 @@ uint64_t bh_gfx_submit(
             if (target != nil && (target->primary.usage & MTLTextureUsageRenderTarget) != 0) {
                 [held addObject:target];
                 bh_mac_render_pass(commands, target->primary, pass, items, uniform_bytes, held);
+                if ((pass->flags & BH_PASS_PROBE_TEXEL) != 0u) {
+                    BhMacTexelProbe *probe = bh_mac_schedule_texel_probe(commands, target, pass);
+                    if (probe != nil) {
+                        probes = probes ?: [NSMutableArray array];
+                        [probes addObject:probe];
+                    }
+                }
             }
         }
         bh_mac_present_frames(commands, previews);
@@ -1010,54 +1068,12 @@ uint64_t bh_gfx_submit(
             dispatch_semaphore_signal(in_flight);
         }];
         [commands commit];
+        bh_mac_report_texels(commands, probes);
         if (head->deadline_ns != 0u && bh_now_ns() > head->deadline_ns) {
             atomic_fetch_add_explicit(&g_late, 1u, memory_order_relaxed);
         }
     }
     return atomic_fetch_add_explicit(&g_frames, 1u, memory_order_relaxed) + 1u;
-}
-
-uint32_t bh_mac_probe_texel(uint64_t object, uint32_t x, uint32_t y) {
-    @autoreleasepool {
-        BhMacTexture *texture = bh_mac_lookup(object, BhMacTexture.class);
-        if (texture == nil || x >= texture->width || y >= texture->height) {
-            return 0u;
-        }
-        uint32_t texel = 0u;
-        id<MTLBuffer> staging = [g_device newBufferWithLength:sizeof(texel) options:MTLResourceStorageModeShared];
-        if (staging == nil) {
-            return 0u;
-        }
-        id<MTLCommandBuffer> commands = [g_queue commandBuffer];
-        id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
-        [blit copyFromTexture:texture->primary
-                  sourceSlice:0
-                  sourceLevel:0
-                 sourceOrigin:MTLOriginMake(x, y, 0)
-                   sourceSize:MTLSizeMake(1, 1, 1)
-                     toBuffer:staging
-            destinationOffset:0
-       destinationBytesPerRow:sizeof(texel)
-     destinationBytesPerImage:sizeof(texel)];
-        [blit endEncoding];
-        [commands commit];
-        [commands waitUntilCompleted];
-        if (commands.status != MTLCommandBufferStatusCompleted) {
-            return 0u;
-        }
-        memcpy(&texel, staging.contents, sizeof(texel));
-        bh_mac_count_readback(sizeof(texel));
-        return texel;
-    }
-}
-
-uint64_t bh_mac_probe_preview(uint64_t preview) {
-    BhMacPreview *found = bh_mac_lookup(preview, BhMacPreview.class);
-    if (found == nil) {
-        return 0u;
-    }
-    return ((uint64_t)atomic_load_explicit(&found->acquiredDrawables, memory_order_relaxed) << 32)
-        | atomic_load_explicit(&found->presentedDrawables, memory_order_relaxed);
 }
 
 static int bh_mac_compare_samples(const void *left, const void *right) {

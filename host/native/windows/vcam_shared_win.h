@@ -1,0 +1,55 @@
+#ifndef BLOODY_VCAM_SHARED_WIN_H
+#define BLOODY_VCAM_SHARED_WIN_H
+
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+#include <atomic>
+typedef std::atomic<uint32_t> BhVcamAtomic32;
+typedef std::atomic<uint64_t> BhVcamAtomic64;
+#else
+#include <stdatomic.h>
+typedef _Atomic uint32_t BhVcamAtomic32;
+typedef _Atomic uint64_t BhVcamAtomic64;
+#endif
+
+#define BH_VCAM_MAGIC 0x53424f42u
+#define BH_VCAM_VERSION 1u
+#define BH_VCAM_MAX_WIDTH 3840u
+#define BH_VCAM_MAX_HEIGHT 2160u
+#define BH_VCAM_ACTIVE_NAME L"Local\\BloodyOBS_VCam_Active"
+#define BH_VCAM_RING_PREFIX L"Local\\BloodyOBS_VCam_"
+
+typedef struct BhVcamActive {
+    BhVcamAtomic32 magic;
+    uint32_t version;
+    BhVcamAtomic32 process;
+    uint32_t width;
+    uint32_t height;
+    uint32_t format;
+} BhVcamActive;
+
+typedef struct BhVcamRing {
+    BhVcamAtomic32 magic;
+    uint32_t version;
+    uint32_t width;
+    uint32_t height;
+    uint32_t format;
+    uint32_t stride;
+    uint32_t buffer_bytes;
+    BhVcamAtomic32 front;
+    BhVcamAtomic64 sequence;
+    BhVcamAtomic64 pts_ns[2];
+    uint64_t reserved;
+} BhVcamRing;
+
+static_assert(sizeof(BhVcamActive) == 24, "BhVcamActive: size");
+static_assert(offsetof(BhVcamActive, process) == 8, "BhVcamActive: process");
+static_assert(sizeof(BhVcamRing) == 64, "BhVcamRing: size");
+static_assert(offsetof(BhVcamRing, front) == 28, "BhVcamRing: front");
+static_assert(offsetof(BhVcamRing, sequence) == 32, "BhVcamRing: sequence");
+static_assert(offsetof(BhVcamRing, pts_ns) == 40, "BhVcamRing: pts_ns");
+
+#endif

@@ -82,7 +82,7 @@ static bool bh_mac_hotkey_register_on_main(BhMacHotkey *hotkey) {
     return true;
 }
 
-uint64_t bh_mac_hotkey_register(uint32_t keycode, uint32_t modifiers) {
+uint64_t bh_hotkey_register(uint32_t keycode, uint32_t modifiers) {
     @autoreleasepool {
         BhMacHotkey *hotkey = [[BhMacHotkey alloc] init];
         hotkey->keycode = keycode;
@@ -99,7 +99,7 @@ uint64_t bh_mac_hotkey_register(uint32_t keycode, uint32_t modifiers) {
     }
 }
 
-uint32_t bh_mac_hotkey_unregister(uint64_t handle) {
+uint32_t bh_hotkey_unregister(uint64_t handle) {
     @autoreleasepool {
         if (bh_mac_lookup(handle, BhMacHotkey.class) == nil) {
             return 0u;
@@ -122,7 +122,7 @@ uint32_t bh_mac_hotkey_unregister(uint64_t handle) {
 
 void bh_mac_hotkey_close_all(void) {
     for (BhMacHotkey *hotkey in bh_mac_objects(BhMacHotkey.class)) {
-        bh_mac_hotkey_unregister(hotkey->handle);
+        bh_hotkey_unregister(hotkey->handle);
     }
     if (atomic_load(&g_handler_installed) == 0u) {
         return;
@@ -134,44 +134,6 @@ void bh_mac_hotkey_close_all(void) {
             atomic_store(&g_handler_installed, 0u);
         }
     });
-}
-
-uint32_t bh_mac_probe_hotkey_identifier(uint64_t handle) {
-    BhMacHotkey *hotkey = bh_mac_lookup(handle, BhMacHotkey.class);
-    return hotkey != nil ? hotkey->identifier : 0u;
-}
-
-static EventRef bh_mac_probe_hotkey_event(uint32_t identifier, uint32_t pressed) CF_RETURNS_RETAINED {
-    EventRef event = NULL;
-    EventHotKeyID hotkey = {.signature = BH_MAC_HOTKEY_SIGNATURE, .id = identifier};
-    if (CreateEvent(NULL, kEventClassKeyboard, pressed != 0u ? kEventHotKeyPressed : kEventHotKeyReleased,
-                    GetCurrentEventTime(), kEventAttributeNone, &event) != noErr) {
-        return NULL;
-    }
-    SetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, sizeof(hotkey), &hotkey);
-    return event;
-}
-
-uint32_t bh_mac_probe_hotkey_post(uint32_t identifier, uint32_t pressed) {
-    EventRef event = bh_mac_probe_hotkey_event(identifier, pressed);
-    if (event == NULL) {
-        return 0u;
-    }
-    OSStatus status = PostEventToQueue(GetMainEventQueue(), event, kEventPriorityStandard);
-    ReleaseEvent(event);
-    return status == noErr ? 1u : 0u;
-}
-
-uint32_t bh_mac_probe_hotkey_deliver(uint32_t identifier, uint32_t pressed) {
-    __block uint32_t handled = 0u;
-    bh_mac_on_main(^{
-        EventRef event = bh_mac_probe_hotkey_event(identifier, pressed);
-        if (event != NULL) {
-            handled = SendEventToEventTarget(event, GetApplicationEventTarget()) == noErr ? 1u : 0u;
-            ReleaseEvent(event);
-        }
-    });
-    return handled;
 }
 
 void bh_mac_hotkey_pump(void) {
