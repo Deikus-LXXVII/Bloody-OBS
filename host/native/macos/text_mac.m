@@ -1,7 +1,9 @@
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
+#include <fcntl.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #import "mac_internal.h"
 
 #define BH_MAC_STILL_MAX_EDGE 16384u
@@ -43,16 +45,36 @@ static bool bh_mac_publish_drawing(BhMacSource *source, size_t width, size_t hei
     return context != NULL;
 }
 
+static int bh_mac_hex_digit(unichar character) {
+    if (character >= '0' && character <= '9') {
+        return character - '0';
+    }
+    if (character >= 'a' && character <= 'f') {
+        return character - 'a' + 10;
+    }
+    return character >= 'A' && character <= 'F' ? character - 'A' + 10 : -1;
+}
+
+static bool bh_mac_parse_rgba(NSString *digits, uint32_t *rgba) {
+    if (digits.length != 6u && digits.length != 8u) {
+        return false;
+    }
+    uint32_t parsed = 0u;
+    for (NSUInteger index = 0; index < digits.length; ++index) {
+        int digit = bh_mac_hex_digit([digits characterAtIndex:index]);
+        if (digit < 0) {
+            return false;
+        }
+        parsed = (parsed << 4) | (uint32_t)digit;
+    }
+    *rgba = digits.length == 6u ? (parsed << 8) | 0xffu : parsed;
+    return true;
+}
+
 static CGColorRef bh_mac_color(NSString *value, uint32_t fallback) CF_RETURNS_RETAINED {
     uint32_t rgba = fallback;
     NSString *digits = [value hasPrefix:@"#"] ? [value substringFromIndex:1u] : value;
-    if (digits.length == 6u || digits.length == 8u) {
-        NSScanner *scanner = [NSScanner scannerWithString:digits];
-        unsigned int parsed = 0u;
-        if ([scanner scanHexInt:&parsed] && scanner.atEnd) {
-            rgba = digits.length == 6u ? (parsed << 8) | 0xffu : parsed;
-        }
-    }
+    bh_mac_parse_rgba(digits, &rgba);
     return CGColorCreateSRGB((CGFloat)((rgba >> 24) & 0xffu) / 255.0, (CGFloat)((rgba >> 16) & 0xffu) / 255.0,
                              (CGFloat)((rgba >> 8) & 0xffu) / 255.0, (CGFloat)(rgba & 0xffu) / 255.0);
 }
@@ -166,23 +188,66 @@ static bool bh_mac_render_text(
     return published;
 }
 
+static bool bh_mac_is_utf8_continuation(uint8_t byte) {
+    return (byte & 0xc0u) == 0x80u;
+}
+
+static NSUInteger bh_mac_complete_utf8_length(const uint8_t *bytes, NSUInteger length) {
+    NSUInteger lead = length;
+    while (lead > 0u && length - lead < 3u && bh_mac_is_utf8_continuation(bytes[lead - 1u])) {
+        --lead;
+    }
+    if (lead == 0u) {
+        return length;
+    }
+    uint8_t first = bytes[lead - 1u];
+    NSUInteger expected = first >= 0xf0u ? 4u : first >= 0xe0u ? 3u : first >= 0xc0u ? 2u : 1u;
+    return length - (lead - 1u) < expected ? lead - 1u : length;
+}
+
+static NSData *bh_mac_read_at(int descriptor, off_t offset, NSUInteger wanted) {
+    NSMutableData *data = [NSMutableData dataWithLength:wanted];
+    NSUInteger filled = 0u;
+    while (filled < wanted) {
+        ssize_t count = pread(descriptor, (uint8_t *)data.mutableBytes + filled, wanted - filled, offset + (off_t)filled);
+        if (count <= 0) {
+            break;
+        }
+        filled += (NSUInteger)count;
+    }
+    data.length = filled;
+    return data;
+}
+
+static NSData *bh_mac_drop_partial_first_line(NSData *data) {
+    const uint8_t *bytes = data.bytes;
+    const uint8_t *newline = memchr(bytes, '\n', data.length);
+    NSUInteger skip = newline != NULL ? (NSUInteger)(newline - bytes) + 1u : 0u;
+    while (skip < data.length && bh_mac_is_utf8_continuation(bytes[skip])) {
+        ++skip;
+    }
+    return [data subdataWithRange:NSMakeRange(skip, data.length - skip)];
+}
+
 static NSString *bh_mac_read_text_file(NSString *path, bool tailOnly) {
-    NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:path];
-    if (handle == nil) {
+    int descriptor = open(path.fileSystemRepresentation, O_RDONLY | O_NONBLOCK);
+    if (descriptor < 0) {
         return @"";
     }
-    unsigned long long size = 0u;
-    [handle seekToEndReturningOffset:&size error:NULL];
-    unsigned long long limit = tailOnly ? BH_MAC_TEXT_CHAT_TAIL_BYTES : BH_MAC_TEXT_MAX_FILE_BYTES;
-    bool clipped = tailOnly && size > limit;
-    [handle seekToOffset:clipped ? size - limit : 0u error:NULL];
-    NSData *data = [handle readDataUpToLength:(NSUInteger)limit error:NULL] ?: [NSData data];
-    [handle closeAndReturnError:NULL];
-    if (clipped) {
-        const uint8_t *bytes = data.bytes;
-        const uint8_t *newline = memchr(bytes, '\n', data.length);
-        NSUInteger skip = newline != NULL ? (NSUInteger)(newline - bytes) + 1u : 0u;
-        data = [data subdataWithRange:NSMakeRange(skip, data.length - skip)];
+    struct stat info = {0};
+    if (fstat(descriptor, &info) != 0 || !S_ISREG(info.st_mode)) {
+        close(descriptor);
+        return @"";
+    }
+    off_t limit = tailOnly ? BH_MAC_TEXT_CHAT_TAIL_BYTES : BH_MAC_TEXT_MAX_FILE_BYTES;
+    bool clipped = info.st_size > limit;
+    off_t start = tailOnly && clipped ? info.st_size - limit : 0;
+    NSData *data = bh_mac_read_at(descriptor, start, (NSUInteger)(clipped ? limit : info.st_size));
+    close(descriptor);
+    if (clipped && tailOnly) {
+        data = bh_mac_drop_partial_first_line(data);
+    } else if (clipped) {
+        data = [data subdataWithRange:NSMakeRange(0u, bh_mac_complete_utf8_length(data.bytes, data.length))];
     }
     return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }

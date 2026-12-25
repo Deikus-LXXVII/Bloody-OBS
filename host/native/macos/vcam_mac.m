@@ -6,7 +6,7 @@
 #import "mac_internal.h"
 #include "vcam_shared_mac.h"
 
-#define BH_MAC_VCAM_BUFFERS 2u
+#define BH_MAC_VCAM_BUFFERS 3u
 #define BH_MAC_VCAM_MAX_EDGE 16384u
 
 static IOSurfaceRef bh_mac_vcam_surface(uint32_t width, uint32_t height) CF_RETURNS_RETAINED {
@@ -29,7 +29,7 @@ static IOSurfaceRef bh_mac_vcam_surface(uint32_t width, uint32_t height) CF_RETU
     BhMacVcamHeader *_header;
     char _name[32];
     uint32_t _published;
-    BOOL _rendering;
+    BOOL _rendering[BH_MAC_VCAM_BUFFERS];
     BOOL _closed;
 }
 
@@ -40,6 +40,7 @@ static IOSurfaceRef bh_mac_vcam_surface(uint32_t width, uint32_t height) CF_RETU
                                                                                          height:height
                                                                                       mipmapped:NO];
     descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    _published = BH_MAC_VCAM_BUFFERS;
     for (uint32_t index = 0; index < BH_MAC_VCAM_BUFFERS; ++index) {
         _surfaces[index] = bh_mac_vcam_surface(width, height);
         if (_surfaces[index] == NULL) {
@@ -54,9 +55,9 @@ static IOSurfaceRef bh_mac_vcam_surface(uint32_t width, uint32_t height) CF_RETU
 }
 
 - (BOOL)createHeader {
-    snprintf(_name, sizeof(_name), BH_MAC_VCAM_NAME_FORMAT, (int)getpid());
+    snprintf(_name, sizeof(_name), BH_MAC_VCAM_NAME_FORMAT, (unsigned)geteuid(), (int)getpid());
     shm_unlink(_name);
-    int descriptor = shm_open(_name, O_CREAT | O_EXCL | O_RDWR, 0644);
+    int descriptor = shm_open(_name, O_CREAT | O_EXCL | O_RDWR, 0600);
     if (descriptor < 0) {
         return NO;
     }
@@ -73,26 +74,26 @@ static IOSurfaceRef bh_mac_vcam_surface(uint32_t width, uint32_t height) CF_RETU
     atomic_store(&_header->width, width);
     atomic_store(&_header->height, height);
     atomic_store(&_header->pixel_format, kCVPixelFormatType_32BGRA);
-    atomic_thread_fence(memory_order_release);
-    _header->magic = BH_MAC_VCAM_MAGIC;
+    atomic_store_explicit(&_header->magic, BH_MAC_VCAM_MAGIC, memory_order_release);
     return YES;
 }
 
 - (id<MTLTexture>)acquireBackTexture:(uint32_t *)index {
     @synchronized(self) {
-        uint32_t back = (_published + 1u) % BH_MAC_VCAM_BUFFERS;
-        if (_closed || _rendering || IOSurfaceIsInUse(_surfaces[back])) {
-            return nil;
+        for (uint32_t back = 0; !_closed && back < BH_MAC_VCAM_BUFFERS; ++back) {
+            if (back != _published && !_rendering[back] && !IOSurfaceIsInUse(_surfaces[back])) {
+                _rendering[back] = YES;
+                *index = back;
+                return _textures[back];
+            }
         }
-        _rendering = YES;
-        *index = back;
-        return _textures[back];
+        return nil;
     }
 }
 
 - (void)finishBuffer:(uint32_t)index ptsNs:(uint64_t)ptsNs completed:(BOOL)completed {
     @synchronized(self) {
-        _rendering = NO;
+        _rendering[index] = NO;
         if (_closed || !completed) {
             return;
         }

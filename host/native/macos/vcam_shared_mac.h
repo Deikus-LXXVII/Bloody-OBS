@@ -4,12 +4,12 @@
 #include <stdatomic.h>
 #include <stdint.h>
 
-#define BH_MAC_VCAM_NAME_FORMAT "/bobs_vcam_%d"
+#define BH_MAC_VCAM_NAME_FORMAT "/bobs_vcam_%u_%d"
 #define BH_MAC_VCAM_MAGIC 0x4d434842u
-#define BH_MAC_VCAM_VERSION 1u
+#define BH_MAC_VCAM_VERSION 2u
 
 typedef struct BhMacVcamHeader {
-    uint32_t magic;
+    _Atomic uint32_t magic;
     uint32_t version;
     _Atomic uint64_t lock;
     _Atomic uint64_t seq;

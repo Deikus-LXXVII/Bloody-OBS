@@ -1,4 +1,9 @@
+#include <string.h>
 #import "mac_internal.h"
+
+bool bh_mac_holds_nul(NSString *text) {
+    return text != nil && [text rangeOfString:@"\0" options:NSLiteralSearch].location != NSNotFound;
+}
 
 static NSString *bh_mac_unescape_text(NSString *value) {
     NSMutableString *result = [NSMutableString stringWithCapacity:value.length];
@@ -24,6 +29,10 @@ static NSDictionary<NSString *, NSString *> *bh_mac_parse_json_settings(NSString
     NSMutableDictionary<NSString *, NSString *> *settings = [NSMutableDictionary dictionary];
     for (NSString *key in (NSDictionary *)parsed) {
         id value = ((NSDictionary *)parsed)[key];
+        if (bh_mac_holds_nul(key) || ([value isKindOfClass:NSString.class] && bh_mac_holds_nul(value))) {
+            bh_common_set_error("source config must not contain NUL characters");
+            return nil;
+        }
         if ([value isKindOfClass:NSString.class]) {
             settings[key] = value;
         } else if ([value isKindOfClass:NSNumber.class]) {
@@ -51,14 +60,22 @@ static NSDictionary<NSString *, NSString *> *bh_mac_parse_line_settings(NSString
         NSString *key = [[entry substringToIndex:split.location]
             stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
         NSString *value = [entry substringFromIndex:NSMaxRange(split)];
+        if (key.length == 0u) {
+            bh_common_set_error("source config lines must be key=value");
+            return nil;
+        }
         settings[key] = [key isEqualToString:@"text"] ? bh_mac_unescape_text(value) : value;
     }
     return settings;
 }
 
 NSDictionary<NSString *, NSString *> *bh_mac_parse_settings(const uint8_t *config, size_t length) {
-    if (config == NULL || length == 0u) {
+    if (length == 0u) {
         return @{};
+    }
+    if (config == NULL || memchr(config, '\0', length) != NULL) {
+        bh_common_set_error("source config is missing or contains NUL bytes");
+        return nil;
     }
     NSString *text = [[NSString alloc] initWithBytes:config length:length encoding:NSUTF8StringEncoding];
     if (text == nil) {
@@ -84,16 +101,26 @@ bool bh_mac_setting_flag(NSDictionary<NSString *, NSString *> *settings, NSStrin
     if (value == nil) {
         return fallback;
     }
-    return [value isEqualToString:@"1"] || [value isEqualToString:@"true"] || [value isEqualToString:@"yes"];
+    if ([@[@"1", @"true", @"yes"] containsObject:value]) {
+        return true;
+    }
+    return [@[@"0", @"false", @"no"] containsObject:value] ? false : fallback;
+}
+
+static NSString *bh_mac_local_file_url_path(NSString *value) {
+    NSURL *url = [NSURL URLWithString:value];
+    NSString *host = url.host;
+    bool local = host.length == 0u || [host caseInsensitiveCompare:@"localhost"] == NSOrderedSame;
+    return local && !bh_mac_holds_nul(url.path) ? url.path : nil;
 }
 
 NSString *bh_mac_setting_path(NSDictionary<NSString *, NSString *> *settings, NSString *key) {
     NSString *value = settings[key];
-    if (value.length == 0u) {
+    if (value.length == 0u || bh_mac_holds_nul(value)) {
         return nil;
     }
     if ([value hasPrefix:@"file://"]) {
-        return [NSURL URLWithString:value].path;
+        return bh_mac_local_file_url_path(value);
     }
     return [value containsString:@"://"] ? nil : value.stringByExpandingTildeInPath;
 }

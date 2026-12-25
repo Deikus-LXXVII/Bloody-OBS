@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "vcam_shared_mac.h"
 
@@ -15,9 +16,15 @@ int main(int argc, char **argv) {
     if (descriptor < 0) {
         return 3;
     }
+    struct stat info;
+    if (fstat(descriptor, &info) != 0 || info.st_size < (off_t)sizeof(BhMacVcamHeader)) {
+        close(descriptor);
+        return 4;
+    }
     const BhMacVcamHeader *header = mmap(NULL, sizeof(*header), PROT_READ, MAP_SHARED, descriptor, 0);
     close(descriptor);
-    if (header == MAP_FAILED || header->magic != BH_MAC_VCAM_MAGIC || header->version != BH_MAC_VCAM_VERSION) {
+    if (header == MAP_FAILED || atomic_load_explicit(&header->magic, memory_order_acquire) != BH_MAC_VCAM_MAGIC
+        || header->version != BH_MAC_VCAM_VERSION) {
         return 4;
     }
     uint64_t version = 0;
@@ -40,6 +47,7 @@ int main(int argc, char **argv) {
     size_t x = strtoul(argv[2], NULL, 10);
     size_t y = strtoul(argv[3], NULL, 10);
     if (x >= width || y >= height || width != atomic_load(&header->width) || height != atomic_load(&header->height)) {
+        CFRelease(surface);
         return 6;
     }
     IOSurfaceIncrementUseCount(surface);
@@ -49,7 +57,8 @@ int main(int argc, char **argv) {
     memcpy(&pixel, base + y * IOSurfaceGetBytesPerRow(surface) + x * 4u, sizeof(pixel));
     IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
     IOSurfaceDecrementUseCount(surface);
-    printf("%zu %zu %llu %llu %u %u\n", width, height, (unsigned long long)seq, (unsigned long long)pts, surface_id, pixel);
+    printf("%zu %zu %llu %llu %u %u %u\n", width, height, (unsigned long long)seq, (unsigned long long)pts, surface_id, pixel,
+           (unsigned)(info.st_mode & 0777));
     CFRelease(surface);
     return 0;
 }

@@ -142,7 +142,6 @@ static _Atomic uint64_t g_texture_bytes;
     id<MTLRenderPipelineState> pipeline;
     uint32_t uniformBytes;
     BOOL needsAux;
-    MTLTextureType auxType;
 }
 @end
 
@@ -360,14 +359,12 @@ static bool bh_mac_accept_buffer(BhMacEffect *effect, id<MTLBufferBinding> buffe
 }
 
 static bool bh_mac_accept_texture(BhMacEffect *effect, id<MTLTextureBinding> texture) {
-    if (texture.index == 0u) {
-        return texture.textureType == MTLTextureType2D;
-    }
-    if (texture.index != 1u) {
+    if (texture.index > 1u || texture.textureType != MTLTextureType2D) {
         return false;
     }
-    effect->needsAux = YES;
-    effect->auxType = texture.textureType;
+    if (texture.index == 1u) {
+        effect->needsAux = YES;
+    }
     return true;
 }
 
@@ -378,13 +375,16 @@ static bool bh_mac_reflect_effect(BhMacEffect *effect, MTLRenderPipelineReflecti
         }
     }
     for (id<MTLBinding> binding in reflection.fragmentBindings) {
+        if (!binding.used) {
+            continue;
+        }
         bool accepted = false;
         if (binding.type == MTLBindingTypeBuffer) {
             accepted = bh_mac_accept_buffer(effect, (id<MTLBufferBinding>)binding);
         } else if (binding.type == MTLBindingTypeTexture) {
             accepted = bh_mac_accept_texture(effect, (id<MTLTextureBinding>)binding);
         }
-        if (binding.used && !accepted) {
+        if (!accepted) {
             return false;
         }
     }
@@ -600,7 +600,7 @@ static id bh_mac_run_effect(
     BhMacTexture *aux = effect->needsAux ? bh_mac_hold_texture(item->aux_texture, held) : nil;
     bool uniforms_fit = item->uniform_len >= effect->uniformBytes && item->uniform_len <= BH_MAC_INLINE_UNIFORM_LIMIT
         && (uint64_t)item->uniform_off + item->uniform_len <= uniform_bytes.length;
-    bool aux_fits = !effect->needsAux || (aux != nil && aux->primary.textureType == effect->auxType);
+    bool aux_fits = !effect->needsAux || (aux != nil && aux->primary.textureType == MTLTextureType2D);
     if (source == nil || !uniforms_fit || !aux_fits) {
         return NSNull.null;
     }
