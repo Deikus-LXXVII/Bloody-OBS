@@ -40,6 +40,7 @@ priv const OUTPUT_WAIT_MS: u64 = 8u64
 priv const CONTROL_WAIT_MS: u64 = 16u64
 priv const EVENT_WAIT_MS: u64 = 33u64
 priv const METER_WAIT_MS: u64 = 50u64
+const TARGET_RECHECK_NS: u64 = 2_000_000_000u64
 priv const AUDIO_QUIESCE_TIMEOUT_NS: u64 = 1_000_000_000u64
 priv const NANOS_PER_MILLI: u64 = 1_000_000u64
 priv const MAX_COLLECTION_BYTES: u64 = 16_777_216u64
@@ -665,6 +666,17 @@ priv fn host_servo_installed() -> bool needs { bobs.host.Sys } {
     (host_caps().engines & bit) != 0u64
 }
 
+priv fn load_web_engine(engine: u32) -> bool needs { bobs.port.Web } {
+    let bundled_library: Vec<u8> = []
+    bobs.port.Web.load_engine(engine, bundled_library)
+}
+
+fn load_web_engines() -> bool needs { bobs.port.Web } {
+    let servo_loaded = load_web_engine(bobs.hostabi.ENGINE_SERVO)
+    let _ = load_web_engine(bobs.hostabi.ENGINE_CHROME)
+    servo_loaded
+}
+
 priv fn record_to_file(path: str, frames: u64, width: u32, height: u32, format: bobs.doc.RecordFormat, codec: bobs.mux.VideoCodec) -> RecordReport needs { bobs.host.Sys, bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx, bobs.port.Encoders, bobs.port.Packets, std.sys.Fs } fails { AppError } {
     let _ = bobs.host.Sys.thread_promote(bobs.hostabi.ROLE_RENDER)
     let Take { file, report } = record_as_sized(frames, width, height, host_os(), format, codec)?
@@ -758,12 +770,13 @@ pub struct LiveSource {
     pub kind_tag: u8
     pub active: bool
     signature: str
+    refusal_shown: bool = false
 }
 
 priv enum CaptureRequest {
-    Display { width: u32, height: u32, cursor: bool, display: str }
-    Window { width: u32, height: u32, cursor: bool, name: str }
-    App { width: u32, height: u32, cursor: bool, app: str }
+    Display { cursor: bool, display: str }
+    Window { cursor: bool, name: str }
+    App { cursor: bool, app: str }
     Camera { width: u32, height: u32, rate: bobs.base.Rational, device: str }
     Browser { url: str, width: u32, height: u32, fps: u32, engine: u32, css: str }
     Media { clip: MediaClip, width: u32, height: u32, rate: bobs.base.Rational }
@@ -860,15 +873,11 @@ pub fn text_source_config(style: TextStyle) -> Vec<u8> {
     std.bytes.of_str("{\"text\":${std.json.encode(style.text)},\"font\":${std.json.encode(style.font)},\"size\":$size,\"color\":${std.json.encode(hex_color_rgba(style.rgba))},\"outline_px\":$outline_px,\"outline_color\":${std.json.encode(hex_color_rgba(style.outline_rgba))},\"shadow\":${json_flag(style.shadow)},\"chat_log\":$tail_lines$file}")
 }
 
-priv fn app_capture_config(app: str) -> Vec<u8> {
-    if process_id(app) == 0u64 { std.bytes.of_str(app) } else { [] }
-}
-
 priv fn config_of(request: CaptureRequest) -> Vec<u8> {
     match request {
         .Display { .. } => []
         .Window { name, .. } => std.bytes.of_str(name)
-        .App { app, .. } => app_capture_config(app)
+        .App { app, .. } => std.bytes.of_str(app)
         .Camera { device, .. } => std.bytes.of_str(device)
         .Browser { url, .. } => std.bytes.of_str(url)
         .Media { clip, .. } => media_source_config(clip)
@@ -879,9 +888,9 @@ priv fn config_of(request: CaptureRequest) -> Vec<u8> {
 
 priv fn capture_request(doc: bobs.doc.Document, kind: bobs.doc.SourceKind, os: bobs.base.Os, servo_installed: bool) -> Option<CaptureRequest> {
     match kind {
-        .Display { display, cursor } => .Some(CaptureRequest.Display { width: doc.canvas_w, height: doc.canvas_h, cursor, display: display.clone() })
-        .Window { window, cursor } => .Some(CaptureRequest.Window { width: doc.canvas_w, height: doc.canvas_h, cursor, name: window.clone() })
-        .AppCapture { app, cursor } => if app.is_empty() { .None } else { .Some(CaptureRequest.App { width: doc.canvas_w, height: doc.canvas_h, cursor, app: app.clone() }) }
+        .Display { display, cursor } => .Some(CaptureRequest.Display { cursor, display: display.clone() })
+        .Window { window, cursor } => .Some(CaptureRequest.Window { cursor, name: window.clone() })
+        .AppCapture { app, cursor } => if app.is_empty() { .None } else { .Some(CaptureRequest.App { cursor, app: app.clone() }) }
         .Camera { device, w, h, rate } => .Some(CaptureRequest.Camera { width: w, height: h, rate, device: device.clone() })
         .Browser { url, w, h, fps, engine, css, .. } => .Some(CaptureRequest.Browser { url: url.clone(), width: w, height: h, fps, engine: engine_code(bobs.base.EngineChoice.resolve(engine, os, servo_installed)), css: css.clone() })
         .Media { path, looping, speed_pct, restart_on_activate, close_when_inactive } => if path.is_empty() { .None } else { .Some(CaptureRequest.Media { clip: MediaClip { path: path.clone(), looping, speed_pct, restart_on_activate, close_when_inactive }, width: doc.canvas_w, height: doc.canvas_h, rate: doc.rate }) }
@@ -893,9 +902,9 @@ priv fn capture_request(doc: bobs.doc.Document, kind: bobs.doc.SourceKind, os: b
 
 priv fn signature_of(request: CaptureRequest) -> str {
     match request {
-        .Display { width, height, cursor, display } => "display:${width}x${height}:${cursor}:${display}"
-        .Window { width, height, cursor, name } => "window:${width}x${height}:${cursor}:${name}"
-        .App { width, height, cursor, app } => "app:${width}x${height}:${cursor}:${app}"
+        .Display { cursor, display } => "display:${cursor}:${display}"
+        .Window { cursor, name } => "window:${cursor}:${name}"
+        .App { cursor, app } => "app:${cursor}:${app}"
         .Camera { width, height, rate, device } => "camera:${width}x${height}@${rate.num}/${rate.den}:${device}"
         .Browser { url, width, height, fps, engine, css } => "browser:${width}x${height}@${fps}:${engine}:${url.len()}:${url}:${css}"
         .Media { clip, width, height, rate } => "media:${width}x${height}@${rate.num}/${rate.den}:${clip.looping}:${clip.speed_pct}:${clip.path}"
@@ -917,22 +926,25 @@ fn open_browser(url: str, width: u32, height: u32, fps: u32, engine: u32, css: s
 fn open_capture(request: CaptureRequest, os: bobs.base.Os) -> bobs.port.Handle needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
     try {
         match request {
-            .Display { width, height, cursor, display } => {
+            .Display { cursor, display } => {
                 let .Some(device) = display_device(display) else {
                     return bobs.port.Handle { raw: 0u64 }
                 }
                 let nothing: Vec<u8> = []
-                bobs.port.Sources.open(bobs.hostabi.BhSourceDesc { kind: bobs.hostabi.SRC_DISPLAY, flags: cursor_flags(os, cursor), w: width, h: height, fps_num: RECORD_FPS, fps_den: 1u32, device }, nothing)?
+                bobs.port.Sources.open(bobs.hostabi.BhSourceDesc { kind: bobs.hostabi.SRC_DISPLAY, flags: cursor_flags(os, cursor), w: 0u32, h: 0u32, fps_num: RECORD_FPS, fps_den: 1u32, device }, nothing)?
             }
-            .Window { width, height, cursor, name } => {
+            .Window { cursor, name } => {
                 let device = window_device(os, name)
                 if device == 0u64 {
                     return bobs.port.Handle { raw: 0u64 }
                 }
-                bobs.port.Sources.open(bobs.hostabi.BhSourceDesc { kind: bobs.hostabi.SRC_WINDOW, flags: cursor_flags(os, cursor), w: width, h: height, fps_num: RECORD_FPS, fps_den: 1u32, device }, std.bytes.of_str(name))?
+                bobs.port.Sources.open(bobs.hostabi.BhSourceDesc { kind: bobs.hostabi.SRC_WINDOW, flags: cursor_flags(os, cursor), w: 0u32, h: 0u32, fps_num: RECORD_FPS, fps_den: 1u32, device }, std.bytes.of_str(name))?
             }
-            .App { width, height, cursor, app } => {
-                bobs.port.Sources.open(bobs.hostabi.BhSourceDesc { kind: bobs.hostabi.SRC_APP, flags: cursor_flags(os, cursor), w: width, h: height, fps_num: RECORD_FPS, fps_den: 1u32, device: app_device(os, app) }, app_capture_config(app))?
+            .App { cursor, app } => {
+                let .Some(target) = app_target(os, app) else {
+                    return bobs.port.Handle { raw: 0u64 }
+                }
+                bobs.port.Sources.open(bobs.hostabi.BhSourceDesc { kind: bobs.hostabi.SRC_APP, flags: cursor_flags(os, cursor), w: 0u32, h: 0u32, fps_num: RECORD_FPS, fps_den: 1u32, device: target.device }, target.config)?
             }
             .Camera { width, height, rate, device } => {
                 let .Some(target) = camera_target(device) else {
@@ -1012,18 +1024,64 @@ priv fn source_is_active(doc: bobs.doc.Document, source: bobs.base.SourceId) -> 
 }
 
 @derive(Copy)
-priv struct MediaLifecycle {
+priv struct SourceLifecycle {
     restart_on_activate: bool = false
-    close_when_inactive: bool = false
+    opens_on_activate: bool = false
+    closes_on_deactivate: bool = false
 }
 
-priv fn media_lifecycle(doc: bobs.doc.Document, source: bobs.base.SourceId) -> MediaLifecycle {
-    if doc.source_index(source) is .Some(index) {
-        if doc.sources[index].kind is .Media { restart_on_activate, close_when_inactive, .. } {
-            return MediaLifecycle { restart_on_activate, close_when_inactive }
+priv fn source_lifecycle(doc: bobs.doc.Document, source: bobs.base.SourceId) -> SourceLifecycle {
+    let .Some(index) = doc.source_index(source) else {
+        return SourceLifecycle {}
+    }
+    match doc.sources[index].kind {
+        .Media { restart_on_activate, close_when_inactive, .. } => SourceLifecycle { restart_on_activate, opens_on_activate: close_when_inactive, closes_on_deactivate: close_when_inactive }
+        .Browser { stop_when_hidden, .. } => SourceLifecycle { opens_on_activate: stop_when_hidden, closes_on_deactivate: stop_when_hidden }
+        .Window { .. } | .AppCapture { .. } => SourceLifecycle { opens_on_activate: true }
+        _ => SourceLifecycle {}
+    }
+}
+
+priv fn open_live(mut live: LiveSource, request: CaptureRequest, os: bobs.base.Os, mut change: SourceChange) needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
+    live.handle = open_capture(request, os)
+    live.active = true
+    change.changed = true
+    let failed_to_open = live.handle.raw == 0u64
+    if failed_to_open && !live.refusal_shown {
+        change.refused = true
+    }
+    live.refusal_shown = failed_to_open
+}
+
+priv fn LiveSource.awaits_target(live: LiveSource, doc: bobs.doc.Document) -> bool {
+    let attaches = live.kind_tag == bobs.hostabi.SRC_WINDOW.to_u8() || live.kind_tag == bobs.hostabi.SRC_APP.to_u8()
+    attaches && live.active && live.handle.raw == 0u64 && source_is_active(doc, live.source)
+}
+
+fn SourceSet.awaits_targets(set: SourceSet, doc: bobs.doc.Document) -> bool {
+    for live in set.open {
+        if live.awaits_target(doc) {
+            return true
         }
     }
-    MediaLifecycle {}
+    false
+}
+
+fn SourceSet.attach_waiting(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.base.Os, servo_installed: bool) -> bool needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
+    let attached = false
+    for index in 0u64..set.open.len() {
+        if !set.open[index].awaits_target(doc) {
+            continue
+        }
+        if doc.source_index(set.open[index].source) is .Some(at) && capture_request(doc, doc.sources[at].kind, os, servo_installed) is .Some(request) {
+            let change = SourceChange { changed: false, refused: false }
+            open_live(mut set.open[index], request, os, mut change)
+            if set.open[index].handle.raw != 0u64 {
+                attached = true
+            }
+        }
+    }
+    attached
 }
 
 priv fn SourceSet.holds(set: SourceSet, source: bobs.base.SourceId) -> bool {
@@ -1061,7 +1119,7 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.
                 let signature = signature_of(request)
                 let tag = kind_tag_of(request)
                 if signature == live.signature && tag == live.kind_tag {
-                    kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature: live.signature.clone() })
+                    kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature: live.signature.clone(), refusal_shown: live.refusal_shown })
                 } else if tag == live.kind_tag && is_updatable_kind(tag) && live.handle.raw != 0u64 && bobs.port.Sources.update(live.handle, config_of(request)) {
                     kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature })
                     change.changed = true
@@ -1088,26 +1146,20 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.
         let .Some(request) = capture_request(doc, source.kind, os, servo_installed) else {
             continue
         }
-        let signature = signature_of(request)
-        let kind_tag = kind_tag_of(request)
-        if media_lifecycle(doc, source.id).close_when_inactive && !source_is_active(doc, source.id) {
-            set.open.push(LiveSource { source: source.id, handle: bobs.port.Handle { raw: 0u64 }, kind_tag, active: false, signature })
-            continue
+        let live = LiveSource { source: source.id, handle: bobs.port.Handle { raw: 0u64 }, kind_tag: kind_tag_of(request), active: false, signature: signature_of(request) }
+        if !source_lifecycle(doc, source.id).opens_on_activate || source_is_active(doc, source.id) {
+            open_live(mut live, request, os, mut change)
         }
-        let handle = open_capture(request, os)
-        if handle.raw == 0u64 {
-            change.refused = true
-        }
-        set.open.push(LiveSource { source: source.id, handle, kind_tag, active: true, signature })
-        change.changed = true
+        set.open.push(live)
     }
     bindings.clear()
     for index in 0u64..set.open.len() {
         let source = set.open[index].source
         let wanted_active = source_is_active(doc, source)
-        let lifecycle = media_lifecycle(doc, source)
-        if lifecycle.close_when_inactive && !wanted_active {
-            if set.open[index].handle.raw != 0u64 {
+        let lifecycle = source_lifecycle(doc, source)
+        let is_open = set.open[index].handle.raw != 0u64
+        if !wanted_active && (lifecycle.closes_on_deactivate || (lifecycle.opens_on_activate && !is_open)) {
+            if is_open {
                 bobs.port.Sources.close(set.open[index].handle)
                 set.open[index].handle = bobs.port.Handle { raw: 0u64 }
                 change.changed = true
@@ -1115,14 +1167,9 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.
             set.open[index].active = false
             continue
         }
-        if set.open[index].handle.raw == 0u64 && !set.open[index].active && wanted_active {
+        if !is_open && !set.open[index].active && wanted_active {
             if doc.source_index(source) is .Some(at) && capture_request(doc, doc.sources[at].kind, os, servo_installed) is .Some(request) {
-                set.open[index].handle = open_capture(request, os)
-                set.open[index].active = true
-                change.changed = true
-                if set.open[index].handle.raw == 0u64 {
-                    change.refused = true
-                }
+                open_live(mut set.open[index], request, os, mut change)
             }
         }
         let handle = set.open[index].handle
@@ -1155,6 +1202,7 @@ pub struct Desktop {
     pub edits: u64
     pub held: HeldStrips
     pub passive_audio: Vec<PassiveAudio>
+    pub audio_apps: Vec<ResolvedApp> = []
 }
 
 pub fn Desktop.new(move shell: bobs.shell.ShellState) -> Desktop {
@@ -1530,6 +1578,7 @@ struct LoopMarks {
     frames: FrameCounts = FrameCounts {}
     fps_since_ns: u64
     fps_rendered: u64 = 0u64
+    targets_checked_ns: u64 = 0u64
 }
 
 priv fn LoopMarks.elapsed_ms(mut marks: LoopMarks, now_ns: u64) -> u64 {
@@ -1543,7 +1592,7 @@ priv fn LoopMarks.elapsed_ms(mut marks: LoopMarks, now_ns: u64) -> u64 {
 fn publish_audio_plan(mut marks: LoopMarks, desktop: Desktop, mut manager: OutputManager, link: AudioLink) {
     let encoder = manager.audio_encoder()
     if !(marks.plan_sent && marks.plan_rev == desktop.shell.doc.rev && marks.plan_edits == desktop.edits && marks.plan_encoder == encoder) {
-        let plan = audio_plan(desktop.shell.doc, desktop.shell.profile, encoder, desktop.held, desktop.passive_audio)
+        let plan = audio_plan_with_apps(desktop.shell.doc, desktop.shell.profile, encoder, desktop.held, desktop.passive_audio, desktop.audio_apps)
         plan.sequence = marks.plan_sequence + 1u64
         let sent = link.plans.try_send(move plan)
         if sent is .Ok(_) {
@@ -1557,6 +1606,18 @@ fn publish_audio_plan(mut marks: LoopMarks, desktop: Desktop, mut manager: Outpu
     if marks.plan_sent && marks.plan_encoder == encoder {
         manager.audio_plan_sent(marks.plan_sequence, encoder)
     }
+}
+
+fn follow_capture_targets(mut marks: LoopMarks, mut desktop: Desktop, mut stage: Stage, os: bobs.base.Os, servo_installed: bool, now_ns: u64) needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
+    let recheck = now_ns >= marks.targets_checked_ns + TARGET_RECHECK_NS
+    let _ = refresh_audio_apps(mut desktop, os, recheck)
+    if !recheck {
+        return
+    }
+    if stage.sources.attach_waiting(desktop.shell.doc, os, servo_installed) {
+        stage.rebind_due = true
+    }
+    marks.targets_checked_ns = now_ns
 }
 
 priv fn quiesce_tail_audio(mut marks: LoopMarks, desktop: Desktop, mut manager: OutputManager, link: AudioLink) needs { std.sys.Clock } {
@@ -1944,11 +2005,13 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         for request in asked {
             desktop.requests.push(request.clone())
         }
+        let pages = stage.sources.live_pages()
         if drain_intents(
             mut desktop,
             mut store,
             rules,
             std.time.wall_ns() / 1_000_000_000i64,
+            pages,
             { mut shown, request => try run_output(mut marks, mut shown, mut manager, audio, places, now_ns, request) },
             { mut shown, request => try stage.shoot(mut shown.shell, request, link, control_loop, desk, os, servo_installed) }
         ) {
@@ -1975,6 +2038,7 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         if !manager.is_active() && sync_profile(mut desktop.shell) {
             redraw = true
         }
+        follow_capture_targets(mut marks, mut desktop, mut stage, os, servo_installed, now_ns)
         publish_audio_plan(mut marks, desktop, mut manager, audio)
         if receive_meters(mut marks, mut desktop.shell, audio) {
             redraw = true
@@ -2008,6 +2072,9 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             if sync_stage(mut stage, mut desktop.shell, link, control_loop, seen_rev, size, info.scale, runner.window_handle(ui.app.MAIN), os, servo_installed) {
                 redraw = true
             }
+            if sync_live_sizes(stage.sources, desk, mut desktop.shell.doc) {
+                redraw = true
+            }
             if stage.targets_published {
                 manager.published(stage.published_rev)
             }
@@ -2034,10 +2101,12 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             EVENT_WAIT_MS
         } else if !desktop.shell.meters.is_empty() {
             METER_WAIT_MS
+        } else if stage.sources.awaits_targets(desktop.shell.doc) || follows_audio_apps(desktop.shell.doc) {
+            TARGET_RECHECK_NS / NANOS_PER_MILLI
         } else {
             ui.app.DEFAULT_IDLE_WAIT_MS
         }
-        runner.set_idle_wait_ms(wait_ms)
+        runner.set_idle_wait_ms(std.num.min(wait_ms, size_watch_ms(stage.sources, desk) ?? wait_ms))
     }
     if stage.preview is .Some(preview) {
         bobs.port.Preview.close(preview)
@@ -2167,8 +2236,9 @@ priv fn save_scene_shot(path: str, collection: str) needs { bobs.port.Devices, b
     if !load_collection(mut shell, collection) {
         fail failed("the collection could not be loaded")
     }
+    let servo_installed = load_web_engines() || host_servo_installed()
     let saved = try {
-        let shot = render_scene_shot(mut shell, bobs.compose.ProjectorView.Program, shell.os, host_servo_installed(), 0u32, 0u32)?
+        let shot = render_scene_shot(mut shell, bobs.compose.ProjectorView.Program, shell.os, servo_installed, 0u32, 0u32)?
         write_png(path, shot.png.view_of())?
         for source in shot.silent_sources {
             std.sys.Stdio.eprintln("bloody-obs: warning: the source $source delivered no video frame")
@@ -2196,9 +2266,10 @@ priv fn report_screenshot(path: str, collection: str) -> u8 needs { bobs.port.De
 
 priv fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.Sys, bobs.port.Events, bobs.port.Hotkeys, bobs.port.AudioPlugins, bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx, bobs.port.Web, bobs.port.Preview, bobs.port.AudioIo, bobs.port.Encoders, bobs.port.Packets, bobs.port.VirtualCam, bobs.port.Snapshots, bobs.port.Telemetry, ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { AppError } {
     let os = host_os()
-    let servo_installed = host_servo_installed()
+    let servo_installed = load_web_engines() || host_servo_installed()
     let shell = bobs.shell.ShellState.new()
     shell.os = os
+    refresh_available_devices(mut shell, os)
     let places = output_places(os)
     let state_problem = ""
     if (try ensure_private_directory(places.state_dir)) is .Err(refused) {
