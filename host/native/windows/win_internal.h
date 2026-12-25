@@ -23,6 +23,8 @@
 #define BH_TEXTURE_PREMULTIPLIED 1u
 #define BH_TEXTURE_OPAQUE 2u
 #define BH_TEXTURE_FLIP_Y 4u
+#define BH_PASS_PROBE_TEXEL 0x80000000u
+#define BH_EV_TEXEL_PROBE 0x100u
 #define BH_IMAGE_FORMAT_RGBA8 0u
 #define BH_IMAGE_FORMAT_BGRA8 1u
 
@@ -104,6 +106,7 @@ BhPreview *bh_gfx_preview_of(uint64_t handle);
 BhPreview *bh_gfx_take_preview(uint64_t handle);
 uint64_t bh_gfx_import_shared(uint64_t shared_handle, uint32_t flags, uint32_t *width_out, uint32_t *height_out);
 void bh_gfx_forget_shared(uint64_t shared_handle);
+bool bh_gfx_read_texels(uint64_t handle, uint32_t left, uint32_t top, uint32_t width, uint32_t height, uint32_t *texels_out);
 void bh_gfx_release_all(void);
 void bh_gfx_shutdown(void);
 

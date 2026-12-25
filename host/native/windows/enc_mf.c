@@ -544,16 +544,20 @@ static bool bh_has_sequence_header(const uint8_t *data, size_t size) {
         if (type == BH_AV1_OBU_FRAME || type == BH_AV1_OBU_FRAME_HEADER || (header & 0x02u) == 0u) {
             return false;
         }
-        at += (header & 0x04u) != 0u ? 1u : 0u;
+        if ((header & 0x04u) != 0u) {
+            if (at >= size) {
+                return false;
+            }
+            at += 1u;
+        }
         uint64_t payload = 0u;
-        for (uint32_t shift = 0u; shift < 56u && at < size; shift += 7u) {
+        bool terminated = false;
+        for (uint32_t shift = 0u; shift < 56u && at < size && !terminated; shift += 7u) {
             uint8_t byte = data[at++];
             payload |= (uint64_t)(byte & 0x7fu) << shift;
-            if ((byte & 0x80u) == 0u) {
-                break;
-            }
+            terminated = (byte & 0x80u) == 0u;
         }
-        if (payload > size - at) {
+        if (!terminated || payload > size - at) {
             return false;
         }
         at += (size_t)payload;

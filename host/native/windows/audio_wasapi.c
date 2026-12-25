@@ -24,6 +24,7 @@
 #define BH_AUDIO_RENDER_KEPT_DIVISOR 10u
 #define BH_AUDIO_MAX_CHANNELS 8u
 #define BH_AUDIO_DEVICE_ID_CAP 256
+#define BH_AUDIO_ANCHORS 1024u
 #define BH_DEVICE_FLAG_DEFAULT 1u
 
 DEFINE_GUID(bh_clsid_device_enumerator, 0xbcde0395, 0xe52f, 0x467c, 0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e);
@@ -54,6 +55,11 @@ typedef struct BhAudioStream {
     UINT32 buffer_frames;
 } BhAudioStream;
 
+typedef struct BhAudioAnchor {
+    uint64_t position;
+    uint64_t pts_ns;
+} BhAudioAnchor;
+
 typedef struct BhAudioPort {
     BhPcmRing ring;
     uint32_t kind;
@@ -68,8 +74,9 @@ typedef struct BhAudioPort {
     _Atomic long owners;
     DWORD process_id;
     SRWLOCK clock_lock;
-    uint64_t anchor_position;
-    uint64_t anchor_pts_ns;
+    BhAudioAnchor anchors[BH_AUDIO_ANCHORS];
+    uint64_t anchor_first;
+    uint64_t anchor_end;
     uint64_t handle;
 } BhAudioPort;
 
@@ -167,7 +174,9 @@ static ULONG STDMETHODCALLTYPE bh_activation_release(IActivateAudioInterfaceComp
     BhAudioActivation *activation = (BhAudioActivation *)self;
     long left = atomic_fetch_sub_explicit(&activation->references, 1, memory_order_acq_rel) - 1;
     if (left == 0) {
-        CloseHandle(activation->done);
+        if (activation->done != NULL) {
+            CloseHandle(activation->done);
+        }
         free(activation);
     }
     return (ULONG)left;
@@ -187,10 +196,19 @@ static IActivateAudioInterfaceCompletionHandlerVtbl g_activation_table = {
     bh_activation_completed,
 };
 
-static HRESULT bh_audio_activate_process(const BhAudioPort *port, IAudioClient **client_out) {
+static BOOL CALLBACK bh_audio_resolve_activate(PINIT_ONCE once, PVOID parameter, PVOID *context) {
+    (void)once;
+    (void)parameter;
     HMODULE module = LoadLibraryExW(L"mmdevapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    BhActivateAudioInterface activate =
-        module != NULL ? (BhActivateAudioInterface)(void *)GetProcAddress(module, "ActivateAudioInterfaceAsync") : NULL;
+    *context = module != NULL ? (PVOID)GetProcAddress(module, "ActivateAudioInterfaceAsync") : NULL;
+    return TRUE;
+}
+
+static HRESULT bh_audio_activate_process(const BhAudioPort *port, IAudioClient **client_out) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    PVOID resolved = NULL;
+    InitOnceExecuteOnce(&once, bh_audio_resolve_activate, NULL, &resolved);
+    BhActivateAudioInterface activate = (BhActivateAudioInterface)resolved;
     if (activate == NULL) {
         return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
     }
@@ -201,6 +219,11 @@ static HRESULT bh_audio_activate_process(const BhAudioPort *port, IAudioClient *
     activation->handler.lpVtbl = &g_activation_table;
     atomic_store_explicit(&activation->references, 1, memory_order_relaxed);
     activation->done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (activation->done == NULL) {
+        HRESULT event_result = HRESULT_FROM_WIN32(GetLastError());
+        IActivateAudioInterfaceCompletionHandler_Release(&activation->handler);
+        return event_result;
+    }
     activation->parameters.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
     activation->parameters.ProcessLoopbackParams.TargetProcessId = port->process_id;
     activation->parameters.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
@@ -223,6 +246,9 @@ static HRESULT bh_audio_activate_process(const BhAudioPort *port, IAudioClient *
         if (SUCCEEDED(result)) {
             result = activation_result;
         }
+    }
+    if (SUCCEEDED(result) && activated == NULL) {
+        result = E_NOINTERFACE;
     }
     if (SUCCEEDED(result)) {
         result = IUnknown_QueryInterface(activated, &bh_iid_audio_client, (void **)client_out);
@@ -300,6 +326,30 @@ static HRESULT bh_audio_stream_open(BhAudioPort *port, BhAudioStream *stream) {
     return result;
 }
 
+static void bh_audio_mark(BhAudioPort *port, uint64_t position, uint64_t pts_ns) {
+    AcquireSRWLockExclusive(&port->clock_lock);
+    if (port->anchor_end - port->anchor_first == BH_AUDIO_ANCHORS) {
+        port->anchor_first += 1u;
+    }
+    BhAudioAnchor *anchor = &port->anchors[port->anchor_end % BH_AUDIO_ANCHORS];
+    anchor->position = position;
+    anchor->pts_ns = pts_ns;
+    port->anchor_end += 1u;
+    ReleaseSRWLockExclusive(&port->clock_lock);
+}
+
+static uint64_t bh_audio_time_of(BhAudioPort *port, uint64_t position) {
+    AcquireSRWLockExclusive(&port->clock_lock);
+    while (port->anchor_first + 1u < port->anchor_end &&
+           port->anchors[(port->anchor_first + 1u) % BH_AUDIO_ANCHORS].position <= position) {
+        port->anchor_first += 1u;
+    }
+    BhAudioAnchor anchor = port->anchors[port->anchor_first % BH_AUDIO_ANCHORS];
+    ReleaseSRWLockExclusive(&port->clock_lock);
+    int64_t offset_frames = ((int64_t)position - (int64_t)anchor.position) / (int64_t)port->channels;
+    return (uint64_t)((int64_t)anchor.pts_ns + offset_frames * 1000000000ll / (int64_t)port->rate);
+}
+
 static void bh_audio_store(BhAudioPort *port, const float *pcm, size_t frames, uint64_t pts_ns) {
     uint64_t write_position = atomic_load_explicit(&port->ring.write_pos, memory_order_relaxed);
     uint64_t read_position = atomic_load_explicit(&port->ring.read_pos, memory_order_acquire);
@@ -307,10 +357,9 @@ static void bh_audio_store(BhAudioPort *port, const float *pcm, size_t frames, u
     size_t wanted = frames * port->channels;
     size_t writable = free_samples - free_samples % port->channels;
     size_t count = wanted < writable ? wanted : writable;
-    AcquireSRWLockExclusive(&port->clock_lock);
-    port->anchor_position = write_position;
-    port->anchor_pts_ns = pts_ns;
-    ReleaseSRWLockExclusive(&port->clock_lock);
+    if (count != 0u) {
+        bh_audio_mark(port, write_position, pts_ns);
+    }
     if (pcm != NULL) {
         bh_pcm_ring_write(&port->ring, pcm, count);
     } else {
@@ -419,6 +468,10 @@ static unsigned __stdcall bh_audio_worker(void *argument) {
         if (woke == WAIT_OBJECT_0) {
             break;
         }
+        if (woke == WAIT_FAILED) {
+            bh_win_event(BH_EV_DEVICE_CHANGE, (uint32_t)HRESULT_FROM_WIN32(GetLastError()), port->handle, 0u);
+            break;
+        }
         if (!running) {
             running = SUCCEEDED(bh_audio_stream_open(port, &stream));
             if (!running) {
@@ -505,6 +558,11 @@ uint64_t bh_audio_open(const BhAudioDesc *desc, const uint8_t *device_uid, size_
     port->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
     port->ready = CreateEventW(NULL, TRUE, FALSE, NULL);
     port->data = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (port->stop == NULL || port->ready == NULL || port->data == NULL) {
+        bh_win_fail("audio events", HRESULT_FROM_WIN32(GetLastError()));
+        bh_audio_destroy(port);
+        return 0u;
+    }
     uint64_t handle = bh_handle_add(BH_HANDLE_AUDIO, port);
     if (handle == 0u) {
         bh_audio_destroy(port);
@@ -567,11 +625,7 @@ uint64_t bh_audio_read(uint64_t port_handle, float *pcm, size_t cap_samples, BhA
         uint64_t read_position = atomic_load_explicit(&port->ring.read_pos, memory_order_relaxed);
         taken = bh_pcm_ring_read(&port->ring, pcm, cap_samples - cap_samples % port->channels);
         if (stamp != NULL && port->rate != 0u) {
-            AcquireSRWLockShared(&port->clock_lock);
-            int64_t offset_frames = ((int64_t)read_position - (int64_t)port->anchor_position) / (int64_t)port->channels;
-            uint64_t anchor = port->anchor_pts_ns;
-            ReleaseSRWLockShared(&port->clock_lock);
-            stamp->pts_ns = (uint64_t)((int64_t)anchor + offset_frames * 1000000000ll / (int64_t)port->rate);
+            stamp->pts_ns = bh_audio_time_of(port, read_position);
             stamp->frames_total = (read_position + taken) / port->channels;
             stamp->rate = port->rate;
             stamp->dropped = (uint32_t)(atomic_load_explicit(&port->ring.dropped_samples, memory_order_relaxed) / port->channels);

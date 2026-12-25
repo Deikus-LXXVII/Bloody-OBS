@@ -104,6 +104,7 @@ typedef struct BhGfxState {
     uint64_t skipped;
     uint64_t late;
     uint64_t texture_bytes;
+    uint64_t readback_bytes;
 } BhGfxState;
 
 static BhGfxState g_gfx;
@@ -437,6 +438,48 @@ ID3D11Texture2D *bh_gfx_texture_of(uint64_t handle) {
     return object != NULL ? object->texture : NULL;
 }
 
+bool bh_gfx_read_texels(uint64_t handle, uint32_t left, uint32_t top, uint32_t width, uint32_t height, uint32_t *texels_out) {
+    bh_gfx_lock();
+    BhGfxObject *object = (BhGfxObject *)bh_handle_get(handle, BH_HANDLE_GFX);
+    bool inside = object != NULL && object->texture != NULL && width != 0u && height != 0u &&
+                  (uint64_t)left + width <= object->width && (uint64_t)top + height <= object->height;
+    if (!inside) {
+        bh_gfx_unlock();
+        bh_common_set_error("texel readback is outside the texture");
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC desc;
+    ID3D11Texture2D_GetDesc(object->texture, &desc);
+    desc.Width = width;
+    desc.Height = height;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0u;
+    desc.MiscFlags = 0u;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Texture2D *staging = NULL;
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    HRESULT result = ID3D11Device_CreateTexture2D(g_gfx.device, &desc, NULL, &staging);
+    if (SUCCEEDED(result)) {
+        D3D11_BOX box = {left, top, 0u, left + width, top + height, 1u};
+        ID3D11DeviceContext_CopySubresourceRegion(g_gfx.context, (ID3D11Resource *)staging, 0, 0, 0, 0,
+                                                  (ID3D11Resource *)object->texture, 0, &box);
+        result = ID3D11DeviceContext_Map(g_gfx.context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &mapped);
+    }
+    if (SUCCEEDED(result)) {
+        for (uint32_t row = 0; row < height; ++row) {
+            memcpy(texels_out + (size_t)row * width, (const uint8_t *)mapped.pData + (size_t)row * mapped.RowPitch,
+                   (size_t)width * sizeof(uint32_t));
+        }
+        ID3D11DeviceContext_Unmap(g_gfx.context, (ID3D11Resource *)staging, 0);
+        g_gfx.readback_bytes += (uint64_t)width * height * sizeof(uint32_t);
+    } else {
+        bh_win_fail("texel readback", result);
+    }
+    BH_RELEASE(staging);
+    bh_gfx_unlock();
+    return SUCCEEDED(result);
+}
+
 uint64_t bh_gfx_add_encoder_target(BhVideoEncoder *encoder, uint32_t width, uint32_t height) {
     uint64_t handle = bh_gfx_add_texture(BH_GFX_ENCODER_TARGET, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, NULL,
                                          BH_TEXTURE_PREMULTIPLIED);
@@ -675,9 +718,12 @@ uint64_t bh_gfx_effect(const BhEffectDesc *desc, const uint8_t *code, size_t cod
     HRESULT result = D3DCompile(code, code_len, NULL, NULL, NULL, "effect_fs", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob,
                                 &errors);
     if (FAILED(result)) {
+        static const char no_output[] = "no compiler output";
+        const char *text = errors != NULL ? (const char *)ID3D10Blob_GetBufferPointer(errors) : no_output;
+        SIZE_T text_size = errors != NULL ? ID3D10Blob_GetBufferSize(errors) : sizeof(no_output) - 1u;
         char message[BH_ERROR_BUF_CAP];
-        snprintf(message, sizeof(message), "effect compile failed: %s",
-                 errors != NULL ? (const char *)ID3D10Blob_GetBufferPointer(errors) : "no compiler output");
+        snprintf(message, sizeof(message), "effect compile failed: %.*s",
+                 (int)(text_size < sizeof(message) ? text_size : sizeof(message)), text);
         bh_common_set_error(message);
         BH_RELEASE(errors);
         BH_RELEASE(blob);
@@ -1018,8 +1064,7 @@ static bool bh_gfx_cover_target_locked(ID3D11RenderTargetView *view, uint32_t wi
     return true;
 }
 
-static bool bh_gfx_load_uniforms_locked(const BhEffect *effect, const BhDrawItem *item, const uint8_t *uniforms,
-                                        size_t n_uniforms) {
+static bool bh_gfx_load_uniforms_locked(const BhEffect *effect, const BhDrawItem *item, const uint8_t *uniforms) {
     if (effect->uniforms == NULL) {
         return true;
     }
@@ -1028,7 +1073,7 @@ static bool bh_gfx_load_uniforms_locked(const BhEffect *effect, const BhDrawItem
         return false;
     }
     memset(mapped.pData, 0, effect->uniform_capacity);
-    if (uniforms != NULL && (uint64_t)item->uniform_off + item->uniform_len <= n_uniforms) {
+    if (item->uniform_len != 0u) {
         size_t wanted = item->uniform_len < effect->uniform_capacity ? item->uniform_len : effect->uniform_capacity;
         memcpy(mapped.pData, uniforms + item->uniform_off, wanted);
     }
@@ -1047,7 +1092,8 @@ static bool bh_gfx_draw_effect_locked(const BhEffect *effect, const BhDrawItem *
         return false;
     }
     ID3D11SamplerState *sampler = item->sampler == 0u ? g_gfx.point_sampler : g_gfx.linear_sampler;
-    ID3D11DeviceContext_PSSetSamplers(g_gfx.context, 0, 1, &sampler);
+    ID3D11SamplerState *samplers[BH_EFFECT_TEXTURE_LIMIT] = {sampler, sampler};
+    ID3D11DeviceContext_PSSetSamplers(g_gfx.context, 0, BH_EFFECT_TEXTURE_LIMIT, samplers);
     ID3D11ShaderResourceView *views[BH_EFFECT_TEXTURE_LIMIT] = {source != NULL ? source->shader_view : NULL,
                                                                 aux != NULL ? aux->shader_view : NULL};
     if ((source_flags & (BH_TEXTURE_OPAQUE | BH_TEXTURE_FLIP_Y)) != 0u) {
@@ -1062,7 +1108,7 @@ static bool bh_gfx_draw_effect_locked(const BhEffect *effect, const BhDrawItem *
         views[0] = scratch->views[BH_SCRATCH_INPUT];
     }
     if (!bh_gfx_cover_target_locked(scratch->targets[BH_SCRATCH_OUTPUT], source_width, source_height, 0u, false) ||
-        !bh_gfx_load_uniforms_locked(effect, item, uniforms, n_uniforms)) {
+        !bh_gfx_load_uniforms_locked(effect, item, uniforms)) {
         return false;
     }
     ID3D11DeviceContext_PSSetShader(g_gfx.context, effect->shader, NULL, 0);
@@ -1138,7 +1184,9 @@ static bool bh_gfx_pass_locked(const BhTargetPass *pass, const BhDrawItem *items
     bool ok = true;
     for (uint32_t i = 0; i < pass->item_count && ok; ++i) {
         const BhDrawItem *item = &items[pass->first_item + i];
-        if (item->effect == BH_EFFECT_SOLID) {
+        if (item->uniform_len != 0u && (uniforms == NULL || (uint64_t)item->uniform_off + item->uniform_len > n_uniforms)) {
+            ok = bh_gfx_reject("item uniform range is out of bounds");
+        } else if (item->effect == BH_EFFECT_SOLID) {
             ok = bh_gfx_draw_item_locked(item, NULL, width, height, uniforms, n_uniforms);
         } else if (item->effect == BH_EFFECT_DEFAULT || item->effect == BH_EFFECT_TEXTURE) {
             const BhGfxObject *source = (const BhGfxObject *)bh_handle_get(item->texture, BH_HANDLE_GFX);
@@ -1158,6 +1206,13 @@ static bool bh_gfx_pass_locked(const BhTargetPass *pass, const BhDrawItem *items
         }
     }
     bh_gfx_unbind_locked();
+    if (ok && target->kind != BH_GFX_PREVIEW && (pass->flags & BH_PASS_PROBE_TEXEL) != 0u) {
+        uint32_t texel = 0u;
+        ok = bh_gfx_read_texels(pass->target, pass->reserved & 0xffffu, pass->reserved >> 16, 1u, 1u, &texel);
+        if (ok) {
+            bh_win_event(BH_EV_TEXEL_PROBE, 0u, pass->target, texel);
+        }
+    }
     if (ok && encodes && (pass->flags & BH_PASS_ENCODE) != 0u) {
         ok = bh_gfx_encode_locked(target, pass);
     }
@@ -1282,6 +1337,7 @@ uint32_t bh_gfx_stats(BhGfxStats *out) {
     out->skipped = g_gfx.skipped;
     out->late = g_gfx.late;
     out->texture_bytes = g_gfx.texture_bytes;
+    out->readback_bytes = g_gfx.readback_bytes;
     uint64_t sorted[BH_TIMING_SAMPLES];
     size_t count = g_gfx.timing_count < BH_TIMING_SAMPLES ? (size_t)g_gfx.timing_count : BH_TIMING_SAMPLES;
     memcpy(sorted, g_gfx.timing_samples, count * sizeof(uint64_t));

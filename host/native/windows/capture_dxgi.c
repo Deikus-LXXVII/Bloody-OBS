@@ -465,7 +465,8 @@ static void bh_feed_blank(BhFeed *feed) {
     ReleaseSRWLockExclusive(&feed->publish_lock);
 }
 
-static void bh_feed_publish(BhFeed *feed, const uint8_t *pixels, uint32_t row_bytes, uint32_t width, uint32_t height) {
+static bool bh_feed_publish(BhFeed *feed, const uint8_t *pixels, uint32_t row_bytes, uint32_t width, uint32_t height) {
+    bool delivered = false;
     AcquireSRWLockExclusive(&feed->publish_lock);
     if (!feed->retired) {
         if (feed->texture == 0u || feed->width != width || feed->height != height) {
@@ -491,9 +492,11 @@ static void bh_feed_publish(BhFeed *feed, const uint8_t *pixels, uint32_t row_by
             published.height = height;
             published.format = BH_IMAGE_FORMAT_BGRA8;
             bh_common_mailbox_publish(feed->slot, &published);
+            delivered = true;
         }
     }
     ReleaseSRWLockExclusive(&feed->publish_lock);
+    return delivered;
 }
 
 static bool bh_feed_wait(BhFeed *feed, DWORD milliseconds) {
@@ -592,10 +595,11 @@ static void bh_window_capture(BhFeed *feed, BhWindowSurface *surface) {
         visible = frame;
     }
     const uint32_t *start = surface->pixels + (size_t)(visible.top - bounds.top) * (size_t)width + (visible.left - bounds.left);
-    bh_feed_publish(feed, (const uint8_t *)start, (uint32_t)width * 4u, (uint32_t)(visible.right - visible.left),
-                    (uint32_t)(visible.bottom - visible.top));
-    surface->published = true;
-    bh_feed_report(feed, BH_SOURCE_STATE_ACTIVE, S_OK);
+    surface->published = bh_feed_publish(feed, (const uint8_t *)start, (uint32_t)width * 4u,
+                                         (uint32_t)(visible.right - visible.left), (uint32_t)(visible.bottom - visible.top));
+    if (surface->published) {
+        bh_feed_report(feed, BH_SOURCE_STATE_ACTIVE, S_OK);
+    }
 }
 
 static unsigned __stdcall bh_window_feed_thread(void *argument) {
@@ -715,6 +719,10 @@ static HRESULT bh_camera_open(const BhFeed *feed, BhCameraSession *session) {
     return result;
 }
 
+static uint64_t bh_camera_pitch_bytes(LONG pitch) {
+    return pitch < 0 ? (uint64_t)(-(int64_t)pitch) : (uint64_t)pitch;
+}
+
 static HRESULT bh_camera_copy(BhCameraSession *session, IMFSample *sample) {
     IMFMediaBuffer *buffer = NULL;
     HRESULT result = IMFSample_ConvertToContiguousBuffer(sample, &buffer);
@@ -731,8 +739,8 @@ static HRESULT bh_camera_copy(BhCameraSession *session, IMFSample *sample) {
         BYTE *data = NULL;
         result = IMFMediaBuffer_Lock(buffer, &data, NULL, &length);
         pitch = session->stride;
-        LONG magnitude = pitch < 0 ? -pitch : pitch;
-        if (SUCCEEDED(result) && (uint64_t)magnitude * session->height > length) {
+        uint64_t magnitude = bh_camera_pitch_bytes(pitch);
+        if (SUCCEEDED(result) && magnitude * session->height > length) {
             IMFMediaBuffer_Unlock(buffer);
             result = MF_E_BUFFERTOOSMALL;
         }
@@ -741,7 +749,8 @@ static HRESULT bh_camera_copy(BhCameraSession *session, IMFSample *sample) {
         }
     }
     if (SUCCEEDED(result)) {
-        for (uint32_t row = 0; row < session->height; ++row) {
+        bool wide_enough = bh_camera_pitch_bytes(pitch) >= (uint64_t)session->width * 4u;
+        for (uint32_t row = 0; wide_enough && row < session->height; ++row) {
             const uint32_t *from = (const uint32_t *)(top + (ptrdiff_t)pitch * (ptrdiff_t)row);
             uint32_t *to = (uint32_t *)(session->pixels + (size_t)row * session->width * 4u);
             for (uint32_t column = 0; column < session->width; ++column) {
@@ -753,6 +762,7 @@ static HRESULT bh_camera_copy(BhCameraSession *session, IMFSample *sample) {
         } else {
             IMFMediaBuffer_Unlock(buffer);
         }
+        result = wide_enough ? S_OK : MF_E_BUFFERTOOSMALL;
     }
     BH_RELEASE(planar);
     IMFMediaBuffer_Release(buffer);
@@ -773,8 +783,8 @@ static HRESULT bh_camera_pull(BhFeed *feed, BhCameraSession *session) {
     }
     if (SUCCEEDED(result) && sample != NULL) {
         result = bh_camera_copy(session, sample);
-        if (SUCCEEDED(result)) {
-            bh_feed_publish(feed, session->pixels, session->width * 4u, session->width, session->height);
+        if (SUCCEEDED(result) &&
+            bh_feed_publish(feed, session->pixels, session->width * 4u, session->width, session->height)) {
             bh_feed_report(feed, BH_SOURCE_STATE_ACTIVE, S_OK);
         }
     }
@@ -791,6 +801,7 @@ static unsigned __stdcall bh_camera_feed_thread(void *argument) {
         pause_ms = 0u;
         if (atomic_load_explicit(&feed->active, memory_order_acquire) == 0u) {
             bh_camera_close(&session);
+            bh_feed_blank(feed);
             continue;
         }
         HRESULT result = session.reader != NULL ? bh_camera_pull(feed, &session) : bh_camera_open(feed, &session);
@@ -812,6 +823,9 @@ static void bh_feed_destroy(BhFeed *feed) {
     }
     AcquireSRWLockExclusive(&feed->publish_lock);
     feed->retired = true;
+    bh_common_mailbox_clear(feed->slot);
+    bh_gfx_release(feed->texture);
+    feed->texture = 0u;
     ReleaseSRWLockExclusive(&feed->publish_lock);
     if (feed->thread != NULL) {
         SetEvent(feed->stop);
@@ -819,7 +833,6 @@ static void bh_feed_destroy(BhFeed *feed) {
         CloseHandle(feed->thread);
         feed->thread = NULL;
     }
-    bh_gfx_release(feed->texture);
     bh_feed_release(feed);
 }
 
@@ -829,6 +842,7 @@ static BhFeed *bh_feed_create(const BhSourceDesc *desc) {
         return NULL;
     }
     feed->kind = desc->kind;
+    feed->slot = BH_MAX_SOURCES;
     atomic_store_explicit(&feed->owners, 1, memory_order_relaxed);
     atomic_store_explicit(&feed->active, 1u, memory_order_relaxed);
     InitializeSRWLock(&feed->publish_lock);

@@ -1,4 +1,4 @@
-#include <stdatomic.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,8 +12,9 @@ typedef struct BhWinClock {
     uint32_t den;
     uint64_t index;
     uint64_t start_ns;
-    _Atomic uint32_t demand;
-    HANDLE wake;
+    SRWLOCK demand_lock;
+    CONDITION_VARIABLE demand_changed;
+    uint32_t demand;
 } BhWinClock;
 
 typedef struct BhHandleSlot {
@@ -182,7 +183,7 @@ int bh_win_wide(const uint8_t *utf8, size_t len, wchar_t *out, int cap) {
         return 0;
     }
     int written = 0;
-    if (utf8 != NULL && len > 0u) {
+    if (utf8 != NULL && len > 0u && len <= INT_MAX) {
         written = MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8, (int)len, out, cap - 1);
     }
     out[written] = L'\0';
@@ -289,14 +290,25 @@ uint64_t bh_clock_open(uint32_t num, uint32_t den) {
     clock->num = num;
     clock->den = den;
     clock->start_ns = bh_now_ns();
-    clock->wake = CreateEventW(NULL, TRUE, TRUE, NULL);
-    if (clock->wake == NULL) {
-        bh_win_fail("clock wake event", HRESULT_FROM_WIN32(GetLastError()));
-        free(clock);
-        return 0u;
-    }
-    atomic_store_explicit(&clock->demand, 1u, memory_order_relaxed);
+    InitializeSRWLock(&clock->demand_lock);
+    InitializeConditionVariable(&clock->demand_changed);
+    clock->demand = 1u;
     return (uint64_t)(uintptr_t)clock;
+}
+
+static bool bh_clock_park(BhWinClock *clock) {
+    AcquireSRWLockExclusive(&clock->demand_lock);
+    bool parked = clock->demand == 0u;
+    ULONGLONG deadline = GetTickCount64() + BH_CLOCK_IDLE_WAIT_MS;
+    while (clock->demand == 0u) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline ||
+            !SleepConditionVariableSRW(&clock->demand_changed, &clock->demand_lock, (DWORD)(deadline - now), 0u)) {
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&clock->demand_lock);
+    return parked;
 }
 
 void bh_clock_wait(uint64_t clock_handle, BhTick *out) {
@@ -306,8 +318,7 @@ void bh_clock_wait(uint64_t clock_handle, BhTick *out) {
     BhWinClock *clock = (BhWinClock *)(uintptr_t)clock_handle;
     uint64_t index = clock->index;
     uint64_t step_ns = (uint64_t)clock->den * 1000000000ull / (uint64_t)clock->num;
-    if (atomic_load_explicit(&clock->demand, memory_order_acquire) == 0u) {
-        WaitForSingleObject(clock->wake, BH_CLOCK_IDLE_WAIT_MS);
+    if (bh_clock_park(clock)) {
         uint64_t resumed = (bh_now_ns() - clock->start_ns + step_ns - 1u) / step_ns;
         index = resumed > index ? resumed : index;
     }
@@ -337,12 +348,10 @@ uint32_t bh_clock_demand(uint64_t clock_handle, uint32_t consumers) {
         return 0u;
     }
     BhWinClock *clock = (BhWinClock *)(uintptr_t)clock_handle;
-    atomic_store_explicit(&clock->demand, consumers, memory_order_release);
-    if (consumers == 0u) {
-        ResetEvent(clock->wake);
-    } else {
-        SetEvent(clock->wake);
-    }
+    AcquireSRWLockExclusive(&clock->demand_lock);
+    clock->demand = consumers;
+    ReleaseSRWLockExclusive(&clock->demand_lock);
+    WakeAllConditionVariable(&clock->demand_changed);
     return 1u;
 }
 
@@ -350,9 +359,7 @@ void bh_clock_close(uint64_t clock_handle) {
     if (clock_handle == 0u) {
         return;
     }
-    BhWinClock *clock = (BhWinClock *)(uintptr_t)clock_handle;
-    CloseHandle(clock->wake);
-    free(clock);
+    free((BhWinClock *)(uintptr_t)clock_handle);
 }
 
 uint64_t bh_vcam_open(const BhTargetDesc *desc) {
