@@ -78,6 +78,8 @@ static bool bh_json_unicode_escape(BhJsonCursor *cursor) {
             return false;
         }
         point = 0x10000u + ((point - 0xd800u) << 10) + (low - 0xdc00u);
+    } else if (point == 0u || (point >= 0xdc00u && point <= 0xdfffu)) {
+        return false;
     }
     bh_json_put_code_point(cursor, point);
     return true;
@@ -119,6 +121,37 @@ static const char *bh_json_string(BhJsonCursor *cursor) {
     return text;
 }
 
+static const char *bh_json_digits(const char *at) {
+    while (*at >= '0' && *at <= '9') {
+        at += 1;
+    }
+    return at;
+}
+
+static bool bh_json_is_number(const char *text) {
+    const char *at = *text == '-' ? text + 1 : text;
+    if (*at < '0' || *at > '9') {
+        return false;
+    }
+    at = *at == '0' ? at + 1 : bh_json_digits(at);
+    if (*at == '.') {
+        const char *end = bh_json_digits(at + 1);
+        if (end == at + 1) {
+            return false;
+        }
+        at = end;
+    }
+    if (*at == 'e' || *at == 'E') {
+        at += at[1] == '+' || at[1] == '-' ? 2 : 1;
+        const char *end = bh_json_digits(at);
+        if (end == at) {
+            return false;
+        }
+        at = end;
+    }
+    return *at == '\0';
+}
+
 static const char *bh_json_scalar(BhJsonCursor *cursor) {
     bh_json_skip(cursor);
     if (cursor->at < cursor->end && *cursor->at == '"') {
@@ -135,7 +168,8 @@ static const char *bh_json_scalar(BhJsonCursor *cursor) {
         return NULL;
     }
     *cursor->out++ = '\0';
-    return text;
+    bool literal = strcmp(text, "true") == 0 || strcmp(text, "false") == 0 || strcmp(text, "null") == 0;
+    return literal || bh_json_is_number(text) ? text : NULL;
 }
 
 static bool bh_config_add(BhConfig *config, const char *key, const char *value) {
@@ -199,6 +233,10 @@ bool bh_config_parse(const uint8_t *bytes, size_t len, BhConfig *config) {
         bh_common_set_error("source config is too large");
         return false;
     }
+    if (memchr(bytes, 0, len) != NULL) {
+        bh_common_set_error("source config contains a NUL byte");
+        return false;
+    }
     config->storage = (char *)calloc(len * 2u + 2u, 1u);
     if (config->storage == NULL) {
         return false;
@@ -211,6 +249,8 @@ bool bh_config_parse(const uint8_t *bytes, size_t len, BhConfig *config) {
     if (first < len && bytes[first] == '{') {
         BhJsonCursor cursor = {(const char *)bytes, (const char *)bytes + len, config->storage};
         parsed = bh_config_parse_json(&cursor, config);
+        bh_json_skip(&cursor);
+        parsed = parsed && cursor.at == cursor.end;
     } else {
         memcpy(config->storage, bytes, len);
         parsed = bh_config_parse_lines(config->storage, config);
@@ -286,5 +326,5 @@ bool bh_config_path(const BhConfig *config, const char *key, wchar_t *path_out, 
         path_out[0] = L'\0';
         return true;
     }
-    return MultiByteToWideChar(CP_UTF8, 0, text, -1, path_out, cap) > 0;
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, path_out, cap) > 0;
 }

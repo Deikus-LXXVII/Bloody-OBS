@@ -22,8 +22,7 @@
 #define BH_VENDOR_AMD 0x1002u
 #define BH_VENDOR_INTEL 0x8086u
 #define BH_AV1_OBU_SEQUENCE_HEADER 1u
-#define BH_AV1_OBU_FRAME_HEADER 3u
-#define BH_AV1_OBU_FRAME 6u
+#define BH_AV1_OBU_TEMPORAL_DELIMITER 2u
 #define BH_AV1_CONFIG_RECORD_MARKER 0x81u
 #define BH_AV1_CONFIG_RECORD_BYTES 4u
 
@@ -533,41 +532,45 @@ static void bh_video_feed_locked(BhVideoEncoder *encoder) {
     }
 }
 
-static bool bh_has_sequence_header(const uint8_t *data, size_t size) {
+uint32_t bh_win_av1_has_sequence_header(const uint8_t *data, size_t size) {
     size_t at = 0u;
-    while (at < size) {
+    while (data != NULL && at < size) {
         uint8_t header = data[at++];
+        if ((header & 0x80u) != 0u) {
+            return 0u;
+        }
         uint32_t type = (header >> 3) & 0x0fu;
-        if (type == BH_AV1_OBU_SEQUENCE_HEADER) {
-            return true;
-        }
-        if (type == BH_AV1_OBU_FRAME || type == BH_AV1_OBU_FRAME_HEADER || (header & 0x02u) == 0u) {
-            return false;
-        }
+        bool sized = (header & 0x02u) != 0u;
         if ((header & 0x04u) != 0u) {
             if (at >= size) {
-                return false;
+                return 0u;
             }
             at += 1u;
         }
         uint64_t payload = 0u;
-        bool terminated = false;
+        bool terminated = !sized;
         for (uint32_t shift = 0u; shift < 56u && at < size && !terminated; shift += 7u) {
             uint8_t byte = data[at++];
             payload |= (uint64_t)(byte & 0x7fu) << shift;
             terminated = (byte & 0x80u) == 0u;
         }
         if (!terminated || payload > size - at) {
-            return false;
+            return 0u;
+        }
+        if (type == BH_AV1_OBU_SEQUENCE_HEADER) {
+            return !sized || payload > 0u ? 1u : 0u;
+        }
+        if (!sized || type != BH_AV1_OBU_TEMPORAL_DELIMITER) {
+            return 0u;
         }
         at += (size_t)payload;
     }
-    return false;
+    return 0u;
 }
 
 static bool bh_has_parameter_sets(const uint8_t *data, size_t size, uint32_t codec) {
     if (codec == BH_CODEC_AV1) {
-        return bh_has_sequence_header(data, size);
+        return bh_win_av1_has_sequence_header(data, size) != 0u;
     }
     for (size_t i = 0; i + 3u < size; ++i) {
         if (data[i] != 0u || data[i + 1u] != 0u || data[i + 2u] != 1u) {

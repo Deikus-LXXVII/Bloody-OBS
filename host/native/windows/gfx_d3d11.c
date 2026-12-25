@@ -105,6 +105,7 @@ typedef struct BhGfxState {
     uint64_t late;
     uint64_t texture_bytes;
     uint64_t readback_bytes;
+    bool multithread_protected;
 } BhGfxState;
 
 static BhGfxState g_gfx;
@@ -152,6 +153,20 @@ void bh_gfx_unlock(void) {
 
 ID3D11Device *bh_gfx_device(void) {
     return g_gfx.device;
+}
+
+ID3D11Device *bh_gfx_retain_device(void) {
+    bh_gfx_lock();
+    ID3D11Device *device = g_gfx.device;
+    if (device != NULL) {
+        ID3D11Device_AddRef(device);
+    }
+    bh_gfx_unlock();
+    return device;
+}
+
+bool bh_gfx_multithread_protected(void) {
+    return g_gfx.multithread_protected;
 }
 
 ID3D11DeviceContext *bh_gfx_context(void) {
@@ -336,6 +351,7 @@ static bool bh_gfx_create_device(void) {
     ID3D11Multithread *multithread = NULL;
     if (SUCCEEDED(ID3D11Device_QueryInterface(g_gfx.device, &IID_ID3D11Multithread, (void **)&multithread))) {
         ID3D11Multithread_SetMultithreadProtected(multithread, TRUE);
+        g_gfx.multithread_protected = ID3D11Multithread_GetMultithreadProtected(multithread) != FALSE;
         ID3D11Multithread_Release(multithread);
     }
     result = ID3D11Device_QueryInterface(g_gfx.device, &IID_ID3D11VideoDevice, (void **)&g_gfx.video_device);
@@ -399,7 +415,8 @@ static uint64_t bh_gfx_publish_object_locked(BhGfxObject *object) {
     return handle;
 }
 
-uint64_t bh_gfx_add_texture(BhGfxKind kind, uint32_t width, uint32_t height, DXGI_FORMAT format, const void *pixels, uint32_t flags) {
+static uint64_t bh_gfx_add_owned_texture(BhGfxKind kind, uint32_t width, uint32_t height, DXGI_FORMAT format,
+                                         const void *pixels, uint32_t flags, BhVideoEncoder *encoder, BhVcam *vcam) {
     if (width == 0u || height == 0u || width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
         bh_common_set_error("invalid texture size");
         return 0u;
@@ -415,6 +432,8 @@ uint64_t bh_gfx_add_texture(BhGfxKind kind, uint32_t width, uint32_t height, DXG
     object->width = width;
     object->height = height;
     object->flags = flags;
+    object->encoder = encoder;
+    object->vcam = vcam;
 
     D3D11_TEXTURE2D_DESC desc = {0};
     desc.Width = width;
@@ -428,6 +447,12 @@ uint64_t bh_gfx_add_texture(BhGfxKind kind, uint32_t width, uint32_t height, DXG
     D3D11_SUBRESOURCE_DATA initial = {pixels, width * 4u, 0};
 
     bh_gfx_lock();
+    if (g_gfx.device == NULL) {
+        bh_gfx_unlock();
+        free(object);
+        bh_common_set_error("GPU device is shut down");
+        return 0u;
+    }
     HRESULT result = ID3D11Device_CreateTexture2D(g_gfx.device, &desc, pixels != NULL ? &initial : NULL, &object->texture);
     if (SUCCEEDED(result)) {
         result = ID3D11Device_CreateShaderResourceView(g_gfx.device, (ID3D11Resource *)object->texture, NULL, &object->shader_view);
@@ -442,9 +467,17 @@ uint64_t bh_gfx_add_texture(BhGfxKind kind, uint32_t width, uint32_t height, DXG
     } else {
         object->bytes = (uint64_t)width * height * 4u;
         handle = bh_gfx_publish_object_locked(object);
+        if (handle != 0u && vcam != NULL) {
+            g_vcam_object = object;
+            g_vcam_handle = handle;
+        }
     }
     bh_gfx_unlock();
     return handle;
+}
+
+uint64_t bh_gfx_add_texture(BhGfxKind kind, uint32_t width, uint32_t height, DXGI_FORMAT format, const void *pixels, uint32_t flags) {
+    return bh_gfx_add_owned_texture(kind, width, height, format, pixels, flags, NULL, NULL);
 }
 
 ID3D11Texture2D *bh_gfx_texture_of(uint64_t handle) {
@@ -455,8 +488,8 @@ ID3D11Texture2D *bh_gfx_texture_of(uint64_t handle) {
 bool bh_gfx_read_texels(uint64_t handle, uint32_t left, uint32_t top, uint32_t width, uint32_t height, uint32_t *texels_out) {
     bh_gfx_lock();
     BhGfxObject *object = (BhGfxObject *)bh_handle_get(handle, BH_HANDLE_GFX);
-    bool inside = object != NULL && object->texture != NULL && width != 0u && height != 0u &&
-                  (uint64_t)left + width <= object->width && (uint64_t)top + height <= object->height;
+    bool inside = g_gfx.device != NULL && texels_out != NULL && object != NULL && object->texture != NULL && width != 0u &&
+                  height != 0u && (uint64_t)left + width <= object->width && (uint64_t)top + height <= object->height;
     if (!inside) {
         bh_gfx_unlock();
         bh_common_set_error("texel readback is outside the texture");
@@ -464,6 +497,11 @@ bool bh_gfx_read_texels(uint64_t handle, uint32_t left, uint32_t top, uint32_t w
     }
     D3D11_TEXTURE2D_DESC desc;
     ID3D11Texture2D_GetDesc(object->texture, &desc);
+    if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM) {
+        bh_gfx_unlock();
+        bh_common_set_error("texel readback needs a 4 byte per pixel texture");
+        return false;
+    }
     desc.Width = width;
     desc.Height = height;
     desc.Usage = D3D11_USAGE_STAGING;
@@ -495,13 +533,8 @@ bool bh_gfx_read_texels(uint64_t handle, uint32_t left, uint32_t top, uint32_t w
 }
 
 uint64_t bh_gfx_add_encoder_target(BhVideoEncoder *encoder, uint32_t width, uint32_t height) {
-    uint64_t handle = bh_gfx_add_texture(BH_GFX_ENCODER_TARGET, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, NULL,
-                                         BH_TEXTURE_PREMULTIPLIED);
-    BhGfxObject *object = (BhGfxObject *)bh_handle_get(handle, BH_HANDLE_GFX);
-    if (object != NULL) {
-        object->encoder = encoder;
-    }
-    return handle;
+    return bh_gfx_add_owned_texture(BH_GFX_ENCODER_TARGET, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, NULL,
+                                    BH_TEXTURE_PREMULTIPLIED, encoder, NULL);
 }
 
 uint64_t bh_gfx_add_preview(BhPreview *preview) {
@@ -518,16 +551,8 @@ uint64_t bh_gfx_add_preview(BhPreview *preview) {
 }
 
 uint64_t bh_gfx_add_vcam(BhVcam *vcam, uint32_t width, uint32_t height) {
-    uint64_t handle = bh_gfx_add_texture(BH_GFX_VCAM, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, NULL, BH_TEXTURE_PREMULTIPLIED);
-    bh_gfx_lock();
-    BhGfxObject *object = (BhGfxObject *)bh_handle_get(handle, BH_HANDLE_GFX);
-    if (object != NULL) {
-        object->vcam = vcam;
-        g_vcam_object = object;
-        g_vcam_handle = handle;
-    }
-    bh_gfx_unlock();
-    return handle;
+    return bh_gfx_add_owned_texture(BH_GFX_VCAM, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, NULL, BH_TEXTURE_PREMULTIPLIED,
+                                    NULL, vcam);
 }
 
 BhVcam *bh_gfx_take_vcam(uint64_t handle) {
@@ -623,6 +648,10 @@ uint64_t bh_gfx_import_shared(uint64_t shared_handle, uint32_t flags, uint32_t *
         return 0u;
     }
     bh_gfx_lock();
+    if (g_gfx.device == NULL) {
+        bh_gfx_unlock();
+        return 0u;
+    }
     BhSharedEntry *entry = NULL;
     for (uint32_t i = 0; i < BH_SHARED_SLOTS; ++i) {
         if (g_gfx.shared[i].shared_handle == shared_handle) {
@@ -740,6 +769,8 @@ void bh_gfx_release_all(void) {
         }
         bh_gfx_object_destroy_locked(object);
     }
+    g_vcam_object = NULL;
+    g_vcam_handle = 0u;
     bh_gfx_unlock();
 }
 
@@ -780,6 +811,12 @@ uint64_t bh_gfx_effect(const BhEffectDesc *desc, const uint8_t *code, size_t cod
     }
     BH_RELEASE(errors);
     bh_gfx_lock();
+    if (g_gfx.device == NULL) {
+        bh_gfx_unlock();
+        BH_RELEASE(blob);
+        bh_common_set_error("GPU device is shut down");
+        return 0u;
+    }
     uint32_t slot = 0u;
     while (slot < BH_EFFECT_SLOTS && g_gfx.effects[slot].id != 0u) {
         slot += 1u;
@@ -1255,7 +1292,8 @@ static bool bh_gfx_pass_locked(const BhTargetPass *pass, const BhDrawItem *items
         }
     }
     bh_gfx_unbind_locked();
-    if (ok && target->kind != BH_GFX_PREVIEW && (pass->flags & BH_PASS_PROBE_TEXEL) != 0u) {
+    if (ok && target->kind != BH_GFX_PREVIEW && target->kind != BH_GFX_ENCODER_TARGET &&
+        (pass->flags & BH_PASS_PROBE_TEXEL) != 0u) {
         uint32_t texel = 0u;
         ok = bh_gfx_read_texels(pass->target, pass->reserved & 0xffffu, pass->reserved >> 16, 1u, 1u, &texel);
         if (ok) {
@@ -1325,6 +1363,11 @@ uint64_t bh_gfx_submit(
         return 0u;
     }
     bh_gfx_lock();
+    if (g_gfx.device == NULL) {
+        bh_gfx_unlock();
+        bh_common_set_error("GPU device is shut down");
+        return 0u;
+    }
     bh_gfx_collect_timings_locked();
     BhTimingQuery *query = &g_gfx.queries[g_gfx.next_query];
     bool timed = !query->pending;

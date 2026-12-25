@@ -75,13 +75,15 @@ static BhWebView *bh_web_find_locked(uint32_t engine, uint64_t view) {
     return bh_web_find_opening_locked(engine);
 }
 
-static void bh_web_bind_opening(uint32_t engine, uint64_t view_id) {
+static bool bh_web_bind_opening(uint32_t engine, uint64_t view_id) {
     bh_web_lock();
     BhWebView *view = bh_web_find_opening_locked(engine);
-    if (view != NULL) {
+    bool bound = view != NULL;
+    if (bound) {
         view->view = view_id;
     }
     bh_web_unlock();
+    return bound;
 }
 
 static BhWebView *bh_web_find_source_locked(uint64_t source) {
@@ -748,10 +750,11 @@ static void bh_wv2_copy_frame(BhWv2View *view, void *frame) {
         D3D11_BOX box = {0, 0, 0, desc.Width < view->width ? desc.Width : view->width,
                          desc.Height < view->height ? desc.Height : view->height, 1};
         bh_gfx_lock();
-        ID3D11Texture2D *destination = bh_gfx_texture_of(view->texture);
+        ID3D11Texture2D *destination = bh_gfx_context() != NULL ? bh_gfx_texture_of(view->texture) : NULL;
         if (destination != NULL) {
             ID3D11DeviceContext_CopySubresourceRegion(bh_gfx_context(), (ID3D11Resource *)destination, 0, 0, 0, 0,
                                                       (ID3D11Resource *)source, 0, &box);
+            ID3D11DeviceContext_Flush(bh_gfx_context());
         }
         bh_gfx_unlock();
         if (destination != NULL) {
@@ -1144,7 +1147,15 @@ static void bh_webview2_close(uint64_t id) {
     bh_wv2_release(view);
 }
 
-static uint64_t bh_webview2_open(const BhWebDesc *desc, const uint8_t *url, size_t url_len) {
+static void bh_wv2_abandon(BhWv2View *view, uint64_t id) {
+    SetEvent(view->finished);
+    bh_wv2_release(view);
+    bh_wv2_worker_finished();
+    bh_webview2_close(id);
+    bh_wv2_release(view);
+}
+
+static uint64_t bh_wv2_start(const BhWebDesc *desc, const uint8_t *url, size_t url_len, bool backs_source) {
     if (url_len > INT_MAX) {
         bh_common_set_error("web address is too long");
         return 0u;
@@ -1194,14 +1205,14 @@ static uint64_t bh_webview2_open(const BhWebDesc *desc, const uint8_t *url, size
         bh_wv2_release(view);
         return 0u;
     }
-    bh_web_bind_opening(BH_ENGINE_CHROME, id);
+    if (backs_source && !bh_web_bind_opening(BH_ENGINE_CHROME, id)) {
+        bh_wv2_abandon(view, id);
+        bh_common_set_error("web source was closed while it was opening");
+        return 0u;
+    }
     HANDLE thread = (HANDLE)_beginthreadex(NULL, 0, bh_wv2_thread, view, 0, NULL);
     if (thread == NULL) {
-        SetEvent(view->finished);
-        bh_wv2_release(view);
-        bh_wv2_worker_finished();
-        bh_webview2_close(id);
-        bh_wv2_release(view);
+        bh_wv2_abandon(view, id);
         bh_common_set_error("web view thread could not start");
         return 0u;
     }
@@ -1219,6 +1230,10 @@ static uint64_t bh_webview2_open(const BhWebDesc *desc, const uint8_t *url, size
     }
     bh_wv2_release(view);
     return id;
+}
+
+static uint64_t bh_webview2_open(const BhWebDesc *desc, const uint8_t *url, size_t url_len) {
+    return bh_wv2_start(desc, url, url_len, true);
 }
 
 static uint32_t bh_wv2_post(uint64_t id, BhWv2Command *command) {
@@ -1357,7 +1372,7 @@ static uint32_t bh_web_load_chrome(const uint8_t *path, size_t len) {
         return bh_win_refuse("Windows composition and capture APIs are not available");
     }
     BhWebDesc probe = {BH_ENGINE_CHROME, 16u, 16u, BH_WV2_DEFAULT_FPS, 0u, 0u};
-    uint64_t view = bh_webview2_open(&probe, NULL, 0u);
+    uint64_t view = bh_wv2_start(&probe, NULL, 0u, false);
     if (view == 0u) {
         char message[BH_ERROR_BUF_CAP] = {0};
         bh_last_error((uint8_t *)message, sizeof(message) - 1u);

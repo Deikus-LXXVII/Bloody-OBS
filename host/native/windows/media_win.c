@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include "win_internal.h"
 #include <mferror.h>
 #include <mfobjects.h>
@@ -16,6 +17,7 @@
 #define BH_MEDIA_MIN_SPEED 0.1
 #define BH_MEDIA_MAX_SPEED 8.0
 #define BH_MEDIA_HNS_PER_MS 10000.0
+#define BH_MEDIA_MAX_SEEK_MS 9.0e14
 #define BH_MEDIA_NO_SKIP (-1)
 
 typedef struct BhMediaSettings {
@@ -47,6 +49,7 @@ typedef struct BhMediaFormat {
     uint32_t width;
     uint32_t height;
     uint32_t rotation;
+    uint32_t stride;
     DXGI_FORMAT pixels;
     RECT aperture;
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE color;
@@ -123,13 +126,19 @@ static HRESULT bh_media_refresh_format(BhMediaSession *session) {
     }
     format.coded_width = (uint32_t)(size >> 32);
     format.coded_height = (uint32_t)size;
-    format.pixels = IsEqualGUID(&subtype, &MFVideoFormat_P010) ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+    format.pixels = IsEqualGUID(&subtype, &MFVideoFormat_P010)   ? DXGI_FORMAT_P010
+                    : IsEqualGUID(&subtype, &MFVideoFormat_NV12) ? DXGI_FORMAT_NV12
+                                                                 : DXGI_FORMAT_UNKNOWN;
+    UINT32 stride = 0u;
+    if (SUCCEEDED(IMFMediaType_GetUINT32(type, &MF_MT_DEFAULT_STRIDE, &stride)) && (INT32)stride > 0) {
+        format.stride = stride;
+    }
     format.aperture = (RECT){0, 0, (LONG)format.coded_width, (LONG)format.coded_height};
     MFVideoArea area = {0};
     if (SUCCEEDED(IMFMediaType_GetBlob(type, &MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8 *)&area, sizeof(area), NULL)) &&
         area.Area.cx > 0 && area.Area.cy > 0 && area.OffsetX.value >= 0 && area.OffsetY.value >= 0 &&
-        (uint32_t)(area.OffsetX.value + area.Area.cx) <= format.coded_width &&
-        (uint32_t)(area.OffsetY.value + area.Area.cy) <= format.coded_height) {
+        (uint64_t)area.OffsetX.value + (uint64_t)area.Area.cx <= format.coded_width &&
+        (uint64_t)area.OffsetY.value + (uint64_t)area.Area.cy <= format.coded_height) {
         format.aperture = (RECT){area.OffsetX.value, area.OffsetY.value, area.OffsetX.value + area.Area.cx,
                                  area.OffsetY.value + area.Area.cy};
     }
@@ -150,7 +159,7 @@ static HRESULT bh_media_refresh_format(BhMediaSession *session) {
     UINT32 rotation = 0u;
     format.rotation = SUCCEEDED(IMFMediaType_GetUINT32(type, &MF_MT_VIDEO_ROTATION, &rotation)) ? rotation : 0u;
     IMFMediaType_Release(type);
-    if (FAILED(result) || format.width == 0u || format.height == 0u ||
+    if (FAILED(result) || format.pixels == DXGI_FORMAT_UNKNOWN || format.width == 0u || format.height == 0u ||
         format.coded_width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
         format.coded_height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
         return MF_E_INVALIDMEDIATYPE;
@@ -199,7 +208,12 @@ static HRESULT bh_media_create_reader(BhMediaSession *session, const BhMediaSett
         UINT token = 0u;
         result = MFCreateDXGIDeviceManager(&token, &session->manager);
         if (SUCCEEDED(result)) {
-            result = IMFDXGIDeviceManager_ResetDevice(session->manager, (IUnknown *)bh_gfx_device(), token);
+            bh_gfx_lock();
+            ID3D11Device *device = bh_gfx_device();
+            result = device != NULL && bh_gfx_multithread_protected()
+                         ? IMFDXGIDeviceManager_ResetDevice(session->manager, (IUnknown *)device, token)
+                         : E_NOINTERFACE;
+            bh_gfx_unlock();
         }
         if (SUCCEEDED(result)) {
             IMFAttributes_SetUnknown(attributes, &MF_SOURCE_READER_D3D_MANAGER, (IUnknown *)session->manager);
@@ -280,7 +294,7 @@ static HRESULT bh_media_fill(BhMediaSession *session, BhMediaStream *stream, DWO
         if (FAILED(IMFSample_GetSampleDuration(sample, &duration))) {
             duration = 0;
         }
-        if (skip_hns != BH_MEDIA_NO_SKIP && time + duration <= skip_hns) {
+        if (skip_hns != BH_MEDIA_NO_SKIP && (duration > 0 ? time + duration <= skip_hns : time < skip_hns)) {
             IMFSample_Release(sample);
             continue;
         }
@@ -305,9 +319,11 @@ static void bh_media_rewind(BhMediaSession *session, int64_t target_hns) {
     session->audio.end_hns = 0;
 }
 
-static bool bh_media_processor(BhMediaSession *session) {
-    if (session->processor != NULL) {
-        return true;
+static bool bh_media_processor_locked(BhMediaSession *session) {
+    ID3D11VideoDevice *device = bh_gfx_video_device();
+    ID3D11VideoContext *context = bh_gfx_video_context();
+    if (device == NULL || context == NULL) {
+        return false;
     }
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC content = {0};
     content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
@@ -316,8 +332,6 @@ static bool bh_media_processor(BhMediaSession *session) {
     content.OutputWidth = session->format.width;
     content.OutputHeight = session->format.height;
     content.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
-    ID3D11VideoDevice *device = bh_gfx_video_device();
-    ID3D11VideoContext *context = bh_gfx_video_context();
     HRESULT result = ID3D11VideoDevice_CreateVideoProcessorEnumerator(device, &content, &session->enumerator);
     if (SUCCEEDED(result)) {
         result = ID3D11VideoDevice_CreateVideoProcessor(device, session->enumerator, 0, &session->processor);
@@ -337,6 +351,16 @@ static bool bh_media_processor(BhMediaSession *session) {
     return true;
 }
 
+static bool bh_media_processor(BhMediaSession *session) {
+    if (session->processor != NULL) {
+        return true;
+    }
+    bh_gfx_lock();
+    bool ready = bh_media_processor_locked(session);
+    bh_gfx_unlock();
+    return ready;
+}
+
 static bool bh_media_blit(BhMedia *media, ID3D11Texture2D *source, uint32_t slice, uint64_t pts_ns) {
     BhMediaSession *session = &media->session;
     ID3D11Texture2D *target = bh_publisher_begin(&media->publisher, session->format.width, session->format.height);
@@ -344,6 +368,11 @@ static bool bh_media_blit(BhMedia *media, ID3D11Texture2D *source, uint32_t slic
         return false;
     }
     ID3D11VideoDevice *device = bh_gfx_video_device();
+    ID3D11VideoContext *context = bh_gfx_video_context();
+    if (device == NULL || context == NULL) {
+        bh_publisher_end(&media->publisher, false, pts_ns, session->format.rotation);
+        return false;
+    }
     ID3D11VideoProcessorInputView *input = NULL;
     ID3D11VideoProcessorOutputView *output = NULL;
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_desc = {0};
@@ -361,7 +390,7 @@ static bool bh_media_blit(BhMedia *media, ID3D11Texture2D *source, uint32_t slic
         D3D11_VIDEO_PROCESSOR_STREAM stream = {0};
         stream.Enable = TRUE;
         stream.pInputSurface = input;
-        result = ID3D11VideoContext_VideoProcessorBlt(bh_gfx_video_context(), session->processor, output, 0, 1, &stream);
+        result = ID3D11VideoContext_VideoProcessorBlt(context, session->processor, output, 0, 1, &stream);
     }
     BH_RELEASE(input);
     BH_RELEASE(output);
@@ -372,36 +401,115 @@ static bool bh_media_blit(BhMedia *media, ID3D11Texture2D *source, uint32_t slic
     return SUCCEEDED(result);
 }
 
+typedef struct BhMediaPlanes {
+    const BYTE *data;
+    size_t pitch;
+    size_t surface_rows;
+    size_t length;
+} BhMediaPlanes;
+
+static bool bh_media_upload_planes(BhMediaSession *session, const BhMediaPlanes *planes) {
+    size_t row = (size_t)session->format.coded_width * (session->format.pixels == DXGI_FORMAT_P010 ? 2u : 1u);
+    size_t height = session->format.coded_height;
+    size_t chroma_rows = (height + 1u) / 2u;
+    if (planes->pitch < row || planes->pitch * (planes->surface_rows + chroma_rows - 1u) + row > planes->length) {
+        return false;
+    }
+    const BYTE *source = planes->data;
+    BYTE *packed = NULL;
+    if (planes->pitch != row || planes->surface_rows != height) {
+        packed = (BYTE *)malloc(row * (height + chroma_rows));
+        if (packed == NULL) {
+            return false;
+        }
+        for (size_t line = 0; line < height; ++line) {
+            memcpy(packed + line * row, planes->data + line * planes->pitch, row);
+        }
+        const BYTE *chroma = planes->data + planes->surface_rows * planes->pitch;
+        for (size_t line = 0; line < chroma_rows; ++line) {
+            memcpy(packed + (height + line) * row, chroma + line * planes->pitch, row);
+        }
+        source = packed;
+    }
+    bh_gfx_lock();
+    ID3D11Device *device = bh_gfx_device();
+    ID3D11DeviceContext *context = bh_gfx_context();
+    if (session->upload == NULL && device != NULL) {
+        D3D11_TEXTURE2D_DESC desc = {0};
+        desc.Width = session->format.coded_width;
+        desc.Height = session->format.coded_height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = session->format.pixels;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        ID3D11Device_CreateTexture2D(device, &desc, NULL, &session->upload);
+    }
+    bool uploaded = session->upload != NULL && context != NULL;
+    if (uploaded) {
+        ID3D11DeviceContext_UpdateSubresource(context, (ID3D11Resource *)session->upload, 0, NULL, source, (UINT)row, 0);
+    }
+    bh_gfx_unlock();
+    free(packed);
+    return uploaded;
+}
+
+static bool bh_media_upload_surface(BhMediaSession *session, IMF2DBuffer *surface, size_t length) {
+    BYTE *top = NULL;
+    BYTE *start = NULL;
+    LONG pitch = 0;
+    DWORD capacity = 0u;
+    IMF2DBuffer2 *sized = NULL;
+    HRESULT result = IMF2DBuffer_QueryInterface(surface, &IID_IMF2DBuffer2, (void **)&sized);
+    if (SUCCEEDED(result)) {
+        result = IMF2DBuffer2_Lock2DSize(sized, MF2DBuffer_LockFlags_Read, &top, &pitch, &start, &capacity);
+    } else {
+        result = IMF2DBuffer_Lock2D(surface, &top, &pitch);
+    }
+    bool uploaded = false;
+    if (SUCCEEDED(result)) {
+        if (pitch > 0) {
+            size_t height = session->format.coded_height;
+            BhMediaPlanes planes = {top, (size_t)pitch, height, length};
+            if (start != NULL && top >= start) {
+                planes.length = capacity - (size_t)(top - start);
+                size_t rows = planes.length * 2u / 3u / (size_t)pitch;
+                planes.surface_rows = rows > height ? rows : height;
+            } else {
+                planes.length = (size_t)pitch * (height + (height + 1u) / 2u);
+            }
+            uploaded = bh_media_upload_planes(session, &planes);
+        }
+        IMF2DBuffer_Unlock2D(surface);
+    }
+    BH_RELEASE(sized);
+    return uploaded;
+}
+
 static bool bh_media_upload(BhMediaSession *session, IMFSample *sample) {
     IMFMediaBuffer *buffer = NULL;
-    BYTE *data = NULL;
-    DWORD length = 0u;
     if (FAILED(IMFSample_ConvertToContiguousBuffer(sample, &buffer))) {
         return false;
     }
     bool uploaded = false;
-    uint32_t row = session->format.coded_width * (session->format.pixels == DXGI_FORMAT_P010 ? 2u : 1u);
-    if (SUCCEEDED(IMFMediaBuffer_Lock(buffer, &data, NULL, &length))) {
-        if (session->upload == NULL) {
-            D3D11_TEXTURE2D_DESC desc = {0};
-            desc.Width = session->format.coded_width;
-            desc.Height = session->format.coded_height;
-            desc.MipLevels = 1;
-            desc.ArraySize = 1;
-            desc.Format = session->format.pixels;
-            desc.SampleDesc.Count = 1;
-            desc.Usage = D3D11_USAGE_DEFAULT;
-            desc.BindFlags = D3D11_BIND_RENDER_TARGET;
-            ID3D11Device_CreateTexture2D(bh_gfx_device(), &desc, NULL, &session->upload);
+    IMF2DBuffer *surface = NULL;
+    BYTE *data = NULL;
+    DWORD length = 0u;
+    if (SUCCEEDED(IMFMediaBuffer_QueryInterface(buffer, &IID_IMF2DBuffer, (void **)&surface))) {
+        if (SUCCEEDED(IMFMediaBuffer_GetCurrentLength(buffer, &length))) {
+            uploaded = bh_media_upload_surface(session, surface, length);
         }
-        if (session->upload != NULL && (uint64_t)row * session->format.coded_height * 3u / 2u <= length) {
-            bh_gfx_lock();
-            ID3D11DeviceContext_UpdateSubresource(bh_gfx_context(), (ID3D11Resource *)session->upload, 0, NULL, data, row, 0);
-            bh_gfx_unlock();
-            uploaded = true;
-        }
+    } else if (SUCCEEDED(IMFMediaBuffer_Lock(buffer, &data, NULL, &length))) {
+        size_t row = (size_t)session->format.coded_width * (session->format.pixels == DXGI_FORMAT_P010 ? 2u : 1u);
+        size_t height = session->format.coded_height;
+        size_t stride = session->format.stride;
+        bool padded = stride > row && stride * (height + (height + 1u) / 2u) <= length;
+        BhMediaPlanes planes = {data, padded ? stride : row, height, length};
+        uploaded = bh_media_upload_planes(session, &planes);
         IMFMediaBuffer_Unlock(buffer);
     }
+    BH_RELEASE(surface);
     IMFMediaBuffer_Release(buffer);
     return uploaded;
 }
@@ -514,7 +622,9 @@ static void bh_media_take_requests(BhMedia *media, BhMediaPlayer *player, BhMedi
         bh_publisher_blank(&media->publisher);
         media->publisher.reported_state = 0u;
         *player = (BhMediaPlayer){.timeline = {.speed = settings->speed}, .skip_hns = BH_MEDIA_NO_SKIP, .preview = true};
-        HRESULT result = bh_media_session_open(&media->session, settings, media->publisher.handle);
+        HRESULT result = bh_worker_stopping(&media->worker)
+                             ? E_ABORT
+                             : bh_media_session_open(&media->session, settings, media->publisher.handle);
         if (FAILED(result)) {
             bh_media_fail(media, player, result);
         }
@@ -559,13 +669,17 @@ static bool bh_media_step(BhMedia *media, BhMediaPlayer *player, const BhMediaSe
             return true;
         }
         int64_t end = session->video.end_hns > session->audio.end_hns ? session->video.end_hns : session->audio.end_hns;
-        uint64_t end_ns = bh_media_due_ns(&player->timeline, end);
+        if (player->timeline.anchored) {
+            uint64_t end_ns = bh_media_due_ns(&player->timeline, end);
+            uint64_t now_ns = bh_now_ns();
+            if (end_ns > now_ns + BH_MEDIA_EARLY_NS) {
+                return bh_worker_wait(&media->worker, end_ns - now_ns);
+            }
+        }
         bh_media_rewind(session, 0);
         player->skip_hns = BH_MEDIA_NO_SKIP;
         player->delivered = false;
-        if (player->timeline.anchored) {
-            bh_media_anchor(&player->timeline, 0, end_ns);
-        }
+        player->timeline.anchored = false;
         return true;
     }
     uint64_t now = bh_now_ns();
@@ -622,7 +736,7 @@ static bool bh_media_apply(BhMediaSettings *settings, BhMediaRequest *request, c
             return false;
         }
         wanted.reopen = wanted.reopen || wcscmp(path, next.path) != 0;
-        wcscpy(next.path, path);
+        wmemcpy(next.path, path, wcslen(path) + 1u);
     }
     bool hardware = next.hardware;
     bh_config_flag(config, "hw_decode", &hardware);
@@ -636,7 +750,7 @@ static bool bh_media_apply(BhMediaSettings *settings, BhMediaRequest *request, c
     double position = 0.0;
     if (bh_config_number(config, "seek_ms", &position) && position >= 0.0) {
         wanted.seek = true;
-        wanted.seek_hns = (int64_t)(position * BH_MEDIA_HNS_PER_MS);
+        wanted.seek_hns = (int64_t)((position < BH_MEDIA_MAX_SEEK_MS ? position : BH_MEDIA_MAX_SEEK_MS) * BH_MEDIA_HNS_PER_MS);
     }
     const char *action = bh_config_text(config, "action");
     if (action != NULL) {

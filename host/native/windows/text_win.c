@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include "win_internal.h"
 #include "text_draw_win.h"
 
@@ -9,6 +10,11 @@
 #define BH_TEXT_MIN_SIZE 1.0
 #define BH_TEXT_MAX_SIZE 1024.0
 #define BH_TEXT_MAX_OUTLINE 64.0
+
+typedef struct BhTextStamp {
+    FILETIME written;
+    uint64_t bytes;
+} BhTextStamp;
 
 typedef struct BhText {
     BhPublisher publisher;
@@ -20,43 +26,67 @@ typedef struct BhText {
     uint32_t chat_lines;
     char *text;
     wchar_t file[BH_TEXT_PATH_CAP];
-    FILETIME written;
-    uint64_t file_bytes;
+    BhTextStamp shown;
+    bool unreadable;
 } BhText;
 
-static bool bh_text_file_changed(BhText *source) {
+static BhTextStamp bh_text_file_stamp(const wchar_t *path) {
     WIN32_FILE_ATTRIBUTE_DATA data = {0};
-    if (!GetFileAttributesExW(source->file, GetFileExInfoStandard, &data)) {
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &data)) {
         memset(&data, 0, sizeof(data));
     }
-    uint64_t bytes = ((uint64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow;
-    bool changed = bytes != source->file_bytes || CompareFileTime(&data.ftLastWriteTime, &source->written) != 0;
-    source->written = data.ftLastWriteTime;
-    source->file_bytes = bytes;
-    return changed;
+    return (BhTextStamp){data.ftLastWriteTime, ((uint64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow};
+}
+
+static HANDLE bh_text_open_file(const wchar_t *path) {
+    return CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                       FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
+static bool bh_text_file_stale(const BhText *source) {
+    if (source->unreadable) {
+        HANDLE file = bh_text_open_file(source->file);
+        if (file == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        CloseHandle(file);
+        return true;
+    }
+    BhTextStamp stamp = bh_text_file_stamp(source->file);
+    return stamp.bytes != source->shown.bytes || CompareFileTime(&stamp.written, &source->shown.written) != 0;
 }
 
 static char *bh_text_read_tail(const wchar_t *path) {
-    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE file = bh_text_open_file(path);
     if (file == INVALID_HANDLE_VALUE) {
         return NULL;
     }
     LARGE_INTEGER size = {0};
     char *content = (char *)calloc(BH_TEXT_BYTES_CAP + 1u, 1u);
     DWORD read = 0u;
-    if (content != NULL && GetFileSizeEx(file, &size)) {
-        LARGE_INTEGER start = {0};
+    LARGE_INTEGER start = {0};
+    bool complete = content != NULL && GetFileSizeEx(file, &size);
+    if (complete) {
         start.QuadPart = size.QuadPart > BH_TEXT_BYTES_CAP ? size.QuadPart - BH_TEXT_BYTES_CAP : 0;
-        if (!SetFilePointerEx(file, start, NULL, FILE_BEGIN) || !ReadFile(file, content, BH_TEXT_BYTES_CAP, &read, NULL)) {
-            read = 0u;
-        }
-        content[read] = '\0';
-        if (start.QuadPart == 0 && read >= 3u && memcmp(content, "\xef\xbb\xbf", 3u) == 0) {
-            memmove(content, content + 3, read - 2u);
-        }
+        complete = SetFilePointerEx(file, start, NULL, FILE_BEGIN) && ReadFile(file, content, BH_TEXT_BYTES_CAP, &read, NULL);
     }
     CloseHandle(file);
+    if (!complete) {
+        free(content);
+        return NULL;
+    }
+    content[read] = '\0';
+    DWORD skipped = 0u;
+    if (start.QuadPart > 0) {
+        while (skipped < read && ((uint8_t)content[skipped] & 0xc0u) == 0x80u) {
+            skipped += 1u;
+        }
+    } else if (read >= 3u && memcmp(content, "\xef\xbb\xbf", 3u) == 0) {
+        skipped = 3u;
+    }
+    if (skipped != 0u) {
+        memmove(content, content + skipped, read - skipped + 1u);
+    }
     return content;
 }
 
@@ -78,9 +108,17 @@ static const char *bh_text_last_lines(char *content, uint32_t lines) {
 }
 
 static bool bh_text_render_locked(BhText *source) {
-    char *content = source->file[0] != L'\0' ? bh_text_read_tail(source->file)
-                                             : _strdup(source->text != NULL ? source->text : "");
+    bool from_file = source->file[0] != L'\0';
+    BhTextStamp stamp = {0};
+    if (from_file) {
+        stamp = bh_text_file_stamp(source->file);
+    }
+    char *content = from_file ? bh_text_read_tail(source->file) : _strdup(source->text != NULL ? source->text : "");
     bool readable = content != NULL;
+    if (from_file && readable) {
+        source->shown = stamp;
+    }
+    source->unreadable = !readable;
     const char *visible = readable ? bh_text_last_lines(content, source->chat_lines) : "";
     int needed = MultiByteToWideChar(CP_UTF8, 0, visible, -1, NULL, 0);
     wchar_t *wide = (wchar_t *)calloc((size_t)needed + 1u, sizeof(wchar_t));
@@ -113,7 +151,7 @@ static void bh_text_run(void *owner) {
     uint64_t pause_ns = 0u;
     while (bh_worker_wait(&source->worker, pause_ns)) {
         AcquireSRWLockExclusive(&source->lock);
-        if (source->file[0] != L'\0' && bh_text_file_changed(source)) {
+        if (source->file[0] != L'\0' && bh_text_file_stale(source)) {
             bh_text_render_locked(source);
         }
         pause_ns = source->file[0] != L'\0' ? BH_TEXT_WATCH_NS : UINT64_MAX;
@@ -132,6 +170,15 @@ static float bh_text_clamped(double value, double low, double high) {
 }
 
 static bool bh_text_apply(BhText *source, const BhConfig *config) {
+    wchar_t file[BH_TEXT_PATH_CAP];
+    wchar_t font[BH_TEXT_FONT_CAP];
+    bool names_file = bh_config_text(config, "file") != NULL;
+    bool names_font = bh_config_text(config, "font") != NULL;
+    if ((names_file && !bh_config_path(config, "file", file, BH_TEXT_PATH_CAP)) ||
+        (names_font && !bh_config_path(config, "font", font, BH_TEXT_FONT_CAP))) {
+        bh_common_set_error("text source file or font name is too long or not UTF-8");
+        return false;
+    }
     const char *text = bh_config_text(config, "text");
     if (text != NULL) {
         char *copy = _strdup(text);
@@ -142,15 +189,12 @@ static bool bh_text_apply(BhText *source, const BhConfig *config) {
         source->text = copy;
         source->file[0] = L'\0';
     }
-    if (bh_config_text(config, "file") != NULL) {
-        if (!bh_config_path(config, "file", source->file, BH_TEXT_PATH_CAP)) {
-            return false;
-        }
-        source->file_bytes = 0u;
-        memset(&source->written, 0, sizeof(source->written));
+    if (names_file) {
+        wmemcpy(source->file, file, wcslen(file) + 1u);
+        memset(&source->shown, 0, sizeof(source->shown));
     }
-    if (bh_config_text(config, "font") != NULL && !bh_config_path(config, "font", source->style.font, BH_TEXT_FONT_CAP)) {
-        return false;
+    if (names_font) {
+        wmemcpy(source->style.font, font, wcslen(font) + 1u);
     }
     double number = 0.0;
     if (bh_config_number(config, "size", &number)) {
@@ -191,11 +235,7 @@ static uint32_t bh_text_update(void *impl, const uint8_t *bytes, size_t len) {
         return 0u;
     }
     AcquireSRWLockExclusive(&source->lock);
-    bool applied = bh_text_apply(source, &config);
-    if (applied && source->file[0] != L'\0') {
-        bh_text_file_changed(source);
-    }
-    applied = applied && bh_text_render_locked(source);
+    bool applied = bh_text_apply(source, &config) && bh_text_render_locked(source);
     ReleaseSRWLockExclusive(&source->lock);
     bh_config_free(&config);
     bh_worker_wake(&source->worker);
@@ -216,7 +256,7 @@ static void *bh_text_open(const BhSourceDesc *desc, const uint8_t *bytes, size_t
     }
     bh_publisher_init(&source->publisher, slot, handle, BH_TEXTURE_PREMULTIPLIED);
     InitializeSRWLock(&source->lock);
-    wcscpy(source->style.font, L"Segoe UI");
+    wmemcpy(source->style.font, L"Segoe UI", sizeof(L"Segoe UI") / sizeof(wchar_t));
     source->style.size = 48.0f;
     source->style.color = 0xffffffffu;
     source->style.outline_color = 0x000000ffu;

@@ -8,6 +8,10 @@
 #define BH_CLOCK_IDLE_WAIT_MS 200u
 
 typedef struct BhWinClock {
+    struct BhWinClock *next;
+    uint64_t id;
+    uint32_t users;
+    bool detached;
     uint32_t num;
     uint32_t den;
     uint64_t index;
@@ -30,6 +34,9 @@ static SRWLOCK g_event_lock = SRWLOCK_INIT;
 static LARGE_INTEGER g_qpc_freq;
 static CO_MTA_USAGE_COOKIE g_mta_cookie;
 static _Thread_local HANDLE g_wait_timer;
+static BhWinClock *g_clocks;
+static SRWLOCK g_clocks_lock = SRWLOCK_INIT;
+static uint64_t g_clock_last_id;
 
 static uint64_t bh_handle_encode(uint32_t index, uint32_t generation, BhHandleKind kind) {
     return ((uint64_t)kind << 48) | ((uint64_t)generation << 16) | (uint64_t)(index + 1u);
@@ -72,6 +79,17 @@ void *bh_handle_get(uint64_t handle, BhHandleKind kind) {
     BhHandleSlot *slot = bh_handle_slot_locked(handle, kind);
     void *object = slot != NULL ? slot->object : NULL;
     ReleaseSRWLockShared(&g_slots_lock);
+    return object;
+}
+
+void *bh_handle_acquire(uint64_t handle, BhHandleKind kind, void (*retain)(void *object)) {
+    AcquireSRWLockExclusive(&g_slots_lock);
+    BhHandleSlot *slot = bh_handle_slot_locked(handle, kind);
+    void *object = slot != NULL ? slot->object : NULL;
+    if (object != NULL) {
+        retain(object);
+    }
+    ReleaseSRWLockExclusive(&g_slots_lock);
     return object;
 }
 
@@ -219,6 +237,9 @@ uint32_t bh_init(const BhInit *init) {
 }
 
 void bh_shutdown(void) {
+    bh_win_hotkey_close_all();
+    bh_clocks_close_all();
+    bh_win_fx_close_all();
     bh_sources_close_all();
     bh_web_shutdown();
     bh_audio_close_all();
@@ -293,6 +314,7 @@ uint64_t bh_clock_open(uint32_t num, uint32_t den) {
     }
     BhWinClock *clock = (BhWinClock *)calloc(1, sizeof(BhWinClock));
     if (clock == NULL) {
+        bh_common_set_error("clock allocation failed");
         return 0u;
     }
     clock->num = num;
@@ -301,14 +323,65 @@ uint64_t bh_clock_open(uint32_t num, uint32_t den) {
     InitializeSRWLock(&clock->demand_lock);
     InitializeConditionVariable(&clock->demand_changed);
     clock->demand = 1u;
-    return (uint64_t)(uintptr_t)clock;
+    clock->users = 1u;
+    AcquireSRWLockExclusive(&g_clocks_lock);
+    uint64_t id = ++g_clock_last_id;
+    clock->id = id;
+    clock->next = g_clocks;
+    g_clocks = clock;
+    ReleaseSRWLockExclusive(&g_clocks_lock);
+    return id;
+}
+
+static BhWinClock *bh_clock_acquire(uint64_t id) {
+    AcquireSRWLockExclusive(&g_clocks_lock);
+    BhWinClock *clock = g_clocks;
+    while (clock != NULL && clock->id != id) {
+        clock = clock->next;
+    }
+    if (clock != NULL) {
+        clock->users += 1u;
+    }
+    ReleaseSRWLockExclusive(&g_clocks_lock);
+    return clock;
+}
+
+static void bh_clock_release(BhWinClock *clock) {
+    AcquireSRWLockExclusive(&g_clocks_lock);
+    bool last = --clock->users == 0u;
+    ReleaseSRWLockExclusive(&g_clocks_lock);
+    if (last) {
+        free(clock);
+    }
+}
+
+static BhWinClock *bh_clock_detach(uint64_t id) {
+    AcquireSRWLockExclusive(&g_clocks_lock);
+    BhWinClock **link = &g_clocks;
+    while (*link != NULL && id != 0u && (*link)->id != id) {
+        link = &(*link)->next;
+    }
+    BhWinClock *clock = *link;
+    if (clock != NULL) {
+        *link = clock->next;
+    }
+    ReleaseSRWLockExclusive(&g_clocks_lock);
+    return clock;
+}
+
+static void bh_clock_retire(BhWinClock *clock) {
+    AcquireSRWLockExclusive(&clock->demand_lock);
+    clock->detached = true;
+    WakeAllConditionVariable(&clock->demand_changed);
+    ReleaseSRWLockExclusive(&clock->demand_lock);
+    bh_clock_release(clock);
 }
 
 static bool bh_clock_park(BhWinClock *clock) {
     AcquireSRWLockExclusive(&clock->demand_lock);
-    bool parked = clock->demand == 0u;
+    bool parked = clock->demand == 0u && !clock->detached;
     ULONGLONG deadline = GetTickCount64() + BH_CLOCK_IDLE_WAIT_MS;
-    while (clock->demand == 0u) {
+    while (clock->demand == 0u && !clock->detached) {
         ULONGLONG now = GetTickCount64();
         if (now >= deadline ||
             !SleepConditionVariableSRW(&clock->demand_changed, &clock->demand_lock, (DWORD)(deadline - now), 0u)) {
@@ -320,10 +393,10 @@ static bool bh_clock_park(BhWinClock *clock) {
 }
 
 void bh_clock_wait(uint64_t clock_handle, BhTick *out) {
-    if (clock_handle == 0u || out == NULL) {
+    BhWinClock *clock = out != NULL ? bh_clock_acquire(clock_handle) : NULL;
+    if (clock == NULL) {
         return;
     }
-    BhWinClock *clock = (BhWinClock *)(uintptr_t)clock_handle;
     uint64_t index = clock->index;
     uint64_t step_ns = (uint64_t)clock->den * 1000000000ull / (uint64_t)clock->num;
     if (bh_clock_park(clock)) {
@@ -343,29 +416,43 @@ void bh_clock_wait(uint64_t clock_handle, BhTick *out) {
     out->missed = (uint32_t)missed;
     out->flags = 0u;
     clock->index = index + 1u;
+    bh_clock_release(clock);
 }
 
 uint32_t bh_clock_follow(uint64_t clock_handle, uint64_t source, int64_t guard_ns) {
     (void)source;
     (void)guard_ns;
-    return clock_handle != 0u ? 1u : 0u;
+    BhWinClock *clock = bh_clock_acquire(clock_handle);
+    if (clock == NULL) {
+        return 0u;
+    }
+    bh_clock_release(clock);
+    return 1u;
 }
 
 uint32_t bh_clock_demand(uint64_t clock_handle, uint32_t consumers) {
-    if (clock_handle == 0u) {
+    BhWinClock *clock = bh_clock_acquire(clock_handle);
+    if (clock == NULL) {
         return 0u;
     }
-    BhWinClock *clock = (BhWinClock *)(uintptr_t)clock_handle;
     AcquireSRWLockExclusive(&clock->demand_lock);
     clock->demand = consumers;
-    ReleaseSRWLockExclusive(&clock->demand_lock);
     WakeAllConditionVariable(&clock->demand_changed);
+    ReleaseSRWLockExclusive(&clock->demand_lock);
+    bh_clock_release(clock);
     return 1u;
 }
 
 void bh_clock_close(uint64_t clock_handle) {
-    if (clock_handle == 0u) {
-        return;
+    BhWinClock *clock = clock_handle != 0u ? bh_clock_detach(clock_handle) : NULL;
+    if (clock != NULL) {
+        bh_clock_retire(clock);
     }
-    free((BhWinClock *)(uintptr_t)clock_handle);
+}
+
+void bh_clocks_close_all(void) {
+    BhWinClock *clock = NULL;
+    while ((clock = bh_clock_detach(0u)) != NULL) {
+        bh_clock_retire(clock);
+    }
 }
