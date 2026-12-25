@@ -888,6 +888,10 @@ test "mac metal preview underlay presents on a standalone layer" {
 extern service MacProbe {
     fn texel(object: u64, x: u32, y: u32) -> u32 = "bh_mac_probe_texel";
     fn effect(desc: bobs.hostabi.BhEffectDesc, code: [u8]) -> u64 = "bh_gfx_effect";
+    fn preview(preview: u64) -> u64 = "bh_mac_probe_preview";
+    fn race(action: u32, object: u64, rounds: u32, delay_ns: u64) = "bh_mac_probe_race";
+    fn race_pending() -> u64 = "bh_mac_probe_race_pending";
+    fn race_stamp() -> u64 = "bh_mac_probe_race_stamp";
 }
 
 fn solid_image(red: u8, green: u8, blue: u8, alpha: u8, flags: u32) -> u64 needs { Sys } {
@@ -1182,6 +1186,357 @@ test "mac webkit reports loading, exposes obsstudio and forwards input from a pr
             assert wait_for_messages(clock, shown)
             Sys.source_close(source)
             assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_MOVE, 0.0, 0.0, 0u32, 0u32, 0u32)) == 0u32
+            Sys.clock_close(clock)
+            Sys.shutdown()
+        }
+    }
+}
+
+const VENC_BITRATE_KBPS: u32 = 2u32
+const LOAD_KEEP: u32 = 0u32
+const PACED_TICKS: u64 = 120u64
+const WEB_TOGGLES: u32 = 40u32
+const RACE_TOGGLE_SOURCE: u32 = 1u32
+const RACE_CLOSE: u32 = 2u32
+const RACE_DEMAND_CLOCK: u32 = 3u32
+const RACE_WAIT_CLOCK: u32 = 4u32
+
+fn last_error_is(expected: str) -> bool needs { Sys } {
+    let message = zero_bytes(256u64)
+    let size = Sys.last_error(mut message)
+    let wanted = std.bytes.of_str(expected)
+    if size != wanted.len() {
+        return false
+    }
+    for index in 0u64..size {
+        if message[index] != wanted[index] {
+            return false
+        }
+    }
+    true
+}
+
+fn capability_bit(mask: u64, bit: u32) -> bool {
+    (mask >> bit.to_u64()) % 2u64 == 1u64
+}
+
+fn mac_caps() -> bobs.hostabi.BhCaps needs { Sys } {
+    let caps = bobs.hostabi.BhCaps { os: 0u32, gfx_api: 0u32, encoders: 0u64, engines: 0u64, features: 0u64, max_texture: 0u32, reserved: 0u32 }
+    assert Sys.caps(mut caps) == 1u32
+    caps
+}
+
+test "mac capabilities name the hardware codecs the host can open" {
+    provide { Sys } {
+        if start_mac_host() {
+            let caps = mac_caps()
+            assert capability_bit(caps.features, bobs.hostabi.CODEC_H264)
+            assert capability_bit(caps.features, bobs.hostabi.CODEC_HEVC)
+            assert !capability_bit(caps.features, bobs.hostabi.CODEC_AV1)
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac chrome bridge loader rejects a missing library and stays unadvertised" {
+    provide { Sys } {
+        if start_mac_host() {
+            assert Sys.web_engine_load(bobs.hostabi.ENGINE_CHROME, std.bytes.of_str("/nonexistent/libbloody_chrome_bridge.dylib")) == 0u32
+            assert last_error_is("cannot load the chrome_bridge library")
+            assert !capability_bit(mac_caps().engines, bobs.hostabi.ENGINE_CHROME)
+            let desc = bobs.hostabi.BhWebDesc { engine: bobs.hostabi.ENGINE_CHROME, w: 320u32, h: 180u32, fps: 60u32, flags: 0u32, reserved: 0u32 }
+            assert Sys.web_open(desc, std.bytes.of_str("about:blank")) == 0u64
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac main thread clock wakes within one millisecond of its target" {
+    provide { Sys } {
+        if start_mac_host() {
+            let _ = Sys.thread_promote(bobs.hostabi.ROLE_RENDER)
+            let clock = Sys.clock_open(60u32, 1u32)
+            let lateness: Vec<u64> = Vec.with_capacity(PACED_TICKS)
+            let tick = empty_tick()
+            Sys.clock_wait(clock, mut tick)
+            for _ in 0u64..PACED_TICKS {
+                Sys.clock_wait(clock, mut tick)
+                assert tick.woke_ns >= tick.target_ns
+                lateness.push(tick.woke_ns - tick.target_ns)
+            }
+            lateness.sort()
+            let p95 = lateness[PACED_TICKS * 95u64 / 100u64 - 1u64]
+            let p99 = lateness[PACED_TICKS * 99u64 / 100u64 - 1u64]
+            let _ = dbg("main thread clock lateness_p95_ns=$p95 lateness_p99_ns=$p99")
+            assert p95 <= 1_000_000u64
+            Sys.clock_close(clock)
+            Sys.shutdown()
+        }
+    }
+}
+
+fn spin_until(deadline_ns: u64) needs { Sys } {
+    while Sys.now_ns() < deadline_ns {
+    }
+}
+
+fn start_race(action: u32, object: u64, rounds: u32, delay_ns: u64) needs { MacProbe } {
+    if std.os.target() is .MacOs {
+        MacProbe.race(action, object, rounds, delay_ns)
+    }
+}
+
+fn races_pending() -> bool needs { MacProbe } {
+    if std.os.target() is .MacOs {
+        return MacProbe.race_pending() != 0u64
+    }
+    false
+}
+
+fn race_stamp() -> u64 needs { MacProbe } {
+    if std.os.target() is .MacOs {
+        return MacProbe.race_stamp()
+    }
+    0u64
+}
+
+fn races_finish() -> bool needs { Sys, MacProbe } {
+    let deadline = Sys.now_ns() + 10u64 * NS_PER_SECOND
+    while races_pending() {
+        if Sys.now_ns() > deadline {
+            return false
+        }
+    }
+    true
+}
+
+test "mac parked clocks report earlier misses, wake at once on demand and survive a racing close" {
+    provide { Sys, MacProbe } {
+        if start_mac_host() {
+            let clock = Sys.clock_open(100u32, 1u32)
+            let tick = empty_tick()
+            Sys.clock_wait(clock, mut tick)
+            assert Sys.clock_demand(clock, 0u32) == 1u32
+            spin_until(Sys.now_ns() + 55_000_000u64)
+            start_race(RACE_DEMAND_CLOCK, clock, 1u32, 60_000_000u64)
+            Sys.clock_wait(clock, mut tick)
+            let main_latency = Sys.now_ns() - race_stamp()
+            assert races_finish()
+            assert tick.missed >= 4u32 && tick.missed <= 8u32
+
+            assert Sys.clock_demand(clock, 0u32) == 1u32
+            start_race(RACE_WAIT_CLOCK, clock, 1u32, 0u64)
+            spin_until(Sys.now_ns() + 60_000_000u64)
+            let requested = Sys.now_ns()
+            assert Sys.clock_demand(clock, 1u32) == 1u32
+            assert races_finish()
+            let worker_latency = race_stamp() - requested
+            let _ = dbg("parked wake latency main_ns=$main_latency worker_ns=$worker_latency")
+            assert main_latency < 20_000_000u64
+            assert worker_latency < 20_000_000u64
+
+            start_race(RACE_DEMAND_CLOCK, clock, 50_000u32, 0u64)
+            spin_until(Sys.now_ns() + 1_000_000u64)
+            Sys.clock_close(clock)
+            assert races_finish()
+            assert Sys.clock_demand(clock, 1u32) == 0u32
+            Sys.clock_close(clock)
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac preview shares one drawable between passes and presents it once" {
+    provide { Sys, MacProbe } {
+        if start_mac_host() {
+            let image = gradient_image()
+            let rect = bobs.hostabi.BhRect { x: 0i32, y: 0i32, w: 320u32, h: 180u32 }
+            let preview = Sys.preview_open(0u64, rect)
+            assert preview != 0u64
+            let clock = Sys.clock_open(60u32, 1u32)
+            let items: Vec<bobs.hostabi.BhDrawItem> = []
+            items.push(draw_item(image, 5.0, 2.8125, 0.0, 0.0))
+            items.push(draw_item(image, 1.0, 1.0, 20.0, 20.0))
+            let passes: Vec<bobs.hostabi.BhTargetPass> = []
+            passes.push(target_pass(preview, 0u64, 0u32, 1u32, bobs.hostabi.CONVERT_NONE, 0u32))
+            passes.push(target_pass(preview, 0u64, 1u32, 1u32, bobs.hostabi.CONVERT_NONE, bobs.hostabi.PASS_PRESENT))
+            passes[1u64].load = LOAD_KEEP
+            let skipped = gfx_stats_now().skipped
+            for frame in 0u64..10u64 {
+                pause(clock, 1u64)
+                assert submit_plan(passes, items, frame) != 0u64
+            }
+            pause(clock, 1u64)
+            assert submit_plan(passes[0u64..1u64], items, 10u64) != 0u64
+            assert gfx_stats_now().skipped == skipped
+            if std.os.target() is .MacOs {
+                assert MacProbe.preview(preview) == (11u64 << 32u64) + 11u64
+            }
+            Sys.preview_close(preview)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac audio ports reject rates and quanta that cannot fill a buffer" {
+    provide { Sys } {
+        if start_mac_host() {
+            let uid: Vec<u8> = []
+            for kind in [bobs.hostabi.AUDIO_RENDER, bobs.hostabi.AUDIO_CAPTURE] {
+                let slow = audio_desc(kind, 0u64)
+                slow.rate = 99u32
+                slow.quantum = 0u32
+                assert Sys.audio_open(slow, uid) == 0u64
+                assert last_error_is("invalid audio port descriptor")
+            }
+            for quantum in [48_001u32, 536_870_912u32, 1_073_741_824u32, 4_294_967_295u32] {
+                let oversized = audio_desc(bobs.hostabi.AUDIO_RENDER, 0u64)
+                oversized.quantum = quantum
+                assert Sys.audio_open(oversized, uid) == 0u64
+                assert last_error_is("audio quantum must be at most one second")
+            }
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac sources reject a config that is not UTF-8 and an unrepresentable frame rate" {
+    provide { Sys } {
+        if start_mac_host() {
+            let unreadable: Vec<u8> = [255u8, 254u8]
+            for kind in [bobs.hostabi.SRC_DISPLAY, bobs.hostabi.SRC_APP, bobs.hostabi.SRC_CAMERA] {
+                assert Sys.source_open(source_desc(kind, 0u64), unreadable) == 0u64
+                assert last_error_is("source config is not valid UTF-8")
+            }
+            let config: Vec<u8> = []
+            let rushed = source_desc(bobs.hostabi.SRC_DISPLAY, 0u64)
+            rushed.fps_num = 2_147_483_648u32
+            assert Sys.source_open(rushed, config) == 0u64
+            assert last_error_is("source frame rate is out of range")
+            Sys.shutdown()
+        }
+    }
+}
+
+fn effect_desc(uniform_bytes: u32) -> bobs.hostabi.BhEffectDesc {
+    bobs.hostabi.BhEffectDesc { format: 0u32, uniform_bytes, textures: 1u32, flags: 0u32, source_hash: 0u64 }
+}
+
+fn metal_effect(declarations: str, arguments: str, result: str) -> Vec<u8> {
+    std.bytes.of_str("#include <metal_stdlib>\nusing namespace metal;\n$declarations\nfragment float4 effect_fs(float4 pos [[position]], texture2d<float> source [[texture(0)]]$arguments) { uint2 cell = uint2(pos.xy); return $result; }\n")
+}
+
+test "mac metal binds an auxiliary texture and drops effects it cannot run" {
+    provide { Sys, MacProbe } {
+        if start_mac_host() {
+            let plain = metal_effect("", "", "source.read(cell)")
+            assert MacProbe.effect(effect_desc(4_097u32), plain) == 0u64
+            let unknown_format = effect_desc(0u32)
+            unknown_format.format = 9u32
+            assert MacProbe.effect(unknown_format, plain) == 0u64
+            let oversized = metal_effect("struct Params { float4 rows[257]; };", ", constant Params &params [[buffer(1)]]", "source.read(cell) + params.rows[cell.x]")
+            assert MacProbe.effect(effect_desc(0u32), oversized) == 0u64
+            assert last_error_is("custom effect binds resources the host does not provide")
+            let largest = metal_effect("struct Params { float4 rows[256]; };", ", constant Params &params [[buffer(1)]]", "source.read(cell) + params.rows[cell.x]")
+            assert MacProbe.effect(effect_desc(4_096u32), largest) != 0u64
+            let unbound = metal_effect("", ", constant float4 &tint [[buffer(2)]]", "source.read(cell) * tint")
+            assert MacProbe.effect(effect_desc(0u32), unbound) == 0u64
+
+            let masked = MacProbe.effect(effect_desc(0u32), metal_effect("", ", texture2d<float> aux [[texture(1)]]", "float4(source.read(cell).r, aux.read(cell).g, 0.0f, 1.0f)"))
+            assert masked != 0u64
+            let canvas = canvas_target(64u32, 64u32)
+            let none: Vec<u8> = []
+            let item = draw_item(solid_image(200u8, 80u8, 40u8, 255u8, 0u32), 1.0, 1.0, 0.0, 0.0)
+            item.effect = masked.to_u32()
+            assert texel_near(draw_to_canvas(canvas, item, none), 13u8, 10u8, 10u8)
+            item.aux_texture = solid_image(10u8, 150u8, 30u8, 255u8, 0u32)
+            assert texel_near(draw_to_canvas(canvas, item, none), 200u8, 150u8, 0u8)
+
+            Sys.gfx_release(masked)
+            assert texel_near(draw_to_canvas(canvas, item, none), 13u8, 10u8, 10u8)
+            item.effect = 3u32
+            assert texel_near(draw_to_canvas(canvas, item, none), 13u8, 10u8, 10u8)
+            item.effect = bobs.hostabi.EFFECT_DEFAULT
+            assert texel_near(draw_to_canvas(canvas, item, none), 200u8, 80u8, 40u8)
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac web sources survive activity toggles racing a close" {
+    provide { Sys, MacProbe } {
+        if start_mac_host() {
+            let desc = bobs.hostabi.BhWebDesc { engine: bobs.hostabi.ENGINE_WEBKIT, w: 64u32, h: 64u32, fps: 60u32, flags: 0u32, reserved: 0u32 }
+            let clock = Sys.clock_open(240u32, 1u32)
+            for round in 0u64..8u64 {
+                let source = Sys.web_open(desc, std.bytes.of_str("data:text/html,<html></html>"))
+                assert source != 0u64
+                start_race(RACE_TOGGLE_SOURCE, source, WEB_TOGGLES, 0u64)
+                start_race(RACE_TOGGLE_SOURCE, source, WEB_TOGGLES, 0u64)
+                start_race(RACE_CLOSE, source, 1u32, round * 1_500_000u64)
+                let deadline = Sys.now_ns() + 10u64 * NS_PER_SECOND
+                while races_pending() && Sys.now_ns() < deadline {
+                    pause(clock, 1u64)
+                }
+                assert !races_pending()
+                assert Sys.source_active(source, 1u32) == 0u32
+            }
+            Sys.clock_close(clock)
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac encoders and audio ports close once under racing closes and clamp an overflowing bitrate" {
+    provide { Sys, MacProbe } {
+        if start_mac_host() {
+            let uid: Vec<u8> = []
+            for _ in 0u64..4u64 {
+                let encoder = video_encoder(bobs.hostabi.CODEC_H264, 640u32, 360u32, 7u32)
+                assert encoder != 0u64
+                assert Sys.venc_control(encoder, VENC_BITRATE_KBPS, 18_446_744_073_709_551_615u64) == 1u32
+                let port = Sys.audio_open(audio_desc(bobs.hostabi.AUDIO_RENDER, 0u64), uid)
+                for object in [encoder, encoder, port, port] {
+                    start_race(RACE_CLOSE, object, 1u32, 0u64)
+                }
+                Sys.enc_close(encoder)
+                Sys.audio_close(port)
+                assert races_finish()
+                assert Sys.venc_target(encoder) == 0u64
+            }
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac webkit scrolls sideways, tracks each button and isolates a throwing obsstudio callback" {
+    provide { Sys } {
+        if start_mac_host() {
+            let page = "data:text/html,<html><body style='margin:0'><div id=s style='width:100px;height:60px;overflow-x:auto;overflow-y:hidden'><div style='width:900px;height:60px'></div></div><script>const send=(c,n)=>window.webkit.messageHandlers.bloody.postMessage(c.repeat(n));s.onscroll=()=>{if(s.scrollLeft===40)send('s',31)};addEventListener('mousedown',e=>send('d',100+e.buttons));addEventListener('mouseup',e=>send('u',200+e.buttons));window.obsstudio.onVisibilityChange=()=>{throw new Error('overlay')};addEventListener('obsSourceVisibleChanged',()=>send('e',41));window.obsstudio.onActiveChange=()=>send('a',42);send('r',43)</script></body></html>"
+            let desc = bobs.hostabi.BhWebDesc { engine: bobs.hostabi.ENGINE_WEBKIT, w: 320u32, h: 180u32, fps: 30u32, flags: 0u32, reserved: 0u32 }
+            let source = Sys.web_open(desc, std.bytes.of_str(page))
+            assert source != 0u64
+            let clock = Sys.clock_open(60u32, 1u32)
+            let started: Vec<u64> = [43u64]
+            assert wait_for_messages(clock, started)
+
+            let wheel = web_input_at(bobs.hostabi.WEB_INPUT_WHEEL, 20.0, 20.0, 0u32, 0u32, 0u32)
+            wheel.dx = 40.0
+            wheel.dy = 0.0
+            assert Sys.web_input(source, wheel) == 1u32
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_DOWN, 20.0, 20.0, 0u32, 0u32, 0u32)) == 1u32
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_DOWN, 20.0, 20.0, 2u32, 0u32, 0u32)) == 1u32
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_UP, 20.0, 20.0, 0u32, 0u32, 0u32)) == 1u32
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_UP, 20.0, 20.0, 2u32, 0u32, 0u32)) == 1u32
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_KEY_DOWN, 0.0, 0.0, 0u32, 0u32, 0u32)) == 0u32
+            let handled: Vec<u64> = [31u64, 101u64, 103u64, 202u64, 200u64]
+            assert wait_for_messages(clock, handled)
+
+            assert Sys.source_active(source, 0u32) == 1u32
+            let notified: Vec<u64> = [41u64, 42u64]
+            assert wait_for_messages(clock, notified)
+            Sys.source_close(source)
             Sys.clock_close(clock)
             Sys.shutdown()
         }

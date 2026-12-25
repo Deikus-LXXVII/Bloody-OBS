@@ -39,6 +39,13 @@ enum {
     BH_MAC_ENUM_AUDIO_OUTPUT = 0x100 + BH_AUDIO_RENDER
 };
 
+enum {
+    BH_MAC_RACE_TOGGLE_SOURCE = 1,
+    BH_MAC_RACE_CLOSE = 2,
+    BH_MAC_RACE_DEMAND_CLOCK = 3,
+    BH_MAC_RACE_WAIT_CLOCK = 4
+};
+
 @interface BhMacFrame : NSObject {
 @public
     CVPixelBufferRef pixelBuffer;
@@ -71,6 +78,7 @@ enum {
     NSMutableDictionary<NSNumber *, NSNumber *> *textureHandles;
     void (^closeHandler)(void);
     void (^activeHandler)(BOOL active);
+    BOOL closed;
 }
 - (void)publishPixelBuffer:(CVPixelBufferRef)buffer ptsNs:(uint64_t)ptsNs flags:(uint32_t)flags;
 @end
@@ -91,6 +99,7 @@ enum {
     BhMacTexture *composite;
     NSMutableDictionary<NSNumber *, BhMacPlanes *> *planesBySurface;
     dispatch_group_t gpuWork;
+    dispatch_queue_t encodeQueue;
 }
 - (CVPixelBufferRef)beginGpuEncode CF_RETURNS_RETAINED;
 - (void)encodePixelBuffer:(CVPixelBufferRef)buffer ptsNs:(uint64_t)ptsNs keyframe:(BOOL)keyframe;
@@ -103,11 +112,14 @@ enum {
     NSView *view;
     NSWindow *window;
     _Atomic uint32_t visible;
+    _Atomic uint32_t acquiredDrawables;
+    _Atomic uint32_t presentedDrawables;
 }
 @end
 
 uint64_t bh_mac_register(id object);
 id bh_mac_lookup(uint64_t handle, Class expected);
+id bh_mac_claim(uint64_t handle, Class expected);
 id bh_mac_unregister(uint64_t handle);
 NSArray *bh_mac_objects(Class expected);
 
@@ -124,6 +136,7 @@ void bh_mac_copy_text(uint8_t *destination, size_t capacity, NSString *text);
 
 BhMacSource *bh_mac_source_create(uint32_t kind);
 BhMacSource *bh_mac_source_find(uint64_t handle);
+bool bh_mac_source_install(BhMacSource *source, void (^activate)(BOOL active), dispatch_block_t close);
 void bh_mac_source_close_all(void);
 
 bool bh_mac_gfx_start(void);
@@ -132,6 +145,10 @@ BhMacTexture *bh_mac_texture_from_surface(IOSurfaceRef surface);
 void bh_mac_count_readback(uint64_t bytes);
 void bh_mac_gfx_release_scratch(void);
 uint32_t bh_mac_probe_texel(uint64_t object, uint32_t x, uint32_t y);
+uint64_t bh_mac_probe_preview(uint64_t preview);
+void bh_mac_probe_race(uint32_t action, uint64_t object, uint32_t rounds, uint64_t delay_ns);
+uint64_t bh_mac_probe_race_pending(void);
+uint64_t bh_mac_probe_race_stamp(void);
 
 typedef void (^BhMacPcmSink)(const float *pcm, size_t frames, uint64_t pts_ns);
 typedef void (^BhMacStop)(void);
@@ -143,6 +160,7 @@ uint64_t bh_mac_enum_audio(uint32_t kind, BhDevice *out, size_t cap);
 bool bh_mac_capture_attach(BhMacSource *source, const BhSourceDesc *desc, NSString *identifier);
 bool bh_mac_camera_attach(BhMacSource *source, const BhSourceDesc *desc, NSString *identifier);
 BhMacStop bh_mac_capture_audio(uint64_t port, pid_t application, uint32_t rate, uint32_t channels, BhMacPcmSink sink);
+uint64_t bh_mac_encoders_codec_mask(void);
 void bh_mac_encoders_close_all(void);
 void bh_mac_audio_close_all(void);
 uint64_t bh_mac_audio_open_passive(uint32_t rate, uint32_t channels);

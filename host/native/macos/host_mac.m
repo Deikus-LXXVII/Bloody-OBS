@@ -4,35 +4,42 @@
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
 #include <os/lock.h>
-#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #import "mac_internal.h"
 
-#define BH_MAC_FINAL_WAIT_NS 1500000ull
-#define BH_MAC_PARKED_WAIT_SECONDS 0.2
+#define BH_MAC_FINAL_WAIT_NS 8000000ull
+#define BH_MAC_PARKED_WAIT_SECONDS 1.0
 
 static _Thread_local bool g_rt_promoted = false;
 
-typedef struct BhMacClock {
-    uint32_t num;
-    uint32_t den;
+@interface BhMacClock : NSObject {
+@public
+    uint64_t stepNs;
+    uint64_t startNs;
     uint64_t index;
-    uint64_t start_ns;
     _Atomic uint32_t demand;
+    _Atomic uint32_t parksOnMain;
     dispatch_semaphore_t wake;
-} BhMacClock;
+}
+@end
+
+@implementation BhMacClock
+@end
 
 static _Atomic uint64_t g_next_handle = 100u;
 static os_unfair_lock g_registry_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock g_backing_frame_lock = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary<NSNumber *, id> *g_registry;
+static NSMutableDictionary<NSNumber *, BhMacClock *> *g_clocks;
 static os_unfair_lock g_source_lock = OS_UNFAIR_LOCK_INIT;
 static BhMacSource *g_sources[BH_MAX_SOURCES];
 static os_unfair_lock g_event_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock g_activity_lock = OS_UNFAIR_LOCK_INIT;
 static id g_activity;
 static uint32_t g_activity_users;
+static _Atomic uint64_t g_race_pending;
+static _Atomic uint64_t g_race_stamp;
 
 uint64_t bh_mac_register(id object) {
     uint64_t handle = atomic_fetch_add_explicit(&g_next_handle, 1u, memory_order_relaxed);
@@ -52,12 +59,20 @@ id bh_mac_lookup(uint64_t handle, Class expected) {
     return [object isKindOfClass:expected] ? object : nil;
 }
 
-id bh_mac_unregister(uint64_t handle) {
+id bh_mac_claim(uint64_t handle, Class expected) {
     os_unfair_lock_lock(&g_registry_lock);
     id object = g_registry[@(handle)];
-    [g_registry removeObjectForKey:@(handle)];
+    if ([object isKindOfClass:expected]) {
+        [g_registry removeObjectForKey:@(handle)];
+    } else {
+        object = nil;
+    }
     os_unfair_lock_unlock(&g_registry_lock);
     return object;
+}
+
+id bh_mac_unregister(uint64_t handle) {
+    return bh_mac_claim(handle, NSObject.class);
 }
 
 NSArray *bh_mac_objects(Class expected) {
@@ -103,11 +118,15 @@ static void bh_mac_precise_wait(uint64_t deadline_ns) {
 }
 
 static void bh_mac_pump_until(uint64_t deadline_ns) {
+    @autoreleasepool {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, false);
+    }
     for (uint64_t now = bh_now_ns(); now + BH_MAC_FINAL_WAIT_NS < deadline_ns; now = bh_now_ns()) {
         double seconds = (double)(deadline_ns - now - BH_MAC_FINAL_WAIT_NS) / 1e9;
         @autoreleasepool {
-            if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, false) == kCFRunLoopRunFinished) {
-                bh_mac_precise_wait(deadline_ns - BH_MAC_FINAL_WAIT_NS);
+            CFRunLoopRunResult result = CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, false);
+            if (result == kCFRunLoopRunFinished || result == kCFRunLoopRunStopped) {
+                break;
             }
         }
     }
@@ -250,24 +269,36 @@ BhMacSource *bh_mac_source_create(uint32_t kind) {
     BhMacSource *source = [[BhMacSource alloc] init];
     source->kind = kind;
     source->textureHandles = [NSMutableDictionary dictionary];
-    source->handle = bh_mac_register(source);
-    bool placed = false;
     os_unfair_lock_lock(&g_source_lock);
     for (uint32_t slot = 0; slot < BH_MAX_SOURCES; ++slot) {
         if (g_sources[slot] == nil) {
             source->slot = slot;
+            source->handle = bh_mac_register(source);
             g_sources[slot] = source;
-            placed = true;
             break;
         }
     }
     os_unfair_lock_unlock(&g_source_lock);
-    if (!placed) {
-        bh_mac_unregister(source->handle);
+    if (source->handle == 0u) {
         bh_common_set_error("source table is full");
         return nil;
     }
     return source;
+}
+
+bool bh_mac_source_install(BhMacSource *source, void (^activate)(BOOL active), dispatch_block_t close) {
+    os_unfair_lock_lock(&g_source_lock);
+    bool open = !source->closed;
+    if (open) {
+        source->activeHandler = activate;
+        source->closeHandler = close;
+    }
+    os_unfair_lock_unlock(&g_source_lock);
+    if (!open) {
+        close();
+        bh_common_set_error("source was closed while it was opening");
+    }
+    return open;
 }
 
 BhMacSource *bh_mac_source_find(uint64_t handle) {
@@ -372,23 +403,30 @@ uint64_t bh_sources_latch(BhSourceFrame *frames, size_t cap) {
     }
 }
 
-static void bh_mac_source_destroy(BhMacSource *source) {
-    os_unfair_lock_lock(&g_source_lock);
-    g_sources[source->slot] = nil;
-    bh_mac_forget_textures(source);
-    bh_common_mailbox_clear(source->slot);
-    os_unfair_lock_unlock(&g_source_lock);
-    bh_mac_unregister(source->handle);
-    if (source->closeHandler != nil) {
-        source->closeHandler();
+void bh_source_close(uint64_t handle) {
+    @autoreleasepool {
+        BhMacSource *source = bh_mac_claim(handle, BhMacSource.class);
+        if (source == nil) {
+            return;
+        }
+        os_unfair_lock_lock(&g_source_lock);
+        g_sources[source->slot] = nil;
+        bh_mac_forget_textures(source);
+        bh_common_mailbox_clear(source->slot);
+        source->closed = YES;
+        dispatch_block_t close = source->closeHandler;
+        source->closeHandler = nil;
+        source->activeHandler = nil;
+        os_unfair_lock_unlock(&g_source_lock);
+        if (close != nil) {
+            close();
+        }
     }
-    source->closeHandler = nil;
-    source->activeHandler = nil;
 }
 
 void bh_mac_source_close_all(void) {
     for (BhMacSource *source in bh_mac_objects(BhMacSource.class)) {
-        bh_mac_source_destroy(source);
+        bh_source_close(source->handle);
     }
 }
 
@@ -398,17 +436,25 @@ uint64_t bh_source_open(const BhSourceDesc *desc, const uint8_t *config, size_t 
             bh_common_set_error("macOS host opens display, window, app and camera sources through bh_source_open");
             return 0u;
         }
+        if (desc->fps_num > INT32_MAX) {
+            bh_common_set_error("source frame rate is out of range");
+            return 0u;
+        }
+        bool named = config != NULL && config_len > 0u;
+        NSString *identifier = named ? [[NSString alloc] initWithBytes:config length:config_len encoding:NSUTF8StringEncoding]
+                                     : nil;
+        if (named && identifier == nil) {
+            bh_common_set_error("source config is not valid UTF-8");
+            return 0u;
+        }
         BhMacSource *source = bh_mac_source_create(desc->kind);
         if (source == nil) {
             return 0u;
         }
-        NSString *identifier = config != NULL && config_len > 0u
-            ? [[NSString alloc] initWithBytes:config length:config_len encoding:NSUTF8StringEncoding]
-            : nil;
         bool attached = desc->kind == BH_SRC_CAMERA ? bh_mac_camera_attach(source, desc, identifier)
                                                     : bh_mac_capture_attach(source, desc, identifier);
         if (!attached) {
-            bh_mac_source_destroy(source);
+            bh_source_close(source->handle);
             return 0u;
         }
         return source->handle;
@@ -427,19 +473,13 @@ uint32_t bh_source_active(uint64_t source, uint32_t active) {
         if (found == nil) {
             return 0u;
         }
-        if (found->activeHandler != nil) {
-            found->activeHandler(active != 0u);
+        os_unfair_lock_lock(&g_source_lock);
+        void (^activate)(BOOL) = found->activeHandler;
+        os_unfair_lock_unlock(&g_source_lock);
+        if (activate != nil) {
+            activate(active != 0u);
         }
         return 1u;
-    }
-}
-
-void bh_source_close(uint64_t source) {
-    @autoreleasepool {
-        BhMacSource *found = bh_mac_source_find(source);
-        if (found != nil) {
-            bh_mac_source_destroy(found);
-        }
     }
 }
 
@@ -465,8 +505,10 @@ void bh_shutdown(void) {
         bh_mac_preview_close_all();
         bh_mac_gfx_release_scratch();
         os_unfair_lock_lock(&g_registry_lock);
-        [g_registry removeAllObjects];
+        NSMutableDictionary<NSNumber *, id> *remaining = g_registry;
+        g_registry = nil;
         os_unfair_lock_unlock(&g_registry_lock);
+        [remaining removeAllObjects];
         bh_common_reset();
     }
 }
@@ -484,6 +526,7 @@ uint32_t bh_caps(BhCaps *out) {
     out->gfx_api = 1u;
     out->encoders = (1ull << BH_BACKEND_VIDEOTOOLBOX);
     out->engines = bh_mac_web_engines_mask();
+    out->features = bh_mac_encoders_codec_mask();
     out->max_texture = 16384u;
     return 1u;
 }
@@ -598,84 +641,137 @@ uint32_t bh_permission(uint32_t kind, uint32_t request) {
     }
 }
 
+static BhMacClock *bh_mac_clock_find(uint64_t handle) {
+    os_unfair_lock_lock(&g_registry_lock);
+    BhMacClock *clock = g_clocks[@(handle)];
+    os_unfair_lock_unlock(&g_registry_lock);
+    return clock;
+}
+
 uint64_t bh_clock_open(uint32_t num, uint32_t den) {
-    if (num == 0u || den == 0u) {
-        bh_common_set_error("invalid clock rational");
-        return 0u;
+    @autoreleasepool {
+        uint64_t step_ns = num != 0u ? (uint64_t)den * BH_MAC_NS_PER_SECOND / num : 0u;
+        if (step_ns == 0u) {
+            bh_common_set_error("invalid clock rational");
+            return 0u;
+        }
+        BhMacClock *clock = [[BhMacClock alloc] init];
+        clock->stepNs = step_ns;
+        clock->startNs = bh_now_ns();
+        clock->wake = dispatch_semaphore_create(0);
+        if (clock->wake == nil) {
+            bh_common_set_error("cannot create the clock wake signal");
+            return 0u;
+        }
+        atomic_store_explicit(&clock->demand, 1u, memory_order_relaxed);
+        uint64_t handle = atomic_fetch_add_explicit(&g_next_handle, 1u, memory_order_relaxed);
+        os_unfair_lock_lock(&g_registry_lock);
+        if (g_clocks == nil) {
+            g_clocks = [NSMutableDictionary dictionary];
+        }
+        g_clocks[@(handle)] = clock;
+        os_unfair_lock_unlock(&g_registry_lock);
+        return handle;
     }
-    BhMacClock *clock = (BhMacClock *)calloc(1, sizeof(BhMacClock));
-    if (clock == NULL) {
-        return 0u;
+}
+
+static void bh_mac_park_on_run_loop(dispatch_semaphore_t wake, uint64_t deadline_ns) {
+    while (dispatch_semaphore_wait(wake, DISPATCH_TIME_NOW) != 0) {
+        uint64_t now = bh_now_ns();
+        if (now >= deadline_ns) {
+            return;
+        }
+        @autoreleasepool {
+            if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, (double)(deadline_ns - now) / 1e9, true) == kCFRunLoopRunFinished) {
+                dispatch_semaphore_wait(wake, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(deadline_ns - now)));
+                return;
+            }
+        }
     }
-    clock->num = num;
-    clock->den = den;
-    clock->start_ns = bh_now_ns();
-    clock->wake = dispatch_semaphore_create(0);
-    atomic_store_explicit(&clock->demand, 1u, memory_order_relaxed);
-    return (uint64_t)(uintptr_t)clock;
 }
 
 static bool bh_mac_clock_park(BhMacClock *clock) {
-    if (atomic_load_explicit(&clock->demand, memory_order_acquire) != 0u) {
+    if (atomic_load(&clock->demand) != 0u) {
         return false;
     }
+    bool on_run_loop = bh_mac_owns_main_run_loop();
+    atomic_store(&clock->parksOnMain, on_run_loop ? 1u : 0u);
     while (dispatch_semaphore_wait(clock->wake, DISPATCH_TIME_NOW) == 0) {
     }
-    if (atomic_load_explicit(&clock->demand, memory_order_acquire) != 0u) {
+    if (atomic_load(&clock->demand) != 0u) {
         return false;
     }
-    bh_mac_wait_semaphore(clock->wake, BH_MAC_PARKED_WAIT_SECONDS);
+    if (on_run_loop) {
+        bh_mac_park_on_run_loop(clock->wake, bh_now_ns() + (uint64_t)(BH_MAC_PARKED_WAIT_SECONDS * 1e9));
+    } else {
+        bh_mac_wait_semaphore(clock->wake, BH_MAC_PARKED_WAIT_SECONDS);
+    }
     return true;
 }
 
+static uint64_t bh_mac_clock_ticks_behind(const BhMacClock *clock, uint64_t now) {
+    uint64_t target = clock->startNs + clock->index * clock->stepNs;
+    return now > target + clock->stepNs ? (now - target) / clock->stepNs : 0u;
+}
+
 void bh_clock_wait(uint64_t clock_handle, BhTick *out) {
-    if (clock_handle == 0u || out == NULL) {
-        return;
+    @autoreleasepool {
+        BhMacClock *clock = out != NULL ? bh_mac_clock_find(clock_handle) : nil;
+        if (clock == nil) {
+            return;
+        }
+        uint64_t missed_before_parking = bh_mac_clock_ticks_behind(clock, bh_now_ns());
+        bool parked = bh_mac_clock_park(clock);
+        uint64_t behind = bh_mac_clock_ticks_behind(clock, bh_now_ns());
+        uint64_t index = clock->index + behind;
+        uint64_t target = clock->startNs + index * clock->stepNs;
+        bh_mac_sleep_until(target);
+        out->index = index;
+        out->target_ns = target;
+        out->woke_ns = bh_now_ns();
+        out->missed = (uint32_t)(parked ? missed_before_parking : behind);
+        out->flags = 0u;
+        clock->index = index + 1u;
     }
-    BhMacClock *clock = (BhMacClock *)(uintptr_t)clock_handle;
-    bool parked = bh_mac_clock_park(clock);
-    uint64_t index = clock->index;
-    uint64_t step_ns = (uint64_t)clock->den * BH_MAC_NS_PER_SECOND / (uint64_t)clock->num;
-    uint64_t target = clock->start_ns + index * step_ns;
-    uint64_t before = bh_now_ns();
-    uint64_t behind = before > target + step_ns ? (before - target) / step_ns : 0u;
-    index += behind;
-    target += behind * step_ns;
-    uint64_t missed = parked ? 0u : behind;
-    bh_mac_sleep_until(target);
-    out->index = index;
-    out->target_ns = target;
-    out->woke_ns = bh_now_ns();
-    out->missed = (uint32_t)missed;
-    out->flags = 0u;
-    clock->index = index + 1u;
 }
 
 uint32_t bh_clock_follow(uint64_t clock_handle, uint64_t source, int64_t guard_ns) {
     (void)source;
     (void)guard_ns;
-    return clock_handle != 0u ? 1u : 0u;
+    return bh_mac_clock_find(clock_handle) != nil ? 1u : 0u;
+}
+
+static void bh_mac_clock_set_demand(BhMacClock *clock, uint32_t consumers) {
+    if (atomic_exchange(&clock->demand, consumers) != 0u || consumers == 0u) {
+        return;
+    }
+    dispatch_semaphore_signal(clock->wake);
+    if (atomic_load(&clock->parksOnMain) != 0u) {
+        dispatch_async(dispatch_get_main_queue(), ^{});
+    }
 }
 
 uint32_t bh_clock_demand(uint64_t clock_handle, uint32_t consumers) {
-    if (clock_handle == 0u) {
-        return 0u;
+    @autoreleasepool {
+        BhMacClock *clock = bh_mac_clock_find(clock_handle);
+        if (clock == nil) {
+            return 0u;
+        }
+        bh_mac_clock_set_demand(clock, consumers);
+        return 1u;
     }
-    BhMacClock *clock = (BhMacClock *)(uintptr_t)clock_handle;
-    uint32_t previous = atomic_exchange_explicit(&clock->demand, consumers, memory_order_acq_rel);
-    if (previous == 0u && consumers != 0u) {
-        dispatch_semaphore_signal(clock->wake);
-    }
-    return 1u;
 }
 
 void bh_clock_close(uint64_t clock_handle) {
-    if (clock_handle == 0u) {
-        return;
+    @autoreleasepool {
+        os_unfair_lock_lock(&g_registry_lock);
+        BhMacClock *clock = g_clocks[@(clock_handle)];
+        [g_clocks removeObjectForKey:@(clock_handle)];
+        os_unfair_lock_unlock(&g_registry_lock);
+        if (clock != nil) {
+            bh_mac_clock_set_demand(clock, 1u);
+        }
     }
-    BhMacClock *clock = (BhMacClock *)(uintptr_t)clock_handle;
-    clock->wake = nil;
-    free(clock);
 }
 
 uint64_t bh_vcam_open(const BhTargetDesc *desc) {
@@ -686,4 +782,47 @@ uint64_t bh_vcam_open(const BhTargetDesc *desc) {
 
 void bh_vcam_close(uint64_t vcam) {
     (void)vcam;
+}
+
+static void bh_mac_race_step(uint32_t action, uint64_t object, uint32_t round) {
+    BhTick tick = {0};
+    switch (action) {
+        case BH_MAC_RACE_TOGGLE_SOURCE:
+            bh_source_active(object, round & 1u);
+            break;
+        case BH_MAC_RACE_CLOSE:
+            bh_source_close(object);
+            bh_enc_close(object);
+            bh_audio_close(object);
+            break;
+        case BH_MAC_RACE_DEMAND_CLOCK:
+            atomic_store(&g_race_stamp, bh_now_ns());
+            bh_clock_demand(object, 1u);
+            break;
+        case BH_MAC_RACE_WAIT_CLOCK:
+            bh_clock_wait(object, &tick);
+            atomic_store(&g_race_stamp, bh_now_ns());
+            break;
+        default:
+            break;
+    }
+}
+
+void bh_mac_probe_race(uint32_t action, uint64_t object, uint32_t rounds, uint64_t delay_ns) {
+    atomic_fetch_add(&g_race_pending, 1u);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        bh_mac_precise_wait(bh_now_ns() + delay_ns);
+        for (uint32_t round = 0; round < rounds; ++round) {
+            bh_mac_race_step(action, object, round);
+        }
+        atomic_fetch_sub(&g_race_pending, 1u);
+    });
+}
+
+uint64_t bh_mac_probe_race_pending(void) {
+    return atomic_load(&g_race_pending);
+}
+
+uint64_t bh_mac_probe_race_stamp(void) {
+    return atomic_load(&g_race_stamp);
 }
