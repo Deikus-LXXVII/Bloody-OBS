@@ -133,6 +133,8 @@ static NSString *bh_mac_css_script(NSString *css) {
                      inFrame:nil
               inContentWorld:WKContentWorld.defaultClientWorld
            completionHandler:^(id result, NSError *error) {
+        (void)result;
+        (void)error;
         BhMacWebView *ready = pending;
         if (ready != nil && ready->renderer != nil && ready->renderer.layer == nil) {
             ready->renderer.layer = ready->web.layer;
@@ -853,7 +855,7 @@ static uint64_t bh_mac_web_open_on_main(const BhWebDesc *desc, uint32_t engine, 
             bh_mac_web_release_binding(binding);
             bh_mac_activity_release();
         });
-    });
+    }, nil);
     return installed ? source->handle : 0u;
 }
 

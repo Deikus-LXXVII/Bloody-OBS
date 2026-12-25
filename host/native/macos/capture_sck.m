@@ -57,7 +57,7 @@ static bool bh_mac_install_switch(BhMacSource *source, void (^change)(BOOL activ
         [control setActive:active];
     }, ^{
         [control close];
-    });
+    }, nil);
 }
 
 static bool bh_mac_packed_float_audio(CMSampleBufferRef sample) {

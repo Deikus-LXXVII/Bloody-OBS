@@ -328,6 +328,14 @@ static void bh_mac_append_annex_b(CMBlockBufferRef block, int length_size, NSMut
     }
 }
 
+static void bh_mac_append_raw(CMBlockBufferRef block, NSMutableData *out) {
+    size_t total = CMBlockBufferGetDataLength(block);
+    [out setLength:total];
+    if (CMBlockBufferCopyDataBytes(block, 0, total, out.mutableBytes) != noErr) {
+        [out setLength:0];
+    }
+}
+
 static void bh_mac_video_output(void *context, void *frame_context, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
     (void)frame_context;
     @autoreleasepool {
@@ -339,12 +347,17 @@ static void bh_mac_video_output(void *context, void *frame_context, OSStatus sta
         NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
         BOOL keyframe = ![attachments.firstObject[(__bridge NSString *)kCMSampleAttachmentKey_NotSync] boolValue];
         NSMutableData *stream = [NSMutableData data];
-        int length_size = bh_mac_append_parameter_sets(CMSampleBufferGetFormatDescription(sample), ring->codec,
-                                                       keyframe ? stream : nil);
-        bh_mac_append_annex_b(CMSampleBufferGetDataBuffer(sample), length_size, stream);
+        if (ring->codec == BH_MAC_CODEC_PRORES) {
+            keyframe = YES;
+            bh_mac_append_raw(CMSampleBufferGetDataBuffer(sample), stream);
+        } else {
+            int length_size = bh_mac_append_parameter_sets(CMSampleBufferGetFormatDescription(sample), ring->codec,
+                                                           keyframe ? stream : nil);
+            bh_mac_append_annex_b(CMSampleBufferGetDataBuffer(sample), length_size, stream);
+        }
         CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
         CMTime dts = CMSampleBufferGetDecodeTimeStamp(sample);
-        uint8_t *copy = malloc(stream.length);
+        uint8_t *copy = stream.length > 0u ? malloc(stream.length) : NULL;
         if (copy == NULL) {
             return;
         }
@@ -372,14 +385,17 @@ static OSStatus bh_mac_set_bitrate(VTCompressionSessionRef session, uint64_t kbp
 
 static void bh_mac_configure_video(VTCompressionSessionRef session, const BhVideoEncDesc *desc) {
     VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
-    VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering,
-                         desc->bframes > 0u ? kCFBooleanTrue : kCFBooleanFalse);
-    VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel,
-                         desc->codec == BH_CODEC_HEVC ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel);
     VTSessionSetProperty(session, kVTCompressionPropertyKey_ColorPrimaries, kCMFormatDescriptionColorPrimaries_ITU_R_709_2);
     VTSessionSetProperty(session, kVTCompressionPropertyKey_TransferFunction, kCMFormatDescriptionTransferFunction_ITU_R_709_2);
     VTSessionSetProperty(session, kVTCompressionPropertyKey_YCbCrMatrix, kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2);
     bh_mac_set_number(session, kVTCompressionPropertyKey_ExpectedFrameRate, (int64_t)desc->fps_num / desc->fps_den);
+    if (desc->codec == BH_MAC_CODEC_PRORES) {
+        return;
+    }
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering,
+                         desc->bframes > 0u ? kCFBooleanTrue : kCFBooleanFalse);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel,
+                         desc->codec == BH_CODEC_HEVC ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel);
     if (desc->keyint_frames > 0u) {
         bh_mac_set_number(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, desc->keyint_frames);
     }
@@ -392,7 +408,12 @@ static void bh_mac_configure_video(VTCompressionSessionRef session, const BhVide
     }
 }
 
-static VTCompressionSessionRef bh_mac_create_session(const BhVideoEncDesc *desc, BhMacVideoEncoder *encoder, bool low_latency) {
+static VTCompressionSessionRef bh_mac_create_session(
+    const BhVideoEncDesc *desc,
+    BhMacVideoEncoder *encoder,
+    CMVideoCodecType codec,
+    bool low_latency
+) {
     NSMutableDictionary *specification = [NSMutableDictionary dictionary];
     specification[(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = @YES;
     if (low_latency) {
@@ -409,20 +430,39 @@ static VTCompressionSessionRef bh_mac_create_session(const BhVideoEncDesc *desc,
     };
     VTCompressionSessionRef session = NULL;
     OSStatus status = VTCompressionSessionCreate(
-        kCFAllocatorDefault, (int32_t)desc->w, (int32_t)desc->h,
-        desc->codec == BH_CODEC_HEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
+        kCFAllocatorDefault, (int32_t)desc->w, (int32_t)desc->h, codec,
         (__bridge CFDictionaryRef)specification, (__bridge CFDictionaryRef)image, NULL, bh_mac_video_output,
         (__bridge void *)encoder->_ring, &session);
     return status == noErr ? session : NULL;
+}
+
+static VTCompressionSessionRef bh_mac_open_session(const BhVideoEncDesc *desc, BhMacVideoEncoder *encoder) {
+    static const CMVideoCodecType prores[] = {
+        kCMVideoCodecType_AppleProRes422,
+        kCMVideoCodecType_AppleProRes422Proxy,
+        kCMVideoCodecType_AppleProRes422LT
+    };
+    VTCompressionSessionRef session = NULL;
+    if (desc->codec == BH_MAC_CODEC_PRORES) {
+        for (size_t index = 0; session == NULL && index < sizeof(prores) / sizeof(prores[0]); ++index) {
+            session = bh_mac_create_session(desc, encoder, prores[index], false);
+        }
+        return session;
+    }
+    CMVideoCodecType codec = desc->codec == BH_CODEC_HEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
+    if (desc->bframes == 0u) {
+        session = bh_mac_create_session(desc, encoder, codec, true);
+    }
+    return session != NULL ? session : bh_mac_create_session(desc, encoder, codec, false);
 }
 
 uint64_t bh_venc_open(const BhVideoEncDesc *desc) {
     @autoreleasepool {
         if (desc == NULL || desc->w == 0u || desc->h == 0u || (desc->w & 1u) != 0u || (desc->h & 1u) != 0u
             || desc->fps_num == 0u || desc->fps_den == 0u
-            || (desc->codec != BH_CODEC_H264 && desc->codec != BH_CODEC_HEVC)
+            || (desc->codec != BH_CODEC_H264 && desc->codec != BH_CODEC_HEVC && desc->codec != BH_MAC_CODEC_PRORES)
             || (desc->backend != BH_BACKEND_AUTO && desc->backend != BH_BACKEND_VIDEOTOOLBOX)) {
-            bh_common_set_error("video encoder needs H.264 or HEVC, VideoToolbox, even size and a frame rate");
+            bh_common_set_error("video encoder needs H.264, HEVC or ProRes, VideoToolbox, even size and a frame rate");
             return 0u;
         }
         BhMacPacketRing *ring = bh_mac_ring_open(desc->queue);
@@ -440,12 +480,7 @@ uint64_t bh_venc_open(const BhVideoEncDesc *desc) {
         encoder->_ring = ring;
         ring->codec = desc->codec;
         encoder->_frameNs = (uint64_t)desc->fps_den * BH_MAC_NS_PER_SECOND / desc->fps_num;
-        if (desc->bframes == 0u) {
-            encoder->_session = bh_mac_create_session(desc, encoder, true);
-        }
-        if (encoder->_session == NULL) {
-            encoder->_session = bh_mac_create_session(desc, encoder, false);
-        }
+        encoder->_session = bh_mac_open_session(desc, encoder);
         if (encoder->_session == NULL) {
             bh_common_set_error("VideoToolbox refused a hardware compression session");
             return 0u;
@@ -476,6 +511,7 @@ uint64_t bh_mac_encoders_codec_mask(void) {
             FourCharCode codec = [entry[(__bridge NSString *)kVTVideoEncoderList_CodecType] unsignedIntValue];
             mask |= codec == kCMVideoCodecType_H264 ? 1ull << BH_CODEC_H264 : 0u;
             mask |= codec == kCMVideoCodecType_HEVC ? 1ull << BH_CODEC_HEVC : 0u;
+            mask |= codec == kCMVideoCodecType_AppleProRes422 ? 1ull << BH_MAC_CODEC_PRORES : 0u;
         }
     });
     return mask;

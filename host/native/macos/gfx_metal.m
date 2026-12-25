@@ -464,6 +464,9 @@ uint64_t bh_gfx_target(const BhTargetDesc *desc) {
         if (desc->kind == BH_TARGET_PREVIEW) {
             return bh_mac_lookup(desc->owner, BhMacPreview.class) != nil ? desc->owner : 0u;
         }
+        if (desc->kind == BH_TARGET_VCAM) {
+            return bh_mac_lookup(desc->owner, BhMacVirtualCam.class) != nil ? desc->owner : 0u;
+        }
         if ((desc->kind != BH_TARGET_CANVAS && desc->kind != BH_TARGET_SCRATCH) || desc->w == 0u || desc->h == 0u
             || desc->w > 16384u || desc->h > 16384u) {
             bh_common_set_error("unsupported target kind or size");
@@ -868,6 +871,42 @@ static void bh_mac_present_frames(id<MTLCommandBuffer> commands, NSArray<BhMacPr
     }
 }
 
+@interface BhMacCameraFrame : NSObject {
+@public
+    BhMacVirtualCam *camera;
+    id<MTLTexture> texture;
+    uint32_t buffer;
+    uint64_t ptsNs;
+}
+@end
+
+@implementation BhMacCameraFrame
+@end
+
+static BhMacCameraFrame *bh_mac_camera_frame(BhMacVirtualCam *camera, NSMutableArray<BhMacCameraFrame *> *frames) {
+    for (BhMacCameraFrame *frame in frames) {
+        if (frame->camera == camera) {
+            return frame;
+        }
+    }
+    BhMacCameraFrame *frame = [[BhMacCameraFrame alloc] init];
+    frame->camera = camera;
+    frame->texture = [camera acquireBackTexture:&frame->buffer];
+    if (frame->texture == nil) {
+        atomic_fetch_add_explicit(&g_skipped, 1u, memory_order_relaxed);
+    }
+    [frames addObject:frame];
+    return frame;
+}
+
+static void bh_mac_publish_camera_frames(NSArray<BhMacCameraFrame *> *frames, BOOL completed) {
+    for (BhMacCameraFrame *frame in frames) {
+        if (frame->texture != nil) {
+            [frame->camera finishBuffer:frame->buffer ptsNs:frame->ptsNs completed:completed];
+        }
+    }
+}
+
 static void bh_mac_finish_job(BhMacEncodeJob *job, id<MTLCommandBuffer> completed) {
     BhMacVideoEncoder *encoder = job->encoder;
     if (completed.status != MTLCommandBufferStatusCompleted) {
@@ -914,6 +953,7 @@ uint64_t bh_gfx_submit(
         NSMutableArray<BhMacEncodeJob *> *jobs = [NSMutableArray array];
         BhMacUniformBytes uniform_bytes = {.bytes = uniforms, .length = uniforms != NULL ? n_uniforms : 0u};
         NSMutableArray<BhMacPreviewFrame *> *previews = [NSMutableArray array];
+        NSMutableArray<BhMacCameraFrame *> *cameras = [NSMutableArray array];
         g_scratch_used = 0u;
         for (size_t index = 0; index < n_passes; ++index) {
             const BhTargetPass *pass = &passes[index];
@@ -938,6 +978,15 @@ uint64_t bh_gfx_submit(
                 }
                 continue;
             }
+            BhMacVirtualCam *camera = bh_mac_lookup(pass->target, BhMacVirtualCam.class);
+            if (camera != nil) {
+                BhMacCameraFrame *frame = bh_mac_camera_frame(camera, cameras);
+                if (frame->texture != nil) {
+                    frame->ptsNs = pass->pts_ns;
+                    bh_mac_render_pass(commands, frame->texture, pass, items, uniform_bytes, held);
+                }
+                continue;
+            }
             BhMacTexture *target = bh_mac_lookup(pass->target, BhMacTexture.class);
             if (target != nil && (target->primary.usage & MTLTextureUsageRenderTarget) != 0) {
                 [held addObject:target];
@@ -955,6 +1004,7 @@ uint64_t bh_gfx_submit(
             for (BhMacEncodeJob *job in jobs) {
                 bh_mac_finish_job(job, completed);
             }
+            bh_mac_publish_camera_frames(cameras, completed.status == MTLCommandBufferStatusCompleted);
             [held removeAllObjects];
             dispatch_semaphore_signal(in_flight);
         }];
