@@ -408,3 +408,141 @@ test "the render loop on its own thread picks up edits, skips idle ticks and sto
         assert control.ticks.load(.Relaxed) == control.rendered.load(.Relaxed) + control.skipped.load(.Relaxed)
     }
 }
+
+priv shareable service DemandTape {
+    fn last() -> u32;
+    fn rises() -> u64;
+    fn drops() -> u64;
+}
+
+priv layer bobs.port.Clock.Taped: bobs.port.Clock, DemandTape {
+    let latest: Atomic<u32> = Atomic.new(1u32)
+    let rose: Atomic<u64> = Atomic.new(0u64)
+    let dropped: Atomic<u64> = Atomic.new(0u64)
+    let ticks: Atomic<u64> = Atomic.new(0u64)
+
+    fn open(rate: bobs.base.Rational) -> bobs.port.ClockId fails { bobs.port.HostError } {
+        if rate.num == 0u32 {
+            fail bobs.port.HostError { code: 1u32 }
+        }
+        bobs.port.ClockId { raw: 1u64 }
+    }
+
+    fn wait(clock: bobs.port.ClockId) -> bobs.hostabi.BhTick {
+        let _ = clock
+        tick_at(ticks.fetch_add(1u64, .Relaxed))
+    }
+
+    fn demand(clock: bobs.port.ClockId, consumers: u32) -> bool {
+        let _ = clock
+        let before = latest.swap(consumers, .AcqRel)
+        if before == 0u32 && consumers != 0u32 {
+            let _ = rose.fetch_add(1u64, .AcqRel)
+        }
+        if before != 0u32 && consumers == 0u32 {
+            let _ = dropped.fetch_add(1u64, .AcqRel)
+        }
+        true
+    }
+
+    fn follow(clock: bobs.port.ClockId, source: bobs.port.Handle, guard_ns: i64) -> bool {
+        let _ = clock
+        let _ = source
+        let _ = guard_ns
+        true
+    }
+
+    fn close(clock: bobs.port.ClockId) {
+        let _ = clock
+    }
+
+    fn now_ns() -> u64 {
+        tick_at(ticks.load(.Relaxed)).target_ns
+    }
+
+    fn last() -> u32 {
+        latest.load(.Acquire)
+    }
+
+    fn rises() -> u64 {
+        rose.load(.Acquire)
+    }
+
+    fn drops() -> u64 {
+        dropped.load(.Acquire)
+    }
+}
+
+priv const DEMAND_WAIT_LIMIT_NS: u64 = 5000000000u64
+
+priv fn wait_for_drops(count: u64) -> bool needs { DemandTape } {
+    let deadline = std.perf.now_ns() + DEMAND_WAIT_LIMIT_NS
+    while DemandTape.drops() < count {
+        if std.perf.now_ns() > deadline {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wait_for_ticks(control: LoopControl, more: u64) {
+    let goal = control.ticks.load(.Acquire) + more
+    let deadline = std.perf.now_ns() + DEMAND_WAIT_LIMIT_NS
+    while control.ticks.load(.Acquire) < goal {
+        if std.perf.now_ns() > deadline {
+            break
+        }
+    }
+}
+
+test "the demand gate parks a static scene after a grace period and wakes on activity or an encoder" {
+    let gate = DemandGate {}
+    let targets = bobs.compose.RenderTargets.none()
+    targets.preview = 5u64
+    assert gate.observe(targets, true) == Option<u32>.None
+    for _ in 1u32..IDLE_GRACE_TICKS {
+        assert gate.observe(targets, false) == Option<u32>.None
+    }
+    assert gate.observe(targets, false) == Option<u32>.Some(0u32)
+    assert gate.observe(targets, false) == Option<u32>.None
+    assert gate.observe(targets, true) == Option<u32>.Some(1u32)
+    targets.encoders.push(bobs.compose.EncodeTarget { target: 9u64, w: 1280u32, h: 720u32 })
+    assert gate.observe(targets, false) == Option<u32>.Some(2u32)
+    for _ in 0u32..IDLE_GRACE_TICKS * 2u32 {
+        assert gate.observe(targets, false) == Option<u32>.None
+    }
+    assert gate.consumers == 2u32
+}
+
+test "the render loop drops clock demand while idle and restores it for a snapshot or an encoder" {
+    provide { std.tasks.PoolTasks, bobs.port.Clock.Taped, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+        let show = show()?
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let control = LoopControl.new()
+        assert publish(link, show)
+        let finished = scope {
+            let task = fork { loop_finished_cleanly(link, control) }
+            assert wait_for_drops(1u64)
+            assert DemandTape.last() == 0u32
+            assert bobs.port.GfxTape.submits() == 1u64
+            wait_for_ticks(control, 100u64)
+            assert DemandTape.rises() == 0u64 && DemandTape.drops() == 1u64
+            assert edit_and_publish(link, mut show, "Renamed")
+            assert wait_for_drops(2u64)
+            assert DemandTape.rises() == 1u64
+            assert bobs.port.GfxTape.submits() == 2u64
+            show.targets.encoders.push(bobs.compose.EncodeTarget { target: 9u64, w: 1280u32, h: 720u32 })
+            assert edit_and_publish(link, mut show, "Recording")
+            wait_for_revision(control, show.doc.rev)
+            wait_for_ticks(control, 100u64)
+            assert DemandTape.last() == 2u32
+            assert DemandTape.rises() == 2u64 && DemandTape.drops() == 2u64
+            control.stop.store(true, .Release)
+            task.join_ok()
+        }
+        assert finished
+        assert control.failed.load(.Relaxed) == 0u64
+        assert control.ticks.load(.Relaxed) == control.rendered.load(.Relaxed) + control.skipped.load(.Relaxed)
+    }
+}

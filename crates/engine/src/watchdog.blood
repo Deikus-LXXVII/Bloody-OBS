@@ -1,0 +1,311 @@
+namespace bobs.engine;
+
+pub const MAX_WEB_SOURCES: u64 = 64u64
+
+priv const WEBKIT_CODE_LOADED: u32 = 1u32
+priv const WEBKIT_CODE_FAILED: u32 = 2u32
+priv const WEBKIT_CODE_CRASHED: u32 = 3u32
+priv const PLUGIN_CODE_READY: u32 = 2u32
+priv const PLUGIN_CODE_CRASHED: u32 = 3u32
+priv const PLUGIN_CODE_SUSPENDED: u32 = 4u32
+
+@derive(Copy, Eq)
+pub enum WebSignal {
+    Ready
+    Failed
+    Crashed
+    Suspended
+}
+
+@derive(Copy, Eq)
+pub enum WatchdogAction {
+    Reload { source: bobs.base.SourceId }
+    Reopen { source: bobs.base.SourceId, engine: bobs.base.Engine }
+    Suspend { source: bobs.base.SourceId }
+    Resume { source: bobs.base.SourceId }
+    NotifyGaveUp { source: bobs.base.SourceId }
+}
+
+@derive(Copy, Eq)
+pub enum WatchdogError {
+    Full
+    AlreadyWatched
+}
+
+@derive(Copy, Eq)
+priv enum Recovery {
+    Healthy
+    NeedsReload
+    NeedsReopen
+}
+
+pub struct WebSourceSpec {
+    pub source: bobs.base.SourceId
+    pub host_handle: bobs.port.Handle
+    pub url: str
+    pub engine_choice: bobs.base.EngineChoice
+    pub stop_when_hidden: bool
+    pub visible: bool
+}
+
+priv struct WatchedWeb {
+    source: bobs.base.SourceId
+    host_handle: bobs.port.Handle
+    state: WebState
+    stop_when_hidden: bool
+    visible: bool
+    url: str
+    engine_choice: bobs.base.EngineChoice
+    recovery: Recovery
+}
+
+pub struct WebWatchdog {
+    priv policy: WebPolicy
+    priv os: bobs.base.Os
+    priv servo_installed: bool
+    priv watched: Vec<WatchedWeb>
+}
+
+pub fn web_signal(engine: bobs.base.Engine, code: u32) -> Option<WebSignal> {
+    if engine == bobs.base.Engine.WebKit {
+        if code == WEBKIT_CODE_LOADED {
+            .Some(WebSignal.Ready)
+        } else if code == WEBKIT_CODE_FAILED {
+            .Some(WebSignal.Failed)
+        } else if code == WEBKIT_CODE_CRASHED {
+            .Some(WebSignal.Crashed)
+        } else {
+            .None
+        }
+    } else if code == PLUGIN_CODE_READY {
+        .Some(WebSignal.Ready)
+    } else if code == PLUGIN_CODE_CRASHED {
+        .Some(WebSignal.Crashed)
+    } else if code == PLUGIN_CODE_SUSPENDED {
+        .Some(WebSignal.Suspended)
+    } else {
+        .None
+    }
+}
+
+pub fn WebWatchdog.new(policy: WebPolicy, os: bobs.base.Os, servo_installed: bool) -> WebWatchdog {
+    WebWatchdog { policy, os, servo_installed, watched: Vec.with_capacity(MAX_WEB_SOURCES) }
+}
+
+pub fn WebWatchdog.len(dog: WebWatchdog) -> u64 {
+    dog.watched.len()
+}
+
+priv fn WebWatchdog.position(dog: WebWatchdog, source: bobs.base.SourceId) -> Option<u64> {
+    for index in 0u64..dog.watched.len() {
+        if dog.watched[index].source == source {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn WebWatchdog.position_of_handle(dog: WebWatchdog, handle: u64) -> Option<u64> {
+    if handle == 0u64 {
+        return .None
+    }
+    for index in 0u64..dog.watched.len() {
+        if dog.watched[index].host_handle.raw == handle {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+pub fn WebWatchdog.state(dog: WebWatchdog, source: bobs.base.SourceId) -> Option<WebState> {
+    let .Some(index) = dog.position(source) else {
+        return .None
+    }
+    .Some(dog.watched[index].state)
+}
+
+pub fn WebWatchdog.url(dog: WebWatchdog, source: bobs.base.SourceId) -> Option<str> {
+    let .Some(index) = dog.position(source) else {
+        return .None
+    }
+    .Some(dog.watched[index].url.clone())
+}
+
+priv fn WebWatchdog.live_command(dog: WebWatchdog, index: u64, action: WatchdogAction) -> Option<WatchdogAction> {
+    if dog.watched[index].host_handle.raw == 0u64 { .None } else { .Some(action) }
+}
+
+priv fn WebWatchdog.restart(mut dog: WebWatchdog, index: u64) -> Option<WatchdogAction> {
+    let source = dog.watched[index].source
+    let recovery = dog.watched[index].recovery
+    dog.watched[index].recovery = Recovery.Healthy
+    if recovery == Recovery.NeedsReload {
+        return .Some(WatchdogAction.Reload { source })
+    }
+    let .Some(engine) = dog.watched[index].state.engine() else {
+        return .None
+    }
+    dog.watched[index].host_handle = bobs.port.Handle { raw: 0u64 }
+    .Some(WatchdogAction.Reopen { source, engine })
+}
+
+priv fn WebWatchdog.fail_source(mut dog: WebWatchdog, index: u64, recovery: Recovery, now_ns: u64) -> Option<WatchdogAction> {
+    if dog.watched[index].recovery != Recovery.NeedsReopen {
+        dog.watched[index].recovery = recovery
+    }
+    let before = dog.watched[index].state
+    let after = before.step(.Crash, now_ns, dog.policy)
+    dog.watched[index].state = after
+    if after is .GaveUp { .. } && after != before {
+        return .Some(WatchdogAction.NotifyGaveUp { source: dog.watched[index].source })
+    }
+    .None
+}
+
+pub fn WebWatchdog.watch(mut dog: WebWatchdog, spec: WebSourceSpec, now_ns: u64) -> Option<WatchdogAction> fails { WatchdogError } {
+    if dog.position(spec.source) is .Some(_) {
+        fail WatchdogError.AlreadyWatched
+    }
+    if dog.watched.len() >= MAX_WEB_SOURCES {
+        fail WatchdogError.Full
+    }
+    let engine = spec.engine_choice.resolve(dog.os, dog.servo_installed)
+    let loading = WebState.Unloaded.step(.Load { engine }, now_ns, dog.policy)
+    let parked = spec.stop_when_hidden && !spec.visible
+    let state = if parked { loading.step(.Hide, now_ns, dog.policy) } else { loading }
+    dog.watched.push(WatchedWeb {
+        source: spec.source
+        host_handle: spec.host_handle
+        state
+        stop_when_hidden: spec.stop_when_hidden
+        visible: spec.visible
+        url: spec.url.clone()
+        engine_choice: spec.engine_choice
+        recovery: Recovery.Healthy
+    })
+    if parked {
+        dog.live_command(dog.watched.len() - 1u64, WatchdogAction.Suspend { source: spec.source })
+    } else {
+        .None
+    }
+}
+
+pub fn WebWatchdog.unwatch(mut dog: WebWatchdog, source: bobs.base.SourceId) -> bool {
+    let .Some(index) = dog.position(source) else {
+        return false
+    }
+    let last = dog.watched.len() - 1u64
+    let tail = try { dog.watched.pop()? } catch { std.NotFound { .. } => return false }
+    if index < last {
+        dog.watched[index] = tail
+    }
+    true
+}
+
+pub fn WebWatchdog.on_event(mut dog: WebWatchdog, event: bobs.hostabi.BhEvent, now_ns: u64) -> Option<WatchdogAction> {
+    if event.kind != bobs.hostabi.EV_WEB_STATE {
+        return .None
+    }
+    let .Some(index) = dog.position_of_handle(event.subject) else {
+        return .None
+    }
+    let .Some(engine) = dog.watched[index].state.engine() else {
+        return .None
+    }
+    let .Some(signal) = web_signal(engine, event.code) else {
+        return .None
+    }
+    let source = dog.watched[index].source
+    let parked = dog.watched[index].state is .Suspended { .. }
+    match signal {
+        .Ready => {
+            if parked {
+                return .Some(WatchdogAction.Suspend { source })
+            }
+            dog.watched[index].state = dog.watched[index].state.step(.Loaded, now_ns, dog.policy)
+            .None
+        }
+        .Failed => dog.fail_source(index, Recovery.NeedsReload, now_ns)
+        .Crashed => dog.fail_source(index, Recovery.NeedsReopen, now_ns)
+        .Suspended => if parked { .None } else { .Some(WatchdogAction.Resume { source }) }
+    }
+}
+
+pub fn WebWatchdog.set_visible(mut dog: WebWatchdog, source: bobs.base.SourceId, visible: bool, now_ns: u64) -> Option<WatchdogAction> {
+    let .Some(index) = dog.position(source) else {
+        return .None
+    }
+    dog.watched[index].visible = visible
+    if !dog.watched[index].stop_when_hidden {
+        return .None
+    }
+    let parked = dog.watched[index].state is .Suspended { .. }
+    if parked != visible {
+        return .None
+    }
+    dog.watched[index].state = dog.watched[index].state.step(if visible { WebEvent.Show } else { WebEvent.Hide }, now_ns, dog.policy)
+    if !visible {
+        return if dog.watched[index].state is .Suspended { .. } { dog.live_command(index, WatchdogAction.Suspend { source }) } else { .None }
+    }
+    if dog.watched[index].recovery == Recovery.Healthy {
+        dog.live_command(index, WatchdogAction.Resume { source })
+    } else {
+        dog.restart(index)
+    }
+}
+
+pub fn WebWatchdog.select_engine(mut dog: WebWatchdog, source: bobs.base.SourceId, choice: bobs.base.EngineChoice, now_ns: u64) -> Option<WatchdogAction> {
+    let .Some(index) = dog.position(source) else {
+        return .None
+    }
+    let engine = choice.resolve(dog.os, dog.servo_installed)
+    dog.watched[index].engine_choice = choice
+    dog.watched[index].state = dog.watched[index].state.step(.UserSelectedEngine { engine }, now_ns, dog.policy)
+    if dog.watched[index].stop_when_hidden && !dog.watched[index].visible {
+        dog.watched[index].state = dog.watched[index].state.step(.Hide, now_ns, dog.policy)
+    }
+    dog.watched[index].recovery = Recovery.NeedsReopen
+    if dog.watched[index].state is .Suspended { .. } {
+        dog.watched[index].host_handle = bobs.port.Handle { raw: 0u64 }
+        return .None
+    }
+    dog.restart(index)
+}
+
+pub fn WebWatchdog.rebind(mut dog: WebWatchdog, source: bobs.base.SourceId, host_handle: bobs.port.Handle) -> Option<WatchdogAction> {
+    let .Some(index) = dog.position(source) else {
+        return .None
+    }
+    dog.watched[index].host_handle = host_handle
+    if dog.watched[index].state is .Suspended { .. } {
+        dog.watched[index].recovery = Recovery.Healthy
+        dog.live_command(index, WatchdogAction.Suspend { source })
+    } else {
+        .None
+    }
+}
+
+pub fn WebWatchdog.open_failed(mut dog: WebWatchdog, source: bobs.base.SourceId, now_ns: u64) -> Option<WatchdogAction> {
+    let .Some(index) = dog.position(source) else {
+        return .None
+    }
+    dog.watched[index].host_handle = bobs.port.Handle { raw: 0u64 }
+    dog.fail_source(index, Recovery.NeedsReopen, now_ns)
+}
+
+pub fn WebWatchdog.tick(mut dog: WebWatchdog, now_ns: u64) -> Vec<WatchdogAction> {
+    let actions: Vec<WatchdogAction> = []
+    for index in 0u64..dog.watched.len() {
+        let before = dog.watched[index].state
+        if before is .Crashed { .. } {
+            let after = before.step(.RetryDue, now_ns, dog.policy)
+            dog.watched[index].state = after
+            if after != before {
+                if dog.restart(index) is .Some(action) {
+                    actions.push(action)
+                }
+            }
+        }
+    }
+    actions
+}

@@ -1,0 +1,201 @@
+namespace bobs.engine;
+
+pub const AUDIO_QUANTUM_NS: u64 = 10000000u64
+pub const AUDIO_READ_FRAMES: u64 = 1920u64
+pub const MAX_AUDIO_CHANNELS: u32 = 8u32
+
+priv const MAX_READS_PER_PORT: u32 = 4u32
+priv const MAX_CATCH_UP_QUANTA: u64 = 100u64
+priv const NANOSECONDS_PER_SECOND: u64 = 1000000000u64
+
+@derive(Copy)
+pub struct AudioStripBinding {
+    pub port: bobs.port.Handle
+    pub strip: u64
+    pub channels: u32
+}
+
+@derive(Copy)
+pub struct AudioEncoderBinding {
+    pub encoder: bobs.port.Handle
+    pub track: u64
+}
+
+@derive(Copy)
+pub struct AudioMonitorBinding {
+    pub port: bobs.port.Handle
+    pub track: u64
+}
+
+pub struct AudioGraph {
+    pub strips: Vec<AudioStripBinding>
+    pub encoders: Vec<AudioEncoderBinding>
+    pub monitor: Option<AudioMonitorBinding>
+}
+
+@derive(Copy, Eq)
+pub enum AudioGraphError {
+    UnknownTrack { track: u64 }
+    UnsupportedChannels { channels: u32 }
+}
+
+@derive(Copy)
+priv struct StripHealth {
+    underruns: u64 = 0u64
+    resyncs: u64 = 0u64
+    port_drops: u32 = 0u32
+}
+
+pub struct AudioScratch {
+    priv capture: Vec<f32>
+    priv stereo: Vec<f32>
+    priv health: Vec<StripHealth>
+    priv stamp: bobs.hostabi.BhAudioStamp
+}
+
+pub struct AudioControl {
+    pub stop: Atomic<bool>
+    pub quanta: Atomic<u64>
+    pub xruns: Atomic<u64>
+    pub peak_latency_ns: Atomic<u64>
+    pub encoder_rejects: Atomic<u64>
+    pub monitor_shortfalls: Atomic<u64>
+}
+
+pub fn AudioControl.new() -> AudioControl {
+    AudioControl { stop: Atomic.new(false), quanta: Atomic.new(0u64), xruns: Atomic.new(0u64), peak_latency_ns: Atomic.new(0u64), encoder_rejects: Atomic.new(0u64), monitor_shortfalls: Atomic.new(0u64) }
+}
+
+pub fn AudioScratch.with_capacity(strip_bindings: u64) -> AudioScratch {
+    AudioScratch {
+        capture: Vec.filled(AUDIO_READ_FRAMES * MAX_AUDIO_CHANNELS.to_u64(), 0.0f32)
+        stereo: Vec.filled(AUDIO_READ_FRAMES * bobs.mix.CHANNEL_COUNT, 0.0f32)
+        health: Vec.filled(strip_bindings, StripHealth {})
+        stamp: bobs.hostabi.BhAudioStamp { pts_ns: 0u64, frames_total: 0u64, rate: 0u32, dropped: 0u32 }
+    }
+}
+
+priv fn require_track(track: u64) fails { AudioGraphError } {
+    if track >= bobs.mix.TRACK_COUNT {
+        fail AudioGraphError.UnknownTrack { track }
+    }
+}
+
+priv fn validate_graph(graph: AudioGraph) fails { AudioGraphError } {
+    for binding in graph.strips {
+        if binding.channels == 0u32 || binding.channels > MAX_AUDIO_CHANNELS {
+            fail AudioGraphError.UnsupportedChannels { channels: binding.channels }
+        }
+    }
+    for binding in graph.encoders {
+        require_track(binding.track)?
+    }
+    if graph.monitor is .Some(monitor) {
+        require_track(monitor.track)?
+    }
+}
+
+priv fn to_stereo(capture: [f32], channels: u64, frames: u64, mut stereo: Vec<f32>) {
+    let right: u64 = if channels > 1u64 { 1u64 } else { 0u64 }
+    for frame in 0u64..frames {
+        stereo[frame * bobs.mix.CHANNEL_COUNT] = capture[frame * channels]
+        stereo[frame * bobs.mix.CHANNEL_COUNT + 1u64] = capture[frame * channels + right]
+    }
+}
+
+priv fn capture_strip(binding: AudioStripBinding, mut mixer: bobs.mix.Mixer, mut scratch: AudioScratch) needs { bobs.port.AudioIo } fails { bobs.mix.MixError } {
+    let channels = binding.channels.to_u64()
+    let capacity = AUDIO_READ_FRAMES * channels
+    loop (reads: u32 = 0u32) {
+        if reads >= MAX_READS_PER_PORT {
+            break
+        }
+        let reported = bobs.port.AudioIo.read(binding.port, mut scratch.capture.items.slice_mut(0u64, capacity), mut scratch.stamp)
+        let taken = std.num.min(reported, capacity)
+        let frames = taken / channels
+        if frames > 0u64 {
+            to_stereo(scratch.capture.view_of(), channels, frames, mut scratch.stereo)
+            mixer.push(binding.strip, scratch.stereo.view_of()[0u64..frames * bobs.mix.CHANNEL_COUNT])?
+        }
+        if taken < capacity {
+            break
+        }
+        continue(reads + 1u32)
+    }
+}
+
+priv fn record_port_drops(mut scratch: AudioScratch, index: u64, control: AudioControl) {
+    if scratch.stamp.dropped > scratch.health[index].port_drops {
+        scratch.health[index].port_drops = scratch.stamp.dropped
+        let _ = control.xruns.fetch_add(1u64, .Relaxed)
+    }
+}
+
+priv fn record_latency(mixer: bobs.mix.Mixer, strip: u64, control: AudioControl) fails { bobs.mix.MixError } {
+    let latency_ns = mixer.latency_frames(strip)? * NANOSECONDS_PER_SECOND / bobs.mix.SAMPLE_RATE_HZ.to_u64()
+    if latency_ns > control.peak_latency_ns.load(.Relaxed) {
+        control.peak_latency_ns.store(latency_ns, .Relaxed)
+    }
+}
+
+priv fn record_jitter(mixer: bobs.mix.Mixer, strip: u64, mut scratch: AudioScratch, index: u64, control: AudioControl) fails { bobs.mix.MixError } {
+    let stats = mixer.jitter_stats(strip)?
+    let seen = scratch.health[index]
+    let fresh = (stats.underruns - std.num.min(seen.underruns, stats.underruns)) + (stats.resyncs - std.num.min(seen.resyncs, stats.resyncs))
+    scratch.health[index].underruns = stats.underruns
+    scratch.health[index].resyncs = stats.resyncs
+    if fresh > 0u64 {
+        let _ = control.xruns.fetch_add(fresh, .Relaxed)
+    }
+}
+
+pub fn audio_tick(graph: AudioGraph, mut mixer: bobs.mix.Mixer, meters: bobs.mix.MeterBank, mut scratch: AudioScratch, control: AudioControl, pts_ns: u64) needs { bobs.port.AudioIo, bobs.port.Encoders } fails { bobs.mix.MixError, AudioGraphError } {
+    validate_graph(graph)?
+    while scratch.health.len() < graph.strips.len() {
+        scratch.health.push(StripHealth {})
+    }
+    for index in 0u64..graph.strips.len() {
+        let binding = graph.strips[index]
+        capture_strip(binding, mut mixer, mut scratch)?
+        record_port_drops(mut scratch, index, control)
+        record_latency(mixer, binding.strip, control)?
+    }
+    mixer.mix_quantum(meters)
+    for index in 0u64..graph.strips.len() {
+        record_jitter(mixer, graph.strips[index].strip, mut scratch, index, control)?
+    }
+    for binding in graph.encoders {
+        if !bobs.port.Encoders.push_audio(binding.encoder, mixer.track_output(binding.track), pts_ns) {
+            let _ = control.encoder_rejects.fetch_add(1u64, .Relaxed)
+        }
+    }
+    if graph.monitor is .Some(monitor) {
+        if bobs.port.AudioIo.write(monitor.port, mixer.track_output(monitor.track), pts_ns) < bobs.mix.QUANTUM_SAMPLES {
+            let _ = control.monitor_shortfalls.fetch_add(1u64, .Relaxed)
+        }
+    }
+    let _ = control.quanta.fetch_add(1u64, .Release)
+}
+
+pub fn audio_loop(graph: AudioGraph, mut mixer: bobs.mix.Mixer, meters: bobs.mix.MeterBank, control: AudioControl) needs { bobs.port.Clock, bobs.port.AudioIo, bobs.port.Encoders } fails { bobs.mix.MixError, AudioGraphError } {
+    let scratch = AudioScratch.with_capacity(graph.strips.len())
+    let origin_ns = bobs.port.Clock.now_ns()
+    loop (quantum: u64 = 0u64) {
+        if control.stop.load(.Acquire) {
+            break
+        }
+        let due_ns = origin_ns + (quantum + 1u64) * AUDIO_QUANTUM_NS
+        let now_ns = bobs.port.Clock.now_ns()
+        if now_ns < due_ns {
+            let _ = bobs.port.AudioIo.wait(due_ns)
+            continue(quantum)
+        }
+        let behind = (now_ns - due_ns) / AUDIO_QUANTUM_NS
+        if behind > MAX_CATCH_UP_QUANTA {
+            let _ = control.xruns.fetch_add(1u64, .Relaxed)
+            continue(quantum + behind)
+        }
+        audio_tick(graph, mut mixer, meters, mut scratch, control, origin_ns + quantum * AUDIO_QUANTUM_NS)?
+        continue(quantum + 1u64)
+    }
+}
