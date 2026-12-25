@@ -4,17 +4,38 @@ priv struct EditSession {
     panel: ActivePanel
     source: Option<bobs.base.SourceId>
     scene: bobs.base.SceneId
-    rev: u64
+    start_rev: u64
+    last_rev: u64
+    session_undo_steps: u64
+    outside_mutated: bool
+    scene_edited: bool
     original: Option<bobs.doc.Source>
     items: Vec<bobs.doc.Item>
     transition_override: Option<bobs.doc.TransitionSpec>
     filters: Vec<bobs.doc.Filter>
-    undo_stack: Vec<bobs.doc.History>
-    redo_stack: Vec<bobs.doc.History>
+    saved_redo: Vec<bobs.doc.History>
 }
 
 priv fn is_rollback_panel(panel: ActivePanel) -> bool {
     panel == ActivePanel.Properties || panel == ActivePanel.Filters
+}
+
+priv fn is_scene_override_message(msg: ShellMsg) -> bool {
+    msg is .SetSceneOverride { .. } || msg is .SetSceneOverrideMs { .. }
+}
+
+priv fn is_session_message(panel: ActivePanel, msg: ShellMsg) -> bool {
+    match panel {
+        .Properties => match msg {
+            .RenameSelectedSource | .ApplyProperties | .ConfirmProperties | .ToggleSourceSwitch { .. } | .SetBrowserEngine { .. } | .SetItemBlendMode { .. } | .SetItemOpacity { .. } | .SetSelectedCrop { .. } | .SetSceneOverride { .. } | .SetSceneOverrideMs { .. } => true
+            _ => false
+        }
+        .Filters => match msg {
+            .AddSelectedFilter { .. } | .RemoveFilter { .. } | .ToggleFilter { .. } | .ApplyFilterParams | .AddFilterParam | .SelectFilter { .. } | .ConfirmFilters => true
+            _ => false
+        }
+        _ => false
+    }
 }
 
 priv fn items_touched_by(doc: bobs.doc.Document, source: bobs.base.SourceId) -> Vec<bobs.doc.Item> {
@@ -58,7 +79,52 @@ priv fn capture_session(s: ShellState) -> EditSession {
     if s.doc.scene_index(s.selected_scene) is .Some(at) {
         transition_override = s.doc.scenes[at].transition_override
     }
-    EditSession { panel: s.active_panel, source: s.selected_source, scene: s.selected_scene, rev: s.doc.rev, original, items, transition_override, filters, undo_stack: s.doc.undo_stack.clone(), redo_stack: s.doc.redo_stack.clone() }
+    EditSession {
+        panel: s.active_panel
+        source: s.selected_source
+        scene: s.selected_scene
+        start_rev: s.doc.rev
+        last_rev: s.doc.rev
+        session_undo_steps: 0u64
+        outside_mutated: false
+        scene_edited: false
+        original
+        items
+        transition_override
+        filters
+        saved_redo: s.doc.redo_stack.clone()
+    }
+}
+
+priv fn note_external_edit(mut s: ShellState) {
+    let .Some(session) = std.mem.take(mut s.edit_session) else {
+        return
+    }
+    if s.doc.rev != session.last_rev {
+        session.outside_mutated = true
+        session.last_rev = s.doc.rev
+    }
+    s.edit_session = .Some(session)
+}
+
+priv fn note_session_step(mut s: ShellState, session_message: bool, scene_override: bool, rev_before: u64, undo_before: u64) {
+    let .Some(session) = std.mem.take(mut s.edit_session) else {
+        return
+    }
+    if s.doc.rev != rev_before {
+        if session_message {
+            let undo_after = s.doc.undo_stack.len()
+            let added = if undo_after > undo_before { undo_after - undo_before } else if undo_after == bobs.doc.MAX_HISTORY { 1u64 } else { 0u64 }
+            session.session_undo_steps += added
+            if scene_override {
+                session.scene_edited = true
+            }
+        } else {
+            session.outside_mutated = true
+        }
+        session.last_rev = s.doc.rev
+    }
+    s.edit_session = .Some(session)
 }
 
 priv fn keep_edit_session(mut s: ShellState) {
@@ -66,19 +132,34 @@ priv fn keep_edit_session(mut s: ShellState) {
         s.edit_session = .None
         return
     }
-    if s.edit_session is .Some(session) && session.panel == s.active_panel && session.source == s.selected_source {
+    if s.edit_session is .Some(session) && session.panel == s.active_panel && session.source == s.selected_source && session.scene == s.selected_scene {
         return
     }
     let session = capture_session(s)
     s.edit_session = .Some(move session)
 }
 
+priv fn other_source_has_name(doc: bobs.doc.Document, id: bobs.base.SourceId, name: str) -> bool {
+    for source in doc.sources {
+        if source.id != id && source.name == name {
+            return true
+        }
+    }
+    false
+}
+
 priv fn restore_source_properties(mut s: ShellState, session: EditSession) {
     if session.original is .Some(original) && s.doc.source_index(original.id) is .Some(at) {
-        s.doc.sources[at] = original.clone()
+        s.doc.sources[at].kind = original.kind.clone()
+        if !other_source_has_name(s.doc, original.id, original.name) {
+            s.doc.sources[at].name = original.name.clone()
+        }
     }
     for saved in session.items {
         let .Some(at) = s.doc.item_index(saved.id) else {
+            continue
+        }
+        if s.doc.items[at].parent_group != saved.parent_group {
             continue
         }
         s.doc.items[at].blend = saved.blend
@@ -90,7 +171,7 @@ priv fn restore_source_properties(mut s: ShellState, session: EditSession) {
         s.doc.items[at].source_w = saved.source_w
         s.doc.items[at].source_h = saved.source_h
     }
-    if s.doc.scene_index(session.scene) is .Some(at) {
+    if session.scene_edited && session.scene == s.selected_scene && s.doc.scene_index(session.scene) is .Some(at) {
         s.doc.scenes[at].transition_override = session.transition_override
     }
 }
@@ -112,17 +193,25 @@ priv fn roll_back_edit_session(mut s: ShellState) {
     let .Some(session) = std.mem.take(mut s.edit_session) else {
         return
     }
-    if s.doc.rev == session.rev {
+    if session.session_undo_steps == 0u64 {
         return
     }
     let names = source_names(s.doc)
+    if !session.outside_mutated && session.session_undo_steps <= s.doc.undo_stack.len() {
+        for _ in 0u64..session.session_undo_steps {
+            if (try s.doc.apply(bobs.doc.Cmd.Undo)).is_err() {
+                break
+            }
+        }
+        s.doc.redo_stack = session.saved_redo.clone()
+        follow_renames(mut s, names)
+        return
+    }
     if session.panel == ActivePanel.Properties {
         restore_source_properties(mut s, session)
     } else {
         restore_source_filters(mut s, session)
     }
-    s.doc.undo_stack = session.undo_stack.clone()
-    s.doc.redo_stack = session.redo_stack.clone()
     s.doc.rev += 1u64
     follow_renames(mut s, names)
 }
