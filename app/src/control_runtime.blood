@@ -11,7 +11,7 @@ priv const CRC_POLYNOMIAL: u32 = 0xedb8_8320u32
 priv const NANOS_PER_MILLISECOND: u64 = 1_000_000u64
 priv const MAX_JOURNAL_BYTES: u64 = 65_536u64
 priv const MAX_MARKER_BYTES: u64 = 4_096u64
-priv const MAX_SCREENSHOT_SIDE: u32 = 8_192u32
+priv const MAX_WS_BACKLOG_BYTES: u64 = 58_720_256u64
 priv const CRASH_REPORT_VERSION: str = "dev"
 
 @derive(Eq)
@@ -50,7 +50,10 @@ pub struct OutputProgress {
     pub stream_bytes: u64 = 0u64
     pub active_fps: f64 = 0.0
     pub render_ms: f64 = 0.0
-    pub skipped_frames: u64 = 0u64
+    pub frames: FrameCounts = FrameCounts {}
+    pub cpu_percent: f64 = 0.0
+    pub memory_mb: f64 = 0.0
+    pub disk_free_mb: f64 = 0.0
     pub stream_reconnecting: bool = false
     pub stream_congestion: f64 = 0.0
     pub last_replay_path: str = ""
@@ -72,30 +75,17 @@ priv fn mirror_progress(mut mirror: bobs.ctl.State, progress: OutputProgress) {
     mirror.last_replay_path = progress.last_replay_path.clone()
     mirror.stats.active_fps = progress.active_fps
     mirror.stats.average_render_ms = progress.render_ms
-    mirror.stats.render_skipped_frames = progress.skipped_frames
+    mirror.stats.render_skipped_frames = progress.frames.render_skipped
+    mirror.stats.render_total_frames = progress.frames.render_total
+    mirror.stats.output_skipped_frames = progress.frames.output_skipped
+    mirror.stats.output_total_frames = progress.frames.output_total
+    mirror.stats.cpu_percent = progress.cpu_percent
+    mirror.stats.memory_megabytes = progress.memory_mb
+    mirror.stats.free_disk_megabytes = progress.disk_free_mb
 }
 
 pub fn control_platform() -> bobs.ctl.Platform {
     bobs.ctl.Platform { name: "bloody-obs", description: "Bloody-OBS", obs_version: "33.0.0", websocket_version: "5.5.0" }
-}
-
-priv fn source_kind_name(kind: bobs.doc.SourceKind) -> str {
-    match kind {
-        .Display { .. } => "screen_capture"
-        .Window { .. } => "window_capture"
-        .AppCapture { .. } => "game_capture"
-        .Camera { .. } => "av_capture_input"
-        .Image { .. } => "image_source"
-        .Color { .. } => "color_source"
-        .Text { .. } => "text_source"
-        .Media { .. } => "media_source"
-        .Browser { .. } => "browser_source"
-        .AudioInput { .. } => "audio_input_capture"
-        .AudioOutput { .. } => "audio_output_capture"
-        .AppAudio { .. } => "app_audio_capture"
-        .Nested { .. } => "scene"
-        .Group => "group"
-    }
 }
 
 priv fn listed_bounds(bounds: bobs.doc.BoundsType) -> bobs.ctl.BoundsType {
@@ -162,15 +152,11 @@ priv fn stored_transform(wanted: bobs.ctl.ItemTransform, current: bobs.doc.Trans
     }
 }
 
-pub fn filter_name(filter: bobs.doc.Filter) -> str {
-    "${filter.effect} ${filter.id.raw}"
-}
-
 priv fn listed_filters(doc: bobs.doc.Document, source: bobs.base.SourceId) -> Vec<bobs.ctl.Filter> {
     let filters: Vec<bobs.ctl.Filter> = []
     for filter in doc.filters {
         if filter.source == source {
-            filters.push(bobs.ctl.Filter { name: filter_name(filter), kind: filter.effect.clone(), enabled: filter.enabled })
+            filters.push(bobs.ctl.Filter { name: filter_name(filter), kind: obs_filter_kind(filter.effect), enabled: filter.enabled, settings: filter_settings(filter) })
         }
     }
     filters
@@ -216,11 +202,35 @@ pub fn registered_server_path(query_output: str) -> Option<str> {
     .None
 }
 
-pub fn registered_server_exists(query_output: str) -> bool needs { std.sys.Fs } {
+fn expand_environment(text: str) -> str needs { std.sys.Env } {
+    let parts = text.split("%")
+    let expanded = parts[0u64].clone()
+    let index: u64 = 1u64
+    while index < parts.len() {
+        let closed = index + 1u64 < parts.len()
+        let value: Option<str> = if closed && !parts[index].is_empty() { try std.os.env(parts[index]) } else { .None }
+        match value {
+            .Some(known) => {
+                expanded.push(known)
+                expanded.push(parts[index + 1u64])
+                index += 2u64
+            }
+            .None => {
+                expanded.push("%")
+                expanded.push(parts[index])
+                index += 1u64
+            }
+        }
+    }
+    expanded
+}
+
+pub fn registered_server_exists(query_output: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     let .Some(path) = registered_server_path(query_output) else {
         return false
     }
-    let exists: Option<bool> = try std.sys.Fs.exists(path)
+    let file = if query_output.contains(REGISTRY_EXPAND_TYPE) { expand_environment(path) } else { path }
+    let exists: Option<bool> = try std.sys.Fs.exists(file)
     exists ?? false
 }
 
@@ -247,22 +257,36 @@ pub fn control_state(doc: bobs.doc.Document) -> bobs.ctl.State {
         for item in doc.items {
             if item.scene == scene.id {
                 items.push(bobs.ctl.SceneItem { id: item.id, input: item.source, enabled: item.visible, locked: item.locked, blend: item.blend })
-                layouts.push(bobs.ctl.ItemLayout { item: item.id, transform: listed_transform(item.transform) })
+                let transform = listed_transform(item.transform)
+                transform.source_width = item.source_w.to_f64()
+                transform.source_height = item.source_h.to_f64()
+                layouts.push(bobs.ctl.ItemLayout { item: item.id, transform })
             }
         }
-        scenes.push(bobs.ctl.Scene { id: scene.id, uuid: "scene-${scene.id.raw}", name: scene.name.clone(), items, layouts })
+        let transition_override: Option<str> = if scene.transition_override is .Some(spec) { .Some(transition_name(spec.kind)) } else { .None }
+        let transition_override_ms: Option<u64> = if scene.transition_override is .Some(spec) { .Some(spec.dur_ns / NANOS_PER_MILLISECOND) } else { .None }
+        scenes.push(bobs.ctl.Scene { id: scene.id, uuid: "scene-${scene.id.raw}", name: scene.name.clone(), items, layouts, transition_override, transition_override_ms })
     }
     let inputs: Vec<bobs.ctl.Input> = []
     for source in doc.sources {
         let has_audio = false
         let muted = false
         let volume_mul = 1.0f64
+        let balance = 0.5f64
+        let sync_offset_ms = 0i64
+        let monitor = bobs.ctl.MonitorType.Disabled
+        let tracks = ALL_TRACKS
         if doc.strip_index(source.id) is .Some(index) {
+            let strip = doc.audio_strips[index]
             has_audio = true
-            muted = doc.audio_strips[index].muted
-            volume_mul = bobs.ctl.multiplier_from_decibels(doc.audio_strips[index].gain_db.to_f64())
+            muted = strip.muted
+            volume_mul = bobs.ctl.multiplier_from_decibels(strip.gain_db.to_f64())
+            balance = strip.balance.to_f64() / 2.0 + 0.5
+            sync_offset_ms = strip.sync_ns / NANOS_PER_MILLISECOND.to_i64()
+            monitor = listed_monitor(strip.monitor)
+            tracks = strip.tracks.to_u32()
         }
-        inputs.push(bobs.ctl.Input { id: source.id, uuid: "input-${source.id.raw}", name: source.name.clone(), kind: source_kind_name(source.kind), has_audio, muted, volume_mul, filters: listed_filters(doc, source.id) })
+        inputs.push(bobs.ctl.Input { id: source.id, uuid: "input-${source.id.raw}", name: source.name.clone(), kind: source_kind_name(source.kind), has_audio, muted, volume_mul, settings: source_settings(source.kind), balance, sync_offset_ms, monitor, tracks, filters: listed_filters(doc, source.id) })
     }
     bobs.ctl.State {
         platform: control_platform()
@@ -339,43 +363,23 @@ priv fn set_item_visible(mut state: bobs.shell.ShellState, item: bobs.base.ItemI
     }
 }
 
-priv fn set_item_locked(mut state: bobs.shell.ShellState, item: bobs.base.ItemId, locked: bool) {
-    if item_index(state.doc, item) is .Some(index) && state.doc.items[index].locked != locked {
-        update(mut state, bobs.shell.ShellMsg.ToggleItemLocked { item })
-    }
-}
-
-priv fn set_item_transform(mut state: bobs.shell.ShellState, item: bobs.base.ItemId, wanted: bobs.ctl.ItemTransform) {
-    let .Some(index) = item_index(state.doc, item) else {
-        return
-    }
-    let transform = stored_transform(wanted, state.doc.items[index].transform)
-    let source_w = if wanted.source_width > 0.0 { wanted.source_width.to_f32() } else { state.doc.canvas_w.to_f32() }
-    let source_h = if wanted.source_height > 0.0 { wanted.source_height.to_f32() } else { state.doc.canvas_h.to_f32() }
-    try {
-        let _ = state.doc.apply(bobs.doc.Cmd.SetItemTransform { item, transform, source_w, source_h })?
-    } catch {
-        bobs.doc.Rejected { why } => state.status_notice = why
-    }
-}
-
 priv fn gain_from_multiplier(mul: f64) -> f32 {
     std.num.clamp(bobs.ctl.decibels_from_multiplier(mul), bobs.doc.MIN_GAIN_DB.to_f64(), bobs.doc.MAX_GAIN_DB.to_f64()).to_f32()
 }
 
-priv fn set_strip(mut state: bobs.shell.ShellState, source: bobs.base.SourceId, gain_db: Option<f32>, muted: Option<bool>) {
+priv fn set_strip(mut state: bobs.shell.ShellState, source: bobs.base.SourceId, gain_db: Option<f32>, muted: Option<bool>) -> bool {
     let .Some(index) = state.doc.strip_index(source) else {
-        return
+        return false
     }
     let gain = gain_db ?? state.doc.audio_strips[index].gain_db
     let silenced = muted ?? state.doc.audio_strips[index].muted
     let tracks = state.doc.audio_strips[index].tracks
     let sync_ns = state.doc.audio_strips[index].sync_ns
-    try {
-        let _ = state.doc.apply(bobs.doc.Cmd.SetStrip { source, gain_db: gain, muted: silenced, tracks, sync_ns })?
-    } catch {
-        bobs.doc.Rejected { why } => state.status_notice = why
+    if (try state.doc.apply(bobs.doc.Cmd.SetStrip { source, gain_db: gain, muted: silenced, tracks, sync_ns })) is .Err(refused) {
+        state.status_notice = refused.why
+        return false
     }
+    true
 }
 
 priv fn filter_id(doc: bobs.doc.Document, source: bobs.base.SourceId, name: str) -> Option<bobs.base.FilterId> {
@@ -385,37 +389,6 @@ priv fn filter_id(doc: bobs.doc.Document, source: bobs.base.SourceId, name: str)
         }
     }
     .None
-}
-
-priv fn set_filter_enabled(mut state: bobs.shell.ShellState, filter: bobs.base.FilterId, enabled: bool) {
-    let wanted = false
-    for candidate in state.doc.filters {
-        if candidate.id == filter && candidate.enabled != enabled {
-            wanted = true
-        }
-    }
-    if wanted {
-        update(mut state, bobs.shell.ShellMsg.ToggleFilter { filter })
-    }
-}
-
-priv fn apply_filter_action(mut state: bobs.shell.ShellState, action: bobs.ctl.FilterAction) {
-    let .Input(source) = action.owner else {
-        return
-    }
-    if action.change is .SetEnabled { name, enabled } {
-        if filter_id(state.doc, source, name) is .Some(filter) {
-            set_filter_enabled(mut state, filter, enabled)
-        }
-    }
-}
-
-priv fn apply_item_action(mut state: bobs.shell.ShellState, action: bobs.ctl.ItemAction) {
-    match action {
-        .SetTransform { item, transform, .. } => set_item_transform(mut state, item, transform)
-        .SetLocked { item, locked, .. } => set_item_locked(mut state, item, locked)
-        _ => {}
-    }
 }
 
 priv fn request_for_output(action: bobs.ctl.OutputAction) -> Option<OutputRequest> {
@@ -429,33 +402,6 @@ priv fn request_for_output(action: bobs.ctl.OutputAction) -> Option<OutputReques
         .SplitRecordFile => .Some(OutputRequest.SplitRecord)
         .CreateRecordChapter { name } => .Some(OutputRequest.Chapter { name: name.clone() })
         _ => .None
-    }
-}
-
-pub fn apply_action(mut state: bobs.shell.ShellState, action: bobs.ctl.Action, mut requests: Vec<OutputRequest>) {
-    match action {
-        .SetProgramScene { scene } => switch_program(mut state, scene)
-        .SetSceneItemEnabled { item, enabled, .. } => set_item_visible(mut state, item, enabled)
-        .SetInputMute { input, muted } => set_strip(mut state, input, .None, .Some(muted))
-        .SetInputVolume { input, mul } => set_strip(mut state, input, .Some(gain_from_multiplier(mul)), .None)
-        .StartRecord => requests.push(.StartRecord)
-        .StopRecord => requests.push(.StopRecord)
-        .StartStream => requests.push(.StartStream)
-        .StopStream => requests.push(.StopStream)
-        .SaveReplayBuffer => requests.push(.SaveReplay)
-        .SetStudioMode { enabled } => {
-            if state.studio_mode != enabled {
-                update(mut state, bobs.shell.ShellMsg.ToggleStudioMode)
-            }
-        }
-        .Filter(filter) => apply_filter_action(mut state, filter)
-        .Item(item) => apply_item_action(mut state, item)
-        .Output(output) => {
-            if request_for_output(output) is .Some(request) {
-                requests.push(request)
-            }
-        }
-        _ => {}
     }
 }
 
@@ -509,12 +455,12 @@ pub fn apply_script_command(mut state: bobs.shell.ShellState, command: bobs.scri
         }
         .SetSourceMuted { source, muted } => {
             if source_named(state.doc, source) is .Some(id) {
-                set_strip(mut state, id, .None, .Some(muted))
+                let _ = set_strip(mut state, id, .None, .Some(muted))
             }
         }
         .SetSourceVolume { source, volume } => {
             if source_named(state.doc, source) is .Some(id) {
-                set_strip(mut state, id, .Some(gain_from_multiplier(volume)), .None)
+                let _ = set_strip(mut state, id, .Some(gain_from_multiplier(volume)), .None)
             }
         }
         .SetSceneItemVisible { scene, source, visible } => {
@@ -619,6 +565,7 @@ pub linear struct ControlRuntime {
     servers: Vec<bobs.net.WsServer>
     mirror: bobs.ctl.State
     mirrored_rev: u64
+    mirrored_edits: u64
     pub progress: OutputProgress
     virtual_cam_driver: bool
     scripts: Vec<bobs.script.ScriptManager>
@@ -677,6 +624,7 @@ pub fn ControlRuntime.new(doc: bobs.doc.Document, policy: bobs.studio.SafeModePo
         servers: Vec.new_linear<bobs.net.WsServer>()
         mirror: control_state(doc)
         mirrored_rev: doc.rev
+        mirrored_edits: 0u64
         progress: OutputProgress {}
         virtual_cam_driver: false
         scripts: []
@@ -721,7 +669,7 @@ pub fn ControlRuntime.is_live(control: ControlRuntime) -> bool {
 }
 
 pub fn ControlRuntime.listen(mut control: ControlRuntime, port: u16, password: Option<str>) needs { std.sys.Net } fails { OutputError } {
-    match try bobs.net.WsServer.listen(port, password, bobs.net.WsServerOptions {}) {
+    match try bobs.net.WsServer.listen(port, password, bobs.net.WsServerOptions { max_backlog_bytes: MAX_WS_BACKLOG_BYTES }) {
         .Ok(server) => control.servers.push_linear(move server)
         .Err(refused) => fail output_error("WebSocket server could not start: $refused")
     }
@@ -863,17 +811,18 @@ pub fn ControlRuntime.set_virtual_cam_driver(mut control: ControlRuntime, presen
     control.mirror_stale = true
 }
 
-priv fn ControlRuntime.refresh(mut control: ControlRuntime, doc: bobs.doc.Document, flags: OutputFlags, replay_available: bool) {
-    if !control.mirror_stale && doc.rev == control.mirrored_rev && flags == shown_flags(control.mirror) && replay_available == control.mirror.replay_buffer_available {
+priv fn ControlRuntime.refresh(mut control: ControlRuntime, desktop: Desktop, store: SettingsStore, rules: HostRules, flags: OutputFlags) needs { std.sys.Fs } {
+    let doc = desktop.shell.doc
+    if !control.mirror_stale && doc.rev == control.mirrored_rev && desktop.edits == control.mirrored_edits && flags == shown_flags(control.mirror) {
         return
     }
-    let next = control_state(doc)
+    let next = host_state(desktop.shell, store, rules)
+    carry_outputs(mut next, control.mirror)
     next.record.active = flags.recording
     next.record.paused = flags.paused
     next.stream.active = flags.streaming
     next.replay_buffer_active = flags.replaying
     next.virtual_cam_active = flags.virtual_cam
-    next.replay_buffer_available = replay_available
     next.virtual_cam_available = control.virtual_cam_driver
     next.record_file_splitting = flags.splittable
     next.record_chapters = flags.chaptered
@@ -890,6 +839,7 @@ priv fn ControlRuntime.refresh(mut control: ControlRuntime, doc: bobs.doc.Docume
     }
     control.mirror = move next
     control.mirrored_rev = doc.rev
+    control.mirrored_edits = desktop.edits
     control.mirror_stale = false
 }
 
@@ -948,24 +898,21 @@ priv fn ControlRuntime.announce_saved_replay(mut control: ControlRuntime) {
     }
 }
 
-pub fn ControlRuntime.poll_with_title(mut control: ControlRuntime, mut state: bobs.shell.ShellState, flags: OutputFlags, elapsed_ms: u64, active_window: str) -> Vec<OutputRequest> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
+pub fn ControlRuntime.poll(mut control: ControlRuntime, mut desktop: Desktop, mut store: SettingsStore, rules: HostRules, flags: OutputFlags, elapsed_ms: u64, active_window: str, run_output: (mut Desktop, OutputRequest) -> Result<OutputDone, OutputError>, take_shot: (mut Desktop, bobs.compose.ProjectorView, u32, u32) -> Result<Vec<u8>, ShotError>) -> Vec<OutputRequest> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let requests: Vec<OutputRequest> = []
-    control.refresh(state.doc, flags, state.profile.replay_seconds > 0u32)
+    control.refresh(desktop, store, rules, flags)
     control.observe_outputs(flags)
     mirror_progress(mut control.mirror, control.progress)
     control.announce_saved_replay()
     if !control.servers.is_empty() {
-        let actions = control.servers[0u64].poll_once(mut control.mirror)
+        let actions = control.servers[0u64].poll_with(mut control.mirror, { mut mirror, action => try perform_action(mut mirror, mut desktop, mut store, rules, action, run_output, take_shot) })
         if !actions.is_empty() {
             control.mirror_stale = true
         }
-        for action in actions {
-            apply_action(mut state, action, mut requests)
-        }
     }
-    let state_changed = control.engine_stale || control.engine_rev != state.doc.rev || control.engine_flags != flags
+    let state_changed = control.engine_stale || control.engine_rev != desktop.shell.doc.rev || control.engine_flags != flags
     if state_changed && (!control.loaded.is_empty() || !control.py_loaded.is_empty()) {
-        let snapshot = script_engine_state(state, flags)
+        let snapshot = script_engine_state(desktop.shell, flags)
         if !control.loaded.is_empty() {
             control.scripts[0u64].set_engine_state(snapshot.clone())
         }
@@ -973,7 +920,7 @@ pub fn ControlRuntime.poll_with_title(mut control: ControlRuntime, mut state: bo
             control.py_scripts[0u64].set_engine(snapshot)
         }
         control.engine_stale = false
-        control.engine_rev = state.doc.rev
+        control.engine_rev = desktop.shell.doc.rev
         control.engine_flags = flags
     }
     if !control.loaded.is_empty() {
@@ -985,7 +932,7 @@ pub fn ControlRuntime.poll_with_title(mut control: ControlRuntime, mut state: bo
         }
         control.scripts[0u64].tick(elapsed_ms)
         for command in control.scripts[0u64].drain_commands() {
-            apply_script_command(mut state, command, mut requests)
+            apply_script_command(mut desktop.shell, command, mut requests)
             control.engine_stale = true
         }
         control.surface_script_logs()
@@ -997,7 +944,7 @@ pub fn ControlRuntime.poll_with_title(mut control: ControlRuntime, mut state: bo
             }
         }
         for command in control.py_scripts[0u64].drain_commands() {
-            apply_script_command(mut state, command, mut requests)
+            apply_script_command(mut desktop.shell, command, mut requests)
             control.engine_stale = true
         }
         control.surface_py_logs()
@@ -1014,8 +961,8 @@ pub fn ControlRuntime.poll_with_title(mut control: ControlRuntime, mut state: bo
             })
         }
     }
-    if control.switcher.tick(elapsed_ms, active_window, state.doc.program_scene) is .Some(scene) {
-        switch_program(mut state, scene)
+    if control.switcher.tick(elapsed_ms, active_window, desktop.shell.doc.program_scene) is .Some(scene) {
+        switch_program(mut desktop.shell, scene)
     }
     let due = control.timer.tick(elapsed_ms)
     if due.stop_stream {
@@ -1025,10 +972,6 @@ pub fn ControlRuntime.poll_with_title(mut control: ControlRuntime, mut state: bo
         requests.push(.StopRecord)
     }
     requests
-}
-
-pub fn ControlRuntime.poll(mut control: ControlRuntime, mut state: bobs.shell.ShellState, flags: OutputFlags, elapsed_ms: u64) -> Vec<OutputRequest> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
-    control.poll_with_title(mut state, flags, elapsed_ms, "")
 }
 
 pub fn ControlRuntime.close(move control: ControlRuntime) needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
@@ -1488,48 +1431,6 @@ priv fn crc_table() -> Vec<u32> {
         table.push(value)
     }
     table
-}
-
-pub struct ColorShot {
-    pub source: str
-    pub png: Vec<u8>
-}
-
-priv fn shot_side(wanted: f32, canvas: u32) -> u32 {
-    if !(wanted > 0.0f32) {
-        return std.num.min(canvas, MAX_SCREENSHOT_SIDE)
-    }
-    std.f32.min(wanted, MAX_SCREENSHOT_SIDE.to_f32()).to_u32()
-}
-
-pub fn color_source_screenshot(doc: bobs.doc.Document) -> Option<ColorShot> {
-    let width = 0u32
-    let height = 0u32
-    let rgba = 0u32
-    let name = ""
-    for item in doc.items {
-        if item.scene != doc.program_scene || !item.visible {
-            continue
-        }
-        for source in doc.sources {
-            if source.id == item.source && source.kind is .Color { rgba: color } {
-                rgba = color
-                name = source.name.clone()
-                width = shot_side(item.source_w, doc.canvas_w)
-                height = shot_side(item.source_h, doc.canvas_h)
-            }
-        }
-    }
-    if width == 0u32 || height == 0u32 {
-        return .None
-    }
-    let pixel: [u8; 4] = [(rgba >> 24u32).to_u8(), ((rgba >> 16u32) & 255u32).to_u8(), ((rgba >> 8u32) & 255u32).to_u8(), (rgba & 255u32).to_u8()]
-    let bytes = width.to_u64() * height.to_u64() * 4u64
-    let pixels: Vec<u8> = Vec.with_capacity(bytes)
-    for index in 0u64..bytes {
-        pixels.push(pixel[index % 4u64])
-    }
-    .Some(ColorShot { source: name, png: encode_rgba_png(width, height, pixels.view_of()) })
 }
 
 fn crc32(data: [u8]) -> u32 {

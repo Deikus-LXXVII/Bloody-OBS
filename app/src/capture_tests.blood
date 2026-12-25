@@ -1,0 +1,144 @@
+namespace bobs.app;
+
+struct Picture {
+    width: u32
+    height: u32
+    pixels: Vec<u8>
+}
+
+fn decode_stored_png(png: [u8]) -> Picture needs { std.test.Asserts } {
+    assert png.len() > 57u64
+    assert png[0u64] == 0x89u8 && png[1u64] == 'P' && png[2u64] == 'N' && png[3u64] == 'G'
+    let width = big_endian(png, 16u64)
+    let height = big_endian(png, 20u64)
+    let compressed_bytes = big_endian(png, 33u64).to_u64()
+    let at: u64 = 43u64
+    let filtered = std.bytes.Bytes.new()
+    loop {
+        let last = png[at] == 1u8
+        let size = png[at + 1u64].to_u64() + png[at + 2u64].to_u64() * 256u64
+        filtered.push_bytes(png[at + 5u64..at + 5u64 + size])
+        at += 5u64 + size
+        if last {
+            break
+        }
+    }
+    assert at + 4u64 == 41u64 + compressed_bytes
+    let row = width.to_u64() * 4u64
+    let pixels: Vec<u8> = []
+    for line in 0u64..height.to_u64() {
+        assert filtered.view_of()[line * (row + 1u64)] == 0u8
+        for byte in filtered.view_of()[line * (row + 1u64) + 1u64..(line + 1u64) * (row + 1u64)] {
+            pixels.push(byte)
+        }
+    }
+    Picture { width, height, pixels }
+}
+
+fn Picture.at(picture: Picture, x: u32, y: u32) -> [u8; 4] {
+    let start = (y.to_u64() * picture.width.to_u64() + x.to_u64()) * 4u64
+    [picture.pixels[start], picture.pixels[start + 1u64], picture.pixels[start + 2u64], picture.pixels[start + 3u64]]
+}
+
+fn close_to(found: [u8; 4], wanted: [u8; 4]) -> bool {
+    for channel in 0u64..4u64 {
+        let high = std.num.max(found[channel], wanted[channel])
+        let low = std.num.min(found[channel], wanted[channel])
+        if high - low > 2u8 {
+            return false
+        }
+    }
+    true
+}
+
+test "missing sides follow the picture shape and explicit sides win" {
+    let natural = ShotSize { width: 1920u32, height: 1080u32 }
+    assert requested_size(natural, 0u32, 0u32) == natural
+    assert requested_size(natural, 640u32, 0u32) == ShotSize { width: 640u32, height: 360u32 }
+    assert requested_size(natural, 0u32, 540u32) == ShotSize { width: 960u32, height: 540u32 }
+    assert requested_size(natural, 100u32, 100u32) == ShotSize { width: 100u32, height: 100u32 }
+    assert requested_size(ShotSize { width: 4096u32, height: 8u32 }, 8u32, 0u32) == ShotSize { width: 8u32, height: 1u32 }
+}
+
+test "scaling keeps flat colors, averages fine detail and is exact at the same size" {
+    let flat: Vec<u8> = []
+    let checker: Vec<u8> = []
+    for y in 0u32..9u32 {
+        for x in 0u32..12u32 {
+            for channel in 0u32..4u32 {
+                flat.push((40u32 * (channel + 1u32)).to_u8())
+                checker.push(if (x + y) % 2u32 == 0u32 { 200u8 } else { 100u8 })
+            }
+        }
+    }
+    let from = ShotSize { width: 12u32, height: 9u32 }
+    assert same_bytes(scale_rgba(checker, from, from), checker)
+    for to in [ShotSize { width: 5u32, height: 4u32 }, ShotSize { width: 31u32, height: 2u32 }, ShotSize { width: 1u32, height: 1u32 }] {
+        let scaled = scale_rgba(flat, from, to)
+        assert scaled.len() == to.width.to_u64() * to.height.to_u64() * 4u64
+        for index in 0u64..scaled.len() {
+            assert scaled[index] == (40u64 * (index % 4u64 + 1u64)).to_u8()
+        }
+    }
+    for value in scale_rgba(checker, from, ShotSize { width: 3u32, height: 3u32 }) {
+        assert value > 140u8 && value < 160u8
+    }
+}
+
+test "straight alpha comes back from premultiplied pixels" {
+    let pixels: Vec<u8> = [64u8, 32u8, 0u8, 128u8, 10u8, 20u8, 30u8, 255u8, 5u8, 6u8, 7u8, 0u8, 200u8, 1u8, 1u8, 100u8]
+    unpremultiply_rgba(mut pixels)
+    assert pixels == [128u8, 64u8, 0u8, 128u8, 10u8, 20u8, 30u8, 255u8, 5u8, 6u8, 7u8, 0u8, 255u8, 3u8, 3u8, 100u8]
+}
+
+test "a screenshot never replaces a file that is not a PNG" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-shot-")?
+        defer folder.close_quiet()
+        let notes = folder.join("notes.txt")?
+        std.sys.Fs.write_atomic(notes, std.bytes.of_str("keep me"))?
+        let png = encode_rgba_png(1u32, 1u32, [1u8, 2u8, 3u8, 255u8])
+        assert (try write_png(notes, png)).is_err()
+        assert std.sys.Fs.read_text(notes)? == "keep me"
+        assert (try write_png(folder.path(), png)).is_err()
+        assert (try write_png(folder.join("absent/shot.png")?, png)).is_err()
+        let shot = folder.join("shot.png")?
+        write_png(shot, png)?
+        write_png(shot, png)?
+        assert same_bytes(std.sys.Fs.read(shot)?, png)
+    }
+}
+
+test "the live GPU renders scenes and sources into decodable screenshots" {
+    provide { bobs.host.Sys, std.tasks.PoolTasks, std.sys.Host } {
+        assert bobs.host.Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        defer bobs.host.Sys.shutdown()
+        let folder = std.r#test.TempDir.with_prefix("bobs-gpu-")?
+        defer folder.close_quiet()
+        let still = folder.join("still.png")?
+        write_png(still, encode_rgba_png(2u32, 2u32, [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 0u8]))?
+        let os = host_os()
+        let shell = bobs.shell.ShellState.with_document(bobs.doc.Document.new(320u32, 180u32, bobs.base.Rational { num: 60u32, den: 1u32 }))
+        let scene = shell.doc.program_scene
+        let _ = shell.doc.apply(.AddSource { name: "Glass", kind: .Color { rgba: 0xc8435a80u32 } })?
+        let glass = bobs.base.SourceId { raw: shell.doc.last_created }
+        let _ = shell.doc.apply(.AddItem { scene, source: glass })?
+        let _ = shell.doc.apply(.AddSource { name: "Still", kind: .Image { path: still } })?
+        let image = bobs.base.SourceId { raw: shell.doc.last_created }
+        provide { bobs.host.Live } {
+            let program = render_scene_shot(mut shell, .Program, os, false, 0u32, 0u32)?
+            let whole = decode_stored_png(program.png)
+            assert whole.width == 320u32 && whole.height == 180u32
+            assert close_to(whole.at(160u32, 90u32), [100u8, 34u8, 45u8, 255u8])
+            let source = render_scene_shot(mut shell, .Source { source: glass }, os, false, 64u32, 0u32)?
+            let see_through = decode_stored_png(source.png)
+            assert see_through.width == 64u32 && see_through.height == 36u32
+            assert close_to(see_through.at(32u32, 18u32), [200u8, 67u8, 90u8, 128u8])
+            let picture = decode_stored_png(render_scene_shot(mut shell, .Source { source: image }, os, false, 0u32, 0u32)?.png)
+            assert picture.width == 2u32 && picture.height == 2u32
+            assert close_to(picture.at(0u32, 0u32), [255u8, 0u8, 0u8, 255u8])
+            assert picture.at(1u32, 1u32)[3u64] < 3u8
+            assert bobs.port.Gfx.stats().readback_bytes == 0u64
+        }
+    }
+}
