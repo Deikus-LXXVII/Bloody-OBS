@@ -11,6 +11,15 @@ priv const DRAIN_ENCODER: u32 = 3u32
 priv const SOURCE_POLL_TICKS: u64 = 300u64
 priv const WINDOW_CANDIDATES: u64 = 8u64
 priv const WINDOW_ON_SCREEN: u32 = 1u32
+priv const AUDIO_DEVICE_KINDS: u32 = 256u32
+priv const PASS_PROBE_TEXEL: u32 = 2147483648u32
+priv const EVENT_TEXEL_PROBE: u32 = 256u32
+priv const EVENT_BUFFER: u64 = 64u64
+priv const TEXEL_TOLERANCE: u32 = 3u32
+priv const PAGE_WIDTH: u32 = 320u32
+priv const PAGE_HEIGHT: u32 = 180u32
+priv const TONE_LEVEL: f32 = 0.002
+priv const TONE_HEARD: f32 = 0.0002
 
 priv extern service WinHost {
     fn effect(desc: bobs.hostabi.BhEffectDesc, code: [u8]) -> u64 = "bh_gfx_effect";
@@ -106,7 +115,7 @@ priv struct WinEncoded {
     pub last_pts_ns: i64
 }
 
-priv fn win_starts_with_parameter_set(bytes: [u8], size: u64) -> bool {
+priv fn win_starts_with_h264_parameters(bytes: [u8], size: u64) -> bool {
     for i in 0u64..size {
         if i + 4u64 > size {
             return false
@@ -124,25 +133,78 @@ priv fn win_starts_with_parameter_set(bytes: [u8], size: u64) -> bool {
     false
 }
 
-priv fn win_starts_with_sequence_header(bytes: [u8], size: u64) -> bool {
-    let at = 0u64
-    loop (scanning: bool = true) {
-        if !scanning || at + 2u64 > size {
+priv fn win_starts_with_hevc_parameters(bytes: [u8], size: u64) -> bool {
+    let video_parameters = false
+    for i in 0u64..size {
+        if i + 5u64 > size {
             return false
         }
-        let header = bytes[at]
-        let kind = (header / 8u8) % 16u8
-        if kind == 1u8 {
-            return true
+        if bytes[i] == 0u8 && bytes[i + 1u64] == 0u8 && bytes[i + 2u64] == 1u8 {
+            let kind = (bytes[i + 3u64] / 2u8) % 64u8
+            if kind == 32u8 {
+                video_parameters = true
+            }
+            if kind == 33u8 {
+                return video_parameters
+            }
+            if kind < 32u8 {
+                return false
+            }
         }
-        let payload = bytes[at + 1u64]
-        if kind != 2u8 || payload >= 128u8 {
-            return false
-        }
-        at = at + 2u64 + payload.to_u64()
-        continue(true)
     }
     false
+}
+
+priv fn win_starts_with_sequence_header(bytes: [u8], size: u64) -> bool {
+    let at = 0u64
+    while at < size {
+        let header = bytes[at]
+        if header >= 128u8 {
+            return false
+        }
+        let kind = (header / 8u8) % 16u8
+        let has_extension = (header / 4u8) % 2u8 == 1u8
+        let has_size = (header / 2u8) % 2u8 == 1u8
+        at = at + if has_extension { 2u64 } else { 1u64 }
+        let payload = 0u64
+        let scale = 1u64
+        let terminated = !has_size
+        for _ in 0u64..8u64 {
+            if !terminated {
+                if at >= size {
+                    return false
+                }
+                let part = bytes[at]
+                payload = payload + (part % 128u8).to_u64() * scale
+                scale = scale * 128u64
+                terminated = part < 128u8
+                at = at + 1u64
+            }
+        }
+        if !terminated || at > size || payload > size - at {
+            return false
+        }
+        if kind == 1u8 {
+            return !has_size || payload > 0u64
+        }
+        if !has_size || kind != 2u8 {
+            return false
+        }
+        at = at + payload
+    }
+    false
+}
+
+priv fn win_starts_decodable(codec: u32, bytes: [u8], size: u64) -> bool {
+    if codec == bobs.hostabi.CODEC_AV1 {
+        win_starts_with_sequence_header(bytes, size)
+    } else if codec == bobs.hostabi.CODEC_HEVC {
+        win_starts_with_hevc_parameters(bytes, size)
+    } else if codec == bobs.hostabi.CODEC_H264 {
+        win_starts_with_h264_parameters(bytes, size)
+    } else {
+        true
+    }
 }
 
 priv fn win_collect(queue: u32, encoder: u64, codec: u32, mut total: WinEncoded) needs { bobs.port.Packets } {
@@ -171,13 +233,7 @@ priv fn win_collect(queue: u32, encoder: u64, codec: u32, mut total: WinEncoded)
             assert head.encoder == encoder
             assert head.size > 0u32
             if total.packets == 0u64 {
-                total.starts_with_parameters = if codec == bobs.hostabi.CODEC_AV1 {
-                    win_starts_with_sequence_header(bytes, head.size.to_u64())
-                } else if codec == bobs.hostabi.CODEC_H264 {
-                    win_starts_with_parameter_set(bytes, head.size.to_u64())
-                } else {
-                    true
-                }
+                total.starts_with_parameters = win_starts_decodable(codec, bytes, head.size.to_u64())
             } else if head.pts_ns <= total.last_pts_ns {
                 total.ordered = false
             }
@@ -342,12 +398,38 @@ priv fn win_audio_pipeline() needs { bobs.port.Encoders, bobs.port.Packets } fai
     bobs.port.Encoders.close(encoder)
 }
 
-priv fn win_optional_devices() needs { bobs.port.AudioIo, bobs.port.Preview, bobs.port.Web } {
+test "windows parses AV1 and HEVC parameter headers strictly" {
+    let delimited: [u8] = [18u8, 0u8, 10u8, 2u8, 1u8, 1u8]
+    assert win_starts_with_sequence_header(delimited, 6u64)
+    let extended: [u8] = [22u8, 0u8, 0u8, 14u8, 0u8, 129u8, 0u8, 9u8]
+    assert win_starts_with_sequence_header(extended, 8u64)
+    let cut_extension: [u8] = [14u8]
+    assert !win_starts_with_sequence_header(cut_extension, 1u64)
+    let unterminated: [u8] = [10u8, 128u8, 128u8]
+    assert !win_starts_with_sequence_header(unterminated, 3u64)
+    let oversized: [u8] = [10u8, 9u8, 1u8]
+    assert !win_starts_with_sequence_header(oversized, 3u64)
+    let frame_first: [u8] = [50u8, 1u8, 0u8]
+    assert !win_starts_with_sequence_header(frame_first, 3u64)
+    let hevc: [u8] = [0u8, 0u8, 1u8, 70u8, 1u8, 0u8, 0u8, 1u8, 64u8, 1u8, 0u8, 0u8, 1u8, 66u8, 1u8]
+    assert win_starts_with_hevc_parameters(hevc, 15u64)
+    let slice_first: [u8] = [0u8, 0u8, 1u8, 38u8, 1u8, 0u8, 0u8, 1u8, 66u8, 1u8]
+    assert !win_starts_with_hevc_parameters(slice_first, 10u64)
+}
+
+priv fn win_has_render_endpoint() -> bool needs { WinHost } {
+    let devices = win_devices()
+    WinHost.enumerate(AUDIO_DEVICE_KINDS + bobs.hostabi.AUDIO_RENDER, mut devices) > 0u64
+}
+
+priv fn win_optional_devices(desktop: bool) needs { WinHost, bobs.port.AudioIo, bobs.port.Preview, bobs.port.Web } {
     let loopback = bobs.hostabi.BhAudioDesc { kind: bobs.hostabi.AUDIO_LOOPBACK, rate: 48000u32, channels: 2u32, quantum: 480u32, app: 0u64 }
     let default_device: Vec<u8> = []
     match try bobs.port.AudioIo.open(loopback, default_device) {
         .Ok(port) => bobs.port.AudioIo.close(port)
-        .Err(_) => {}
+        .Err(_) => {
+            assert !(desktop && win_has_render_endpoint())
+        }
     }
     let without_window = try bobs.port.Preview.open(0u64, bobs.hostabi.BhRect { x: 0i32, y: 0i32, w: 640u32, h: 360u32 })
     assert without_window.is_err()
@@ -356,7 +438,7 @@ priv fn win_optional_devices() needs { bobs.port.AudioIo, bobs.port.Preview, bob
 }
 
 test "windows composites on the GPU and encodes in hardware without readback" {
-    provide { Sys, Live } {
+    provide { Sys, Live, WinHost } {
         let init_cfg = bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }
         assert Sys.init(init_cfg) == 1u32
         let caps = win_caps()
@@ -367,8 +449,11 @@ test "windows composites on the GPU and encodes in hardware without readback" {
             if (caps.features / (1u64 << bobs.hostabi.CODEC_AV1.to_u64())) % 2u64 == 1u64 {
                 win_video_pipeline(bobs.hostabi.CODEC_AV1, nvenc_present, desktop)?
             }
+            if (caps.features / (1u64 << bobs.hostabi.CODEC_HEVC.to_u64())) % 2u64 == 1u64 {
+                win_video_pipeline(bobs.hostabi.CODEC_HEVC, nvenc_present, desktop)?
+            }
             win_audio_pipeline()?
-            win_optional_devices()
+            win_optional_devices(desktop)
         }
         Sys.shutdown()
     }
@@ -381,21 +466,14 @@ priv fn win_f32_one(mut bytes: Vec<u8>) {
     bytes.push(63u8)
 }
 
-priv fn win_effect_frame(target: u64, image: u64, effect: u32) -> bool needs { bobs.port.Gfx } {
-    let item = win_item(image, 1.0, 1.0, 0.0, 0.0, 0.5)
-    item.effect = effect
-    item.uniform_len = 16u32
+priv fn win_submit_one(item: bobs.hostabi.BhDrawItem, pass: bobs.hostabi.BhTargetPass, uniforms: [u8]) -> bool needs { bobs.port.Gfx } {
     let items: Vec<bobs.hostabi.BhDrawItem> = [item]
-    let passes: Vec<bobs.hostabi.BhTargetPass> = [win_pass(target, 0u64, 0u32, 1u32, bobs.hostabi.CONVERT_NONE, 0u32)]
-    let uniforms: Vec<u8> = []
-    for _ in 0u64..4u64 {
-        win_f32_one(mut uniforms)
-    }
+    let passes: Vec<bobs.hostabi.BhTargetPass> = [pass]
     let head = bobs.hostabi.BhFramePlanHead {
         abi: bobs.hostabi.ABI_VERSION,
         pass_count: 1u32,
         item_count: 1u32,
-        uniform_bytes: 16u32,
+        uniform_bytes: uniforms.len().to_u32(),
         tick_index: 0u64,
         deadline_ns: 0u64
     }
@@ -405,7 +483,82 @@ priv fn win_effect_frame(target: u64, image: u64, effect: u32) -> bool needs { b
     }
 }
 
-test "windows compiles and runs a custom HLSL effect" {
+priv fn win_effect_item(image: u64, effect: u32) -> bobs.hostabi.BhDrawItem {
+    let item = win_item(image, 1.0, 1.0, 0.0, 0.0, 1.0)
+    item.effect = effect
+    item.uniform_len = 16u32
+    item
+}
+
+priv fn win_tint_uniforms() -> Vec<u8> {
+    let uniforms: Vec<u8> = []
+    for _ in 0u64..4u64 {
+        win_f32_one(mut uniforms)
+    }
+    uniforms
+}
+
+priv fn win_events() -> Vec<bobs.hostabi.BhEvent> {
+    let events: Vec<bobs.hostabi.BhEvent> = []
+    for _ in 0u64..EVENT_BUFFER {
+        events.push(bobs.hostabi.BhEvent { kind: 0u32, code: 0u32, subject: 0u64, a: 0u64, b: 0u64, t_ns: 0u64 })
+    }
+    events
+}
+
+@derive(Copy)
+priv struct WinTexel {
+    pub red: u32
+    pub green: u32
+    pub blue: u32
+}
+
+priv fn win_probe_texel(target: u64, item: bobs.hostabi.BhDrawItem, uniforms: [u8], x: u32, y: u32) -> Option<WinTexel> needs { bobs.port.Gfx, bobs.port.Events } {
+    let pass = win_pass(target, 0u64, 0u32, 1u32, bobs.hostabi.CONVERT_NONE, PASS_PROBE_TEXEL)
+    pass.reserved = x + y * 65536u32
+    let events = win_events()
+    let _ = bobs.port.Events.poll(mut events)
+    if !win_submit_one(item, pass, uniforms) {
+        return .None
+    }
+    let count = bobs.port.Events.poll(mut events)
+    let found: Option<WinTexel> = .None
+    for i in 0u64..count {
+        let event = events[i]
+        if event.kind == EVENT_TEXEL_PROBE && event.subject == target {
+            found = .Some(WinTexel {
+                red: (event.a % 256u64).to_u32(),
+                green: ((event.a / 256u64) % 256u64).to_u32(),
+                blue: ((event.a / 65536u64) % 256u64).to_u32()
+            })
+        }
+    }
+    found
+}
+
+priv fn win_near(actual: u32, expected: u32) -> bool {
+    actual <= expected + TEXEL_TOLERANCE && expected <= actual + TEXEL_TOLERANCE
+}
+
+priv fn win_shows(texel: Option<WinTexel>, red: u32, green: u32, blue: u32) -> bool {
+    match texel {
+        .Some(seen) => win_near(seen.red, red) && win_near(seen.green, green) && win_near(seen.blue, blue)
+        .None => false
+    }
+}
+
+priv fn win_boundary_effect(description: bobs.hostabi.BhEffectDesc) -> u64 needs { WinHost } {
+    let source: Vec<u8> = []
+    source.push_str(r"Texture2D aux : register(t1);
+SamplerState aux_sampler : register(s1);
+float4 effect_fs(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    return aux.Sample(aux_sampler, float2(32.0 / 256.0, 8.5 / 256.0));
+}
+")
+    WinHost.effect(description, source)
+}
+
+test "windows compiles a custom HLSL effect and draws its exact pixels" {
     provide { Sys, Live, WinHost } {
         assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
         if win_caps().os == WINDOWS_OS {
@@ -434,9 +587,31 @@ float4 effect_fs(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Targ
             let target = bobs.port.Gfx.create_target(
                 bobs.hostabi.BhTargetDesc { kind: bobs.hostabi.TARGET_CANVAS, format: 0u32, w: IMAGE_SIDE, h: IMAGE_SIDE, color: 0u32, flags: 0u32, owner: 0u64 }
             )?
-            assert win_effect_frame(target.raw, image.raw, effect.to_u32())
+            let uniforms = win_tint_uniforms()
+            let item = win_effect_item(image.raw, effect.to_u32())
+            assert win_shows(win_probe_texel(target.raw, item, uniforms, 8u32, 8u32), 20u32, 26u32, 37u32)
+            assert win_shows(win_probe_texel(target.raw, item, uniforms, 40u32, 8u32), 100u32, 211u32, 195u32)
+            let plain = win_item(image.raw, 1.0, 1.0, 0.0, 0.0, 1.0)
+            assert win_shows(win_probe_texel(target.raw, plain, uniforms, 40u32, 8u32), 155u32, 44u32, 60u32)
+            assert bobs.port.Gfx.stats().readback_bytes == 12u64
+            let outside = item
+            outside.uniform_off = 8u32
+            assert !win_submit_one(outside, win_pass(target.raw, 0u64, 0u32, 1u32, bobs.hostabi.CONVERT_NONE, 0u32), uniforms)
+
+            let two_textures = bobs.hostabi.BhEffectDesc { format: 0u32, uniform_bytes: 0u32, textures: 2u32, flags: 0u32, source_hash: 2u64 }
+            let boundary = win_boundary_effect(two_textures)
+            assert boundary != 0u64
+            let sampled = win_effect_item(image.raw, boundary.to_u32())
+            sampled.aux_texture = image.raw
+            sampled.uniform_len = 0u32
+            sampled.sampler = 0u32
+            assert win_shows(win_probe_texel(target.raw, sampled, uniforms, 8u32, 8u32), 155u32, 44u32, 60u32)
+            sampled.sampler = 1u32
+            assert win_shows(win_probe_texel(target.raw, sampled, uniforms, 8u32, 8u32), 195u32, 137u32, 139u32)
+            bobs.port.Gfx.release(bobs.port.Handle { raw: boundary })
+
             bobs.port.Gfx.release(bobs.port.Handle { raw: effect })
-            assert !win_effect_frame(target.raw, image.raw, effect.to_u32())
+            assert !win_submit_one(item, win_pass(target.raw, 0u64, 0u32, 1u32, bobs.hostabi.CONVERT_NONE, 0u32), uniforms)
             bobs.port.Gfx.release(target)
             bobs.port.Gfx.release(image)
             assert bobs.port.Gfx.stats().texture_bytes == 0u64
@@ -528,40 +703,74 @@ test "windows captures windows and cameras as GPU sources" {
     }
 }
 
+priv fn win_pcm(level: f32) -> Vec<f32> {
+    let pcm: Vec<f32> = []
+    for sample in 0u64..AUDIO_CHUNK_FRAMES {
+        let value: f32 = if (sample / 48u64) % 2u64 == 0u64 { level } else { 0.0 - level }
+        pcm.push(value)
+        pcm.push(value)
+    }
+    pcm
+}
+
+priv fn win_tap_hears_tone(render: bobs.port.Handle, tap: bobs.port.Handle) -> bool needs { bobs.port.AudioIo, bobs.port.Clock } fails { bobs.port.HostError } {
+    let clock = bobs.port.Clock.open(bobs.base.Rational { num: 100u32, den: 1u32 })?
+    let tone = win_pcm(TONE_LEVEL)
+    let heard = false
+    let last_pts_ns = 0u64
+    for _ in 0u64..200u64 {
+        if !heard {
+            let _ = bobs.port.Clock.wait(clock)
+            let _ = bobs.port.AudioIo.write(render, tone, 0u64)
+            let pcm = win_pcm(0.0)
+            let stamp = bobs.hostabi.BhAudioStamp { pts_ns: 0u64, frames_total: 0u64, rate: 0u32, dropped: 0u32 }
+            let count = bobs.port.AudioIo.read(tap, mut pcm, mut stamp)
+            if count > 0u64 {
+                assert stamp.rate == 48000u32
+                assert stamp.pts_ns > last_pts_ns
+                last_pts_ns = stamp.pts_ns
+            }
+            for i in 0u64..count {
+                if pcm[i] > TONE_HEARD {
+                    heard = true
+                }
+            }
+        }
+    }
+    bobs.port.Clock.close(clock)
+    heard
+}
+
 test "windows monitors audio and taps a single application" {
-    provide { Sys, Live } {
+    provide { Sys, Live, WinHost } {
         assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
         if win_caps().os == WINDOWS_OS {
+            let audible = win_has_desktop() && win_has_render_endpoint()
             let default_device: Vec<u8> = []
-            let silence: Vec<f32> = []
-            for _ in 0u64..AUDIO_CHUNK_FRAMES * 2u64 {
-                silence.push(0.0)
-            }
-            let render = bobs.hostabi.BhAudioDesc { kind: bobs.hostabi.AUDIO_RENDER, rate: 48000u32, channels: 2u32, quantum: 480u32, app: 0u64 }
-            match try bobs.port.AudioIo.open(render, default_device) {
-                .Ok(port) => {
-                    assert bobs.port.AudioIo.write(port, silence, 0u64) == silence.len()
-                    let pcm: Vec<f32> = []
-                    for _ in 0u64..64u64 {
-                        pcm.push(0.0)
-                    }
-                    let stamp = bobs.hostabi.BhAudioStamp { pts_ns: 0u64, frames_total: 0u64, rate: 0u32, dropped: 0u32 }
-                    assert bobs.port.AudioIo.read(port, mut pcm, mut stamp) == 0u64
-                    bobs.port.AudioIo.close(port)
-                    assert bobs.port.AudioIo.write(port, silence, 0u64) == 0u64
-                }
-                .Err(_) => {}
-            }
+            let silence = win_pcm(0.0)
+            let render_desc = bobs.hostabi.BhAudioDesc { kind: bobs.hostabi.AUDIO_RENDER, rate: 48000u32, channels: 2u32, quantum: 480u32, app: 0u64 }
             let nobody = bobs.hostabi.BhAudioDesc { kind: bobs.hostabi.AUDIO_APP_TAP, rate: 48000u32, channels: 2u32, quantum: 480u32, app: 0u64 }
             let refused = try bobs.port.AudioIo.open(nobody, default_device)
             assert refused.is_err()
             let myself = bobs.hostabi.BhAudioDesc { kind: bobs.hostabi.AUDIO_APP_TAP, rate: 48000u32, channels: 2u32, quantum: 480u32, app: std.os.current_pid().to_u64() }
-            match try bobs.port.AudioIo.open(myself, default_device) {
-                .Ok(port) => {
-                    assert bobs.port.AudioIo.write(port, silence, 0u64) == 0u64
-                    bobs.port.AudioIo.close(port)
+            let rendering = try bobs.port.AudioIo.open(render_desc, default_device)
+            let tapping = try bobs.port.AudioIo.open(myself, default_device)
+            assert rendering.is_ok() || !audible
+            assert tapping.is_ok() || !audible
+            if rendering is .Ok(render) {
+                assert bobs.port.AudioIo.write(render, silence, 0u64) == silence.len()
+                let pcm = win_pcm(0.0)
+                let stamp = bobs.hostabi.BhAudioStamp { pts_ns: 0u64, frames_total: 0u64, rate: 0u32, dropped: 0u32 }
+                assert bobs.port.AudioIo.read(render, mut pcm, mut stamp) == 0u64
+                if tapping is .Ok(tap) {
+                    assert bobs.port.AudioIo.write(tap, silence, 0u64) == 0u64
+                    assert win_tap_hears_tone(render, tap)? || !audible
                 }
-                .Err(_) => {}
+                bobs.port.AudioIo.close(render)
+                assert bobs.port.AudioIo.write(render, silence, 0u64) == 0u64
+            }
+            if tapping is .Ok(tap) {
+                bobs.port.AudioIo.close(tap)
             }
         }
         Sys.shutdown()
@@ -591,6 +800,49 @@ test "windows clock stops ticking at frame rate without consumers" {
     }
 }
 
+priv fn win_page_shows(source: u64, target: u64, red: u32, green: u32, blue: u32) -> bool needs { bobs.port.Sources, bobs.port.Clock, bobs.port.Gfx, bobs.port.Events } fails { bobs.port.HostError } {
+    let empty = bobs.hostabi.BhSourceFrame { source: 0u64, texture: 0u64, pts_ns: 0u64, seq: 0u64, width: 0u32, height: 0u32, format: 0u32, color: 0u32, flags: 0u32, rotation: 0u32 }
+    let frames: Vec<bobs.hostabi.BhSourceFrame> = []
+    for _ in 0u64..8u64 {
+        frames.push(empty)
+    }
+    let clock = bobs.port.Clock.open(bobs.base.Rational { num: 60u32, den: 1u32 })?
+    let shown = false
+    for _ in 0u64..SOURCE_POLL_TICKS {
+        if !shown {
+            let _ = bobs.port.Clock.wait(clock)
+            let count = bobs.port.Sources.latch(mut frames)
+            for i in 0u64..count {
+                if frames[i].source == source {
+                    let item = win_item(frames[i].texture, 1.0, 1.0, 0.0, 0.0, 1.0)
+                    shown = win_shows(win_probe_texel(target, item, [], PAGE_WIDTH / 2u32, PAGE_HEIGHT / 2u32), red, green, blue)
+                }
+            }
+        }
+    }
+    bobs.port.Clock.close(clock)
+    shown
+}
+
+priv fn win_page_alpha(source: u64) -> Option<bobs.hostabi.BhEvent> needs { bobs.port.Clock, bobs.port.Events } fails { bobs.port.HostError } {
+    let clock = bobs.port.Clock.open(bobs.base.Rational { num: 60u32, den: 1u32 })?
+    let events = win_events()
+    let found: Option<bobs.hostabi.BhEvent> = .None
+    for _ in 0u64..SOURCE_POLL_TICKS {
+        if found.is_none() {
+            let _ = bobs.port.Clock.wait(clock)
+            let count = bobs.port.Events.poll(mut events)
+            for i in 0u64..count {
+                if events[i].kind == bobs.hostabi.EV_WEB_STATE && events[i].code == bobs.hostabi.WEB_STATE_ALPHA && events[i].subject == source {
+                    found = .Some(events[i])
+                }
+            }
+        }
+    }
+    bobs.port.Clock.close(clock)
+    found
+}
+
 test "windows hosts a WebView2 page as a GPU source when it advertises Chrome" {
     provide { Sys, Live } {
         assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
@@ -603,14 +855,27 @@ test "windows hosts a WebView2 page as a GPU source when it advertises Chrome" {
             assert loaded || !win_has_desktop()
             if loaded {
                 let url: Vec<u8> = []
-                url.push_str("data:text/html,<body style='margin:0;background:rgb(200,40,60)'>bobs</body>")
-                let page = bobs.port.Web.open(bobs.hostabi.BhWebDesc { engine: bobs.hostabi.ENGINE_CHROME, w: 320u32, h: 180u32, fps: 30u32, flags: 0u32, reserved: 0u32 }, url)?
+                url.push_str("data:text/html,<body style='margin:0;height:180px;background:rgb(200,40,60)' onmousemove=\"this.style.background='rgb(20,30,220)'\"></body>")
+                let page = bobs.port.Web.open(bobs.hostabi.BhWebDesc { engine: bobs.hostabi.ENGINE_CHROME, w: PAGE_WIDTH, h: PAGE_HEIGHT, fps: 30u32, flags: 0u32, reserved: 0u32 }, url)?
+                let canvas = bobs.port.Gfx.create_target(
+                    bobs.hostabi.BhTargetDesc { kind: bobs.hostabi.TARGET_CANVAS, format: 0u32, w: PAGE_WIDTH, h: PAGE_HEIGHT, color: 0u32, flags: 0u32, owner: 0u64 }
+                )?
                 assert win_first_frame(page.raw)?
+                assert win_page_shows(page.raw, canvas.raw, 200u32, 40u32, 60u32)?
+                assert bobs.port.Web.command(page, bobs.hostabi.WEB_CMD_PROBE_ALPHA, [])
+                let opaque = win_page_alpha(page.raw)?
+                assert opaque.is_some()
+                if opaque is .Some(counted) {
+                    assert counted.a == 0u64 && counted.b == 0u64
+                }
                 let script: Vec<u8> = []
                 script.push_str("document.body.style.background='rgb(10,200,30)'")
                 assert bobs.port.Web.command(page, bobs.hostabi.WEB_CMD_EVAL_JS, script)
+                assert win_page_shows(page.raw, canvas.raw, 10u32, 200u32, 30u32)?
                 assert bobs.port.Web.input(page, bobs.hostabi.BhInput { kind: 1u32, mods: 0u32, x: 4.0, y: 4.0, dx: 0.0, dy: 0.0, key: 0u32, text_utf32: 0u32 })
+                assert win_page_shows(page.raw, canvas.raw, 20u32, 30u32, 220u32)?
                 bobs.port.Sources.close(page)
+                bobs.port.Gfx.release(canvas)
                 assert !bobs.port.Web.command(page, bobs.hostabi.WEB_CMD_RELOAD, [])
             }
         }

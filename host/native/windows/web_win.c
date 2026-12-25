@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <objbase.h>
 #include <process.h>
 #include <stdatomic.h>
@@ -9,7 +10,6 @@
 #define BH_WEB_PATH_CAP 1024
 #define BH_WEB_VIEW_SURFACES 8u
 #define BH_WEB_ENGINE_SLOTS 4u
-#define BH_WEB_RETIRED_VIEWS 16u
 
 typedef uint32_t (*BhWebEngineEntry)(const BhWebHost *host, BhWebEngine *out);
 
@@ -19,10 +19,13 @@ typedef struct BhWebView {
     uint64_t source;
     uint32_t slot;
     uint64_t audio_port;
+    uint32_t audio_rate;
+    uint32_t audio_channels;
     uint64_t sequence;
     uint64_t surfaces[BH_WEB_VIEW_SURFACES];
     uint32_t next_surface;
     DWORD opening_thread;
+    bool opening;
     bool closing;
 } BhWebView;
 
@@ -32,8 +35,6 @@ static BhWebView *g_views[BH_MAX_SOURCES];
 static CRITICAL_SECTION g_views_critical;
 static INIT_ONCE g_views_once = INIT_ONCE_STATIC_INIT;
 static SRWLOCK g_open_lock = SRWLOCK_INIT;
-static uint64_t g_retired_views[BH_WEB_ENGINE_SLOTS][BH_WEB_RETIRED_VIEWS];
-static uint32_t g_next_retired[BH_WEB_ENGINE_SLOTS];
 
 static BOOL CALLBACK bh_web_init_critical(PINIT_ONCE once, PVOID parameter, PVOID *context) {
     (void)once;
@@ -52,43 +53,40 @@ static void bh_web_unlock(void) {
     LeaveCriticalSection(&g_views_critical);
 }
 
-static bool bh_web_retired_locked(uint32_t engine, uint64_t view) {
-    for (uint32_t i = 0; i < BH_WEB_RETIRED_VIEWS; ++i) {
-        if (g_retired_views[engine][i] == view) {
-            return true;
+static BhWebView *bh_web_find_opening_locked(uint32_t engine) {
+    DWORD thread = GetCurrentThreadId();
+    for (uint32_t i = 0; i < BH_MAX_SOURCES; ++i) {
+        BhWebView *candidate = g_views[i];
+        if (candidate != NULL && candidate->engine == engine && candidate->opening && candidate->view == 0u &&
+            candidate->opening_thread == thread) {
+            return candidate;
         }
     }
-    return false;
-}
-
-static void bh_web_retire_locked(uint32_t engine, uint64_t view) {
-    g_retired_views[engine][g_next_retired[engine]] = view;
-    g_next_retired[engine] = (g_next_retired[engine] + 1u) % BH_WEB_RETIRED_VIEWS;
+    return NULL;
 }
 
 static BhWebView *bh_web_find_locked(uint32_t engine, uint64_t view) {
-    BhWebView *opening = NULL;
     for (uint32_t i = 0; i < BH_MAX_SOURCES; ++i) {
         BhWebView *candidate = g_views[i];
-        if (candidate == NULL || candidate->engine != engine) {
-            continue;
-        }
-        if (candidate->view == view) {
-            return candidate->closing ? NULL : candidate;
-        }
-        if (candidate->view == 0u && !candidate->closing) {
-            opening = candidate;
+        if (candidate != NULL && candidate->engine == engine && candidate->view == view && view != 0u) {
+            return candidate;
         }
     }
-    if (opening == NULL || (opening->opening_thread != GetCurrentThreadId() && bh_web_retired_locked(engine, view))) {
-        return NULL;
+    return bh_web_find_opening_locked(engine);
+}
+
+static void bh_web_bind_opening(uint32_t engine, uint64_t view_id) {
+    bh_web_lock();
+    BhWebView *view = bh_web_find_opening_locked(engine);
+    if (view != NULL) {
+        view->view = view_id;
     }
-    return opening;
+    bh_web_unlock();
 }
 
 static BhWebView *bh_web_find_source_locked(uint64_t source) {
     for (uint32_t i = 0; i < BH_MAX_SOURCES; ++i) {
-        if (g_views[i] != NULL && g_views[i]->source == source && g_views[i]->view != 0u && !g_views[i]->closing) {
+        if (g_views[i] != NULL && g_views[i]->source == source && g_views[i]->view != 0u) {
             return g_views[i];
         }
     }
@@ -140,8 +138,11 @@ static void bh_web_on_audio(void *context, uint64_t view_id, const float *pcm, s
     bh_web_lock();
     BhWebView *view = bh_web_find_locked((uint32_t)(uintptr_t)context, view_id);
     if (view != NULL) {
-        if (view->audio_port == 0u) {
+        if (view->audio_port == 0u || view->audio_rate != rate || view->audio_channels != channels) {
+            bh_audio_close(view->audio_port);
             view->audio_port = bh_audio_open_passive(rate, channels);
+            view->audio_rate = rate;
+            view->audio_channels = channels;
             if (view->audio_port != 0u) {
                 bh_win_event(BH_EV_WEB_AUDIO_PORT, 0u, view->source, view->audio_port);
             }
@@ -181,8 +182,21 @@ static HMODULE bh_web_load_library(const uint8_t *path, size_t len, const wchar_
     return LoadLibraryExW(wide, NULL, search);
 }
 
+static BhWebEngine bh_web_engine(uint32_t engine) {
+    bh_web_lock();
+    BhWebEngine found = g_engines[engine];
+    bh_web_unlock();
+    return found;
+}
+
+static void bh_web_install_engine(const BhWebEngine *engine) {
+    bh_web_lock();
+    g_engines[engine->engine] = *engine;
+    bh_web_unlock();
+}
+
 static uint32_t bh_web_load_servo(const uint8_t *path, size_t len) {
-    HMODULE module = bh_web_load_library(path, len, L"servo_bridge.dll");
+    HMODULE module = bh_web_load_library(path, len, L"bloody_servo_bridge.dll");
     if (module == NULL) {
         return bh_win_fail("servo_bridge load", HRESULT_FROM_WIN32(GetLastError()));
     }
@@ -200,13 +214,16 @@ static uint32_t bh_web_load_servo(const uint8_t *path, size_t len) {
         FreeLibrary(module);
         return bh_win_refuse("servo_bridge does not implement the web engine ABI");
     }
-    g_engines[BH_ENGINE_SERVO] = engine;
+    bh_web_install_engine(&engine);
     return 1u;
 }
 
-#define BH_WV2_OPEN_TIMEOUT_MS 20000u
+#define BH_WV2_OPEN_TIMEOUT_MS 32000u
 #define BH_WV2_STEP_TIMEOUT_MS 15000u
 #define BH_WV2_CLOSE_TIMEOUT_MS 5000u
+#define BH_WV2_SHUTDOWN_TIMEOUT_MS 10000u
+#define BH_WV2_QUEUE_TIMEOUT_MS 1000u
+#define BH_ASYNC_STATUS_STARTED 0
 #define BH_WV2_DEFAULT_FPS 30u
 #define BH_WV2_MAX_FPS 60u
 #define BH_WV2_COMMAND_MESSAGE (WM_APP + 1u)
@@ -228,7 +245,9 @@ static uint32_t bh_web_load_servo(const uint8_t *path, size_t len) {
 #define BH_SLOT_CONTROLLER3_PUT_BOUNDS_MODE 35u
 #define BH_SLOT_WEBVIEW_NAVIGATE 5u
 #define BH_SLOT_WEBVIEW_ADD_NAVIGATION_COMPLETED 15u
+#define BH_SLOT_WEBVIEW_REMOVE_NAVIGATION_COMPLETED 16u
 #define BH_SLOT_WEBVIEW_ADD_PROCESS_FAILED 25u
+#define BH_SLOT_WEBVIEW_REMOVE_PROCESS_FAILED 26u
 #define BH_SLOT_WEBVIEW_EXECUTE_SCRIPT 29u
 #define BH_SLOT_WEBVIEW_RELOAD 31u
 #define BH_SLOT_WEBVIEW_CALL_DEVTOOLS 36u
@@ -246,6 +265,8 @@ static uint32_t bh_web_load_servo(const uint8_t *path, size_t len) {
 #define BH_SLOT_SESSION3_PUT_BORDER_REQUIRED 7u
 #define BH_SLOT_CLOSABLE_CLOSE 6u
 #define BH_SLOT_DXGI_ACCESS_GET_INTERFACE 3u
+#define BH_SLOT_QUEUE_CONTROLLER_SHUTDOWN 7u
+#define BH_SLOT_ASYNC_INFO_GET_STATUS 7u
 
 static const GUID bh_iid_environment_completed = {0x4e8a3389, 0xc9d8, 0x4bd2, {0xb6, 0xb5, 0x12, 0x4f, 0xee, 0x6c, 0xc1, 0x4d}};
 static const GUID bh_iid_composition_completed = {0x02fab84b, 0x1428, 0x4fb7, {0xad, 0x45, 0x1b, 0x2e, 0x64, 0x73, 0x61, 0x84}};
@@ -261,6 +282,7 @@ static const GUID bh_iid_visual = {0x117e202d, 0xa859, 0x4c89, {0x87, 0x3b, 0xc2
 static const GUID bh_iid_capture_item_statics = {0xa87ebea5, 0x457c, 0x5788, {0xab, 0x47, 0x0c, 0xf1, 0xd3, 0x63, 0x7e, 0x74}};
 static const GUID bh_iid_frame_pool_statics2 = {0x589b103f, 0x6bbc, 0x5df5, {0xa9, 0x91, 0x02, 0xe2, 0x8b, 0x3b, 0x66, 0xd5}};
 static const GUID bh_iid_session3 = {0xf2cdd966, 0x22ae, 0x5ea1, {0x95, 0x96, 0x3a, 0x28, 0x93, 0x44, 0xc3, 0xbe}};
+static const GUID bh_iid_async_info = {0x00000036, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 static const GUID bh_iid_closable = {0x30d5a829, 0x7fa4, 0x4026, {0x83, 0xbb, 0xd7, 0x5b, 0xae, 0x4e, 0xa9, 0x9e}};
 static const GUID bh_iid_winrt_device = {0xa37624ab, 0x8d5f, 0x4650, {0x9d, 0x3e, 0x9e, 0xae, 0x3d, 0x9b, 0xc6, 0x70}};
 static const GUID bh_iid_dxgi_access = {0xa9b3d012, 0x3df2, 0x4ee3, {0xb8, 0xd1, 0x86, 0x95, 0xf4, 0x57, 0xd3, 0xc1}};
@@ -316,6 +338,8 @@ typedef HRESULT(STDMETHODCALLTYPE *BhMethodTextHandler)(void *self, PCWSTR text,
 typedef HRESULT(STDMETHODCALLTYPE *BhMethodDevTools)(void *self, PCWSTR method, PCWSTR parameters, void *handler);
 typedef HRESULT(STDMETHODCALLTYPE *BhMethodCreateController)(void *self, HWND parent, void *handler);
 typedef HRESULT(STDMETHODCALLTYPE *BhMethodAddHandler)(void *self, void *handler, BhRegistrationToken *token);
+typedef HRESULT(STDMETHODCALLTYPE *BhMethodRemoveHandler)(void *self, BhRegistrationToken token);
+typedef HRESULT(STDMETHODCALLTYPE *BhMethodGetInt)(void *self, int *out);
 typedef HRESULT(STDMETHODCALLTYPE *BhMethodRect)(void *self, RECT bounds);
 typedef HRESULT(STDMETHODCALLTYPE *BhMethodColor)(void *self, BhColor color);
 typedef HRESULT(STDMETHODCALLTYPE *BhMethodVector)(void *self, BhVector2 size);
@@ -339,9 +363,9 @@ typedef struct BhWinrt {
 typedef struct BhWv2View {
     uint64_t id;
     _Atomic long owners;
-    HANDLE thread;
     HANDLE ready;
     HANDLE stop;
+    HANDLE finished;
     HWND window;
     uint32_t width;
     uint32_t height;
@@ -350,6 +374,11 @@ typedef struct BhWv2View {
     wchar_t *css;
     bool opened;
     bool suspended;
+    bool closing;
+    bool painted;
+    BhRegistrationToken navigation_token;
+    BhRegistrationToken process_token;
+    ID3D11Device *device;
     HRESULT status;
     const char *stage;
     uint64_t texture;
@@ -391,6 +420,9 @@ static BhCreateInternal g_wv2_client;
 static BhWv2View *g_wv2_views[BH_MAX_SOURCES];
 static SRWLOCK g_wv2_lock = SRWLOCK_INIT;
 static uint64_t g_wv2_next_id;
+static uint32_t g_wv2_workers;
+static CONDITION_VARIABLE g_wv2_worker_ended = CONDITION_VARIABLE_INIT;
+static _Atomic long g_wv2_live_views;
 
 static void *bh_com_method(void *object, uint32_t slot) {
     return (*(void ***)object)[slot];
@@ -438,6 +470,8 @@ static void bh_wv2_emit(const BhWv2View *view, uint32_t state) {
     bh_web_on_event((void *)(uintptr_t)BH_ENGINE_CHROME, view->id, BH_EV_WEB_STATE, state, NULL, 0u);
 }
 
+static void bh_wv2_release(BhWv2View *view);
+
 static HRESULT STDMETHODCALLTYPE bh_wv2_handler_query(BhWv2Handler *handler, REFIID iid, void **out) {
     if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, handler->iid)) {
         *out = handler;
@@ -458,6 +492,7 @@ static ULONG STDMETHODCALLTYPE bh_wv2_handler_release(BhWv2Handler *handler) {
         if (handler->created != NULL) {
             IUnknown_Release(handler->created);
         }
+        bh_wv2_release(handler->view);
         free(handler);
     }
     return (ULONG)left;
@@ -477,6 +512,9 @@ static void bh_wv2_apply_css(const BhWv2View *view);
 
 static HRESULT STDMETHODCALLTYPE bh_wv2_navigated(BhWv2Handler *handler, void *sender, void *arguments) {
     (void)sender;
+    if (handler->view->closing) {
+        return S_OK;
+    }
     BOOL succeeded = FALSE;
     if (arguments != NULL) {
         ((BhMethodGetBool)bh_com_method(arguments, BH_SLOT_NAVIGATION_ARGS_GET_IS_SUCCESS))(arguments, &succeeded);
@@ -489,7 +527,9 @@ static HRESULT STDMETHODCALLTYPE bh_wv2_navigated(BhWv2Handler *handler, void *s
 static HRESULT STDMETHODCALLTYPE bh_wv2_crashed(BhWv2Handler *handler, void *sender, void *arguments) {
     (void)sender;
     (void)arguments;
-    bh_wv2_emit(handler->view, BH_WEB_STATE_CRASHED);
+    if (!handler->view->closing) {
+        bh_wv2_emit(handler->view, BH_WEB_STATE_CRASHED);
+    }
     return S_OK;
 }
 
@@ -511,6 +551,7 @@ static BhWv2Handler *bh_wv2_handler(const void *table, const GUID *iid, BhWv2Vie
         handler->table = table;
         handler->iid = iid;
         handler->view = view;
+        atomic_fetch_add_explicit(&view->owners, 1, memory_order_relaxed);
         atomic_store_explicit(&handler->references, 1, memory_order_relaxed);
     }
     return handler;
@@ -594,21 +635,36 @@ static bool bh_wv2_create_visual(BhWv2View *view) {
     return bh_wv2_step(view, "composition visual", result);
 }
 
-static void bh_wv2_user_data(wchar_t *out, DWORD cap) {
-    DWORD used = GetEnvironmentVariableW(L"LOCALAPPDATA", out, cap);
-    if (used == 0u || used + 32u >= cap) {
-        used = GetTempPathW(cap, out);
+static bool bh_wv2_append_profile(wchar_t *path, DWORD used, DWORD cap) {
+    static const wchar_t suffix[] = L"\\bloody-obs-webview2";
+    const DWORD suffix_length = (DWORD)(sizeof(suffix) / sizeof(suffix[0]) - 1u);
+    if (used == 0u || used >= cap) {
+        return false;
     }
-    lstrcpynW(out + used, L"\\bloody-obs-webview2", (int)(cap - used));
+    while (used > 0u && path[used - 1u] == L'\\') {
+        used -= 1u;
+    }
+    if (used == 0u || suffix_length >= cap - used) {
+        return false;
+    }
+    memcpy(path + used, suffix, sizeof(suffix));
+    return true;
+}
+
+static bool bh_wv2_user_data(wchar_t *out, DWORD cap) {
+    return bh_wv2_append_profile(out, GetEnvironmentVariableW(L"LOCALAPPDATA", out, cap), cap) ||
+           bh_wv2_append_profile(out, GetTempPathW(cap, out), cap);
 }
 
 static bool bh_wv2_create_environment(BhWv2View *view) {
+    wchar_t user_data[BH_WEB_PATH_CAP];
+    if (!bh_wv2_user_data(user_data, BH_WEB_PATH_CAP)) {
+        return bh_wv2_step(view, "user data folder", HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW));
+    }
     BhWv2Handler *handler = bh_wv2_handler(&bh_wv2_completed_table, &bh_iid_environment_completed, view);
     if (handler == NULL) {
         return bh_wv2_step(view, "environment handler", E_OUTOFMEMORY);
     }
-    wchar_t user_data[BH_WEB_PATH_CAP];
-    bh_wv2_user_data(user_data, BH_WEB_PATH_CAP);
     HRESULT result = g_wv2_loader != NULL ? g_wv2_loader(NULL, user_data, NULL, handler)
                                           : g_wv2_client(true, 0, user_data, NULL, handler);
     if (SUCCEEDED(result)) {
@@ -644,13 +700,22 @@ static bool bh_wv2_create_controller(BhWv2View *view) {
     return bh_wv2_step(view, "composition controller", result);
 }
 
-static void bh_wv2_subscribe(BhWv2View *view, uint32_t slot, const void *table, const GUID *iid) {
+static HRESULT bh_wv2_subscribe(BhWv2View *view, uint32_t slot, const void *table, const GUID *iid,
+                                BhRegistrationToken *token) {
     BhWv2Handler *handler = bh_wv2_handler(table, iid, view);
-    if (handler != NULL) {
-        BhRegistrationToken token = {0};
-        ((BhMethodAddHandler)bh_com_method(view->webview, slot))(view->webview, handler, &token);
-        bh_wv2_handler_release(handler);
+    if (handler == NULL) {
+        return E_OUTOFMEMORY;
     }
+    HRESULT result = ((BhMethodAddHandler)bh_com_method(view->webview, slot))(view->webview, handler, token);
+    bh_wv2_handler_release(handler);
+    return result;
+}
+
+static void bh_wv2_unsubscribe(BhWv2View *view, uint32_t slot, BhRegistrationToken *token) {
+    if (view->webview != NULL && token->value != 0) {
+        ((BhMethodRemoveHandler)bh_com_method(view->webview, slot))(view->webview, *token);
+    }
+    token->value = 0;
 }
 
 static bool bh_wv2_configure(BhWv2View *view) {
@@ -683,9 +748,13 @@ static bool bh_wv2_configure(BhWv2View *view) {
     if (!bh_wv2_step(view, "controller setup", result)) {
         return false;
     }
-    bh_wv2_subscribe(view, BH_SLOT_WEBVIEW_ADD_NAVIGATION_COMPLETED, &bh_wv2_navigated_table, &bh_iid_navigation_completed);
-    bh_wv2_subscribe(view, BH_SLOT_WEBVIEW_ADD_PROCESS_FAILED, &bh_wv2_crashed_table, &bh_iid_process_failed);
-    return true;
+    result = bh_wv2_subscribe(view, BH_SLOT_WEBVIEW_ADD_NAVIGATION_COMPLETED, &bh_wv2_navigated_table,
+                              &bh_iid_navigation_completed, &view->navigation_token);
+    if (SUCCEEDED(result)) {
+        result = bh_wv2_subscribe(view, BH_SLOT_WEBVIEW_ADD_PROCESS_FAILED, &bh_wv2_crashed_table, &bh_iid_process_failed,
+                                  &view->process_token);
+    }
+    return bh_wv2_step(view, "event subscription", result);
 }
 
 static bool bh_wv2_start_capture(BhWv2View *view) {
@@ -704,7 +773,7 @@ static bool bh_wv2_start_capture(BhWv2View *view) {
     IDXGIDevice *dxgi = NULL;
     void *inspectable = NULL;
     if (SUCCEEDED(result)) {
-        result = ID3D11Device_QueryInterface(bh_gfx_device(), &IID_IDXGIDevice, (void **)&dxgi);
+        result = ID3D11Device_QueryInterface(view->device, &IID_IDXGIDevice, (void **)&dxgi);
     }
     if (SUCCEEDED(result)) {
         result = g_winrt.create_device(dxgi, &inspectable);
@@ -756,10 +825,10 @@ static void bh_wv2_copy_frame(BhWv2View *view, void *frame) {
         if (destination != NULL) {
             ID3D11DeviceContext_CopySubresourceRegion(bh_gfx_context(), (ID3D11Resource *)destination, 0, 0, 0, 0,
                                                       (ID3D11Resource *)source, 0, &box);
-            ID3D11DeviceContext_Flush(bh_gfx_context());
         }
         bh_gfx_unlock();
         if (destination != NULL) {
+            view->painted = true;
             bh_web_publish_texture(view->id, view->texture, view->width, view->height, bh_now_ns());
         }
     }
@@ -785,6 +854,9 @@ static void bh_wv2_poll_frames(BhWv2View *view) {
 }
 
 static wchar_t *bh_wv2_wide(const uint8_t *text, size_t len) {
+    if (len > INT_MAX) {
+        return NULL;
+    }
     int wanted = text != NULL && len > 0u ? MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)len, NULL, 0) : 0;
     wchar_t *wide = (wchar_t *)calloc((size_t)wanted + 1u, sizeof(wchar_t));
     if (wide != NULL && wanted > 0) {
@@ -823,7 +895,7 @@ static wchar_t *bh_wv2_wrap(const wchar_t *prefix, const wchar_t *text, const wc
 }
 
 static void bh_wv2_execute(const BhWv2View *view, const wchar_t *script) {
-    if (script != NULL) {
+    if (script != NULL && view->webview != NULL) {
         ((BhMethodTextHandler)bh_com_method(view->webview, BH_SLOT_WEBVIEW_EXECUTE_SCRIPT))(view->webview, script, NULL);
     }
 }
@@ -885,6 +957,22 @@ static void bh_wv2_keyboard(const BhWv2View *view, const BhInput *input) {
     bh_wv2_devtools(view, L"Input.dispatchKeyEvent", parameters);
 }
 
+static void bh_wv2_probe_alpha(const BhWv2View *view) {
+    size_t count = (size_t)view->width * view->height;
+    uint32_t *texels = view->painted ? (uint32_t *)malloc(count * sizeof(uint32_t)) : NULL;
+    if (texels != NULL && bh_gfx_read_texels(view->texture, 0u, 0u, view->width, view->height, texels)) {
+        uint64_t counts[2] = {0u, 0u};
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t alpha = texels[i] >> 24;
+            counts[0] += alpha == 0u ? 1u : 0u;
+            counts[1] += alpha > 0u && alpha < 255u ? 1u : 0u;
+        }
+        bh_web_on_event((void *)(uintptr_t)BH_ENGINE_CHROME, view->id, BH_EV_WEB_STATE, BH_WEB_STATE_ALPHA,
+                        (const uint8_t *)counts, sizeof(counts));
+    }
+    free(texels);
+}
+
 static bool bh_wv2_flag(const wchar_t *text) {
     return text != NULL && text[0] != L'\0' && text[0] != L'0' && text[0] != L'f';
 }
@@ -930,6 +1018,9 @@ static void bh_wv2_apply(BhWv2View *view, BhWv2Command *command) {
                 bh_wv2_emit(view, BH_WEB_STATE_SUSPENDED);
             }
             break;
+        case BH_WEB_CMD_PROBE_ALPHA:
+            bh_wv2_probe_alpha(view);
+            break;
         default:
             break;
     }
@@ -944,7 +1035,7 @@ static LRESULT CALLBACK bh_wv2_window_procedure(HWND window, UINT message, WPARA
     if (message == BH_WV2_COMMAND_MESSAGE) {
         BhWv2View *view = (BhWv2View *)GetWindowLongPtrW(window, GWLP_USERDATA);
         BhWv2Command *command = (BhWv2Command *)narrow;
-        if (view != NULL && view->webview != NULL) {
+        if (view != NULL && view->webview != NULL && !view->closing) {
             bh_wv2_apply(view, command);
         }
         bh_wv2_command_free(command);
@@ -965,11 +1056,54 @@ static bool bh_wv2_create_window(BhWv2View *view) {
         return bh_wv2_step(view, "message window", HRESULT_FROM_WIN32(GetLastError()));
     }
     SetWindowLongPtrW(window, GWLP_USERDATA, (LONG_PTR)view);
+    AcquireSRWLockExclusive(&g_wv2_lock);
     view->window = window;
+    ReleaseSRWLockExclusive(&g_wv2_lock);
     return true;
 }
 
+static void bh_wv2_destroy_window(HWND window) {
+    if (window == NULL) {
+        return;
+    }
+    MSG message;
+    while (PeekMessageW(&message, window, BH_WV2_COMMAND_MESSAGE, BH_WV2_COMMAND_MESSAGE, PM_REMOVE)) {
+        bh_wv2_command_free((BhWv2Command *)message.lParam);
+    }
+    DestroyWindow(window);
+}
+
+static void bh_wv2_close_queue(BhWv2View *view) {
+    void *operation = NULL;
+    void *information = NULL;
+    if (view->queue_controller != NULL &&
+        SUCCEEDED(((BhMethodGet)bh_com_method(view->queue_controller, BH_SLOT_QUEUE_CONTROLLER_SHUTDOWN))(view->queue_controller,
+                                                                                                         &operation)) &&
+        operation != NULL && SUCCEEDED(bh_com_query(operation, &bh_iid_async_info, &information))) {
+        ULONGLONG deadline = GetTickCount64() + BH_WV2_QUEUE_TIMEOUT_MS;
+        for (;;) {
+            int status = BH_ASYNC_STATUS_STARTED;
+            bh_wv2_pump();
+            if (FAILED(((BhMethodGetInt)bh_com_method(information, BH_SLOT_ASYNC_INFO_GET_STATUS))(information, &status)) ||
+                status != BH_ASYNC_STATUS_STARTED || GetTickCount64() >= deadline) {
+                break;
+            }
+            MsgWaitForMultipleObjects(0, NULL, FALSE, 10u, QS_ALLINPUT);
+        }
+    }
+    bh_com_release(&information);
+    bh_com_release(&operation);
+    bh_com_release(&view->queue_controller);
+}
+
 static void bh_wv2_teardown(BhWv2View *view) {
+    view->closing = true;
+    AcquireSRWLockExclusive(&g_wv2_lock);
+    HWND window = view->window;
+    view->window = NULL;
+    ReleaseSRWLockExclusive(&g_wv2_lock);
+    bh_wv2_unsubscribe(view, BH_SLOT_WEBVIEW_REMOVE_NAVIGATION_COMPLETED, &view->navigation_token);
+    bh_wv2_unsubscribe(view, BH_SLOT_WEBVIEW_REMOVE_PROCESS_FAILED, &view->process_token);
     bh_com_close(&view->session);
     bh_com_close(&view->frame_pool);
     bh_com_release(&view->capture_item);
@@ -984,15 +1118,8 @@ static void bh_wv2_teardown(BhWv2View *view) {
     bh_com_release(&view->visual);
     bh_com_release(&view->root_visual);
     bh_com_close(&view->compositor);
-    if (view->window != NULL) {
-        MSG message;
-        while (PeekMessageW(&message, view->window, BH_WV2_COMMAND_MESSAGE, BH_WV2_COMMAND_MESSAGE, PM_REMOVE)) {
-            bh_wv2_command_free((BhWv2Command *)message.lParam);
-        }
-        DestroyWindow(view->window);
-        view->window = NULL;
-    }
-    bh_com_release(&view->queue_controller);
+    bh_wv2_destroy_window(window);
+    bh_wv2_close_queue(view);
     bh_wv2_pump();
     bh_gfx_release(view->texture);
     view->texture = 0u;
@@ -1008,9 +1135,35 @@ static void bh_wv2_release(BhWv2View *view) {
     if (view->stop != NULL) {
         CloseHandle(view->stop);
     }
+    if (view->finished != NULL) {
+        CloseHandle(view->finished);
+    }
+    BH_RELEASE(view->device);
     free(view->url);
     free(view->css);
     free(view);
+    atomic_fetch_sub_explicit(&g_wv2_live_views, 1, memory_order_acq_rel);
+}
+
+static void bh_wv2_worker_finished(void) {
+    AcquireSRWLockExclusive(&g_wv2_lock);
+    g_wv2_workers -= 1u;
+    ReleaseSRWLockExclusive(&g_wv2_lock);
+    WakeAllConditionVariable(&g_wv2_worker_ended);
+}
+
+static bool bh_wv2_await_workers(DWORD timeout_ms) {
+    ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    AcquireSRWLockExclusive(&g_wv2_lock);
+    while (g_wv2_workers != 0u) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline || !SleepConditionVariableSRW(&g_wv2_worker_ended, &g_wv2_lock, (DWORD)(deadline - now), 0u)) {
+            break;
+        }
+    }
+    bool idle = g_wv2_workers == 0u;
+    ReleaseSRWLockExclusive(&g_wv2_lock);
+    return idle;
 }
 
 static unsigned __stdcall bh_wv2_thread(void *argument) {
@@ -1044,7 +1197,9 @@ static unsigned __stdcall bh_wv2_thread(void *argument) {
     if (SUCCEEDED(apartment)) {
         g_winrt.uninitialize();
     }
+    SetEvent(view->finished);
     bh_wv2_release(view);
+    bh_wv2_worker_finished();
     return 0u;
 }
 
@@ -1071,14 +1226,15 @@ static void bh_webview2_close(uint64_t id) {
         return;
     }
     SetEvent(view->stop);
-    if (view->thread != NULL) {
-        WaitForSingleObject(view->thread, BH_WV2_CLOSE_TIMEOUT_MS);
-        CloseHandle(view->thread);
-    }
+    WaitForSingleObject(view->finished, BH_WV2_CLOSE_TIMEOUT_MS);
     bh_wv2_release(view);
 }
 
 static uint64_t bh_webview2_open(const BhWebDesc *desc, const uint8_t *url, size_t url_len) {
+    if (url_len > INT_MAX) {
+        bh_common_set_error("web address is too long");
+        return 0u;
+    }
     if (!bh_gfx_ensure_device()) {
         return 0u;
     }
@@ -1091,18 +1247,29 @@ static uint64_t bh_webview2_open(const BhWebDesc *desc, const uint8_t *url, size
         return 0u;
     }
     atomic_store_explicit(&view->owners, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_wv2_live_views, 1, memory_order_relaxed);
+    bh_gfx_lock();
+    view->device = bh_gfx_device();
+    if (view->device != NULL) {
+        ID3D11Device_AddRef(view->device);
+    }
+    bh_gfx_unlock();
     view->width = desc->w;
     view->height = desc->h;
     view->fps = desc->fps == 0u ? BH_WV2_DEFAULT_FPS : desc->fps > BH_WV2_MAX_FPS ? BH_WV2_MAX_FPS : desc->fps;
     view->url = url_len > 0u ? bh_wv2_wide(url, url_len) : _wcsdup(L"about:blank");
     view->ready = CreateEventW(NULL, TRUE, FALSE, NULL);
     view->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    view->finished = CreateEventW(NULL, TRUE, FALSE, NULL);
+    bool complete = view->device != NULL && view->url != NULL && view->ready != NULL && view->stop != NULL && view->finished != NULL;
     uint64_t id = 0u;
     AcquireSRWLockExclusive(&g_wv2_lock);
-    for (uint32_t i = 0; i < BH_MAX_SOURCES && view->url != NULL && view->ready != NULL && view->stop != NULL; ++i) {
+    for (uint32_t i = 0; i < BH_MAX_SOURCES && complete; ++i) {
         if (g_wv2_views[i] == NULL) {
             id = ++g_wv2_next_id;
             view->id = id;
+            atomic_store_explicit(&view->owners, 3, memory_order_relaxed);
+            g_wv2_workers += 1u;
             g_wv2_views[i] = view;
             break;
         }
@@ -1113,23 +1280,30 @@ static uint64_t bh_webview2_open(const BhWebDesc *desc, const uint8_t *url, size
         bh_wv2_release(view);
         return 0u;
     }
-    atomic_store_explicit(&view->owners, 2, memory_order_relaxed);
-    view->thread = (HANDLE)_beginthreadex(NULL, 0, bh_wv2_thread, view, 0, NULL);
-    if (view->thread == NULL) {
-        atomic_store_explicit(&view->owners, 1, memory_order_relaxed);
+    bh_web_bind_opening(BH_ENGINE_CHROME, id);
+    HANDLE thread = (HANDLE)_beginthreadex(NULL, 0, bh_wv2_thread, view, 0, NULL);
+    if (thread == NULL) {
+        SetEvent(view->finished);
+        bh_wv2_release(view);
+        bh_wv2_worker_finished();
         bh_webview2_close(id);
+        bh_wv2_release(view);
         bh_common_set_error("web view thread could not start");
         return 0u;
     }
+    CloseHandle(thread);
     bool answered = WaitForSingleObject(view->ready, BH_WV2_OPEN_TIMEOUT_MS) == WAIT_OBJECT_0;
-    if (!answered || !view->opened) {
+    bool opened = answered && view->opened;
+    if (!opened) {
         char message[BH_ERROR_BUF_CAP];
         snprintf(message, sizeof(message), "WebView2 %s failed: 0x%08lx", answered ? view->stage : "open (timeout)",
                  answered ? (unsigned long)view->status : (unsigned long)HRESULT_FROM_WIN32(ERROR_TIMEOUT));
         bh_webview2_close(id);
+        bh_wv2_release(view);
         bh_common_set_error(message);
         return 0u;
     }
+    bh_wv2_release(view);
     return id;
 }
 
@@ -1149,7 +1323,7 @@ static uint32_t bh_wv2_post(uint64_t id, BhWv2Command *command) {
 }
 
 static uint32_t bh_webview2_command(uint64_t id, uint32_t op, const uint8_t *arg, size_t len) {
-    if (op < BH_WEB_CMD_RELOAD || op > BH_WEB_CMD_SET_SUSPENDED) {
+    if (op < BH_WEB_CMD_RELOAD || op > BH_WEB_CMD_PROBE_ALPHA) {
         return 0u;
     }
     BhWv2Command *command = (BhWv2Command *)calloc(1, sizeof(BhWv2Command));
@@ -1158,6 +1332,10 @@ static uint32_t bh_webview2_command(uint64_t id, uint32_t op, const uint8_t *arg
     }
     command->op = op;
     command->text = bh_wv2_wide(arg, len);
+    if (command->text == NULL) {
+        bh_wv2_command_free(command);
+        return 0u;
+    }
     return bh_wv2_post(id, command);
 }
 
@@ -1181,6 +1359,7 @@ static void bh_webview2_shutdown(void) {
         ReleaseSRWLockShared(&g_wv2_lock);
         bh_webview2_close(id);
     }
+    bh_wv2_await_workers(BH_WV2_SHUTDOWN_TIMEOUT_MS);
 }
 
 static FARPROC bh_wv2_symbol(const wchar_t *library, const char *name) {
@@ -1218,6 +1397,17 @@ static bool bh_wv2_adopt_module(HMODULE module) {
     return true;
 }
 
+static void bh_wv2_drop_module(void) {
+    if (g_wv2_module == NULL || !bh_wv2_await_workers(BH_WV2_CLOSE_TIMEOUT_MS) ||
+        atomic_load_explicit(&g_wv2_live_views, memory_order_acquire) != 0) {
+        return;
+    }
+    FreeLibrary(g_wv2_module);
+    g_wv2_module = NULL;
+    g_wv2_loader = NULL;
+    g_wv2_client = NULL;
+}
+
 static bool bh_wv2_installed_client(HKEY root, const wchar_t *branch) {
     wchar_t key[BH_WEB_PATH_CAP];
     swprintf(key, BH_WEB_PATH_CAP, L"%ls%ls", branch, BH_WV2_CLIENT_KEY);
@@ -1253,11 +1443,16 @@ static uint32_t bh_web_load_chrome(const uint8_t *path, size_t len) {
         return bh_win_refuse("WebView2 runtime is not installed");
     }
     if (!bh_wv2_load_winrt()) {
+        bh_wv2_drop_module();
         return bh_win_refuse("Windows composition and capture APIs are not available");
     }
     BhWebDesc probe = {BH_ENGINE_CHROME, 16u, 16u, BH_WV2_DEFAULT_FPS, 0u, 0u};
     uint64_t view = bh_webview2_open(&probe, NULL, 0u);
     if (view == 0u) {
+        char message[BH_ERROR_BUF_CAP] = {0};
+        bh_last_error((uint8_t *)message, sizeof(message) - 1u);
+        bh_wv2_drop_module();
+        bh_common_set_error(message);
         return 0u;
     }
     bh_webview2_close(view);
@@ -1269,7 +1464,7 @@ static uint32_t bh_web_load_chrome(const uint8_t *path, size_t len) {
     engine.input = bh_webview2_input;
     engine.close = bh_webview2_close;
     engine.shutdown = bh_webview2_shutdown;
-    g_engines[BH_ENGINE_CHROME] = engine;
+    bh_web_install_engine(&engine);
     return 1u;
 }
 
@@ -1278,48 +1473,56 @@ uint32_t bh_web_engine_load(uint32_t engine, const uint8_t *library_path, size_t
         return bh_win_refuse("web engine is not available on windows");
     }
     bh_win_prepare();
-    if (g_engines[engine].open != NULL) {
-        return 1u;
+    AcquireSRWLockExclusive(&g_open_lock);
+    uint32_t loaded = 1u;
+    if (bh_web_engine(engine).open == NULL) {
+        loaded = engine == BH_ENGINE_SERVO ? bh_web_load_servo(library_path, len) : bh_web_load_chrome(library_path, len);
     }
-    return engine == BH_ENGINE_SERVO ? bh_web_load_servo(library_path, len) : bh_web_load_chrome(library_path, len);
+    ReleaseSRWLockExclusive(&g_open_lock);
+    return loaded;
 }
 
 uint64_t bh_web_engines_mask(void) {
     uint64_t mask = 0u;
-    if (g_engines[BH_ENGINE_SERVO].open != NULL) {
+    if (bh_web_engine(BH_ENGINE_SERVO).open != NULL) {
         mask |= 1ull << BH_ENGINE_SERVO;
     }
-    if (g_engines[BH_ENGINE_CHROME].open != NULL) {
+    if (bh_web_engine(BH_ENGINE_CHROME).open != NULL) {
         mask |= 1ull << BH_ENGINE_CHROME;
     }
     return mask;
+}
+
+static void bh_web_view_dispose(BhWebView *view) {
+    void (*close_view)(uint64_t) = bh_web_engine(view->engine).close;
+    if (view->view != 0u && close_view != NULL) {
+        close_view(view->view);
+    }
+    bh_audio_close(view->audio_port);
+    for (uint32_t i = 0; i < BH_WEB_VIEW_SURFACES; ++i) {
+        bh_gfx_forget_shared(view->surfaces[i]);
+    }
+    free(view);
 }
 
 void bh_web_view_close(void *opaque) {
     BhWebView *view = (BhWebView *)opaque;
     bh_web_lock();
     view->closing = true;
-    bh_web_unlock();
-    if (view->view != 0u && g_engines[view->engine].close != NULL) {
-        g_engines[view->engine].close(view->view);
-    }
-    bh_web_lock();
     for (uint32_t i = 0; i < BH_MAX_SOURCES; ++i) {
         if (g_views[i] == view) {
             g_views[i] = NULL;
         }
     }
-    if (view->view != 0u) {
-        bh_web_retire_locked(view->engine, view->view);
-    }
+    bool opening = view->opening;
+    uint64_t bound_view = view->view;
+    void (*cancel_open)(uint64_t) = g_engines[view->engine].close;
     bh_web_unlock();
-    if (view->audio_port != 0u) {
-        bh_audio_close(view->audio_port);
+    if (!opening) {
+        bh_web_view_dispose(view);
+    } else if (bound_view != 0u && cancel_open != NULL) {
+        cancel_open(bound_view);
     }
-    for (uint32_t i = 0; i < BH_WEB_VIEW_SURFACES; ++i) {
-        bh_gfx_forget_shared(view->surfaces[i]);
-    }
-    free(view);
 }
 
 static uint64_t bh_web_reserve(BhWebView *view) {
@@ -1344,7 +1547,7 @@ uint64_t bh_web_open(const BhWebDesc *desc, const uint8_t *url, size_t url_len) 
         return 0u;
     }
     uint32_t engine = desc->engine;
-    if (engine >= BH_WEB_ENGINE_SLOTS || g_engines[engine].open == NULL) {
+    if (engine >= BH_WEB_ENGINE_SLOTS) {
         bh_common_set_error("web engine is not loaded");
         return 0u;
     }
@@ -1354,18 +1557,29 @@ uint64_t bh_web_open(const BhWebDesc *desc, const uint8_t *url, size_t url_len) 
     }
     view->engine = engine;
     view->opening_thread = GetCurrentThreadId();
+    view->opening = true;
     AcquireSRWLockExclusive(&g_open_lock);
-    uint64_t source = bh_web_reserve(view);
+    uint64_t (*open_view)(const BhWebDesc *, const uint8_t *, size_t) = bh_web_engine(engine).open;
+    if (open_view == NULL) {
+        bh_common_set_error("web engine is not loaded");
+    }
+    uint64_t source = open_view != NULL ? bh_web_reserve(view) : 0u;
     if (source == 0u) {
         ReleaseSRWLockExclusive(&g_open_lock);
         free(view);
         return 0u;
     }
-    uint64_t opened = g_engines[engine].open(desc, url, url_len);
+    uint64_t opened = open_view(desc, url, url_len);
     bh_web_lock();
     view->view = opened;
+    view->opening = false;
+    bool closed_early = view->closing;
     bh_web_unlock();
-    if (opened == 0u) {
+    if (closed_early) {
+        bh_web_view_dispose(view);
+        bh_common_set_error("web source was closed while it was opening");
+        source = 0u;
+    } else if (opened == 0u) {
         bh_source_close(source);
         source = 0u;
     }
@@ -1405,7 +1619,7 @@ void bh_web_tick_all(uint64_t target_ns) {
     uint32_t count = 0u;
     bh_web_lock();
     for (uint32_t i = 0; i < BH_MAX_SOURCES; ++i) {
-        if (g_views[i] != NULL && g_views[i]->view != 0u && !g_views[i]->closing) {
+        if (g_views[i] != NULL && g_views[i]->view != 0u) {
             engines[count] = g_views[i]->engine;
             views[count] = g_views[i]->view;
             count += 1u;
@@ -1413,19 +1627,23 @@ void bh_web_tick_all(uint64_t target_ns) {
     }
     bh_web_unlock();
     for (uint32_t i = 0; i < count; ++i) {
-        if (g_engines[engines[i]].tick != NULL) {
-            g_engines[engines[i]].tick(views[i], target_ns);
+        uint32_t (*tick)(uint64_t, uint64_t) = bh_web_engine(engines[i]).tick;
+        if (tick != NULL) {
+            tick(views[i], target_ns);
         }
     }
 }
 
 void bh_web_shutdown(void) {
+    AcquireSRWLockExclusive(&g_open_lock);
     for (uint32_t i = 0; i < BH_WEB_ENGINE_SLOTS; ++i) {
-        if (g_engines[i].shutdown != NULL) {
-            g_engines[i].shutdown();
-        }
+        bh_web_lock();
+        void (*shutdown)(void) = g_engines[i].shutdown;
         memset(&g_engines[i], 0, sizeof(g_engines[i]));
+        bh_web_unlock();
+        if (shutdown != NULL) {
+            shutdown();
+        }
     }
-    memset(g_retired_views, 0, sizeof(g_retired_views));
-    memset(g_next_retired, 0, sizeof(g_next_retired));
+    ReleaseSRWLockExclusive(&g_open_lock);
 }
