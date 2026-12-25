@@ -1,0 +1,767 @@
+namespace bobs.app;
+
+priv const MAX_PERSISTENT_BYTES: u64 = 1_048_576u64
+priv const MAX_REPLY_PNG_BYTES: u64 = 37_748_736u64
+priv const TBAR_HELD_LIMIT: f64 = 0.999
+priv const ALL_TRACKS: u32 = 63u32
+
+pub struct HostRules {
+    pub os: bobs.base.Os
+    pub record_dir: str
+    pub catalogs: Vec<str>
+}
+
+pub struct OutputDone {
+    pub notice: str = ""
+    pub path: str = ""
+}
+
+priv fn refusal(status: bobs.ctl.Status, why: str) -> bobs.ctl.Rejection {
+    bobs.ctl.Rejection { status, comment: why.clone() }
+}
+
+priv fn change_document(mut shell: bobs.shell.ShellState, move cmd: bobs.doc.Cmd) -> u32 fails { bobs.ctl.Rejection } {
+    if (try shell.doc.apply(move cmd)) is .Err(refused) {
+        fail refusal(.ResourceActionFailed, refused.why)
+    }
+    update(mut shell, bobs.shell.ShellMsg.ClearSnapGuides)
+    shell.doc.last_created
+}
+
+priv fn roll_back(mut shell: bobs.shell.ShellState, move cmd: bobs.doc.Cmd, refused: bobs.ctl.Rejection) -> bobs.ctl.Rejection {
+    match try change_document(mut shell, move cmd) {
+        .Ok(_) => refusal(refused.status, refused.comment)
+        .Err(stuck) => refusal(refused.status, "${refused.comment} The partial change stays: ${stuck.comment}")
+    }
+}
+
+priv fn stored_monitor(monitor: bobs.ctl.MonitorType) -> bobs.doc.MonitorMode {
+    match monitor {
+        .Disabled => bobs.doc.MonitorMode.Off
+        .MonitorOnly => bobs.doc.MonitorMode.MonitorOnly
+        .MonitorAndOutput => bobs.doc.MonitorMode.MonitorAndOutput
+    }
+}
+
+priv fn listed_monitor(monitor: bobs.doc.MonitorMode) -> bobs.ctl.MonitorType {
+    match monitor {
+        .Off => bobs.ctl.MonitorType.Disabled
+        .MonitorOnly => bobs.ctl.MonitorType.MonitorOnly
+        .MonitorAndOutput => bobs.ctl.MonitorType.MonitorAndOutput
+    }
+}
+
+priv fn listed_transitions(shell: bobs.shell.ShellState) -> bobs.ctl.TransitionDeck {
+    let transitions: Vec<bobs.ctl.SceneTransition> = []
+    let every: [(bobs.doc.TransitionKind, str); 7] = [(.Cut, "cut_transition"), (.Fade, "fade_transition"), (.Swipe, "swipe_transition"), (.Slide, "slide_transition"), (.Stinger, "obs_stinger_transition"), (.FadeToColor, "fade_to_color_transition"), (.LumaWipe, "wipe_transition")]
+    for entry in every {
+        transitions.push(bobs.ctl.SceneTransition { name: transition_name(entry.0), uuid: "transition-${entry.1}", kind: entry.1.clone(), fixed: entry.0 == bobs.doc.TransitionKind.Cut })
+    }
+    bobs.ctl.TransitionDeck { transitions, current: transition_name(shell.transition_kind), duration_ms: shell.transition_ms.to_u64(), cursor: shell.tbar_position.to_f64(), tbar: shell.tbar_position.to_f64() }
+}
+
+priv fn embeds_key(server: str) -> bool {
+    if server.contains("@") || server.contains("?") || server.contains("#") {
+        return true
+    }
+    let parted = try std.text.split_once(server, "://")
+    let .Ok(parts) = parted else {
+        return true
+    }
+    let segments: u64 = 0u64
+    for segment in parts.after.split("/") {
+        if !segment.is_empty() {
+            segments += 1u64
+        }
+    }
+    segments > 2u64
+}
+
+priv fn shown_server(stream: bobs.doc.StreamSettings) -> str {
+    if !stream.server.is_empty() && stream.key_ref.is_empty() && embeds_key(stream.server) { redact_stream_url(stream.server) } else { stream.server.clone() }
+}
+
+priv fn listed_stream_service(stream: bobs.doc.StreamSettings) -> bobs.ctl.StreamService {
+    let server = std.json.encode(shown_server(stream))
+    let key_ref = std.json.encode(stream.key_ref)
+    if stream.service.is_empty() && !stream.server.is_empty() {
+        return bobs.ctl.StreamService { kind: "rtmp_custom", settings: "{\"server\":$server,\"key_ref\":$key_ref}" }
+    }
+    bobs.ctl.StreamService { kind: "rtmp_common", settings: "{\"service\":${std.json.encode(stream.service)},\"server\":$server,\"key_ref\":$key_ref}" }
+}
+
+priv fn catalog_of(names: Vec<str>, current: str) -> bobs.ctl.Catalog {
+    let listed = names.clone()
+    if !listed.contains(current) {
+        listed.push(current.clone())
+    }
+    bobs.ctl.Catalog { current: current.clone(), names: listed }
+}
+
+fn host_state(shell: bobs.shell.ShellState, store: SettingsStore, rules: HostRules) -> bobs.ctl.State needs { std.sys.Fs } {
+    let state = control_state(shell.doc)
+    let profile = shell.profile
+    let hotkeys: Vec<str> = []
+    for entry in profile.hotkeys {
+        if !hotkeys.contains(entry.action) {
+            hotkeys.push(entry.action.clone())
+        }
+    }
+    state.profiles = catalog_of(shell.library.profiles, profile.name)
+    state.collections = catalog_of(shell.library.collections, shell.library.collection)
+    state.video = bobs.ctl.VideoSettings { fps_numerator: profile.fps_num.to_u64(), fps_denominator: profile.fps_den.to_u64(), base_width: profile.base_w.to_u64(), base_height: profile.base_h.to_u64(), output_width: profile.output_w.to_u64(), output_height: profile.output_h.to_u64() }
+    state.stream_service = listed_stream_service(profile.stream)
+    state.record_directory = record_directory(profile.record.path, rules.record_dir)
+    state.persistent = store.persistent.clone()
+    state.hotkeys = hotkeys
+    state.input_kinds = supported_input_kinds()
+    state.filter_kinds = supported_filter_kinds()
+    state.transitions = listed_transitions(shell)
+    state.replay_buffer_available = profile.replay_seconds > 0u32
+    state
+}
+
+fn carry_outputs(mut next: bobs.ctl.State, previous: bobs.ctl.State) {
+    next.record = previous.record
+    next.record_path = previous.record_path.clone()
+    next.record_file_splitting = previous.record_file_splitting
+    next.record_chapters = previous.record_chapters
+    next.stream = previous.stream
+    next.replay_buffer_active = previous.replay_buffer_active
+    next.last_replay_path = previous.last_replay_path.clone()
+    next.virtual_cam_available = previous.virtual_cam_available
+    next.virtual_cam_active = previous.virtual_cam_active
+    next.stats = previous.stats.clone()
+}
+
+priv fn show_changes(mut mirror: bobs.ctl.State, mut desktop: Desktop, store: SettingsStore, rules: HostRules) needs { std.sys.Fs } {
+    desktop.edits += 1u64
+    let next = host_state(desktop.shell, store, rules)
+    carry_outputs(mut next, mirror)
+    mirror = move next
+}
+
+priv fn perform_scene(mut shell: bobs.shell.ShellState, action: bobs.ctl.SceneAction) -> bobs.ctl.Performed fails { bobs.ctl.Rejection } {
+    match action {
+        .SetPreview { scene } => {
+            let _ = change_document(mut shell, .SetPreview { scene: .Some(scene) })?
+        }
+        .Create { name, .. } => {
+            let raw = change_document(mut shell, .AddScene { name: name.clone() })?
+            let uuid = "scene-$raw"
+            return bobs.ctl.Performed { action: .Some(.Scene(.Create { scene: bobs.base.SceneId { raw }, uuid: uuid.clone(), name: name.clone() })), data: .Some("{\"sceneUuid\":\"$uuid\"}"), mirrored: true }
+        }
+        .Remove { scene, .. } => {
+            let _ = change_document(mut shell, .RemoveScene { scene })?
+        }
+        .Rename { scene, new_name, .. } => {
+            let _ = change_document(mut shell, .RenameScene { scene, name: new_name.clone() })?
+        }
+        .SetTransitionOverride { scene, transition, duration_ms } => {
+            let spec: Option<bobs.doc.TransitionSpec> = match transition {
+                .Some(name) => {
+                    let .Some(kind) = transition_named(name) else {
+                        fail refusal(.ResourceNotFound, "No scene transition was found by that name.")
+                    }
+                    .Some(bobs.doc.TransitionSpec { kind, dur_ns: (duration_ms ?? shell.transition_ms.to_u64()) * NANOS_PER_MILLISECOND })
+                }
+                .None => {
+                    if duration_ms.is_some() {
+                        fail refusal(.ResourceNotConfigurable, "A transition duration override needs a transition name.")
+                    }
+                    .None
+                }
+            }
+            let _ = change_document(mut shell, .SetSceneTransitionOverride { scene, spec })?
+        }
+    }
+    bobs.ctl.Performed { mirrored: true }
+}
+
+priv fn create_input(mut shell: bobs.shell.ShellState, scene: bobs.base.SceneId, name: str, kind: str, settings: str, enabled: bool) -> bobs.ctl.Performed fails { bobs.ctl.Rejection } {
+    let .Some(source_kind) = source_from_obs(kind, settings) else {
+        fail refusal(.InvalidRequestField, "The input settings are not supported for $kind.")
+    }
+    let has_audio = source_kind.has_audio()
+    let raw = change_document(mut shell, .AddSource { name: name.clone(), kind: move source_kind })?
+    let input = bobs.base.SourceId { raw }
+    let placed = try {
+        let item = bobs.base.ItemId { raw: change_document(mut shell, .AddItem { scene, source: input })? }
+        if !enabled {
+            let _ = change_document(mut shell, .SetItemVisible { item, visible: false })?
+        }
+        item
+    }
+    match placed {
+        .Ok(item) => {
+            let uuid = "input-$raw"
+            bobs.ctl.Performed {
+                action: .Some(.Input(.Create { input, uuid: uuid.clone(), name: name.clone(), kind: kind.clone(), has_audio, settings: settings.clone(), scene, item, enabled }))
+                data: .Some("{\"inputUuid\":\"$uuid\",\"sceneItemId\":${item.raw}}")
+                mirrored: true
+            }
+        }
+        .Err(refused) => {
+            fail roll_back(mut shell, .RemoveSource { source: input }, refused)
+        }
+    }
+}
+
+priv fn perform_input(mut shell: bobs.shell.ShellState, action: bobs.ctl.InputAction) -> bobs.ctl.Performed fails { bobs.ctl.Rejection } {
+    let cmd = match action {
+        .Create { name, kind, settings, scene, enabled, .. } => return create_input(mut shell, scene, name, kind, settings, enabled)?
+        .Remove { input, .. } => bobs.doc.Cmd.RemoveSource { source: input }
+        .Rename { input, new_name, .. } => bobs.doc.Cmd.RenameSource { source: input, name: new_name.clone() }
+        .SetSettings { input, settings } => {
+            let .Some(index) = shell.doc.source_index(input) else {
+                fail refusal(.ResourceNotFound, "The input does not exist.")
+            }
+            let .Some(kind) = changed_source(shell.doc.sources[index].kind, settings) else {
+                fail refusal(.InvalidRequestField, "The input settings are not supported for this input.")
+            }
+            bobs.doc.Cmd.SetSourceKind { source: input, kind: move kind }
+        }
+        .SetBalance { input, balance } => bobs.doc.Cmd.SetAudioBalance { source: input, balance: ((balance - 0.5) * 2.0).to_f32() }
+        .SetSyncOffset { input, offset_ms } => bobs.doc.Cmd.SetAudioSyncNs { source: input, sync_ns: offset_ms * NANOS_PER_MILLISECOND.to_i64() }
+        .SetMonitor { input, monitor } => bobs.doc.Cmd.SetAudioMonitor { source: input, monitor: stored_monitor(monitor) }
+        .SetTracks { input, tracks } => bobs.doc.Cmd.SetAudioTracks { source: input, tracks: (tracks & ALL_TRACKS).to_u8() }
+        .PressButton { .. } => fail refusal(.CannotAct, "Property buttons are not supported.")
+    }
+    let _ = change_document(mut shell, move cmd)?
+    bobs.ctl.Performed { mirrored: true }
+}
+
+priv fn transform_command(doc: bobs.doc.Document, item: bobs.base.ItemId, wanted: bobs.ctl.ItemTransform) -> bobs.doc.Cmd fails { bobs.ctl.Rejection } {
+    let .Some(index) = doc.item_index(item) else {
+        fail refusal(.ResourceNotFound, "The scene item does not exist.")
+    }
+    if wanted.crop_to_bounds {
+        fail refusal(.ResourceNotConfigurable, "Cropping to the bounds is not supported.")
+    }
+    let known_w = if doc.items[index].source_w > 0.0f32 { doc.items[index].source_w } else { doc.canvas_w.to_f32() }
+    let known_h = if doc.items[index].source_h > 0.0f32 { doc.items[index].source_h } else { doc.canvas_h.to_f32() }
+    let source_w = if wanted.source_width > 0.0 { wanted.source_width.to_f32() } else { known_w }
+    let source_h = if wanted.source_height > 0.0 { wanted.source_height.to_f32() } else { known_h }
+    bobs.doc.Cmd.SetItemTransform { item, transform: stored_transform(wanted, doc.items[index].transform), source_w, source_h }
+}
+
+priv fn create_item(mut shell: bobs.shell.ShellState, scene: bobs.base.SceneId, wanted: bobs.ctl.SceneItem, transform: Option<bobs.ctl.ItemTransform>) -> bobs.ctl.Performed fails { bobs.ctl.Rejection } {
+    let item = bobs.base.ItemId { raw: change_document(mut shell, .AddItem { scene, source: wanted.input })? }
+    let settled = try {
+        if transform is .Some(copied) {
+            let _ = change_document(mut shell, transform_command(shell.doc, item, copied)?)?
+        }
+        if !wanted.enabled {
+            let _ = change_document(mut shell, .SetItemVisible { item, visible: false })?
+        }
+    }
+    if settled is .Err(refused) {
+        fail roll_back(mut shell, .RemoveItem { item }, refused)
+    }
+    let created = wanted
+    created.id = item
+    bobs.ctl.Performed { action: .Some(.Item(.Create { scene, item: created, transform: transform.clone() })), data: .Some("{\"sceneItemId\":${item.raw}}"), mirrored: true }
+}
+
+priv fn perform_item(mut shell: bobs.shell.ShellState, action: bobs.ctl.ItemAction) -> bobs.ctl.Performed fails { bobs.ctl.Rejection } {
+    let cmd = match action {
+        .Create { scene, item, transform } => return create_item(mut shell, scene, item, transform)?
+        .Remove { item, .. } => bobs.doc.Cmd.RemoveItem { item }
+        .SetTransform { item, transform, .. } => transform_command(shell.doc, item, transform)?
+        .SetLocked { item, locked, .. } => bobs.doc.Cmd.SetItemLocked { item, locked }
+        .SetIndex { scene, item, index } => {
+            let placed: u64 = 0u64
+            for known in shell.doc.items {
+                if known.scene == scene {
+                    placed += 1u64
+                }
+            }
+            bobs.doc.Cmd.MoveItem { item, position: std.num.min(index, placed - std.num.min(placed, 1u64)) }
+        }
+        .SetBlend { item, blend, .. } => {
+            let .Some(index) = shell.doc.item_index(item) else {
+                fail refusal(.ResourceNotFound, "The scene item does not exist.")
+            }
+            bobs.doc.Cmd.SetItemBlend { item, blend, opacity: shell.doc.items[index].opacity }
+        }
+    }
+    let _ = change_document(mut shell, move cmd)?
+    bobs.ctl.Performed { mirrored: true }
+}
+
+priv fn filter_position(doc: bobs.doc.Document, filter: bobs.base.FilterId) -> Option<u64> {
+    for index in 0u64..doc.filters.len() {
+        if doc.filters[index].id == filter {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn known_filter(doc: bobs.doc.Document, source: bobs.base.SourceId, name: str) -> u64 fails { bobs.ctl.Rejection } {
+    if filter_id(doc, source, name) is .Some(filter) && filter_position(doc, filter) is .Some(index) {
+        return index
+    }
+    fail refusal(.ResourceNotFound, "No filter was found in the source with that name.")
+}
+
+priv fn supported_draft(kind: str, settings: str) -> ObsFilterDraft fails { bobs.ctl.Rejection } {
+    let drafted = filter_from_obs(kind, settings)
+    let .Some(draft) = move drafted else {
+        fail refusal(.InvalidRequestField, "The filter settings are not supported for $kind.")
+    }
+    move draft
+}
+
+priv fn store_filter_settings(mut shell: bobs.shell.ShellState, filter: bobs.base.FilterId, name: str, params: Vec<bobs.doc.FilterParam>) fails { bobs.ctl.Rejection } {
+    let _ = change_document(mut shell, .SetFilterParam { filter, name: FILTER_NAME_PARAM.clone(), value: name.clone() })?
+    if filter_position(shell.doc, filter) is .Some(index) {
+        let stored = params.clone()
+        stored.push(bobs.doc.FilterParam { name: FILTER_NAME_PARAM.clone(), value: name.clone() })
+        shell.doc.filters[index].params = stored
+    }
+}
+
+priv fn move_filter(mut shell: bobs.shell.ShellState, source: bobs.base.SourceId, from: u64, position: u64) fails { bobs.ctl.Rejection } {
+    let slots: Vec<u64> = []
+    let current: u64 = 0u64
+    for index in 0u64..shell.doc.filters.len() {
+        if shell.doc.filters[index].source == source {
+            if index == from {
+                current = slots.len()
+            }
+            slots.push(index)
+        }
+    }
+    let filter = shell.doc.filters[from]
+    let _ = change_document(mut shell, .SetFilterEnabled { filter: filter.id, enabled: filter.enabled })?
+    let target = std.num.min(position, slots.len() - 1u64)
+    while current < target {
+        shell.doc.filters.swap(slots[current], slots[current + 1u64])
+        current += 1u64
+    }
+    while current > target {
+        shell.doc.filters.swap(slots[current], slots[current - 1u64])
+        current -= 1u64
+    }
+}
+
+priv fn perform_filter(mut shell: bobs.shell.ShellState, action: bobs.ctl.FilterAction) fails { bobs.ctl.Rejection } {
+    let .Input(source) = action.owner else {
+        fail refusal(.InvalidResourceType, "Filters on scenes are not supported.")
+    }
+    match action.change {
+        .Create { name, kind, settings } => {
+            let .Some(owner) = shell.doc.source_index(source) else {
+                fail refusal(.ResourceNotFound, "The source does not exist.")
+            }
+            let draft = supported_draft(kind, settings)?
+            if !filter_suits(draft.effect, shell.doc.sources[owner].kind) {
+                fail refusal(.InvalidFilterKind, "The filter kind $kind does not work on this source.")
+            }
+            let filter = bobs.base.FilterId { raw: change_document(mut shell, .AddFilter { source, effect: draft.effect.clone() })? }
+            store_filter_settings(mut shell, filter, name, draft.params)?
+        }
+        .Remove { name } => {
+            let index = known_filter(shell.doc, source, name)?
+            let _ = change_document(mut shell, .RemoveFilter { filter: shell.doc.filters[index].id })?
+        }
+        .Rename { old_name, new_name } => {
+            let index = known_filter(shell.doc, source, old_name)?
+            let _ = change_document(mut shell, .SetFilterParam { filter: shell.doc.filters[index].id, name: FILTER_NAME_PARAM.clone(), value: new_name.clone() })?
+        }
+        .Reindex { name, index: position } => move_filter(mut shell, source, known_filter(shell.doc, source, name)?, position)?
+        .SetSettings { name, settings } => {
+            let index = known_filter(shell.doc, source, name)?
+            let draft = supported_draft(obs_filter_kind(shell.doc.filters[index].effect), settings)?
+            store_filter_settings(mut shell, shell.doc.filters[index].id, name, draft.params)?
+        }
+        .SetEnabled { name, enabled } => {
+            let index = known_filter(shell.doc, source, name)?
+            let _ = change_document(mut shell, .SetFilterEnabled { filter: shell.doc.filters[index].id, enabled })?
+        }
+    }
+}
+
+priv fn perform_transition(mut shell: bobs.shell.ShellState, action: bobs.ctl.TransitionAction) fails { bobs.ctl.Rejection } {
+    match action {
+        .SetCurrent { name, .. } => {
+            let .Some(kind) = transition_named(name) else {
+                fail refusal(.ResourceNotFound, "No scene transition was found by that name.")
+            }
+            update(mut shell, bobs.shell.ShellMsg.SetTransitionKind { kind })
+        }
+        .SetDuration { duration_ms } => {
+            if duration_ms > bobs.shell.MAX_TRANSITION_MS.to_u64() {
+                fail refusal(.RequestFieldOutOfRange, "Transitions last at most ${bobs.shell.MAX_TRANSITION_MS} ms.")
+            }
+            update(mut shell, bobs.shell.ShellMsg.SetTransitionMs { ms: duration_ms.to_u32() })
+        }
+        .SetSettings { .. } => fail refusal(.ResourceNotConfigurable, "Transition settings are not supported.")
+        .SetTBar { position, outcome } => {
+            let pos = match outcome {
+                .Held => std.f64.min(position, TBAR_HELD_LIMIT)
+                .Completed => 1.0
+                .Cancelled => 0.0
+            }
+            update(mut shell, bobs.shell.ShellMsg.SetTBarPosition { pos: pos.to_f32() })
+            if !shell.status_notice.is_empty() {
+                fail refusal(.ResourceActionFailed, shell.status_notice)
+            }
+        }
+    }
+}
+
+priv fn text_setting(settings: std.json.Value, key: str) -> Option<str> {
+    if settings.get_view(key) is .Some(value) { value.as_str() } else { .None }
+}
+
+priv fn is_variable_name(name: str) -> bool {
+    if name.is_empty() || (name.byte(0u64) >= '0' && name.byte(0u64) <= '9') {
+        return false
+    }
+    for byte in std.bytes.of_str(name) {
+        if !((byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn catalog_knows(catalogs: Vec<str>, service: str) -> bool needs { std.sys.Fs } {
+    for path in catalogs {
+        if primary_ingest_url(read_catalog(path), service).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn set_stream_service(mut shell: bobs.shell.ShellState, rules: HostRules, kind: str, settings: str) needs { std.sys.Fs } fails { bobs.ctl.Rejection } {
+    let parsed = try std.json.Value.parse(settings)
+    let .Ok(wanted) = parsed else {
+        fail refusal(.InvalidRequestField, "The stream service settings are not valid JSON.")
+    }
+    if !(text_setting(wanted, "key") ?? "").is_empty() {
+        fail refusal(.InvalidRequestField, "Stream keys are read from an environment variable. Send its name as `key_ref` instead of `key`.")
+    }
+    for flag in ["use_auth", "bwtest"] {
+        let enabled: Option<bool> = if wanted.get_view(flag) is .Some(value) { value.as_bool() } else { .None }
+        if enabled ?? false {
+            fail refusal(.InvalidRequestField, "The stream setting `$flag` is not supported.")
+        }
+    }
+    let next = shell.profile.stream.clone()
+    let server = text_setting(wanted, "server") ?? ""
+    if server == "auto" {
+        server = ""
+    }
+    if server == shown_server(shell.profile.stream) {
+        server = shell.profile.stream.server.clone()
+    }
+    match kind {
+        "rtmp_common" => {
+            let service = text_setting(wanted, "service") ?? ""
+            if service.is_empty() && server.is_empty() {
+                fail refusal(.InvalidRequestField, "The stream service settings name no service and no server.")
+            }
+            if server.is_empty() && !catalog_knows(rules.catalogs, service) {
+                fail refusal(.ResourceNotFound, "No server is known for $service.")
+            }
+            next.service = service
+        }
+        "rtmp_custom" => {
+            if server.is_empty() {
+                fail refusal(.InvalidRequestField, "The stream service settings have no server.")
+            }
+            next.service = ""
+        }
+        _ => fail refusal(.InvalidRequestField, "The stream service type $kind is not supported.")
+    }
+    if !server.is_empty() {
+        if (try stream_scheme_length(server)) is .Err(refused) {
+            fail refusal(.InvalidRequestField, refused.why)
+        }
+    }
+    next.server = server
+    if text_setting(wanted, "key_ref") is .Some(key_ref) {
+        if !key_ref.is_empty() && !is_variable_name(key_ref) {
+            fail refusal(.InvalidRequestField, "`key_ref` must be the name of an environment variable (A-Z, 0-9 and _).")
+        }
+        next.key_ref = key_ref
+    }
+    shell.profile.stream = next
+}
+
+priv fn set_video(mut shell: bobs.shell.ShellState, video: bobs.ctl.VideoSettings) fails { bobs.ctl.Rejection } {
+    let profile = shell.profile.clone()
+    profile.fps_num = video.fps_numerator.to_u32()
+    profile.fps_den = video.fps_denominator.to_u32()
+    profile.base_w = video.base_width.to_u32()
+    profile.base_h = video.base_height.to_u32()
+    profile.output_w = video.output_width.to_u32()
+    profile.output_h = video.output_height.to_u32()
+    if (try bobs.doc.require_profile(profile)) is .Err(refused) {
+        fail refusal(.InvalidRequestField, refused.why)
+    }
+    shell.profile = profile
+    let _ = sync_profile(mut shell)
+}
+
+priv fn store_persistent(mut store: SettingsStore, profile: Option<str>, name: str, value: str) fails { bobs.ctl.Rejection } {
+    let slot = bobs.ctl.PersistentSlot { profile: profile.clone(), name: name.clone(), value: value.clone() }
+    let position = store.persistent.len()
+    let bytes = name.len() + value.len()
+    for index in 0u64..store.persistent.len() {
+        if store.persistent[index].name == name && store.persistent[index].profile == profile {
+            position = index
+        } else {
+            bytes += store.persistent[index].name.len() + store.persistent[index].value.len()
+        }
+    }
+    if bytes > MAX_PERSISTENT_BYTES {
+        fail refusal(.NotEnoughResources, "Persistent data is limited to 1 MiB.")
+    }
+    if position < store.persistent.len() {
+        store.persistent[position] = slot
+    } else {
+        store.persistent.push(slot)
+    }
+}
+
+priv fn perform_config(mut desktop: Desktop, mut store: SettingsStore, rules: HostRules, action: bobs.ctl.ConfigAction) needs { std.sys.Fs } fails { bobs.ctl.Rejection } {
+    match action {
+        .SetVideo { video } => set_video(mut desktop.shell, video)?
+        .SetStreamService { kind, settings } => set_stream_service(mut desktop.shell, rules, kind, settings)?
+        .SetRecordDirectory { directory } => {
+            if !std.path.OsPath.from_str(directory).is_absolute() || directory.contains("\0") {
+                fail refusal(.InvalidRequestField, "The record directory must be an absolute path.")
+            }
+            if (try ensure_directory(directory)) is .Err(refused) {
+                fail refusal(.ResourceActionFailed, refused.why)
+            }
+            desktop.shell.profile.record.path = directory.clone()
+        }
+        .SetPersistentData { profile, name, value } => store_persistent(mut store, profile, name, value)?
+    }
+}
+
+priv fn store_refusal(refused: StoreError) -> bobs.ctl.Rejection {
+    let status = match refused.problem {
+        .InvalidName => bobs.ctl.Status.InvalidRequestField
+        .Taken => bobs.ctl.Status.ResourceAlreadyExists
+        .Missing => bobs.ctl.Status.ResourceNotFound
+        .LastEntry => bobs.ctl.Status.NotEnoughResources
+        .Storage => bobs.ctl.Status.ResourceActionFailed
+    }
+    refusal(status, refused.why)
+}
+
+@derive(Copy)
+priv enum LibraryChange { SwitchProfile, CreateProfile, RemoveProfile, SwitchCollection, CreateCollection }
+
+priv fn change_library(mirror: bobs.ctl.State, mut desktop: Desktop, mut store: SettingsStore, change: LibraryChange, name: str) needs { std.sys.Fs } fails { bobs.ctl.Rejection } {
+    if mirror.record.active || mirror.stream.active || mirror.replay_buffer_active || mirror.virtual_cam_active {
+        fail refusal(.OutputRunning, "Stop all outputs before changing profiles or scene collections.")
+    }
+    let changed = try {
+        match change {
+            .SwitchProfile => store.switch_profile(mut desktop.shell, name)?
+            .CreateProfile => store.create_profile(mut desktop.shell, name)?
+            .RemoveProfile => store.remove_profile(mut desktop.shell, name)?
+            .SwitchCollection => store.switch_collection(mut desktop.shell, name)?
+            .CreateCollection => store.create_collection(mut desktop.shell, name)?
+        }
+    }
+    if changed is .Err(refused) {
+        fail store_refusal(refused)
+    }
+    let _ = sync_profile(mut desktop.shell)
+}
+
+priv fn run_request(mut desktop: Desktop, request: OutputRequest, run_output: (mut Desktop, OutputRequest) -> Result<OutputDone, OutputError>) -> OutputDone fails { bobs.ctl.Rejection } {
+    match run_output(mut desktop, request) {
+        .Ok(done) => {
+            if !done.notice.is_empty() {
+                desktop.shell.status_notice = done.notice.clone()
+            }
+            done
+        }
+        .Err(refused) => {
+            desktop.shell.status_notice = refused.why.clone()
+            fail refusal(.ResourceActionFailed, refused.why)
+        }
+    }
+}
+
+priv fn perform_output(mirror: bobs.ctl.State, mut desktop: Desktop, action: bobs.ctl.OutputAction, run_output: (mut Desktop, OutputRequest) -> Result<OutputDone, OutputError>) fails { bobs.ctl.Rejection } {
+    let while_recording = match action {
+        .PauseRecord | .ResumeRecord | .SplitRecordFile | .CreateRecordChapter { .. } => true
+        _ => false
+    }
+    if while_recording && !mirror.record.active {
+        fail refusal(.OutputNotRunning, "The recording is not running.")
+    }
+    let .Some(request) = request_for_output(action) else {
+        fail refusal(.CannotAct, "Stream captions are not supported.")
+    }
+    let _ = run_request(mut desktop, request, run_output)?
+}
+
+priv fn run_named_hotkey(mirror: bobs.ctl.State, mut desktop: Desktop, action: str, run_output: (mut Desktop, OutputRequest) -> Result<OutputDone, OutputError>) fails { bobs.ctl.Rejection } {
+    if is_push_to_talk_action(action) || is_push_to_mute_action(action) {
+        fail refusal(.CannotAct, "Push-to-talk and push-to-mute hotkeys must be held down on the keyboard.")
+    }
+    let queued = std.mem.take(mut desktop.requests)
+    let flags = shown_flags(mirror)
+    let understood = run_hotkey_action(action, mut desktop, mut flags)
+    let asked = std.mem.replace(mut desktop.requests, move queued)
+    if !understood {
+        fail refusal(.ResourceNotFound, "The hotkey $action has no known target.")
+    }
+    for request in asked {
+        let _ = run_request(mut desktop, request, run_output)?
+    }
+}
+
+priv fn perform_general(mirror: bobs.ctl.State, mut desktop: Desktop, rules: HostRules, action: bobs.ctl.GeneralAction, run_output: (mut Desktop, OutputRequest) -> Result<OutputDone, OutputError>) fails { bobs.ctl.Rejection } {
+    match action {
+        .CustomEvent { .. } => {}
+        .TriggerHotkey { name, context } => {
+            if context.is_some() {
+                fail refusal(.ResourceNotFound, "No hotkeys were found in that context.")
+            }
+            run_named_hotkey(mirror, mut desktop, name, run_output)?
+        }
+        .TriggerKeySequence { key_id, modifiers } => {
+            let pressed = parse_hotkey(key_id, rules.os)
+            let matching: Vec<str> = []
+            if pressed is .Some(stroke) {
+                for entry in desktop.shell.profile.hotkeys {
+                    if parse_hotkey(entry.key, rules.os) is .Some(known) && known.keycode == stroke.keycode && known.chord_modifiers == modifiers {
+                        matching.push(entry.action.clone())
+                    }
+                }
+            }
+            if matching.is_empty() {
+                fail refusal(.ResourceNotFound, "No hotkey uses that key sequence.")
+            }
+            for name in matching {
+                run_named_hotkey(mirror, mut desktop, name, run_output)?
+            }
+        }
+    }
+}
+
+priv fn projector_view(doc: bobs.doc.Document, name: str) -> bobs.compose.ProjectorView fails { bobs.ctl.Rejection } {
+    if scene_named(doc, name) is .Some(scene) {
+        return bobs.compose.ProjectorView.Scene { scene }
+    }
+    if source_named(doc, name) is .Some(source) {
+        return bobs.compose.ProjectorView.Source { source }
+    }
+    fail refusal(.ResourceNotFound, "No source was found by the name of $name.")
+}
+
+priv fn shoot(mut desktop: Desktop, source: str, width: u32, height: u32, take_shot: (mut Desktop, bobs.compose.ProjectorView, u32, u32) -> Result<Vec<u8>, ShotError>) -> Vec<u8> fails { bobs.ctl.Rejection } {
+    let view = projector_view(desktop.shell.doc, source)?
+    match move take_shot(mut desktop, view, width, height) {
+        .Ok(png) => move png
+        .Err(refused) => fail refusal(.ResourceActionFailed, refused.why)
+    }
+}
+
+priv fn require_strip(doc: bobs.doc.Document, input: bobs.base.SourceId) fails { bobs.ctl.Rejection } {
+    if doc.strip_index(input).is_none() {
+        fail refusal(.InvalidResourceState, "The input has no audio.")
+    }
+}
+
+priv fn require_no_problem(shell: bobs.shell.ShellState, done: bool) fails { bobs.ctl.Rejection } {
+    if !done {
+        fail refusal(.ResourceActionFailed, if shell.status_notice.is_empty() { "The change was refused." } else { shell.status_notice })
+    }
+}
+
+fn perform_action(mut mirror: bobs.ctl.State, mut desktop: Desktop, mut store: SettingsStore, rules: HostRules, action: bobs.ctl.Action, run_output: (mut Desktop, OutputRequest) -> Result<OutputDone, OutputError>, take_shot: (mut Desktop, bobs.compose.ProjectorView, u32, u32) -> Result<Vec<u8>, ShotError>) -> bobs.ctl.Performed needs { std.sys.Fs } fails { bobs.ctl.Rejection } {
+    let performed = bobs.ctl.Performed { mirrored: true }
+    match action {
+        .SetProgramScene { scene } => {
+            switch_program(mut desktop.shell, scene)
+            require_no_problem(desktop.shell, desktop.shell.doc.program_scene == scene)?
+        }
+        .SetSceneItemEnabled { item, enabled, .. } => {
+            let _ = change_document(mut desktop.shell, .SetItemVisible { item, visible: enabled })?
+        }
+        .SetInputMute { input, muted } => {
+            require_strip(desktop.shell.doc, input)?
+            require_no_problem(desktop.shell, set_strip(mut desktop.shell, input, .None, .Some(muted)))?
+        }
+        .SetInputVolume { input, mul } => {
+            require_strip(desktop.shell.doc, input)?
+            require_no_problem(desktop.shell, set_strip(mut desktop.shell, input, .Some(gain_from_multiplier(mul)), .None))?
+        }
+        .SetStudioMode { enabled } => {
+            if desktop.shell.studio_mode != enabled {
+                update(mut desktop.shell, bobs.shell.ShellMsg.ToggleStudioMode)
+            }
+            require_no_problem(desktop.shell, desktop.shell.studio_mode == enabled)?
+        }
+        .TriggerTransition => {
+            let wanted = desktop.shell.doc.preview_scene ?? desktop.shell.doc.program_scene
+            update(mut desktop.shell, bobs.shell.ShellMsg.SwitchProgram)
+            require_no_problem(desktop.shell, desktop.shell.doc.program_scene == wanted)?
+        }
+        .StartRecord | .StopRecord | .StartStream | .StopStream | .SaveReplayBuffer => {
+            let request = match action {
+                .StartRecord => OutputRequest.StartRecord
+                .StopRecord => OutputRequest.StopRecord
+                .StartStream => OutputRequest.StartStream
+                .StopStream => OutputRequest.StopStream
+                _ => OutputRequest.SaveReplay
+            }
+            let done = run_request(mut desktop, request, run_output)?
+            desktop.edits += 1u64
+            let data: Option<str> = if action is .StopRecord && !done.path.is_empty() { .Some("{\"outputPath\":${std.json.encode(done.path)}}") } else { .None }
+            return bobs.ctl.Performed { data }
+        }
+        .Output(change) => {
+            perform_output(mirror, mut desktop, change, run_output)?
+            desktop.edits += 1u64
+            return bobs.ctl.Performed {}
+        }
+        .SaveSourceScreenshot { source, file_path, width, height, .. } => {
+            if !std.text.ascii_lower_str(file_path).ends_with(".png") {
+                fail refusal(.InvalidRequestField, "The field `imageFilePath` must end with .png.")
+            }
+            let png = shoot(mut desktop, source, width, height, take_shot)?
+            if (try write_png(file_path, png.view_of())) is .Err(refused) {
+                fail refusal(.ResourceActionFailed, refused.why)
+            }
+            return move performed
+        }
+        .GetSourceScreenshot { source, width, height, .. } => {
+            let png = shoot(mut desktop, source, width, height, take_shot)?
+            if png.len() > MAX_REPLY_PNG_BYTES {
+                fail refusal(.NotEnoughResources, "The screenshot is too large to send. Ask for a smaller imageWidth or imageHeight.")
+            }
+            return bobs.ctl.Performed { data: .Some("{\"imageData\":\"${png_data_url(png.view_of())}\"}"), mirrored: true }
+        }
+        .SetProfile { name } => change_library(mirror, mut desktop, mut store, .SwitchProfile, name)?
+        .CreateProfile { name } => change_library(mirror, mut desktop, mut store, .CreateProfile, name)?
+        .RemoveProfile { name } => change_library(mirror, mut desktop, mut store, .RemoveProfile, name)?
+        .SetSceneCollection { name } => change_library(mirror, mut desktop, mut store, .SwitchCollection, name)?
+        .CreateSceneCollection { name } => change_library(mirror, mut desktop, mut store, .CreateCollection, name)?
+        .General(request) => perform_general(mirror, mut desktop, rules, request, run_output)?
+        .Config(change) => perform_config(mut desktop, mut store, rules, change)?
+        .Scene(change) => performed = perform_scene(mut desktop.shell, change)?
+        .Input(change) => performed = perform_input(mut desktop.shell, change)?
+        .Item(change) => performed = perform_item(mut desktop.shell, change)?
+        .Filter(change) => perform_filter(mut desktop.shell, change)?
+        .Transition(change) => perform_transition(mut desktop.shell, change)?
+        .Media(_) => fail refusal(.CannotAct, "Media playback control is not supported.")
+        .Interface(_) => fail refusal(.CannotAct, "Projectors are not supported.")
+    }
+    show_changes(mut mirror, mut desktop, store, rules)
+    move performed
+}

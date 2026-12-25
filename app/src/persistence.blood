@@ -1,0 +1,592 @@
+namespace bobs.app;
+
+priv const SETTINGS_SUFFIX: str = ".json"
+priv const MAX_SETTINGS_NAME: u64 = 64u64
+priv const MAX_PROFILE_BYTES: u64 = 1_048_576u64
+priv const MAX_ACTIVE_BYTES: u64 = 8_388_608u64
+priv const AUTOSAVE_INTERVAL_NS: u64 = 1_000_000_000u64
+priv const DEFAULT_SETTINGS_NAME: str = "Default"
+priv const RESERVED_WINDOWS_STEMS: [str; 22] = ["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"]
+
+@derive(Copy, Eq, Show)
+pub enum StoreProblem { InvalidName, Taken, Missing, LastEntry, Storage }
+
+pub struct StoreError {
+    pub problem: StoreProblem
+    pub why: str
+}
+
+@derive(Copy, Eq)
+priv enum ShelfKind { Profiles, Collections }
+
+@derive(std.Json)
+pub struct SavedSlot {
+    pub profile: Option<str> = .None
+    pub name: str
+    pub value: str
+}
+
+@derive(std.Json)
+pub struct ActiveSettings {
+    pub profile: str = "Default"
+    pub collection: str = "Default"
+    pub transition: str = "Fade"
+    pub transition_ms: u32 = 300u32
+    pub persistent: Vec<SavedSlot> = []
+}
+
+pub struct SettingsStore {
+    priv state_dir: str
+    priv writable: bool
+    pub profile: str
+    pub collection: str
+    pub persistent: Vec<bobs.ctl.PersistentSlot>
+    priv saved_profile: str
+    priv saved_collection: str
+    priv saved_active: str
+    priv saved_rev: Option<u64>
+    priv checked_ns: u64
+    priv notices: Vec<str>
+}
+
+priv fn store_error(problem: StoreProblem, why: str) -> StoreError {
+    StoreError { problem, why: why.clone() }
+}
+
+pub fn is_settings_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_SETTINGS_NAME || name.starts_with(".") || name.contains("..") || name.trim() != name {
+        return false
+    }
+    for byte in std.bytes.of_str(name) {
+        if byte < ' ' || byte == 0x7fu8 || byte == '/' || byte == '\\' || byte == ':' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn stays_readable(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == ' ' || byte == '-' || byte == '_'
+}
+
+priv fn is_reserved_stem(name: str) -> bool {
+    let lowered = std.text.ascii_lower_str(name)
+    for reserved in RESERVED_WINDOWS_STEMS {
+        if lowered == reserved {
+            return true
+        }
+    }
+    false
+}
+
+pub fn settings_file_name(name: str) -> str {
+    let encoded = std.bytes.Bytes.new()
+    let escape_first = is_reserved_stem(name)
+    for index in 0u64..name.len() {
+        let byte = name.byte(index)
+        if stays_readable(byte) && !(escape_first && index == 0u64) {
+            encoded.push_byte(byte)
+        } else {
+            encoded.push_byte('%')
+            encoded.push_byte(std.enc.hex_digit_upper((byte >> 4u8).to_u64()))
+            encoded.push_byte(std.enc.hex_digit_upper((byte & 15u8).to_u64()))
+        }
+    }
+    "${std.text.from_utf8_lossy(encoded.view_of())}$SETTINGS_SUFFIX"
+}
+
+pub fn settings_name_of(file_name: str) -> Option<str> {
+    if !file_name.ends_with(SETTINGS_SUFFIX) {
+        return .None
+    }
+    let stem: str = file_name[0u64..file_name.len() - SETTINGS_SUFFIX.len()].clone()
+    let decoded = try std.enc.percent_decode_bytes(std.bytes.of_str(stem))
+    let .Ok(bytes) = decoded else {
+        return .None
+    }
+    let text: Option<str> = try std.text.from_utf8_slice(bytes)
+    let .Some(name) = text else {
+        return .None
+    }
+    if is_settings_name(name) && settings_file_name(name) == file_name { .Some(name) } else { .None }
+}
+
+priv fn position_ignoring_case(names: Vec<str>, name: str) -> Option<u64> {
+    let wanted = std.text.ascii_lower_str(name)
+    for index in 0u64..names.len() {
+        if std.text.ascii_lower_str(names[index]) == wanted {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn transition_name(kind: bobs.doc.TransitionKind) -> str {
+    match kind {
+        .Cut => "Cut"
+        .Fade => "Fade"
+        .Swipe => "Swipe"
+        .Slide => "Slide"
+        .Stinger => "Stinger"
+        .FadeToColor => "Fade to Color"
+        .LumaWipe => "Luma Wipe"
+    }
+}
+
+priv fn transition_named(name: str) -> Option<bobs.doc.TransitionKind> {
+    let every: [bobs.doc.TransitionKind; 7] = [.Cut, .Fade, .Swipe, .Slide, .Stinger, .FadeToColor, .LumaWipe]
+    for kind in every {
+        if transition_name(kind) == name {
+            return .Some(kind)
+        }
+    }
+    .None
+}
+
+priv fn SettingsStore.shelf(store: SettingsStore, kind: ShelfKind) -> str {
+    match kind {
+        .Profiles => "${store.state_dir}/profiles"
+        .Collections => "${store.state_dir}/collections"
+    }
+}
+
+priv fn SettingsStore.path_of(store: SettingsStore, kind: ShelfKind, name: str) -> str {
+    "${store.shelf(kind)}/${settings_file_name(name)}"
+}
+
+priv fn SettingsStore.active_path(store: SettingsStore) -> str {
+    "${store.state_dir}/active.json"
+}
+
+priv fn SettingsStore.current(store: SettingsStore, kind: ShelfKind) -> str {
+    match kind {
+        .Profiles => store.profile.clone()
+        .Collections => store.collection.clone()
+    }
+}
+
+priv fn SettingsStore.stop_saving(mut store: SettingsStore, why: str) {
+    store.writable = false
+    store.notices.push("$why, so changes are not saved in this session")
+}
+
+pub fn SettingsStore.take_notices(mut store: SettingsStore) -> Vec<str> {
+    std.mem.take(mut store.notices)
+}
+
+pub fn SettingsStore.open(state_dir: str, writable: bool) -> SettingsStore needs { std.sys.Fs } {
+    let store = SettingsStore { state_dir: state_dir.clone(), writable, profile: DEFAULT_SETTINGS_NAME.clone(), collection: DEFAULT_SETTINGS_NAME.clone(), persistent: [], saved_profile: "", saved_collection: "", saved_active: "", saved_rev: .None, checked_ns: 0u64, notices: [] }
+    if writable {
+        for shelf in [ShelfKind.Profiles, ShelfKind.Collections] {
+            if (try ensure_private_directory(store.shelf(shelf))) is .Err(refused) {
+                store.stop_saving(refused.why)
+            }
+        }
+    }
+    store
+}
+
+priv fn SettingsStore.names(store: SettingsStore, kind: ShelfKind) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    if !store.state_dir.is_empty() {
+        let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(store.shelf(kind))
+        if listed is .Some(entries) {
+            for entry in entries {
+                if entry.kind == std.sys.FileKind.File && settings_name_of(entry.name) is .Some(name) {
+                    names.push(name)
+                }
+            }
+        }
+    }
+    let current = store.current(kind)
+    if position_ignoring_case(names, current).is_none() {
+        names.push(current)
+    }
+    names.sort()
+    names
+}
+
+pub fn SettingsStore.profiles(store: SettingsStore) -> Vec<str> needs { std.sys.Fs } {
+    store.names(.Profiles)
+}
+
+pub fn SettingsStore.collections(store: SettingsStore) -> Vec<str> needs { std.sys.Fs } {
+    store.names(.Collections)
+}
+
+pub fn SettingsStore.show_library(store: SettingsStore, mut shell: bobs.shell.ShellState) needs { std.sys.Fs } {
+    shell.library.profiles = store.profiles()
+    shell.library.collections = store.collections()
+    shell.library.collection = store.collection.clone()
+    show_missing_files(mut shell)
+}
+
+pub fn show_missing_files(mut shell: bobs.shell.ShellState) needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    for missing in missing_files(shell.doc) {
+        paths.push(missing.path.clone())
+    }
+    shell.library.missing_files = move paths
+}
+
+priv enum SavedText {
+    Found { text: str }
+    Absent
+    Unreadable
+}
+
+priv fn read_saved(path: str, max_bytes: u64) -> SavedText needs { std.sys.Fs } {
+    try {
+        SavedText.Found { text: read_bounded_text(path, max_bytes)? }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.NotFound { SavedText.Absent } else { SavedText.Unreadable }
+        std.Malformed { .. } => SavedText.Found { text: "" }
+    }
+}
+
+priv fn SettingsStore.set_aside(mut store: SettingsStore, path: str, what: str) needs { std.sys.Fs } {
+    if !store.writable {
+        store.notices.push("$what is damaged and was not loaded")
+        return
+    }
+    let attempt: u64 = 1u64
+    let aside = "$path.corrupt"
+    while path_exists(aside) {
+        attempt += 1u64
+        aside = "$path.corrupt-$attempt"
+    }
+    if (try std.sys.Fs.rename(path, aside)) is .Ok(_) {
+        store.notices.push("$what is damaged; it was kept as $aside")
+    } else {
+        store.stop_saving("$what is damaged and could not be moved aside")
+    }
+}
+
+priv fn SettingsStore.read_profile(mut store: SettingsStore, name: str) -> Option<bobs.doc.Profile> needs { std.sys.Fs } {
+    let path = store.path_of(.Profiles, name)
+    match move read_saved(path, MAX_PROFILE_BYTES) {
+        .Absent => return .None
+        .Unreadable => {
+            store.stop_saving("The profile $name could not be read")
+            return .None
+        }
+        .Found { text } => {
+            if (try bobs.doc.Profile.from_json(text)) is .Ok(profile) {
+                let loaded = profile.clone()
+                loaded.name = name.clone()
+                return .Some(loaded)
+            }
+        }
+    }
+    store.set_aside(path, "The profile $name")
+    .None
+}
+
+priv fn SettingsStore.read_collection(mut store: SettingsStore, name: str) -> Option<bobs.doc.Document> needs { std.sys.Fs } {
+    let path = store.path_of(.Collections, name)
+    match move read_saved(path, MAX_COLLECTION_BYTES) {
+        .Absent => return .None
+        .Unreadable => {
+            store.stop_saving("The scene collection $name could not be read")
+            return .None
+        }
+        .Found { text } => {
+            let decoded = try bobs.doc.Document.from_json(text)
+            if move decoded is .Ok(doc) {
+                return .Some(move doc)
+            }
+        }
+    }
+    store.set_aside(path, "The scene collection $name")
+    .None
+}
+
+pub fn replace_document(mut shell: bobs.shell.ShellState, move doc: bobs.doc.Document) {
+    let next_rev = shell.doc.rev + 1u64
+    shell.doc = move doc
+    shell.doc.rev = next_rev
+    for output in mut shell.doc.outputs {
+        output.on = false
+    }
+    shell.selected_item = .None
+    update(mut shell, bobs.shell.ShellMsg.ClearSnapGuides)
+}
+
+priv fn empty_document(profile: bobs.doc.Profile) -> bobs.doc.Document {
+    bobs.doc.Document.new(profile.base_w, profile.base_h, profile.rate())
+}
+
+priv fn SettingsStore.present_or_first(store: SettingsStore, kind: ShelfKind) -> str needs { std.sys.Fs } {
+    let current = store.current(kind)
+    if path_exists(store.path_of(kind, current)) {
+        return current
+    }
+    for name in store.names(kind) {
+        if path_exists(store.path_of(kind, name)) {
+            return name.clone()
+        }
+    }
+    current
+}
+
+pub fn SettingsStore.load(mut store: SettingsStore, mut shell: bobs.shell.ShellState) needs { std.sys.Fs } {
+    let active = ActiveSettings {}
+    match move read_saved(store.active_path(), MAX_ACTIVE_BYTES) {
+        .Found { text } => {
+            match try std.json.decode<ActiveSettings>(text) {
+                .Ok(decoded) => active = decoded.clone()
+                .Err(_) => store.set_aside(store.active_path(), "The list of active settings")
+            }
+        }
+        .Absent => {}
+        .Unreadable => store.stop_saving("The list of active settings could not be read")
+    }
+    store.profile = if is_settings_name(active.profile) { active.profile.clone() } else { DEFAULT_SETTINGS_NAME.clone() }
+    store.collection = if is_settings_name(active.collection) { active.collection.clone() } else { DEFAULT_SETTINGS_NAME.clone() }
+    store.profile = store.present_or_first(.Profiles)
+    store.collection = store.present_or_first(.Collections)
+    for slot in active.persistent {
+        store.persistent.push(bobs.ctl.PersistentSlot { profile: slot.profile.clone(), name: slot.name.clone(), value: slot.value.clone() })
+    }
+    if transition_named(active.transition) is .Some(kind) {
+        shell.transition_kind = kind
+    }
+    update(mut shell, bobs.shell.ShellMsg.SetTransitionMs { ms: active.transition_ms })
+    match store.read_profile(store.profile) {
+        .Some(profile) => shell.profile = profile
+        .None => shell.profile = bobs.doc.Profile.new(store.profile)
+    }
+    let loaded = store.read_collection(store.collection)
+    match move loaded {
+        .Some(doc) => replace_document(mut shell, move doc)
+        .None => replace_document(mut shell, empty_document(shell.profile))
+    }
+    store.show_library(mut shell)
+}
+
+priv fn write_settings(path: str, text: str) needs { std.sys.Fs } fails { StoreError } {
+    if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())) is .Err(_) {
+        fail store_error(.Storage, "The settings file $path could not be saved")
+    }
+}
+
+priv fn SettingsStore.active_text(store: SettingsStore, shell: bobs.shell.ShellState) -> str {
+    let persistent: Vec<SavedSlot> = []
+    for slot in store.persistent {
+        persistent.push(SavedSlot { profile: slot.profile.clone(), name: slot.name.clone(), value: slot.value.clone() })
+    }
+    std.json.encode(ActiveSettings { profile: store.profile.clone(), collection: store.collection.clone(), transition: transition_name(shell.transition_kind), transition_ms: shell.transition_ms, persistent })
+}
+
+pub fn SettingsStore.save(mut store: SettingsStore, mut shell: bobs.shell.ShellState) needs { std.sys.Fs } fails { StoreError } {
+    if !store.writable {
+        return
+    }
+    if shell.profile.name != store.profile && is_settings_name(shell.profile.name) {
+        store.move_entry(.Profiles, store.profile, shell.profile.name)?
+        store.profile = shell.profile.name.clone()
+        store.show_library(mut shell)
+    }
+    let kept_profile = shell.profile.clone()
+    kept_profile.name = store.profile.clone()
+    let profile_text = kept_profile.to_json()
+    if profile_text != store.saved_profile {
+        write_settings(store.path_of(.Profiles, store.profile), profile_text)?
+        store.saved_profile = profile_text
+    }
+    if store.saved_rev != Option<u64>.Some(shell.doc.rev) {
+        let collection_text = shell.doc.to_json()
+        if collection_text != store.saved_collection {
+            write_settings(store.path_of(.Collections, store.collection), collection_text)?
+            store.saved_collection = collection_text
+        }
+        store.saved_rev = .Some(shell.doc.rev)
+    }
+    let active_text = store.active_text(shell)
+    if active_text != store.saved_active {
+        write_settings(store.active_path(), active_text)?
+        store.saved_active = active_text
+    }
+}
+
+pub fn SettingsStore.autosave(mut store: SettingsStore, mut shell: bobs.shell.ShellState, now_ns: u64) -> bool needs { std.sys.Fs } {
+    if now_ns < store.checked_ns + AUTOSAVE_INTERVAL_NS {
+        return false
+    }
+    store.checked_ns = now_ns
+    if (try store.save(mut shell)) is .Err(refused) {
+        let repeated = shell.status_notice == refused.why
+        shell.status_notice = refused.why
+        return !repeated
+    }
+    false
+}
+
+priv fn SettingsStore.require_saving(store: SettingsStore) fails { StoreError } {
+    if !store.writable {
+        fail store_error(.Storage, "Settings are not saved in this session")
+    }
+}
+
+priv fn SettingsStore.require_free(store: SettingsStore, kind: ShelfKind, name: str) needs { std.sys.Fs } fails { StoreError } {
+    if !is_settings_name(name) {
+        fail store_error(.InvalidName, "Names have 1 to 64 bytes and no slashes, colons or double dots")
+    }
+    if position_ignoring_case(store.names(kind), name).is_some() {
+        fail store_error(.Taken, "The name $name is already used")
+    }
+}
+
+priv fn SettingsStore.require_known(store: SettingsStore, kind: ShelfKind, name: str) needs { std.sys.Fs } fails { StoreError } {
+    if !store.names(kind).contains(name) {
+        fail store_error(.Missing, "There is no saved entry named $name")
+    }
+}
+
+priv fn SettingsStore.move_entry(mut store: SettingsStore, kind: ShelfKind, from: str, to: str) needs { std.sys.Fs } fails { StoreError } {
+    if std.text.ascii_lower_str(from) != std.text.ascii_lower_str(to) {
+        store.require_free(kind, to)?
+    } else if !is_settings_name(to) {
+        fail store_error(.InvalidName, "The name $to cannot be used")
+    }
+    let source = store.path_of(kind, from)
+    if path_exists(source) && (try std.sys.Fs.rename(source, store.path_of(kind, to))) is .Err(_) {
+        fail store_error(.Storage, "$from could not be renamed")
+    }
+}
+
+pub fn SettingsStore.switch_profile(mut store: SettingsStore, mut shell: bobs.shell.ShellState, name: str) needs { std.sys.Fs } fails { StoreError } {
+    store.require_saving()?
+    store.require_known(.Profiles, name)?
+    store.save(mut shell)?
+    if name == store.profile {
+        return
+    }
+    let .Some(profile) = store.read_profile(name) else {
+        store.show_library(mut shell)
+        fail store_error(.Storage, "The profile $name could not be loaded")
+    }
+    shell.profile = profile
+    store.profile = name.clone()
+    store.saved_profile = ""
+    store.save(mut shell)?
+    store.show_library(mut shell)
+}
+
+pub fn SettingsStore.create_profile(mut store: SettingsStore, mut shell: bobs.shell.ShellState, name: str) needs { std.sys.Fs } fails { StoreError } {
+    store.require_saving()?
+    store.require_free(.Profiles, name)?
+    store.save(mut shell)?
+    shell.profile = bobs.doc.Profile.new(name)
+    store.profile = name.clone()
+    store.saved_profile = ""
+    store.save(mut shell)?
+    store.show_library(mut shell)
+}
+
+pub fn SettingsStore.rename_profile(mut store: SettingsStore, mut shell: bobs.shell.ShellState, from: str, to: str) needs { std.sys.Fs } fails { StoreError } {
+    store.require_saving()?
+    store.require_known(.Profiles, from)?
+    store.save(mut shell)?
+    store.move_entry(.Profiles, from, to)?
+    if from == store.profile {
+        store.profile = to.clone()
+        shell.profile.name = to.clone()
+        store.saved_profile = ""
+    }
+    for index in 0u64..store.persistent.len() {
+        if store.persistent[index].profile == Option<str>.Some(from.clone()) {
+            store.persistent[index].profile = .Some(to.clone())
+        }
+    }
+    store.save(mut shell)?
+    store.show_library(mut shell)
+}
+
+pub fn SettingsStore.remove_profile(mut store: SettingsStore, mut shell: bobs.shell.ShellState, name: str) needs { std.sys.Fs } fails { StoreError } {
+    store.require_saving()?
+    store.require_known(.Profiles, name)?
+    let names = store.names(.Profiles)
+    if names.len() < 2u64 {
+        fail store_error(.LastEntry, "The last profile cannot be removed")
+    }
+    if name == store.profile {
+        let next = if names[0u64] == name { names[1u64].clone() } else { names[0u64].clone() }
+        store.switch_profile(mut shell, next)?
+    }
+    if (try std.sys.Fs.remove(store.path_of(.Profiles, name))) is .Err(_) {
+        fail store_error(.Storage, "The profile $name could not be removed")
+    }
+    store.persistent.retain { slot => slot.profile != Option<str>.Some(name.clone()) }
+    store.save(mut shell)?
+    store.show_library(mut shell)
+}
+
+priv fn SettingsStore.adopt_collection(mut store: SettingsStore, mut shell: bobs.shell.ShellState, name: str) needs { std.sys.Fs } fails { StoreError } {
+    store.collection = name.clone()
+    store.saved_collection = ""
+    store.saved_rev = .None
+    store.save(mut shell)?
+    store.show_library(mut shell)
+}
+
+pub fn SettingsStore.switch_collection(mut store: SettingsStore, mut shell: bobs.shell.ShellState, name: str) needs { std.sys.Fs } fails { StoreError } {
+    store.require_saving()?
+    store.require_known(.Collections, name)?
+    store.save(mut shell)?
+    if name == store.collection {
+        return
+    }
+    let loaded = store.read_collection(name)
+    match move loaded {
+        .Some(doc) => replace_document(mut shell, move doc)
+        .None => {
+            store.show_library(mut shell)
+            fail store_error(.Storage, "The scene collection $name could not be loaded")
+        }
+    }
+    store.adopt_collection(mut shell, name)?
+}
+
+pub fn SettingsStore.create_collection(mut store: SettingsStore, mut shell: bobs.shell.ShellState, name: str) needs { std.sys.Fs } fails { StoreError } {
+    store.require_saving()?
+    store.require_free(.Collections, name)?
+    store.save(mut shell)?
+    replace_document(mut shell, empty_document(shell.profile))
+    store.adopt_collection(mut shell, name)?
+}
+
+pub fn SettingsStore.rename_collection(mut store: SettingsStore, mut shell: bobs.shell.ShellState, from: str, to: str) needs { std.sys.Fs } fails { StoreError } {
+    store.require_saving()?
+    store.require_known(.Collections, from)?
+    store.save(mut shell)?
+    store.move_entry(.Collections, from, to)?
+    if from == store.collection {
+        store.collection = to.clone()
+    }
+    store.save(mut shell)?
+    store.show_library(mut shell)
+}
+
+priv fn SettingsStore.free_collection_name(store: SettingsStore, wanted: str) -> str needs { std.sys.Fs } {
+    let base = if is_settings_name(wanted) { wanted.clone() } else { "Imported" }
+    let names = store.names(.Collections)
+    let candidate = base.clone()
+    let attempt: u64 = 1u64
+    while position_ignoring_case(names, candidate).is_some() || !is_settings_name(candidate) {
+        attempt += 1u64
+        candidate = if base.len() + 8u64 > MAX_SETTINGS_NAME { "Imported $attempt" } else { "$base $attempt" }
+    }
+    candidate
+}
+
+pub fn SettingsStore.adopt_import(mut store: SettingsStore, mut shell: bobs.shell.ShellState, path: str) needs { std.sys.Fs } fails { StoreError } {
+    if !store.writable {
+        store.show_library(mut shell)
+        return
+    }
+    let parts = path.replace("\\", "/").split("/")
+    let file_name = parts[parts.len() - 1u64].clone()
+    let stem = if file_name.ends_with(SETTINGS_SUFFIX) { file_name[0u64..file_name.len() - SETTINGS_SUFFIX.len()].clone() } else { file_name }
+    store.adopt_collection(mut shell, store.free_collection_name(stem.trim()))?
+}

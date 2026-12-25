@@ -1,0 +1,130 @@
+namespace bobs.app;
+
+priv const MAX_RELINK_FILES: u64 = 20_000u64
+priv const MAX_RELINK_DEPTH: u64 = 6u64
+
+priv fn collect_files(folder: str, depth: u64, mut found: Vec<str>) needs { std.sys.Fs } {
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    let .Some(entries) = listed else {
+        return
+    }
+    for entry in entries {
+        if found.len() >= MAX_RELINK_FILES {
+            return
+        }
+        let path = if ends_with_separator(folder) { "$folder${entry.name}" } else { "$folder/${entry.name}" }
+        if entry.kind == std.sys.FileKind.File {
+            found.push(path)
+        } else if entry.kind == std.sys.FileKind.Dir && depth < MAX_RELINK_DEPTH {
+            collect_files(path, depth + 1u64, mut found)
+        }
+    }
+}
+
+priv fn relink(mut shell: bobs.shell.ShellState, directory: str) -> str needs { std.sys.Fs } {
+    if !is_directory(directory) {
+        return "The folder $directory does not exist"
+    }
+    let missing = missing_files(shell.doc)
+    let total = missing.len()
+    let files: Vec<str> = []
+    collect_files(directory, 0u64, mut files)
+    let _ = bobs.studio.relink_in_directory(mut missing, files)
+    let applied = try bobs.studio.apply_replacements(mut shell.doc, missing)
+    update(mut shell, bobs.shell.ShellMsg.ClearSnapGuides)
+    show_missing_files(mut shell)
+    match applied {
+        .Ok(_) => "Relinked ${total - std.num.min(shell.library.missing_files.len(), total)} of $total missing file(s)"
+        .Err(refused) => refused.why
+    }
+}
+
+priv fn save_program_shot(mut desktop: Desktop, rules: HostRules, stamp: i64, take_shot: (mut Desktop, bobs.compose.ProjectorView, u32, u32) -> Result<Vec<u8>, ShotError>) -> str needs { std.sys.Fs } fails { ShotError } {
+    let folder = record_directory(desktop.shell.profile.record.path, rules.record_dir)
+    if (try ensure_directory(folder)) is .Err(refused) {
+        fail shot_error(refused.why)
+    }
+    let png = match move take_shot(mut desktop, bobs.compose.ProjectorView.Program, 0u32, 0u32) {
+        .Ok(taken) => move taken
+        .Err(refused) => fail shot_error(refused.why)
+    }
+    let path = unused_path("$folder/bloody-obs-screenshot-$stamp.png", false)
+    write_png(path, png.view_of())?
+    path
+}
+
+priv fn change_shelf(mut shell: bobs.shell.ShellState, mut store: SettingsStore, intent: bobs.shell.ShellIntent) -> str needs { std.sys.Fs } fails { StoreError } {
+    let renames = intent is .RenameProfile { .. } || intent is .RenameCollection { .. }
+    if !renames && (shell.recording || shell.streaming || shell.replay_active || shell.virtual_cam_active) {
+        return "Stop all outputs before switching"
+    }
+    let notice = match intent {
+        .SwitchProfile { name } => {
+            store.switch_profile(mut shell, name)?
+            "Profile $name loaded"
+        }
+        .CreateProfile { name } => {
+            store.create_profile(mut shell, name)?
+            "Profile $name created"
+        }
+        .RenameProfile { from, to } => {
+            store.rename_profile(mut shell, from, to)?
+            "Profile renamed to $to"
+        }
+        .SwitchCollection { name } => {
+            store.switch_collection(mut shell, name)?
+            "Scene collection $name loaded"
+        }
+        .CreateCollection { name } => {
+            store.create_collection(mut shell, name)?
+            "Scene collection $name created"
+        }
+        .RenameCollection { from, to } => {
+            store.rename_collection(mut shell, from, to)?
+            "Scene collection renamed to $to"
+        }
+        _ => ""
+    }
+    let _ = sync_profile(mut shell)
+    notice
+}
+
+priv fn output_intent(intent: bobs.shell.ShellIntent) -> Option<OutputRequest> {
+    match intent {
+        .SaveReplay => .Some(OutputRequest.SaveReplay)
+        .PauseRecord => .Some(OutputRequest.PauseRecord)
+        .ResumeRecord => .Some(OutputRequest.ResumeRecord)
+        .SplitRecord => .Some(OutputRequest.SplitRecord)
+        .AddChapter => .Some(OutputRequest.Chapter { name: .None })
+        _ => .None
+    }
+}
+
+fn drain_intents(mut desktop: Desktop, mut store: SettingsStore, rules: HostRules, stamp: i64, run_output: (mut Desktop, OutputRequest) -> Result<OutputDone, OutputError>, take_shot: (mut Desktop, bobs.compose.ProjectorView, u32, u32) -> Result<Vec<u8>, ShotError>) -> bool needs { std.sys.Fs } {
+    let intents = desktop.shell.take_intents()
+    for intent in intents {
+        let notice = if output_intent(intent) is .Some(request) {
+            match run_output(mut desktop, request) {
+                .Ok(done) => done.notice.clone()
+                .Err(refused) => refused.why
+            }
+        } else if intent is .SaveScreenshot {
+            match try save_program_shot(mut desktop, rules, stamp, take_shot) {
+                .Ok(path) => "Screenshot saved to $path"
+                .Err(refused) => refused.why
+            }
+        } else if intent is .RelinkMissingFiles { directory } {
+            relink(mut desktop.shell, directory)
+        } else {
+            match try change_shelf(mut desktop.shell, mut store, intent) {
+                .Ok(said) => said
+                .Err(refused) => refused.why
+            }
+        }
+        desktop.edits += 1u64
+        if !notice.is_empty() {
+            desktop.shell.status_notice = notice
+        }
+    }
+    !intents.is_empty()
+}

@@ -592,7 +592,7 @@ priv fn settle(
     events
 }
 
-priv fn serve_text(mut peer: WsPeer, payload: [u8], mut state: bobs.ctl.State, mut actions: Vec<bobs.ctl.Action>, options: WsServerOptions, now: u64) -> Vec<bobs.ctl.Event> {
+priv fn serve_text(mut peer: WsPeer, payload: [u8], mut state: bobs.ctl.State, mut actions: Vec<bobs.ctl.Action>, options: WsServerOptions, now: u64, perform: (mut bobs.ctl.State, bobs.ctl.Action) -> Result<bobs.ctl.Performed, bobs.ctl.Rejection>) -> Vec<bobs.ctl.Event> {
     let decoded = try std.text.from_utf8_slice(payload)
     let .Ok(text) = decoded else {
         start_close(mut peer, CLOSE_INVALID_PAYLOAD, "invalid UTF-8", options, now)
@@ -600,7 +600,7 @@ priv fn serve_text(mut peer: WsPeer, payload: [u8], mut state: bobs.ctl.State, m
     }
     let profile_before = state.profiles.current.clone()
     let collection_before = state.collections.current.clone()
-    let reply = peer.session.receive(mut state, text)
+    let reply = peer.session.receive_with(mut state, text, perform)
     settle(mut peer, mut state, move reply, mut actions, move profile_before, move collection_before, options, now)
 }
 
@@ -630,6 +630,7 @@ priv fn serve_data(
     mut actions: Vec<bobs.ctl.Action>,
     options: WsServerOptions,
     now: u64,
+    perform: (mut bobs.ctl.State, bobs.ctl.Action) -> Result<bobs.ctl.Performed, bobs.ctl.Rejection>,
 ) -> Vec<bobs.ctl.Event> {
     if opcode == OPCODE_BINARY {
         start_close(mut peer, CLOSE_UNSUPPORTED_DATA, "only JSON text frames are supported", options, now)
@@ -641,7 +642,7 @@ priv fn serve_data(
         return []
     }
     if fin && !continues {
-        return serve_text(mut peer, payload, mut state, mut actions, options, now)
+        return serve_text(mut peer, payload, mut state, mut actions, options, now, perform)
     }
     if peer.fragments.len() + payload.len() > options.max_message_bytes {
         start_close(mut peer, CLOSE_MESSAGE_TOO_BIG, "message too big", options, now)
@@ -653,7 +654,7 @@ priv fn serve_data(
         return []
     }
     let whole = std.mem.replace(mut peer.fragments, std.bytes.Bytes.new())
-    serve_text(mut peer, whole.view_of(), mut state, mut actions, options, now)
+    serve_text(mut peer, whole.view_of(), mut state, mut actions, options, now, perform)
 }
 
 priv fn is_well_formed_text_header(data: [u8]) -> bool {
@@ -692,7 +693,7 @@ priv fn is_close_with_invalid_reason(data: [u8]) -> bool {
     http.WsClose.is_valid_send_code(code) && !std.bytes.is_valid_utf8(payload.view_of()[2u64..length])
 }
 
-priv fn serve_frame(mut peer: WsPeer, mut state: bobs.ctl.State, mut actions: Vec<bobs.ctl.Action>, options: WsServerOptions, now: u64) -> Served {
+priv fn serve_frame(mut peer: WsPeer, mut state: bobs.ctl.State, mut actions: Vec<bobs.ctl.Action>, options: WsServerOptions, now: u64, perform: (mut bobs.ctl.State, bobs.ctl.Action) -> Result<bobs.ctl.Performed, bobs.ctl.Rejection>) -> Served {
     if peer.stage == .Upgrading {
         let upgraded = upgrade_peer(mut peer, options, now)
         return Served { advanced: upgraded, events: [] }
@@ -723,7 +724,7 @@ priv fn serve_frame(mut peer: WsPeer, mut state: bobs.ctl.State, mut actions: Ve
             }
             let events: Vec<bobs.ctl.Event> = []
             if frame.opcode == OPCODE_CONTINUATION || frame.opcode == OPCODE_TEXT || frame.opcode == OPCODE_BINARY {
-                events = serve_data(mut peer, frame.fin, frame.opcode, frame.payload.view_of(), mut state, mut actions, options, now)
+                events = serve_data(mut peer, frame.fin, frame.opcode, frame.payload.view_of(), mut state, mut actions, options, now, perform)
             } else if frame.opcode == OPCODE_PING {
                 queue_frame(mut peer, OPCODE_PONG, frame.payload.view_of())
             } else if frame.opcode == OPCODE_CLOSE {
@@ -757,7 +758,7 @@ priv fn due_pause(peer: WsPeer, now: u64) -> Option<u64> {
     Option<u64>.None
 }
 
-priv fn resume_due(mut peer: WsPeer, mut state: bobs.ctl.State, mut actions: Vec<bobs.ctl.Action>, options: WsServerOptions, now: u64) -> Served {
+priv fn resume_due(mut peer: WsPeer, mut state: bobs.ctl.State, mut actions: Vec<bobs.ctl.Action>, options: WsServerOptions, now: u64, perform: (mut bobs.ctl.State, bobs.ctl.Action) -> Result<bobs.ctl.Performed, bobs.ctl.Rejection>) -> Served {
     if peer.stage != .Open {
         return Served { advanced: false, events: [] }
     }
@@ -766,7 +767,7 @@ priv fn resume_due(mut peer: WsPeer, mut state: bobs.ctl.State, mut actions: Vec
     let .Ok(pause) = taken else { return Served { advanced: false, events: [] } }
     let profile_before = state.profiles.current.clone()
     let collection_before = state.collections.current.clone()
-    let reply = peer.session.resume(mut state, pause.token)
+    let reply = peer.session.resume_with(mut state, pause.token, perform)
     let events = settle(mut peer, mut state, move reply, mut actions, move profile_before, move collection_before, options, now)
     Served { advanced: true, events }
 }
@@ -818,20 +819,24 @@ priv fn flush_and_reap(mut peers: Vec<WsPeer>, options: WsServerOptions, now: u6
 }
 
 pub fn WsServer.poll_once(mut server: WsServer, mut state: bobs.ctl.State) -> Vec<bobs.ctl.Action> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    server.poll_with(mut state, { mut _, _ => Result<bobs.ctl.Performed, bobs.ctl.Rejection>.Ok(bobs.ctl.Performed {}) })
+}
+
+pub fn WsServer.poll_with(mut server: WsServer, mut state: bobs.ctl.State, perform: (mut bobs.ctl.State, bobs.ctl.Action) -> Result<bobs.ctl.Performed, bobs.ctl.Rejection>) -> Vec<bobs.ctl.Action> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
     let actions: Vec<bobs.ctl.Action> = []
     let now = std.sys.Clock.now()
     accept_pending(mut server, state.platform, now)
     for index in 0u64..server.peers.len() {
         read_peer(mut server.peers[index], server.options)
         for _ in 0u64..FRAMES_PER_POLL {
-            let served = serve_frame(mut server.peers[index], mut state, mut actions, server.options, now)
+            let served = serve_frame(mut server.peers[index], mut state, mut actions, server.options, now, perform)
             publish_to(mut server.peers, served.events)
             if !served.advanced {
                 break
             }
         }
         for _ in 0u64..FRAMES_PER_POLL {
-            let resumed = resume_due(mut server.peers[index], mut state, mut actions, server.options, now)
+            let resumed = resume_due(mut server.peers[index], mut state, mut actions, server.options, now, perform)
             publish_to(mut server.peers, resumed.events)
             if !resumed.advanced {
                 break

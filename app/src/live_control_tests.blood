@@ -1,0 +1,107 @@
+namespace bobs.app;
+
+fn talk(mut control: ControlRuntime, mut desktop: Desktop, mut store: SettingsStore, rules: HostRules, mut stage: Stage, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, desk: Shared<CaptureDesk>, socket: std.os.Fd, mut client: SocketClient, request: [u8], marker: str) -> str needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx, bobs.port.Snapshots, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let sent: Option<()> = try std.sys.Net.send(socket, request)
+    let deadline_ns = std.sys.Clock.now() + 5_000_000_000u64
+    while sent.is_some() && std.sys.Clock.now() < deadline_ns {
+        let _ = control.poll(
+            mut desktop,
+            mut store,
+            rules,
+            OutputFlags {},
+            1u64,
+            "",
+            { mut _, _ => Result<OutputDone, OutputError>.Err(output_error("No outputs in this test")) },
+            { mut shown, view, width, height => try stage.shoot(mut shown.shell, view, width, height, link, control_loop, desk, rules.os, false) }
+        )
+        let _ = try std.sys.Net.recv_upto(socket, mut client.inbound, 1_048_576u64)
+        if marker == "\r\n\r\n" {
+            if head_length(client.inbound.view_of()) is .Some(length) {
+                client.inbound.consume(length)
+                return marker.clone()
+            }
+            continue
+        }
+        while take_frame(mut client) is .Some(reply) {
+            if reply.contains(marker) {
+                return reply
+            }
+        }
+    }
+    ""
+}
+
+test "a websocket client gets real GPU pictures of a scene it built" {
+    provide { bobs.host.Sys, std.tasks.PoolTasks, std.sys.Host } {
+        assert bobs.host.Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        defer bobs.host.Sys.shutdown()
+        let folder = std.r#test.TempDir.with_prefix("bobs-live-ws-")?
+        defer folder.close_quiet()
+        let saved = folder.join("shot.png")?
+        provide { bobs.host.Live } {
+            let desktop = Desktop.new(bobs.shell.ShellState.with_document(bobs.doc.Document.new(320u32, 180u32, bobs.base.Rational { num: 60u32, den: 1u32 })))
+            let store = SettingsStore.open("", false)
+            let rules = HostRules { os: host_os(), record_dir: folder.path(), catalogs: [] }
+            let stage = Stage.open(desktop.shell.doc)?
+            let control = ControlRuntime.new(desktop.shell.doc, bobs.studio.SafeModePolicy.normal())
+            let listening = try control.listen(0u16, .None)
+            let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+            defer bobs.engine.SnapshotLink.close(move link)
+            let control_loop = bobs.engine.LoopControl.new()
+            let desk = CaptureDesk.open()
+            defer Shared.release(move desk)
+            let replies: Vec<str> = []
+            let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(control.ws_port() ?? 0u16), Option<std.os.Timespec>.Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))
+            match move dialed {
+                .Ok(socket) => {
+                    let _ = try std.sys.Net.set_nonblocking(socket, true)
+                    let client = SocketClient { inbound: std.bytes.Bytes.new(), requests: [] }
+                    let steps: Vec<(str, str)> = [
+                        ("CreateScene", "{\"sceneName\":\"Second\"}")
+                        ("CreateInput", "{\"sceneName\":\"Second\",\"inputName\":\"Glass\",\"inputKind\":\"color_source_v3\",\"inputSettings\":{\"color\":4284105672}}")
+                        ("SetStudioModeEnabled", "{\"studioModeEnabled\":true}")
+                        ("SetCurrentPreviewScene", "{\"sceneName\":\"Second\"}")
+                        ("TriggerStudioModeTransition", "{}")
+                        ("GetSourceScreenshot", "{\"sourceName\":\"Second\",\"imageFormat\":\"png\"}")
+                        ("SaveSourceScreenshot", "{\"sourceName\":\"Glass\",\"imageFormat\":\"png\",\"imageWidth\":64,\"imageFilePath\":${std.json.encode(saved)}}")
+                        ("GetSourceScreenshot", "{\"sourceName\":\"Nobody\",\"imageFormat\":\"png\"}")
+                    ]
+                    replies = scope {
+                        let render = fork { render_thread(link, control_loop, desk) }
+                        let heard: Vec<str> = []
+                        heard.push(talk(mut control, mut desktop, mut store, rules, mut stage, link, control_loop, desk, socket, mut client, std.bytes.of_str("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: obswebsocket.json\r\n\r\n"), "\r\n\r\n"))
+                        heard.push(talk(mut control, mut desktop, mut store, rules, mut stage, link, control_loop, desk, socket, mut client, masked_frame("{\"op\":1,\"d\":{\"rpcVersion\":1}}").view_of(), "\"op\":2"))
+                        for index in 0u64..steps.len() {
+                            heard.push(talk(mut control, mut desktop, mut store, rules, mut stage, link, control_loop, desk, socket, mut client, masked_frame("{\"op\":6,\"d\":{\"requestType\":\"${steps[index].0}\",\"requestId\":\"step-$index\",\"requestData\":${steps[index].1}}}").view_of(), "\"requestId\":\"step-$index\""))
+                        }
+                        control_loop.request_stop()
+                        let _ = render.join_ok()
+                        heard
+                    }
+                    std.sys.Net.close_quiet(move socket)
+                }
+                .Err(_) => {}
+            }
+            control.close()
+            stage.release_all()
+            assert listening.is_ok() && replies.len() == 10u64
+            for index in 2u64..9u64 {
+                if !replies[index].contains("\"code\":100") {
+                    assert replies[index] == ""
+                }
+            }
+            assert replies[9u64].contains("\"code\":600")
+            assert scene_named(desktop.shell.doc, "Second") == Option<bobs.base.SceneId>.Some(desktop.shell.doc.program_scene)
+            let url = json_text_field(replies[7u64], "imageData")
+            assert url.starts_with("data:image/png;base64,")
+            let png = std.enc.base64_decode_vec(std.bytes.of_str(url[22u64..url.len()]), .Standard)?
+            let whole = decode_stored_png(png.view_of())
+            assert whole.width == 320u32 && whole.height == 180u32
+            assert close_to(whole.at(160u32, 90u32), [200u8, 67u8, 90u8, 255u8])
+            let kept = decode_stored_png(std.sys.Fs.read(saved)?)
+            assert kept.width == 64u32 && kept.height == 36u32
+            assert close_to(kept.at(10u32, 10u32), [200u8, 67u8, 90u8, 255u8])
+            assert bobs.port.Gfx.stats().readback_bytes == 0u64
+        }
+    }
+}

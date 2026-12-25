@@ -1,0 +1,325 @@
+namespace bobs.app;
+
+struct HostBench {
+    desktop: Desktop
+    store: SettingsStore
+    rules: HostRules
+    mirror: bobs.ctl.State
+    session: bobs.ctl.Session
+    asked: Vec<OutputRequest> = []
+    refuse_outputs: bool = false
+}
+
+fn HostBench.open(state_dir: str, move shell: bobs.shell.ShellState) -> HostBench needs { std.sys.Fs } {
+    let store = SettingsStore.open(state_dir, !state_dir.is_empty())
+    store.show_library(mut shell)
+    let rules = HostRules { os: .MacOs, record_dir: state_dir.clone(), catalogs: ["$state_dir/services.json"] }
+    let mirror = host_state(shell, store, rules)
+    let greeting = bobs.ctl.Session.open(control_platform(), .None)
+    let bench = HostBench { desktop: Desktop.new(move shell), store, rules, mirror, session: move greeting.session }
+    let _ = bench.session.receive(mut bench.mirror, "{\"op\":1,\"d\":{\"rpcVersion\":1}}")
+    bench
+}
+
+fn answer_as_host(mut session: bobs.ctl.Session, mut mirror: bobs.ctl.State, mut desktop: Desktop, mut store: SettingsStore, rules: HostRules, mut asked: Vec<OutputRequest>, refuse: bool, text: str) -> str needs { std.sys.Fs } {
+    let reply = session.receive_with(mut mirror, text, { mut shown, action =>
+        try perform_action(
+            mut shown,
+            mut desktop,
+            mut store,
+            rules,
+            action,
+            { mut _, request =>
+                asked.push(request.clone())
+                if refuse { Result<OutputDone, OutputError>.Err(output_error("The encoder is busy")) } else { Result<OutputDone, OutputError>.Ok(OutputDone { path: "/takes/last.mp4" }) }
+            },
+            { mut _, _, width, _ =>
+                if width == 13u32 { Result<Vec<u8>, ShotError>.Err(shot_error("The GPU refused to render the screenshot")) } else { Result<Vec<u8>, ShotError>.Ok(encode_rgba_png(1u32, 1u32, [1u8, 2u8, 3u8, 255u8])) }
+            }
+        )
+    })
+    if reply.messages.is_empty() { "" } else { reply.messages[0u64].clone() }
+}
+
+fn HostBench.ask(mut bench: HostBench, request_type: str, data: str) -> str needs { std.sys.Fs } {
+    let text = "{\"op\":6,\"d\":{\"requestType\":\"$request_type\",\"requestId\":\"r\",\"requestData\":$data}}"
+    answer_as_host(mut bench.session, mut bench.mirror, mut bench.desktop, mut bench.store, bench.rules, mut bench.asked, bench.refuse_outputs, text)
+}
+
+fn HostBench.done(mut bench: HostBench, request_type: str, data: str) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let reply = bench.ask(request_type, data)
+    if !reply.contains("\"code\":100") {
+        assert "$request_type $data" == reply
+    }
+    reply
+}
+
+fn HostBench.refuses(mut bench: HostBench, request_type: str, data: str, code: u64) needs { std.sys.Fs, std.test.Asserts } {
+    let reply = bench.ask(request_type, data)
+    if !reply.contains("\"result\":false") || !reply.contains("\"code\":$code") {
+        assert "$request_type $data $code" == reply
+    }
+}
+
+fn source_called(doc: bobs.doc.Document, name: str) -> bobs.doc.Source needs { std.test.Asserts } {
+    for source in doc.sources {
+        if source.name == name {
+            return source.clone()
+        }
+    }
+    assert name == "a known source"
+    doc.sources[0u64].clone()
+}
+
+test "stream service requests change the destination and never take a literal key" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-service-")?
+        defer folder.close_quiet()
+        std.sys.Fs.write_atomic(folder.join("services.json")?, std.bytes.of_str("{\"format_version\":5,\"services\":[{\"name\":\"Twitch\",\"servers\":[{\"name\":\"Default\",\"url\":\"rtmp://ingest.example.test/app\"}]}]}"))?
+        let bench = HostBench.open(folder.path(), bobs.shell.ShellState.new())
+        let _ = bench.done("SetStreamServiceSettings", "{\"streamServiceType\":\"rtmp_custom\",\"streamServiceSettings\":{\"server\":\"rtmp://live.example.test/app\",\"key_ref\":\"LIVE_KEY\"}}")
+        assert bench.desktop.shell.profile.stream.server == "rtmp://live.example.test/app"
+        assert bench.desktop.shell.profile.stream.key_ref == "LIVE_KEY"
+        assert bench.done("GetStreamServiceSettings", "{}").contains("rtmp://live.example.test/app")
+        bench.refuses("SetStreamServiceSettings", "{\"streamServiceType\":\"rtmp_custom\",\"streamServiceSettings\":{\"server\":\"ftp://nowhere\"}}", 400u64)
+        bench.refuses("SetStreamServiceSettings", "{\"streamServiceType\":\"rtmp_custom\",\"streamServiceSettings\":{\"key\":\"plain\"}}", 400u64)
+        bench.refuses("SetStreamServiceSettings", "{\"streamServiceType\":\"rtmp_custom\",\"streamServiceSettings\":{\"key_ref\":\"live-key\"}}", 400u64)
+        bench.refuses("SetStreamServiceSettings", "{\"streamServiceType\":\"whip_custom\",\"streamServiceSettings\":{\"server\":\"https://a.test\"}}", 400u64)
+        bench.refuses("SetStreamServiceSettings", "{\"streamServiceType\":\"rtmp_common\",\"streamServiceSettings\":{\"service\":\"Nowhere\",\"server\":\"auto\"}}", 600u64)
+        assert bench.desktop.shell.profile.stream.server == "rtmp://live.example.test/app"
+        assert bench.desktop.shell.profile.stream.key_ref == "LIVE_KEY"
+        let _ = bench.done("SetStreamServiceSettings", "{\"streamServiceType\":\"rtmp_common\",\"streamServiceSettings\":{\"service\":\"Twitch\",\"server\":\"auto\"}}")
+        assert bench.desktop.shell.profile.stream.service == "Twitch" && bench.desktop.shell.profile.stream.server.is_empty()
+        bench.desktop.shell.profile.stream = bobs.doc.StreamSettings { server: "rtmp://live.example.test/app/embedded-secret" }
+        let _ = bench.done("SetStudioModeEnabled", "{\"studioModeEnabled\":true}")
+        assert !bench.done("GetStreamServiceSettings", "{}").contains("embedded-secret")
+        let _ = bench.done("SetStreamServiceSettings", "{\"streamServiceType\":\"rtmp_custom\",\"streamServiceSettings\":{\"key_ref\":\"\"}}")
+        assert bench.desktop.shell.profile.stream.server.ends_with("embedded-secret")
+    }
+}
+
+test "scene and studio mode requests change the application" {
+    provide { std.sys.Host } {
+        let bench = HostBench.open("", bobs.shell.ShellState.new())
+        let first = bench.desktop.shell.doc.program_scene
+        let created = bench.done("CreateScene", "{\"sceneName\":\"Second\"}")
+        let .Some(second) = scene_named(bench.desktop.shell.doc, "Second") else {
+            assert false
+            return
+        }
+        assert created.contains("\"sceneUuid\":\"scene-${second.raw}\"")
+        bench.refuses("CreateScene", "{\"sceneName\":\"Second\"}", 601u64)
+        bench.refuses("SetCurrentPreviewScene", "{\"sceneName\":\"Second\"}", 506u64)
+        let _ = bench.done("SetStudioModeEnabled", "{\"studioModeEnabled\":true}")
+        assert bench.desktop.shell.studio_mode
+        let _ = bench.done("SetCurrentPreviewScene", "{\"sceneName\":\"Second\"}")
+        assert bench.desktop.shell.doc.preview_scene == Option<bobs.base.SceneId>.Some(second)
+        assert bench.desktop.shell.doc.program_scene == first
+        let _ = bench.done("SetCurrentSceneTransition", "{\"transitionName\":\"Slide\"}")
+        let _ = bench.done("SetCurrentSceneTransitionDuration", "{\"transitionDuration\":700}")
+        bench.refuses("SetCurrentSceneTransitionDuration", "{\"transitionDuration\":15000}", 402u64)
+        assert bench.done("GetCurrentSceneTransition", "{}").contains("\"transitionDuration\":700")
+        let _ = bench.done("TriggerStudioModeTransition", "{}")
+        assert bench.desktop.shell.doc.program_scene == second
+        assert bench.desktop.shell.doc.program_switch.kind == bobs.doc.TransitionKind.Slide
+        assert bench.desktop.shell.doc.program_switch.dur_ns == 700_000_000u64
+        let _ = bench.done("SetCurrentPreviewScene", "{\"sceneName\":\"Scene\"}")
+        let _ = bench.done("SetTBarPosition", "{\"position\":0.5,\"release\":false}")
+        assert bench.desktop.shell.tbar_position == 0.5f32 && bench.desktop.shell.doc.program_scene == second
+        let _ = bench.done("SetTBarPosition", "{\"position\":1.0}")
+        assert bench.desktop.shell.doc.program_scene == first
+        let _ = bench.done("SetSceneSceneTransitionOverride", "{\"sceneName\":\"Second\",\"transitionName\":\"Fade\",\"transitionDuration\":450}")
+        assert bench.done("GetSceneSceneTransitionOverride", "{\"sceneName\":\"Second\"}").contains("\"transitionDuration\":450")
+        let _ = bench.done("SetSceneName", "{\"sceneName\":\"Second\",\"newSceneName\":\"Encore\"}")
+        assert scene_named(bench.desktop.shell.doc, "Encore") == Option<bobs.base.SceneId>.Some(second)
+        let _ = bench.done("SetCurrentProgramScene", "{\"sceneName\":\"Encore\"}")
+        assert bench.desktop.shell.doc.program_scene == second
+        let _ = bench.done("RemoveScene", "{\"sceneName\":\"Encore\"}")
+        assert bench.desktop.shell.doc.scenes.len() == 1u64 && bench.desktop.shell.doc.program_scene == first
+        bench.refuses("RemoveScene", "{\"sceneName\":\"Scene\"}", 603u64)
+        bench.refuses("SetCurrentSceneTransitionSettings", "{\"transitionSettings\":{\"a\":1}}", 606u64)
+    }
+}
+
+test "input requests create, change, place and remove sources" {
+    provide { std.sys.Host } {
+        let bench = HostBench.open("", bobs.shell.ShellState.new())
+        let reply = bench.done("CreateInput", "{\"sceneName\":\"Scene\",\"inputName\":\"Mic\",\"inputKind\":\"coreaudio_input_capture\",\"inputSettings\":{\"device_id\":\"studio\"},\"sceneItemEnabled\":false}")
+        let mic = source_called(bench.desktop.shell.doc, "Mic")
+        assert mic.kind is .AudioInput { device } && device == "studio"
+        assert reply.contains("\"inputUuid\":\"input-${mic.id.raw}\"")
+        assert reply.contains("\"sceneItemId\":${bench.desktop.shell.doc.items[0u64].id.raw}")
+        assert !bench.desktop.shell.doc.items[0u64].visible
+        bench.refuses("CreateInput", "{\"sceneName\":\"Scene\",\"inputName\":\"Odd\",\"inputKind\":\"unheard_of\"}", 605u64)
+        let _ = bench.done("SetInputAudioBalance", "{\"inputName\":\"Mic\",\"inputAudioBalance\":0.75}")
+        let _ = bench.done("SetInputAudioSyncOffset", "{\"inputName\":\"Mic\",\"inputAudioSyncOffset\":120}")
+        let _ = bench.done("SetInputAudioMonitorType", "{\"inputName\":\"Mic\",\"monitorType\":\"OBS_MONITORING_TYPE_MONITOR_ONLY\"}")
+        let _ = bench.done("SetInputAudioTracks", "{\"inputName\":\"Mic\",\"inputAudioTracks\":{\"1\":true,\"2\":false,\"3\":true,\"4\":false,\"5\":false,\"6\":false}}")
+        let _ = bench.done("SetInputVolume", "{\"inputName\":\"Mic\",\"inputVolumeDb\":-12.0}")
+        let _ = bench.done("SetInputMute", "{\"inputName\":\"Mic\",\"inputMuted\":true}")
+        let strip = bench.desktop.shell.doc.audio_strips[0u64]
+        assert strip.balance == 0.5f32 && strip.sync_ns == 120_000_000i64 && strip.monitor == bobs.doc.MonitorMode.MonitorOnly
+        assert strip.tracks == 5u8 && strip.muted && std.f32.abs(strip.gain_db + 12.0f32) < 0.01f32
+        assert bench.done("GetInputAudioBalance", "{\"inputName\":\"Mic\"}").contains("0.75")
+        let _ = bench.done("CreateInput", "{\"sceneName\":\"Scene\",\"inputName\":\"Page\",\"inputKind\":\"browser_source\",\"inputSettings\":{\"url\":\"https://example.test/\",\"width\":640,\"height\":360}}")
+        let page = source_called(bench.desktop.shell.doc, "Page").id
+        let _ = bench.desktop.shell.doc.apply(.SetBrowserEngine { source: page, engine: .WebKit })?
+        let _ = bench.done("SetStudioModeEnabled", "{\"studioModeEnabled\":true}")
+        let _ = bench.done("SetInputSettings", "{\"inputName\":\"Page\",\"inputSettings\":{\"width\":800}}")
+        assert source_called(bench.desktop.shell.doc, "Page").kind is .Browser { url, w, h, engine, .. } && url == "https://example.test/" && w == 800u32 && h == 360u32 && engine == bobs.base.EngineChoice.WebKit
+        let _ = bench.done("SetInputName", "{\"inputName\":\"Page\",\"newInputName\":\"Overlay\"}")
+        let copied = bench.done("DuplicateSceneItem", "{\"sceneName\":\"Scene\",\"sceneItemId\":${bench.desktop.shell.doc.items[1u64].id.raw}}")
+        assert bench.desktop.shell.doc.items.len() == 3u64
+        let copy = bench.desktop.shell.doc.items[2u64].id
+        assert copied.contains("\"sceneItemId\":${copy.raw}")
+        let _ = bench.done("SetSceneItemIndex", "{\"sceneName\":\"Scene\",\"sceneItemId\":${copy.raw},\"sceneItemIndex\":0}")
+        assert bench.desktop.shell.doc.items[0u64].id == copy
+        let _ = bench.done("SetSceneItemBlendMode", "{\"sceneName\":\"Scene\",\"sceneItemId\":${copy.raw},\"sceneItemBlendMode\":\"OBS_BLEND_SCREEN\"}")
+        let _ = bench.done("SetSceneItemLocked", "{\"sceneName\":\"Scene\",\"sceneItemId\":${copy.raw},\"sceneItemLocked\":true}")
+        let _ = bench.done("SetSceneItemEnabled", "{\"sceneName\":\"Scene\",\"sceneItemId\":${copy.raw},\"sceneItemEnabled\":false}")
+        let changed = bench.desktop.shell.doc.items[0u64]
+        assert changed.blend == bobs.base.BlendMode.Screen && changed.locked && !changed.visible
+        let page_item = bench.desktop.shell.doc.items[2u64].id
+        let _ = bench.done("SetSceneItemTransform", "{\"sceneName\":\"Scene\",\"sceneItemId\":${page_item.raw},\"sceneItemTransform\":{\"positionX\":25.0,\"scaleX\":0.5}}")
+        assert bench.desktop.shell.doc.items[2u64].transform.pos_x == 25.0f32
+        let _ = bench.done("RemoveSceneItem", "{\"sceneName\":\"Scene\",\"sceneItemId\":${copy.raw}}")
+        let _ = bench.done("RemoveInput", "{\"inputName\":\"Overlay\"}")
+        assert bench.desktop.shell.doc.sources.len() == 1u64 && bench.desktop.shell.doc.items.len() == 1u64
+    }
+}
+
+test "every advertised input and filter kind can be created and keeps its settings" {
+    provide { std.sys.Host } {
+        let bench = HostBench.open("", bobs.shell.ShellState.new())
+        bench.refuses("CreateInput", "{\"sceneName\":\"Scene\",\"inputName\":\"Any\",\"inputKind\":\"game_capture\"}", 400u64)
+        for kind in supported_input_kinds() {
+            let settings = if kind.id == "game_capture" { "{\"capture_mode\":\"window\",\"window\":\"Title:Class:game.exe\"}" } else { "{}" }
+            let _ = bench.done("CreateInput", "{\"sceneName\":\"Scene\",\"inputName\":\"${kind.id}\",\"inputKind\":\"${kind.id}\",\"inputSettings\":$settings}")
+            let made = source_called(bench.desktop.shell.doc, kind.id).kind.clone()
+            assert made.has_audio() == kind.has_audio
+            let _ = bench.done("SetInputSettings", "{\"inputName\":\"${kind.id}\",\"inputSettings\":{}}")
+            assert source_settings(source_called(bench.desktop.shell.doc, kind.id).kind) == source_settings(made)
+        }
+        for kind in supported_filter_kinds() {
+            let owner = if filter_suits_picture(kind) { "image_source" } else { "coreaudio_input_capture" }
+            let _ = bench.done("CreateSourceFilter", "{\"sourceName\":\"$owner\",\"filterName\":\"$kind\",\"filterKind\":\"$kind\"}")
+            let before = bench.done("GetSourceFilter", "{\"sourceName\":\"$owner\",\"filterName\":\"$kind\"}")
+            assert before.contains("\"filterKind\":\"$kind\"")
+            let _ = bench.done("SetSourceFilterSettings", "{\"sourceName\":\"$owner\",\"filterName\":\"$kind\",\"filterSettings\":{}}")
+            assert bench.done("GetSourceFilter", "{\"sourceName\":\"$owner\",\"filterName\":\"$kind\"}") == before
+        }
+    }
+}
+
+priv fn filter_suits_picture(kind: str) -> bool {
+    let drafted = filter_from_obs(kind, "{}")
+    if move drafted is .Some(draft) { filter_suits(draft.effect, bobs.doc.SourceKind.Image { path: "" }) } else { false }
+}
+
+test "filter requests rename, reorder, change and refuse" {
+    provide { std.sys.Host } {
+        let bench = HostBench.open("", bobs.shell.ShellState.new())
+        let _ = bench.done("CreateInput", "{\"sceneName\":\"Scene\",\"inputName\":\"Mic\",\"inputKind\":\"coreaudio_input_capture\"}")
+        let _ = bench.done("CreateSourceFilter", "{\"sourceName\":\"Mic\",\"filterName\":\"Loud\",\"filterKind\":\"gain_filter\",\"filterSettings\":{\"db\":6.0}}")
+        let _ = bench.done("CreateSourceFilter", "{\"sourceName\":\"Mic\",\"filterName\":\"Gate\",\"filterKind\":\"noise_gate_filter\"}")
+        assert bench.done("GetSourceFilter", "{\"sourceName\":\"Mic\",\"filterName\":\"Loud\"}").contains("\"db\":6")
+        let _ = bench.done("SetSourceFilterSettings", "{\"sourceName\":\"Mic\",\"filterName\":\"Loud\",\"filterSettings\":{\"db\":-3.0}}")
+        assert bench.done("GetSourceFilter", "{\"sourceName\":\"Mic\",\"filterName\":\"Loud\"}").contains("\"db\":-3")
+        let _ = bench.done("SetSourceFilterName", "{\"sourceName\":\"Mic\",\"filterName\":\"Loud\",\"newFilterName\":\"Trim\"}")
+        let _ = bench.done("SetSourceFilterIndex", "{\"sourceName\":\"Mic\",\"filterName\":\"Gate\",\"filterIndex\":0}")
+        assert filter_name(bench.desktop.shell.doc.filters[0u64]) == "Gate" && filter_name(bench.desktop.shell.doc.filters[1u64]) == "Trim"
+        let _ = bench.done("SetSourceFilterEnabled", "{\"sourceName\":\"Mic\",\"filterName\":\"Gate\",\"filterEnabled\":false}")
+        assert !bench.desktop.shell.doc.filters[0u64].enabled
+        let _ = bench.done("RemoveSourceFilter", "{\"sourceName\":\"Mic\",\"filterName\":\"Gate\"}")
+        assert bench.desktop.shell.doc.filters.len() == 1u64
+        bench.refuses("CreateSourceFilter", "{\"sourceName\":\"Mic\",\"filterName\":\"Key\",\"filterKind\":\"chroma_key_filter_v2\"}", 607u64)
+        bench.refuses("CreateSourceFilter", "{\"sourceName\":\"Scene\",\"filterName\":\"Key\",\"filterKind\":\"chroma_key_filter_v2\"}", 602u64)
+    }
+}
+
+test "configuration requests change the profile, the record folder and persistent data" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-config-")?
+        defer folder.close_quiet()
+        let bench = HostBench.open(folder.path(), bobs.shell.ShellState.new())
+        let _ = bench.done("SetVideoSettings", "{\"baseWidth\":1280,\"baseHeight\":720,\"outputWidth\":640,\"outputHeight\":360,\"fpsNumerator\":30000,\"fpsDenominator\":1001}")
+        let profile = bench.desktop.shell.profile
+        assert profile.base_w == 1280u32 && profile.output_h == 360u32 && profile.fps_num == 30000u32
+        assert bench.desktop.shell.doc.canvas_w == 1280u32 && bench.desktop.shell.doc.rate.den == 1001u32
+        let takes = folder.join("takes")?
+        let _ = bench.done("SetRecordDirectory", "{\"recordDirectory\":${std.json.encode(takes)}}")
+        assert bench.desktop.shell.profile.record.path == takes && is_directory(takes)
+        assert bench.done("GetRecordDirectory", "{}").contains(std.json.encode(takes))
+        bench.refuses("SetRecordDirectory", "{\"recordDirectory\":\"relative/takes\"}", 400u64)
+        std.sys.Fs.write_atomic(folder.join("plain")?, std.bytes.of_str("x"))?
+        bench.refuses("SetRecordDirectory", "{\"recordDirectory\":${std.json.encode(folder.join("plain/takes")?)}}", 701u64)
+        let _ = bench.done("SetPersistentData", "{\"realm\":\"OBS_WEBSOCKET_DATA_REALM_GLOBAL\",\"slotName\":\"deck\",\"slotValue\":{\"page\":3}}")
+        let _ = bench.done("CreateProfile", "{\"profileName\":\"Stream\"}")
+        assert bench.desktop.shell.profile.name == "Stream" && bench.store.profile == "Stream"
+        bench.refuses("CreateProfile", "{\"profileName\":\"../escape\"}", 400u64)
+        assert bench.done("GetProfileList", "{}").contains("\"currentProfileName\":\"Stream\"")
+        let _ = bench.done("SetCurrentProfile", "{\"profileName\":\"Default\"}")
+        assert bench.desktop.shell.profile.record.path == takes && bench.desktop.shell.doc.canvas_w == 1280u32
+        let _ = bench.done("RemoveProfile", "{\"profileName\":\"Stream\"}")
+        assert !bench.store.profiles().contains("Stream")
+        let _ = bench.done("CreateScene", "{\"sceneName\":\"Kept\"}")
+        let _ = bench.done("CreateSceneCollection", "{\"sceneCollectionName\":\"Tour\"}")
+        assert scene_named(bench.desktop.shell.doc, "Kept").is_none()
+        let _ = bench.done("SetCurrentSceneCollection", "{\"sceneCollectionName\":\"Default\"}")
+        assert scene_named(bench.desktop.shell.doc, "Kept").is_some()
+        let reopened = bobs.shell.ShellState.new()
+        let store = SettingsStore.open(folder.path(), true)
+        store.load(mut reopened)
+        assert store.persistent.len() == 1u64 && store.persistent[0u64].value == "{\"page\":3}"
+        bench.mirror.record.active = true
+        bench.refuses("SetCurrentSceneCollection", "{\"sceneCollectionName\":\"Tour\"}", 500u64)
+    }
+}
+
+test "output requests report what really happened" {
+    provide { std.sys.Host } {
+        let bench = HostBench.open("", bobs.shell.ShellState.new())
+        bench.refuses("ResumeRecord", "{}", 503u64)
+        for request_type in ["PauseRecord", "SplitRecordFile", "CreateRecordChapter", "StopRecord", "StopStream", "SaveReplayBuffer"] {
+            bench.refuses(request_type, "{}", 501u64)
+        }
+        bench.refuse_outputs = true
+        for request_type in ["StartRecord", "StartStream", "StartReplayBuffer"] {
+            bench.refuses(request_type, "{}", 701u64)
+        }
+        assert !bench.mirror.record.active && !bench.mirror.stream.active && !bench.mirror.replay_buffer_active
+        bench.refuse_outputs = false
+        bench.asked = []
+        let _ = bench.done("StartRecord", "{}")
+        let _ = bench.done("PauseRecord", "{}")
+        let _ = bench.done("ResumeRecord", "{}")
+        assert bench.done("StopRecord", "{}").contains("\"outputPath\":\"/takes/last.mp4\"")
+        assert bench.asked == [OutputRequest.StartRecord, OutputRequest.PauseRecord, OutputRequest.ResumeRecord, OutputRequest.StopRecord]
+        bench.desktop.shell.profile.hotkeys = [bobs.doc.HotkeyEntry { action: "record.start", key: "ctrl+f5" }, bobs.doc.HotkeyEntry { action: "scene:Nowhere", key: "f6" }, bobs.doc.HotkeyEntry { action: "ptt:Mic", key: "f7" }]
+        let _ = bench.done("SetStudioModeEnabled", "{\"studioModeEnabled\":true}")
+        bench.asked = []
+        let _ = bench.done("TriggerHotkeyByName", "{\"hotkeyName\":\"record.start\"}")
+        let _ = bench.done("TriggerHotkeyByKeySequence", "{\"keyId\":\"OBS_KEY_F5\",\"keyModifiers\":{\"control\":true}}")
+        assert bench.asked.len() == 2u64 && bench.desktop.requests.is_empty()
+        bench.refuses("TriggerHotkeyByKeySequence", "{\"keyId\":\"OBS_KEY_F5\"}", 600u64)
+        bench.refuses("TriggerHotkeyByName", "{\"hotkeyName\":\"scene:Nowhere\"}", 600u64)
+        bench.refuses("TriggerHotkeyByName", "{\"hotkeyName\":\"ptt:Mic\"}", 703u64)
+        bench.refuses("OpenVideoMixProjector", "{\"videoMixType\":\"OBS_WEBSOCKET_VIDEO_MIX_TYPE_PROGRAM\"}", 703u64)
+    }
+}
+
+test "screenshot requests fail loudly when the picture or the file fails" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-shot-host-")?
+        defer folder.close_quiet()
+        let bench = HostBench.open(folder.path(), bobs.shell.ShellState.new())
+        let path = folder.join("shot.png")?
+        let _ = bench.done("SaveSourceScreenshot", "{\"sourceName\":\"Scene\",\"imageFormat\":\"png\",\"imageFilePath\":${std.json.encode(path)}}")
+        assert holds_png(path)
+        assert bench.done("GetSourceScreenshot", "{\"sourceName\":\"Scene\",\"imageFormat\":\"png\"}").contains("\"imageData\":\"data:image/png;base64,iVBORw0KGgo")
+        bench.refuses("GetSourceScreenshot", "{\"sourceName\":\"Scene\",\"imageFormat\":\"png\",\"imageWidth\":13}", 701u64)
+        bench.refuses("SaveSourceScreenshot", "{\"sourceName\":\"Scene\",\"imageFormat\":\"png\",\"imageFilePath\":${std.json.encode(folder.join("absent/shot.png")?)}}", 701u64)
+        bench.refuses("SaveSourceScreenshot", "{\"sourceName\":\"Scene\",\"imageFormat\":\"png\",\"imageFilePath\":${std.json.encode(folder.join("shot.sh")?)}}", 400u64)
+        bench.refuses("GetSourceScreenshot", "{\"sourceName\":\"Scene\",\"imageFormat\":\"jpg\"}", 400u64)
+    }
+}
