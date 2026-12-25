@@ -1,0 +1,837 @@
+namespace bobs.shell;
+
+pub const DECK_H: f32 = 360.0f32
+pub const DOCK_COUNT: u32 = 5u32
+pub const SOURCES_DOCK_SHARE: f32 = 1.25f32
+pub const MIN_TRANSITION_MS: u32 = 50u32
+pub const MAX_TRANSITION_MS: u32 = 10000u32
+pub const TRANSITION_STEP_MS: u32 = 50u32
+pub const GAIN_STEP_DB: f32 = 1.0f32
+pub const METER_FLOOR_DB: f32 = -60.0f32
+pub const METER_HOT_DB: f32 = -1.0f32
+pub const REPLAY_SECONDS: u32 = 20u32
+
+priv const ENGINE_CHOICES: [bobs.base.EngineChoice; 4] = [bobs.base.EngineChoice.Auto, bobs.base.EngineChoice.WebKit, bobs.base.EngineChoice.Servo, bobs.base.EngineChoice.Chrome]
+priv const ENGINE_KEYS: [str; 4] = ["auto", "webkit", "servo", "chrome"]
+priv const ENGINE_LABELS: [str; 4] = ["Auto", "WebKit", "Servo", "Chrome"]
+priv const KIND_CHOICES: [bobs.doc.TransitionKind; 4] = [bobs.doc.TransitionKind.Cut, bobs.doc.TransitionKind.Fade, bobs.doc.TransitionKind.Swipe, bobs.doc.TransitionKind.Slide]
+priv const KIND_KEYS: [str; 4] = ["cut", "fade", "swipe", "slide"]
+priv const KIND_LABELS: [str; 4] = ["Cut", "Fade", "Swipe", "Slide"]
+
+@derive(Copy)
+pub struct ShellStats {
+    pub fps: f32 = 0.0f32
+    pub gpu_ms: f32 = 0.0f32
+    pub rss_mb: u32 = 0u32
+    pub readback_bytes: u64 = 0u64
+    pub dropped_frames: u64 = 0u64
+}
+
+@derive(Copy)
+pub struct StripMeter {
+    pub source: bobs.base.SourceId
+    pub peak_db: f32
+    pub rms_db: f32
+}
+
+pub struct ShellState {
+    pub doc: bobs.doc.Document
+    pub selected_scene: bobs.base.SceneId
+    pub selected_item: Option<bobs.base.ItemId>
+    pub selected_source: Option<bobs.base.SourceId>
+    pub studio_mode: bool
+    pub streaming: bool
+    pub recording: bool
+    pub replay_active: bool
+    pub preview_slot: Option<ui.ExternalSlot>
+    pub preview_rect: bobs.hostabi.BhRect
+    pub stats: ShellStats
+    pub meters: Vec<StripMeter>
+    pub transition_kind: bobs.doc.TransitionKind
+    pub transition_ms: u32
+    pub browser_url_draft: str
+    pub status_notice: str
+    pub pending_doc_rev: u64
+}
+
+@derive(Eq)
+pub enum ShellMsg {
+    SelectScene { scene: bobs.base.SceneId }
+    AddScene
+    RemoveScene
+    SelectItem { item: bobs.base.ItemId }
+    ToggleItemVisible { item: bobs.base.ItemId }
+    AddDisplaySource
+    AddWindowSource
+    AddCameraSource
+    AddBrowserSource
+    AddColorSource
+    AddImageSource
+    SetBrowserUrlDraft { url: str }
+    SetBrowserEngine { engine: bobs.base.EngineChoice }
+    SetTransitionKind { kind: bobs.doc.TransitionKind }
+    SetTransitionMs { ms: u32 }
+    SwitchProgram
+    ToggleStudioMode
+    ToggleStreaming
+    ToggleRecording
+    ToggleReplayBuffer
+    ToggleStripMute { source: bobs.base.SourceId }
+    SetStripGainDb { source: bobs.base.SourceId, gain_db: f32 }
+    Undo
+    Redo
+    Quit
+}
+
+@derive(Copy, Eq)
+priv enum OutputRole { Stream, Record, Replay }
+
+@derive(Copy, Eq)
+priv enum HistoryStep { Back, Forward }
+
+@derive(Copy, Eq)
+priv enum SwitchCaption { Shown, Hidden }
+
+pub fn ShellState.new() -> ShellState {
+    ShellState.with_document(bobs.doc.Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 }))
+}
+
+pub fn ShellState.with_document(move doc: bobs.doc.Document) -> ShellState {
+    let program = doc.program_scene
+    let state = ShellState {
+        doc
+        selected_scene: program
+        selected_item: .None
+        selected_source: .None
+        studio_mode: false
+        streaming: false
+        recording: false
+        replay_active: false
+        preview_slot: .None
+        preview_rect: bobs.hostabi.BhRect { x: 0i32, y: 0i32, w: 0u32, h: 0u32 }
+        stats: ShellStats {}
+        meters: []
+        transition_kind: bobs.doc.TransitionKind.Fade
+        transition_ms: 300u32
+        browser_url_draft: ""
+        status_notice: ""
+        pending_doc_rev: 0u64
+    }
+    reconcile(mut state)
+    state
+}
+
+pub fn dock_width(window: ui.Size) -> f32 {
+    positive((window.w - SEAM * 4.0f32) / (DOCK_COUNT.to_f32() - 1.0f32 + SOURCES_DOCK_SHARE))
+}
+
+pub fn stage_rect(window: ui.Size, studio: bool) -> ui.Rect {
+    let label_h = if studio { SPACE_6 } else { 0.0f32 }
+    ui.Rect.new(
+        SPACE_3,
+        HEADER_H + SPACE_3 + label_h,
+        positive(window.w - SPACE_3 * 2.0f32),
+        positive(window.h - HEADER_H - DECK_H - SPACE_3 * 2.0f32 - label_h)
+    )
+}
+
+pub fn stage_id() -> ui.Id {
+    ui.Id.root().child("shell").child("workspace").child("stage_row").child("stage")
+}
+
+priv fn positive(value: f32) -> f32 {
+    if value > 0.0f32 { value } else { 0.0f32 }
+}
+
+priv fn device_rect(points: ui.Rect, scale: f32) -> bobs.hostabi.BhRect {
+    bobs.hostabi.BhRect {
+        x: (points.x * scale + 0.5f32).to_i32()
+        y: (points.y * scale + 0.5f32).to_i32()
+        w: (points.w * scale + 0.5f32).to_u32()
+        h: (points.h * scale + 0.5f32).to_u32()
+    }
+}
+
+pub fn ShellState.place_preview(mut s: ShellState, window: ui.Size, scale: f32) -> bool {
+    let next = device_rect(stage_rect(window, s.studio_mode), scale)
+    let now = s.preview_rect
+    let moved = next.x != now.x || next.y != now.y || next.w != now.w || next.h != now.h
+    s.preview_rect = next
+    moved
+}
+
+pub fn ShellState.underlay_visible(s: ShellState) -> bool {
+    s.preview_slot.is_none() && s.preview_rect.w > 0u32 && s.preview_rect.h > 0u32
+}
+
+pub fn ShellState.sync_preview(s: ShellState, preview: bobs.port.Handle) -> bool needs { bobs.port.Preview } {
+    bobs.port.Preview.place(preview, s.preview_rect, s.underlay_visible())
+}
+
+pub fn ShellState.size_preview_target(s: ShellState, mut targets: bobs.compose.RenderTargets) {
+    targets.preview_w = s.preview_rect.w
+    targets.preview_h = s.preview_rect.h
+}
+
+pub fn update_shell(mut s: ShellState, move msg: ShellMsg, mut cmds: ui.Cmds<ShellMsg>) {
+    s.status_notice = ""
+    match move msg {
+        .SelectScene { scene } => select_scene(mut s, scene)
+        .AddScene => add_scene(mut s)
+        .RemoveScene => {
+            let _ = apply(mut s, bobs.doc.Cmd.RemoveScene { scene: s.selected_scene })
+        }
+        .SelectItem { item } => s.selected_item = .Some(item)
+        .ToggleItemVisible { item } => toggle_item_visible(mut s, item)
+        .AddDisplaySource => add_source(mut s, "Display", bobs.doc.SourceKind.Display { display: "primary", cursor: true })
+        .AddWindowSource => add_source(mut s, "Window", bobs.doc.SourceKind.Window { window: "", cursor: true })
+        .AddCameraSource => add_source(mut s, "Camera", bobs.doc.SourceKind.Camera { device: "default", w: 1280u32, h: 720u32, rate: bobs.base.Rational { num: 30u32, den: 1u32 } })
+        .AddBrowserSource => add_browser_source(mut s)
+        .AddColorSource => add_source(mut s, "Color", bobs.doc.SourceKind.Color { rgba: 0xebe5daffu32 })
+        .AddImageSource => add_source(mut s, "Image", bobs.doc.SourceKind.Image { path: "" })
+        .SetBrowserUrlDraft { url } => s.browser_url_draft = url
+        .SetBrowserEngine { engine } => set_browser_engine(mut s, engine)
+        .SetTransitionKind { kind } => s.transition_kind = kind
+        .SetTransitionMs { ms } => s.transition_ms = std.num.clamp(ms, MIN_TRANSITION_MS, MAX_TRANSITION_MS)
+        .SwitchProgram => switch_program(mut s, s.selected_scene)
+        .ToggleStudioMode => {
+            let preview: Option<bobs.base.SceneId> = if s.studio_mode { .None } else { .Some(s.doc.program_scene) }
+            let _ = apply(mut s, bobs.doc.Cmd.SetPreview { scene: preview })
+        }
+        .ToggleStreaming => toggle_output(mut s, OutputRole.Stream)
+        .ToggleRecording => toggle_output(mut s, OutputRole.Record)
+        .ToggleReplayBuffer => toggle_output(mut s, OutputRole.Replay)
+        .ToggleStripMute { source } => toggle_strip_mute(mut s, source)
+        .SetStripGainDb { source, gain_db } => set_strip_gain(mut s, source, gain_db)
+        .Undo => step_history(mut s, HistoryStep.Back)
+        .Redo => step_history(mut s, HistoryStep.Forward)
+        .Quit => cmds.quit()
+    }
+    reconcile(mut s)
+}
+
+priv fn apply(mut s: ShellState, move cmd: bobs.doc.Cmd) -> bool {
+    try {
+        let _ = s.doc.apply(move cmd)?
+        true
+    } catch {
+        bobs.doc.Rejected { why } => {
+            s.status_notice = "Not applied: ${why}"
+            false
+        }
+    }
+}
+
+priv fn reconcile(mut s: ShellState) {
+    s.studio_mode = s.doc.preview_scene.is_some()
+    s.selected_scene = s.doc.preview_scene ?? s.doc.program_scene
+    s.selected_source = .None
+    if s.selected_item is .Some(item) {
+        if s.doc.item_index(item) is .Some(index) && s.doc.items[index].scene == s.selected_scene {
+            s.selected_source = .Some(s.doc.items[index].source)
+        } else {
+            s.selected_item = .None
+        }
+    }
+    s.streaming = output_is_on(s.doc, OutputRole.Stream)
+    s.recording = output_is_on(s.doc, OutputRole.Record)
+    s.replay_active = output_is_on(s.doc, OutputRole.Replay)
+    s.pending_doc_rev = s.doc.rev
+}
+
+priv fn transition_ns(s: ShellState) -> u64 {
+    s.transition_ms.to_u64() * 1_000_000u64
+}
+
+priv fn switch_program(mut s: ShellState, scene: bobs.base.SceneId) {
+    let _ = apply(mut s, bobs.doc.Cmd.SetProgram { scene, kind: s.transition_kind, dur_ns: transition_ns(s) })
+}
+
+priv fn select_scene(mut s: ShellState, scene: bobs.base.SceneId) {
+    if s.studio_mode {
+        let _ = apply(mut s, bobs.doc.Cmd.SetPreview { scene: .Some(scene) })
+    } else {
+        switch_program(mut s, scene)
+    }
+}
+
+priv fn scene_name_taken(doc: bobs.doc.Document, name: str) -> bool {
+    for scene in doc.scenes {
+        if scene.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn source_name_taken(doc: bobs.doc.Document, name: str) -> bool {
+    for source in doc.sources {
+        if source.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn add_scene(mut s: ShellState) {
+    let number: u64 = s.doc.scenes.len() + 1u64
+    let name = "Scene ${number}"
+    while scene_name_taken(s.doc, name) {
+        number += 1u64
+        name = "Scene ${number}"
+    }
+    if apply(mut s, bobs.doc.Cmd.AddScene { name }) {
+        select_scene(mut s, bobs.base.SceneId { raw: s.doc.last_created })
+    }
+}
+
+priv fn add_source(mut s: ShellState, stem: str, move kind: bobs.doc.SourceKind) {
+    let number: u64 = 1u64
+    let name: str = stem.clone()
+    while source_name_taken(s.doc, name) {
+        number += 1u64
+        name = "${stem} ${number}"
+    }
+    if !apply(mut s, bobs.doc.Cmd.AddSource { name, kind }) {
+        return
+    }
+    let source = bobs.base.SourceId { raw: s.doc.last_created }
+    if apply(mut s, bobs.doc.Cmd.AddItem { scene: s.selected_scene, source }) {
+        s.selected_item = .Some(bobs.base.ItemId { raw: s.doc.last_created })
+    }
+}
+
+priv fn add_browser_source(mut s: ShellState) {
+    let url: str = s.browser_url_draft.trim().clone()
+    if url.is_empty() {
+        s.status_notice = "Enter a browser address first"
+        return
+    }
+    add_source(mut s, "Browser", bobs.doc.SourceKind.Browser { url, w: 1920u32, h: 1080u32, fps: 60u32, css: "", engine: bobs.base.EngineChoice.Auto, stop_when_hidden: true })
+    if s.status_notice.is_empty() {
+        s.browser_url_draft = ""
+    }
+}
+
+priv fn set_browser_engine(mut s: ShellState, engine: bobs.base.EngineChoice) {
+    let .Some(source) = s.selected_source else {
+        s.status_notice = "Select a browser source first"
+        return
+    }
+    let _ = apply(mut s, bobs.doc.Cmd.SetBrowserEngine { source, engine })
+}
+
+priv fn toggle_item_visible(mut s: ShellState, item: bobs.base.ItemId) {
+    if s.doc.item_index(item) is .Some(index) {
+        let visible = !s.doc.items[index].visible
+        let _ = apply(mut s, bobs.doc.Cmd.SetItemVisible { item, visible })
+    }
+}
+
+priv fn toggle_strip_mute(mut s: ShellState, source: bobs.base.SourceId) {
+    if s.doc.strip_index(source) is .Some(index) {
+        let strip = s.doc.audio_strips[index]
+        let _ = apply(mut s, bobs.doc.Cmd.SetStrip { source, gain_db: strip.gain_db, muted: !strip.muted, tracks: strip.tracks, sync_ns: strip.sync_ns })
+    }
+}
+
+priv fn set_strip_gain(mut s: ShellState, source: bobs.base.SourceId, gain_db: f32) {
+    if s.doc.strip_index(source) is .Some(index) {
+        let strip = s.doc.audio_strips[index]
+        let bounded = std.num.clamp(gain_db, bobs.doc.MIN_GAIN_DB, bobs.doc.MAX_GAIN_DB)
+        let _ = apply(mut s, bobs.doc.Cmd.SetStrip { source, gain_db: bounded, muted: strip.muted, tracks: strip.tracks, sync_ns: strip.sync_ns })
+    }
+}
+
+priv fn plays_role(kind: bobs.doc.OutputKind, role: OutputRole) -> bool {
+    match kind {
+        .Stream { .. } => role == OutputRole.Stream
+        .Record { .. } => role == OutputRole.Record
+        .ReplayBuffer { .. } => role == OutputRole.Replay
+        .VirtualCamera => false
+    }
+}
+
+priv fn output_is_on(doc: bobs.doc.Document, role: OutputRole) -> bool {
+    for output in doc.outputs {
+        if output.on && plays_role(output.kind, role) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn first_output(doc: bobs.doc.Document, role: OutputRole) -> Option<bobs.base.OutputId> {
+    for output in doc.outputs {
+        if plays_role(output.kind, role) {
+            return .Some(output.id)
+        }
+    }
+    .None
+}
+
+priv fn add_output(mut s: ShellState, role: OutputRole) -> Option<bobs.base.OutputId> {
+    let added = match role {
+        .Stream => apply(mut s, bobs.doc.Cmd.AddOutput { name: "Stream", kind: bobs.doc.OutputKind.Stream { url: "" } })
+        .Record => apply(mut s, bobs.doc.Cmd.AddOutput { name: "Recording", kind: bobs.doc.OutputKind.Record { path: "" } })
+        .Replay => apply(mut s, bobs.doc.Cmd.AddOutput { name: "Replay buffer", kind: bobs.doc.OutputKind.ReplayBuffer { seconds: REPLAY_SECONDS } })
+    }
+    if added { .Some(bobs.base.OutputId { raw: s.doc.last_created }) } else { .None }
+}
+
+priv fn toggle_output(mut s: ShellState, role: OutputRole) {
+    if output_is_on(s.doc, role) {
+        let running: Vec<bobs.base.OutputId> = []
+        for output in s.doc.outputs {
+            if output.on && plays_role(output.kind, role) {
+                running.push(output.id)
+            }
+        }
+        for output in running {
+            let _ = apply(mut s, bobs.doc.Cmd.SetOutput { output, on: false })
+        }
+        return
+    }
+    let existing = first_output(s.doc, role)
+    let target = if existing.is_some() { existing } else { add_output(mut s, role) }
+    if target is .Some(output) {
+        let _ = apply(mut s, bobs.doc.Cmd.SetOutput { output, on: true })
+    }
+}
+
+priv fn history_command(step: HistoryStep) -> bobs.doc.Cmd {
+    match step {
+        .Back => bobs.doc.Cmd.Undo
+        .Forward => bobs.doc.Cmd.Redo
+    }
+}
+
+priv fn has_item(doc: bobs.doc.Document, source: bobs.base.SourceId) -> bool {
+    for item in doc.items {
+        if item.source == source {
+            return true
+        }
+    }
+    false
+}
+
+priv fn orphan_sources(doc: bobs.doc.Document) -> Vec<bobs.base.SourceId> {
+    let orphans: Vec<bobs.base.SourceId> = []
+    for source in doc.sources {
+        if !has_item(doc, source.id) {
+            orphans.push(source.id)
+        }
+    }
+    orphans
+}
+
+priv fn step_history(mut s: ShellState, step: HistoryStep) {
+    let before = orphan_sources(s.doc)
+    if !apply(mut s, history_command(step)) {
+        return
+    }
+    for source in orphan_sources(s.doc) {
+        if !before.contains(source) {
+            finish_source_pair(mut s, step, source)
+            return
+        }
+    }
+}
+
+priv fn finish_source_pair(mut s: ShellState, step: HistoryStep, source: bobs.base.SourceId) {
+    let moved = (try s.doc.apply(history_command(step))).is_ok()
+    if !moved {
+        return
+    }
+    let paired = match step {
+        .Back => s.doc.source_index(source).is_none()
+        .Forward => has_item(s.doc, source)
+    }
+    if !paired {
+        let reverse = match step {
+            .Back => HistoryStep.Forward
+            .Forward => HistoryStep.Back
+        }
+        let _ = apply(mut s, history_command(reverse))
+    }
+}
+
+pub fn draw_shell(s: ShellState, mut v: ui.View<ShellMsg>) {
+    let window = v.vp()
+    v.col("shell", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        draw_header(s, mut v)
+        draw_workspace(s, mut v, window)
+        draw_deck(s, mut v, window)
+    }
+    v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true }, ShellMsg.Undo)
+    v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, ShellMsg.Redo)
+    v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods { cmd: true }, ShellMsg.Quit)
+}
+
+priv fn draw_text(mut v: ui.View<ShellMsg>, key: str, text: str, rgb: u32, font: ui.Font) {
+    v.text(key, text, v.style(text_style(rgb, font)))
+}
+
+priv fn draw_fill(mut v: ui.View<ShellMsg>, key: str, w: ui.Sizing, h: ui.Sizing, style: ui.Style) {
+    v.rect(key, ui.Box { w, h, style: v.style(style) })
+}
+
+priv fn draw_header(s: ShellState, mut v: ui.View<ShellMsg>) {
+    v.col("header", ui.Box { h: .Fixed { pt: HEADER_H }, style: v.style(ground_style(BASALT)) }) { mut v =>
+        let inset = v.style(ui.Style { pad: ui.Insets.xy(SPACE_4, 0.0f32) })
+        v.row("bar", ui.Box { h: .Fixed { pt: HEADER_H - HAIR }, gap: SPACE_2, align: ui.Align.Center, style: inset }) { mut v =>
+            draw_text(mut v, "title", "BLOODY OBS", MARBLE, title_font())
+            v.spacer("title_gap", .Fixed { pt: SPACE_2 }, .Fixed { pt: HAIR })
+            draw_telemetry(s.stats, mut v)
+            v.spacer("push", .Fill, .Fixed { pt: HAIR })
+            if !s.status_notice.is_empty() {
+                draw_text(mut v, "notice", s.status_notice, PORPHYRY_INK, small_font())
+            }
+            if s.streaming {
+                draw_status(mut v, "live", "Live")
+            }
+            if s.recording {
+                draw_status(mut v, "recording", "Recording")
+            }
+        }
+        draw_fill(mut v, "rule", .Fill, .Fixed { pt: HAIR }, ui.Style { bg: .Some(line_color(BASALT, LINE_ALPHA)) })
+    }
+}
+
+priv fn draw_status(mut v: ui.View<ShellMsg>, key: str, label: str) {
+    v.row(key, ui.Box { w: .Hug, gap: SPACE_2, align: ui.Align.Center }) { mut v =>
+        draw_fill(mut v, "dot", .Fixed { pt: LIVE_DOT }, .Fixed { pt: LIVE_DOT }, ui.Style { bg: .Some(ink(PORPHYRY_HI)), radius: LIVE_DOT * 0.5f32 })
+        draw_text(mut v, "label", label, LIT, control_font())
+    }
+}
+
+priv fn one_decimal(value: f32) -> str {
+    let negative = value < 0.0f32
+    let magnitude = if negative { 0.0f32 - value } else { value }
+    let tenths = (magnitude * 10.0f32 + 0.5f32).to_u64()
+    let sign = if negative && tenths > 0u64 { "-" } else { "" }
+    "${sign}${tenths / 10u64}.${tenths % 10u64}"
+}
+
+priv fn draw_telemetry(stats: ShellStats, mut v: ui.View<ShellMsg>) {
+    let frames = (positive(stats.fps) + 0.5f32).to_u64()
+    draw_chip(mut v, "fps", "${frames} FPS", MUTE)
+    draw_chip(mut v, "gpu", "${one_decimal(stats.gpu_ms)} ms GPU", MUTE)
+    let readback_ink = if stats.readback_bytes == 0u64 { MUTE } else { PORPHYRY_INK }
+    draw_chip(mut v, "readback", "${stats.readback_bytes}B readback", readback_ink)
+    draw_chip(mut v, "memory", "${stats.rss_mb} MB RAM", MUTE)
+    if stats.dropped_frames > 0u64 {
+        draw_chip(mut v, "dropped", "${stats.dropped_frames} dropped", PORPHYRY_INK)
+    }
+}
+
+priv fn draw_chip(mut v: ui.View<ShellMsg>, key: str, text: str, rgb: u32) {
+    let chip = v.style(ui.Style { pad: ui.Insets.xy(SPACE_2, 0.0f32), bg: .Some(ink(STONE)), radius: RADIUS })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: CHIP_H }, align: ui.Align.Center, style: chip }) { mut v =>
+        draw_text(mut v, "value", text, rgb, small_font())
+    }
+}
+
+priv fn draw_workspace(s: ShellState, mut v: ui.View<ShellMsg>, window: ui.Size) {
+    let stage = stage_rect(window, s.studio_mode)
+    v.col("workspace", ui.Box { h: .Hug }) { mut v =>
+        draw_fill(mut v, "above", .Fill, .Fixed { pt: SPACE_3 }, ground_style(BASALT))
+        if s.studio_mode {
+            draw_studio_labels(mut v, stage.w)
+        }
+        v.row("stage_row", ui.Box { h: .Fixed { pt: stage.h } }) { mut v =>
+            draw_fill(mut v, "left", .Fixed { pt: SPACE_3 }, .Fill, ground_style(BASALT))
+            draw_stage(s, mut v, stage)
+            draw_fill(mut v, "right", .Fill, .Fill, ground_style(BASALT))
+        }
+        draw_fill(mut v, "below", .Fill, .Fixed { pt: SPACE_3 }, ground_style(BASALT))
+    }
+}
+
+priv fn draw_studio_labels(mut v: ui.View<ShellMsg>, stage_w: f32) {
+    let ground = v.style(ui.Style { pad: ui.Insets.xy(SPACE_3, 0.0f32), bg: .Some(ink(BASALT)) })
+    v.row("labels", ui.Box { h: .Fixed { pt: SPACE_6 }, style: ground }) { mut v =>
+        v.col("preview_label", ui.Box { w: .Fixed { pt: stage_w * 0.5f32 } }) { mut v =>
+            draw_text(mut v, "text", "Preview", MUTE, heading_font())
+        }
+        v.col("program_label", ui.Box { w: .Fixed { pt: stage_w * 0.5f32 } }) { mut v =>
+            draw_text(mut v, "text", "Program", MARBLE, heading_font())
+        }
+    }
+}
+
+priv fn draw_stage(s: ShellState, mut v: ui.View<ShellMsg>, stage: ui.Rect) {
+    v.stack("stage", ui.Box { w: .Fixed { pt: stage.w }, h: .Fixed { pt: stage.h } }) { mut v =>
+        if s.preview_slot is .Some(slot) {
+            v.image("feed", ui.Size { w: stage.w, h: stage.h }, ui.ImageId.external(slot))
+        }
+        v.row("wells", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.studio_mode {
+                draw_fill(mut v, "preview_well", .Fixed { pt: stage.w * 0.5f32 }, .Fill, preview_well_style())
+            }
+            draw_fill(mut v, "program_well", .Fill, .Fill, preview_well_style())
+        }
+    }
+}
+
+priv fn draw_deck(s: ShellState, mut v: ui.View<ShellMsg>, window: ui.Size) {
+    let width = dock_width(window)
+    let wide = width * SOURCES_DOCK_SHARE
+    let seam = v.style(ground_style(BASALT))
+    let dock = v.style(ui.Style { radius: 0.0f32, ..slab_style() })
+    v.row("deck", ui.Box { h: .Fixed { pt: DECK_H }, gap: SEAM, style: seam }) { mut v =>
+        v.col("scenes", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: SPACE_2, style: dock }) { mut v =>
+            draw_scenes(s, mut v)
+        }
+        v.col("sources", ui.Box { w: .Fixed { pt: wide }, h: .Fill, gap: SPACE_2, style: dock }) { mut v =>
+            draw_sources(s, mut v, wide - SPACE_3 * 2.0f32)
+        }
+        v.col("mixer", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: SPACE_2, style: dock }) { mut v =>
+            draw_mixer(s, mut v, width - SPACE_3 * 2.0f32)
+        }
+        v.col("transitions", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: SPACE_2, style: dock }) { mut v =>
+            draw_transitions(s, mut v, width - SPACE_3 * 2.0f32)
+        }
+        v.col("controls", ui.Box { w: .Fill, h: .Fill, gap: SPACE_2, style: dock }) { mut v =>
+            draw_controls(s, mut v)
+        }
+    }
+}
+
+priv fn draw_button(mut v: ui.View<ShellMsg>, key: str, label: str, width: ui.Sizing, style: ui.Style, move msg: ShellMsg) {
+    v.button_box(key, label, width, .Fixed { pt: CONTROL_H }, v.style(style), move msg)
+}
+
+priv fn draw_gated_button(mut v: ui.View<ShellMsg>, key: str, label: str, width: ui.Sizing, enabled: bool, style: ui.Style, move msg: ShellMsg) {
+    draw_button(mut v, key, label, width, if enabled { style } else { disabled_button_style() }, move msg)
+    if !enabled {
+        v.describe(ui.DISABLED, "")
+    }
+}
+
+priv fn draw_scenes(s: ShellState, mut v: ui.View<ShellMsg>) {
+    draw_text(mut v, "heading", "Scenes", MARBLE, heading_font())
+    v.scroll("list", ui.Box { h: .Fill, gap: SEAM }) { mut v =>
+        for index in 0u64..s.doc.scenes.len() {
+            let id = s.doc.scenes[index].id
+            v.row_ix(index, ui.Box {}) { mut v =>
+                draw_button(mut v, "pick", s.doc.scenes[index].name, .Fill, row_button_style(id == s.selected_scene), ShellMsg.SelectScene { scene: id })
+            }
+        }
+    }
+    v.col("actions", ui.Box { gap: SPACE_2 }) { mut v =>
+        draw_button(mut v, "add", "Add scene", .Fill, secondary_button_style(), ShellMsg.AddScene)
+        draw_gated_button(mut v, "remove", "Remove scene", .Fill, s.doc.scenes.len() > 1u64, danger_button_style(), ShellMsg.RemoveScene)
+    }
+}
+
+priv fn selected_engine(s: ShellState) -> Option<bobs.base.EngineChoice> {
+    let .Some(source) = s.selected_source else {
+        return .None
+    }
+    if s.doc.source_index(source) is .Some(index) {
+        if s.doc.sources[index].kind is .Browser { engine, .. } {
+            return .Some(engine)
+        }
+    }
+    .None
+}
+
+priv fn draw_sources(s: ShellState, mut v: ui.View<ShellMsg>, inner_w: f32) {
+    draw_text(mut v, "heading", "Sources", MARBLE, heading_font())
+    v.scroll("items", ui.Box { h: .Fill, gap: SEAM }) { mut v =>
+        for back in 0u64..s.doc.items.len() {
+            let index = s.doc.items.len() - 1u64 - back
+            if s.doc.items[index].scene == s.selected_scene {
+                draw_item_row(s, mut v, index)
+            }
+        }
+    }
+    let field_style = v.style(ui.Style { pad: ui.Insets.xy(SPACE_3, SPACE_2), color: .Some(ink(MARBLE)), border: .Some(line_color(CUT, LINE_CTL_ALPHA)), ..well_style() })
+    v.field("address", "Browser address", s.browser_url_draft, ui.FieldSpec { style: field_style }, |move url| ShellMsg.SetBrowserUrlDraft { url })
+    v.row("add_screen", ui.Box { gap: SPACE_2 }) { mut v =>
+        draw_button(mut v, "display", "Add display", .Fill, secondary_button_style(), ShellMsg.AddDisplaySource)
+        draw_button(mut v, "window", "Add window", .Fill, secondary_button_style(), ShellMsg.AddWindowSource)
+    }
+    v.row("add_live", ui.Box { gap: SPACE_2 }) { mut v =>
+        draw_button(mut v, "camera", "Add camera", .Fill, secondary_button_style(), ShellMsg.AddCameraSource)
+        draw_button(mut v, "browser", "Add browser", .Fill, secondary_button_style(), ShellMsg.AddBrowserSource)
+    }
+    v.row("add_still", ui.Box { gap: SPACE_2 }) { mut v =>
+        draw_button(mut v, "color", "Add color", .Fill, secondary_button_style(), ShellMsg.AddColorSource)
+        draw_button(mut v, "image", "Add image", .Fill, secondary_button_style(), ShellMsg.AddImageSource)
+    }
+    if selected_engine(s) is .Some(engine) {
+        let active = if engine == bobs.base.EngineChoice.WebKit { 1u64 } else if engine == bobs.base.EngineChoice.Servo { 2u64 } else if engine == bobs.base.EngineChoice.Chrome { 3u64 } else { 0u64 }
+        draw_segmented(mut v, "engine", inner_w, ENGINE_KEYS, ENGINE_LABELS, active, pick_engine)
+    }
+}
+
+priv fn draw_item_row(s: ShellState, mut v: ui.View<ShellMsg>, index: u64) {
+    let item = s.doc.items[index]
+    let .Some(source_at) = s.doc.source_index(item.source) else {
+        return
+    }
+    let chosen = s.selected_item is .Some(selected) && selected == item.id
+    v.row_ix(item.id.raw.to_u64(), ui.Box { gap: SPACE_2, align: ui.Align.Center }) { mut v =>
+        draw_button(mut v, "pick", s.doc.sources[source_at].name, .Fill, row_button_style(chosen), ShellMsg.SelectItem { item: item.id })
+        draw_switch(mut v, "visible", "Show ${s.doc.sources[source_at].name}", SwitchCaption.Hidden, item.visible, .Fixed { pt: SWITCH_TRACK_W }, ShellMsg.ToggleItemVisible { item: item.id })
+    }
+}
+
+priv fn switch_face_style(caption: SwitchCaption) -> ui.Style {
+    let face = ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(ink(RAISED))
+        pressed_bg: .Some(ink(RAISED))
+        color: .Some(ink(MARBLE))
+        radius: RADIUS
+    }
+    match caption {
+        .Shown => ui.Style { pad: ui.Insets { left: SPACE_1, top: SPACE_2, right: SWITCH_TRACK_W + SPACE_2, bottom: SPACE_2 }, font: control_font(), text_align: .Some(ui.TextAlign.Left), ..face }
+        .Hidden => ui.Style { pad: ui.Insets.all(0.0f32), font: ui.Font.sized(0.0f32, ui.FACE_REGULAR), text_align: .Some(ui.TextAlign.Center), ..face }
+    }
+}
+
+priv fn draw_switch(mut v: ui.View<ShellMsg>, key: str, label: str, caption: SwitchCaption, checked: bool, width: ui.Sizing, move msg: ShellMsg) {
+    v.stack(key, ui.Box { w: width, h: .Fixed { pt: CONTROL_H } }) { mut v =>
+        v.button_box("action", label, .Fill, .Fill, v.style(switch_face_style(caption)), move msg)
+        v.describe_switch(checked)
+        v.row("overlay", ui.Box { h: .Fill, align: ui.Align.Center }) { mut v =>
+            v.decorative()
+            v.spacer("lead", .Fill, .Fixed { pt: HAIR })
+            draw_switch_track(mut v, checked)
+        }
+    }
+}
+
+priv fn draw_switch_track(mut v: ui.View<ShellMsg>, checked: bool) {
+    let edge = if checked { ink(PORPHYRY_HI) } else { line_color(CUT, LINE_CTL_ALPHA) }
+    let track = v.style(ui.Style { pad: ui.Insets.all(SWITCH_INSET), bg: .Some(ink(CUT)), border: .Some(edge), border_w: HAIR, radius: RADIUS })
+    v.row("track", ui.Box { w: .Fixed { pt: SWITCH_TRACK_W }, h: .Fixed { pt: SWITCH_TRACK_H }, style: track }) { mut v =>
+        if checked {
+            v.spacer("travel", .Fixed { pt: SWITCH_TRAVEL }, .Fixed { pt: SWITCH_THUMB })
+        }
+        let thumb = ui.Style { bg: .Some(ink(if checked { MARBLE } else { MUTE })), radius: RADIUS_SMALL }
+        draw_fill(mut v, "thumb", .Fixed { pt: SWITCH_THUMB }, .Fixed { pt: SWITCH_THUMB }, thumb)
+    }
+}
+
+priv fn draw_segment(mut v: ui.View<ShellMsg>, key: str, label: str, active: bool, width: f32, move msg: ShellMsg) {
+    v.col(key, ui.Box { w: .Fixed { pt: width } }) { mut v =>
+        let face = v.style(segment_style(active))
+        v.button_box("pick", label, .Fill, .Fixed { pt: CONTROL_H - HAIR * 3.0f32 }, face, move msg)
+        if active {
+            v.describe(ui.SELECTED, "")
+        }
+        let rule = if active { ink(PORPHYRY_HI) } else { ui.Color.clear() }
+        draw_fill(mut v, "rule", .Fill, .Fixed { pt: HAIR }, ui.Style { bg: .Some(rule) })
+    }
+}
+
+priv fn pick_engine(index: u64) -> ShellMsg {
+    ShellMsg.SetBrowserEngine { engine: ENGINE_CHOICES[index] }
+}
+
+priv fn pick_kind(index: u64) -> ShellMsg {
+    ShellMsg.SetTransitionKind { kind: KIND_CHOICES[index] }
+}
+
+priv fn draw_segmented(mut v: ui.View<ShellMsg>, key: str, inner_w: f32, keys: [str; 4], labels: [str; 4], active: u64, pick: fn(u64) -> ShellMsg) {
+    let inside = positive(inner_w - HAIR * 2.0f32)
+    let columns: u64 = if inside / 4.0f32 < SEGMENT_MIN_W { 2u64 } else { 4u64 }
+    let rows = 4u64 / columns
+    let width = inside / columns.to_f32()
+    let row_h = CONTROL_H - HAIR * 2.0f32
+    let frame = v.style(ui.Style { pad: ui.Insets.all(HAIR), bg: .Some(ink(CUT)), border: .Some(line_color(CUT, LINE_CTL_ALPHA)), border_w: HAIR, radius: RADIUS })
+    v.col(key, ui.Box { h: .Fixed { pt: row_h * rows.to_f32() + HAIR * 2.0f32 }, style: frame }) { mut v =>
+        for row in 0u64..rows {
+            v.row_ix(row, ui.Box { h: .Fixed { pt: row_h } }) { mut v =>
+                for column in 0u64..columns {
+                    let index = row * columns + column
+                    draw_segment(mut v, keys[index], labels[index], index == active, width, pick(index))
+                }
+            }
+        }
+    }
+}
+
+pub fn meter_fraction(level_db: f32) -> f32 {
+    std.num.clamp((level_db - METER_FLOOR_DB) / (0.0f32 - METER_FLOOR_DB), 0.0f32, 1.0f32)
+}
+
+priv fn meter_of(s: ShellState, source: bobs.base.SourceId) -> StripMeter {
+    for meter in s.meters {
+        if meter.source == source {
+            return meter
+        }
+    }
+    StripMeter { source, peak_db: METER_FLOOR_DB, rms_db: METER_FLOOR_DB }
+}
+
+priv fn draw_mixer(s: ShellState, mut v: ui.View<ShellMsg>, inner_w: f32) {
+    draw_text(mut v, "heading", "Audio mixer", MARBLE, heading_font())
+    v.scroll("strips", ui.Box { h: .Fill, gap: SPACE_3 }) { mut v =>
+        for index in 0u64..s.doc.audio_strips.len() {
+            draw_strip(s, mut v, s.doc.audio_strips[index], inner_w)
+        }
+    }
+}
+
+priv fn draw_strip(s: ShellState, mut v: ui.View<ShellMsg>, strip: bobs.doc.AudioStrip, inner_w: f32) {
+    let .Some(source_at) = s.doc.source_index(strip.source) else {
+        return
+    }
+    v.col_ix(strip.source.raw.to_u64(), ui.Box { gap: SPACE_1 }) { mut v =>
+        v.row("caption", ui.Box { gap: SPACE_2 }) { mut v =>
+            draw_text(mut v, "name", s.doc.sources[source_at].name, MARBLE, control_font())
+            v.spacer("push", .Fill, .Fixed { pt: HAIR })
+            draw_text(mut v, "gain", "${one_decimal(strip.gain_db)} dB", MUTE, small_font())
+        }
+        draw_meter(mut v, meter_of(s, strip.source), strip.muted, inner_w)
+        v.row("actions", ui.Box { gap: SPACE_2 }) { mut v =>
+            draw_button(mut v, "lower", "Lower", .Fill, secondary_button_style(), ShellMsg.SetStripGainDb { source: strip.source, gain_db: strip.gain_db - GAIN_STEP_DB })
+            draw_button(mut v, "raise", "Raise", .Fill, secondary_button_style(), ShellMsg.SetStripGainDb { source: strip.source, gain_db: strip.gain_db + GAIN_STEP_DB })
+        }
+        draw_switch(mut v, "mute", "Mute", SwitchCaption.Shown, strip.muted, .Fill, ShellMsg.ToggleStripMute { source: strip.source })
+    }
+}
+
+priv fn draw_meter(mut v: ui.View<ShellMsg>, meter: StripMeter, muted: bool, inner_w: f32) {
+    v.col("meter", ui.Box { h: .Fixed { pt: LIVE_DOT }, style: v.style(ui.Style { pad: ui.Insets.all(HAIR), radius: RADIUS_SMALL, ..well_style() }) }) { mut v =>
+        let span = positive(inner_w - HAIR * 2.0f32)
+        let peak_ink = if muted { FAINT } else if meter.peak_db > METER_HOT_DB { PORPHYRY_HI } else { MARBLE }
+        let rms_ink = if muted { FAINT } else { MUTE }
+        draw_fill(mut v, "peak", .Fixed { pt: span * meter_fraction(meter.peak_db) }, .Fixed { pt: 3.0f32 }, ground_style(peak_ink))
+        draw_fill(mut v, "rms", .Fixed { pt: span * meter_fraction(meter.rms_db) }, .Fixed { pt: 3.0f32 }, ground_style(rms_ink))
+    }
+}
+
+priv fn draw_transitions(s: ShellState, mut v: ui.View<ShellMsg>, inner_w: f32) {
+    draw_text(mut v, "heading", "Transitions", MARBLE, heading_font())
+    let active = if s.transition_kind == bobs.doc.TransitionKind.Cut { 0u64 } else if s.transition_kind == bobs.doc.TransitionKind.Fade { 1u64 } else if s.transition_kind == bobs.doc.TransitionKind.Swipe { 2u64 } else { 3u64 }
+    draw_segmented(mut v, "kind", inner_w, KIND_KEYS, KIND_LABELS, active, pick_kind)
+    v.row("duration", ui.Box { justify: ui.Justify.Center }) { mut v =>
+        draw_text(mut v, "value", "${s.transition_ms} ms", MARBLE, control_font())
+    }
+    v.row("steps", ui.Box { gap: SPACE_2 }) { mut v =>
+        let shorter = if s.transition_ms > MIN_TRANSITION_MS + TRANSITION_STEP_MS { s.transition_ms - TRANSITION_STEP_MS } else { MIN_TRANSITION_MS }
+        draw_button(mut v, "shorter", "Shorten", .Fill, secondary_button_style(), ShellMsg.SetTransitionMs { ms: shorter })
+        draw_button(mut v, "longer", "Lengthen", .Fill, secondary_button_style(), ShellMsg.SetTransitionMs { ms: s.transition_ms + TRANSITION_STEP_MS })
+    }
+    if s.studio_mode {
+        draw_button(mut v, "switch", "Switch program", .Fill, secondary_button_style(), ShellMsg.SwitchProgram)
+    }
+}
+
+priv fn draw_controls(s: ShellState, mut v: ui.View<ShellMsg>) {
+    draw_text(mut v, "heading", "Controls", MARBLE, heading_font())
+    draw_button(mut v, "stream", if s.streaming { "Stop streaming" } else { "Start streaming" }, .Fill, primary_button_style(), ShellMsg.ToggleStreaming)
+    draw_button(mut v, "record", if s.recording { "Stop recording" } else { "Start recording" }, .Fill, secondary_button_style(), ShellMsg.ToggleRecording)
+    draw_switch(mut v, "studio", "Studio mode", SwitchCaption.Shown, s.studio_mode, .Fill, ShellMsg.ToggleStudioMode)
+    draw_switch(mut v, "replay", "Replay buffer", SwitchCaption.Shown, s.replay_active, .Fill, ShellMsg.ToggleReplayBuffer)
+    v.row("history", ui.Box { gap: SPACE_2 }) { mut v =>
+        draw_gated_button(mut v, "undo", "Undo", .Fill, !s.doc.undo_stack.is_empty(), secondary_button_style(), ShellMsg.Undo)
+        draw_gated_button(mut v, "redo", "Redo", .Fill, !s.doc.redo_stack.is_empty(), secondary_button_style(), ShellMsg.Redo)
+    }
+}
