@@ -27,6 +27,14 @@ priv struct Authority {
     port: u16
 }
 
+priv fn millis_to_nanos(millis: u64) -> u64 {
+    std.u64.saturating_mul(millis, NANOS_PER_MILLI)
+}
+
+priv fn deadline_after(now: u64, timeout_ms: u64) -> u64 {
+    std.u64.saturating_add(now, millis_to_nanos(timeout_ms))
+}
+
 priv fn is_visible_ascii(text: str) -> bool {
     if text.is_empty() {
         return false
@@ -179,34 +187,34 @@ priv fn link_dial(host: str, port: u16, secure: bool) -> ClientLink needs { std.
     let started = try std.sys.Net.connect_start(address)
     match move started {
         .Ok(start) => {
+            let stage = match move start {
+                .Connected { fd } => link_established(mut security, move fd)?
+                .InProgress { fd } => LinkStage.Dialing { fd }
+            }
             let link = link_idle()
             link.security = move security
-            match move start {
-                .Connected { fd } => link_store(mut link, link_established(mut link.security, move fd))
-                .InProgress { fd } => link_store(mut link, LinkStage.Dialing { fd })
-            }
+            link_store(mut link, move stage)
             link
         }
         .Err(_) => fail .SocketFailed
     }
 }
 
-priv fn link_established(mut security: Option<tls.ClientConfig>, move fd: std.os.Fd) -> LinkStage needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+priv fn link_established(mut security: Option<tls.ClientConfig>, move fd: std.os.Fd) -> LinkStage needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { NetError } {
     let taken = std.mem.replace(mut security, Option<tls.ClientConfig>.None)
     match move taken {
         .None => LinkStage.Plain { fd }
         .Some(config) => {
             let drawn = try std.sys.Random.bytes(32u64)
-            if drawn is .Ok(entropy) {
-                let seed: [u8; 32] = [0u8; 32]
-                for index in 0u64..32u64 {
-                    seed[index] = entropy[index]
-                }
-                LinkStage.Handshaking { handshake: tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall()) }
-            } else {
+            let .Ok(entropy) = drawn else {
                 std.sys.Net.close_quiet(move fd)
-                LinkStage.Down
+                fail .TlsFailed
             }
+            let seed: [u8; 32] = [0u8; 32]
+            for index in 0u64..32u64 {
+                seed[index] = entropy[index]
+            }
+            LinkStage.Handshaking { handshake: tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall()) }
         }
     }
 }
@@ -401,7 +409,7 @@ priv fn link_pump(mut link: ClientLink, mut inbound: std.bytes.Bytes) needs { st
             }
             let finished = try std.sys.Net.connect_finish(fd)
             match finished {
-                .Ok(_) => link_store(mut link, link_established(mut link.security, move fd))
+                .Ok(_) => link_store(mut link, link_established(mut link.security, move fd)?)
                 .Err(_) => {
                     std.sys.Net.close_quiet(move fd)
                     fail .SocketFailed
@@ -529,7 +537,7 @@ priv fn publisher_drive(mut publisher: RtmpPublisher) needs { std.sys.Net, std.s
         fail .PeerClosed
     }
     let now = std.sys.Clock.now()
-    if publisher.phase == .Connecting && now - publisher.opened_ns > publisher.options.connect_timeout_ms * NANOS_PER_MILLI {
+    if publisher.phase == .Connecting && now - publisher.opened_ns > millis_to_nanos(publisher.options.connect_timeout_ms) {
         fail .TimedOut
     }
     let pending = link_pending(publisher.link)
@@ -538,7 +546,7 @@ priv fn publisher_drive(mut publisher: RtmpPublisher) needs { std.sys.Net, std.s
     publisher.observed_bytes_sent = publisher.link.bytes_sent
     if advanced {
         publisher.progressed_ns = now
-    } else if now - publisher.progressed_ns > publisher.options.stall_timeout_ms * NANOS_PER_MILLI {
+    } else if now - publisher.progressed_ns > millis_to_nanos(publisher.options.stall_timeout_ms) {
         fail .Stalled
     }
 }
@@ -597,6 +605,9 @@ pub fn RtmpPublisher.publish_video(mut publisher: RtmpPublisher, data: [u8], dts
 
 pub fn RtmpPublisher.publish_audio(mut publisher: RtmpPublisher, frame: [u8], pts_ns: i64) fails { NetError, bobs.mux.MuxError } {
     require_live(publisher)?
+    if link_pending(publisher.link) >= std.u64.saturating_mul(publisher.options.congestion_limit_bytes, 2u64) {
+        return
+    }
     publisher.outbound.clear()
     publisher.session.publish_audio(publisher.packager, frame, pts_ns, mut publisher.outbound)?
     queue_media(mut publisher)

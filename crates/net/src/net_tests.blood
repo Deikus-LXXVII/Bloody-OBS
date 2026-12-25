@@ -846,6 +846,9 @@ test "rtmps publisher verifies the certificate and publishes over tls" {
         }
         assert sent
         assert_delivered(ingest)
+        let waited = std.sys.Clock.now()
+        while publisher.poll_once() != .Failed && still_waiting(waited) {}
+        assert publisher.needs_reconnect()
     }
 }
 
@@ -1023,5 +1026,336 @@ test "whip locations resolve against the endpoint and never downgrade to plain h
         .Err(error) => {
             assert error == .InvalidCredential
         }
+    }
+}
+
+priv fn refused_head(mut server: WsServer, mut state: bobs.ctl.State, request: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let client = dial_server(server.port())
+    send_bytes(client, std.bytes.of_str(request).view_of())
+    let head = read_response_head(mut server, mut state, mut client)
+    await_hang_up(mut server, mut state, mut client, 0u64)
+    hang_up(move client)
+    head
+}
+
+priv fn accepted_head(mut server: WsServer, mut state: bobs.ctl.State, request: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let client = dial_server(server.port())
+    send_bytes(client, std.bytes.of_str(request).view_of())
+    let head = read_response_head(mut server, mut state, mut client)
+    hang_up(move client)
+    let started = std.sys.Clock.now()
+    while server.client_count() != 0u64 && still_waiting(started) {
+        let _ = server.poll_once(mut state)
+    }
+    assert server.client_count() == 0u64
+    head
+}
+
+priv fn request_with_lines(request_line: str, headers: str) -> str {
+    "$request_line\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n$headers\r\n"
+}
+
+test "upgrade requests with missing, repeated or smuggled header data are refused" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { close_timeout_ms: 50u64 })?
+        let host = "Host: 127.0.0.1\r\n"
+        let key = "Sec-WebSocket-Key: $CLIENT_NONCE\r\n"
+        let version = "Sec-WebSocket-Version: 13\r\n"
+        let line = "GET / HTTP/1.1"
+        let hostile: Vec<str> = [
+            request_with_lines(line, "$key$version"),
+            request_with_lines(line, "$host$key$key$version"),
+            request_with_lines(line, "$host$key$version$version"),
+            request_with_lines(line, "$host$key${version}X-Note: a\nOrigin: http://localhost\r\n"),
+            request_with_lines(line, "$host$key${version}X-Note: a\rb\r\n"),
+            request_with_lines("GET /a b HTTP/1.1", "$host$key$version"),
+            request_with_lines("GET /a\tb HTTP/1.1", "$host$key$version"),
+            request_with_lines("GET HTTP/1.1", "$host$key$version"),
+        ]
+        for request in hostile {
+            assert refused_head(mut server, mut state, request).starts_with("HTTP/1.1 400 ")
+        }
+        server.close()
+    }
+}
+
+test "a passwordless server only upgrades browser origins on this machine" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let open_server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { close_timeout_ms: 50u64 })?
+        let foreign: Vec<str> = ["http://evil.example", "http://localhost.evil.example", "https://127.0.0.1.evil.example", "null", "file://", "http://localhost@evil.example"]
+        for origin in foreign {
+            assert refused_head(mut open_server, mut state, upgrade_request("Origin: $origin\r\n")).starts_with("HTTP/1.1 403 ")
+        }
+        assert refused_head(mut open_server, mut state, upgrade_request("Origin: http://localhost\r\nOrigin: http://evil.example\r\n")).starts_with("HTTP/1.1 403 ")
+        let local: Vec<str> = ["http://localhost:3000", "http://127.0.0.1", "https://[::1]:8443", "HTTP://LocalHost"]
+        for origin in local {
+            assert accepted_head(mut open_server, mut state, upgrade_request("Origin: $origin\r\n")).starts_with("HTTP/1.1 101 ")
+        }
+        open_server.close()
+
+        let guarded = WsServer.listen(0u16, Option<str>.Some(PASSWORD), WsServerOptions { close_timeout_ms: 50u64 })?
+        assert accepted_head(mut guarded, mut state, upgrade_request("Origin: http://evil.example\r\n")).starts_with("HTTP/1.1 101 ")
+        guarded.close()
+    }
+}
+
+test "framing errors on a final text frame close with 1002 rather than 1007" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { close_timeout_ms: 50u64 })?
+        let padded = greeted_client(mut server, mut state)
+        let non_minimal_length: [u8; 9] = [0x81u8, 0xfeu8, 0x00u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 'a']
+        send_bytes(padded, non_minimal_length)
+        expect_close(mut server, mut state, mut padded, 1002u64)
+        hang_up(move padded)
+        server.close()
+    }
+}
+
+test "a peer that upgrades but never identifies is dropped at the handshake deadline" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { handshake_timeout_ms: 500u64 })?
+        let identified = greeted_client(mut server, mut state)
+        send_json(identified, r#"{"op":1,"d":{"rpcVersion":1}}"#)
+        assert next_frame(mut server, mut state, mut identified).text.contains("negotiatedRpcVersion")
+        let silent = greeted_client(mut server, mut state)
+        assert server.client_count() == 2u64
+        await_hang_up(mut server, mut state, mut silent, 1u64)
+        assert server.peers[0u64].session.phase == bobs.ctl.Phase.Identified
+        hang_up(move silent)
+        hang_up(move identified)
+        server.close()
+    }
+}
+
+priv fn repeated_letters(count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0u64..count {
+        out.push_byte('a')
+    }
+    out.to_str() ?? ""
+}
+
+priv fn custom_event(blob_bytes: u64) -> bobs.ctl.Event {
+    bobs.ctl.Event { kind: "CustomEvent", intent: bobs.ctl.SUBSCRIPTION_GENERAL, data: "{\"blob\":\"${repeated_letters(blob_bytes)}\"}" }
+}
+
+priv fn identified_client(mut server: WsServer, mut state: bobs.ctl.State) -> SocketClient needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let client = greeted_client(mut server, mut state)
+    send_json(client, r#"{"op":1,"d":{"rpcVersion":1}}"#)
+    assert next_frame(mut server, mut state, mut client).text.contains("negotiatedRpcVersion")
+    client
+}
+
+test "a half closed peer still receives everything queued for it" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { close_timeout_ms: 5_000u64 })?
+        let client = identified_client(mut server, mut state)
+        if client.fd is .Some(socket) {
+            let closed: Option<()> = try std.sys.Net.shutdown_write(socket)
+            assert closed.is_some()
+        }
+        server.broadcast(custom_event(4_000_000u64))
+        let started = std.sys.Clock.now()
+        while !pump_server(mut server, mut state, mut client) && still_waiting(started) {}
+        match move http.ws_decode_frame(client.inbound.view_of(), 8_388_608u64) {
+            .Frame { frame, .. } => assert frame.payload.len() > 4_000_000u64
+            .Incomplete | .TooLarge { .. } | .Malformed => {
+                assert false
+            }
+        }
+        let reaped = std.sys.Clock.now()
+        while server.client_count() != 0u64 && still_waiting(reaped) {
+            let _ = server.poll_once(mut state)
+        }
+        assert server.client_count() == 0u64
+        hang_up(move client)
+        server.close()
+    }
+}
+
+test "broadcasts between polls cannot grow a congested peer past the backlog limit" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 1_024u64 })?
+        let client = identified_client(mut server, mut state)
+        for _ in 0u64..64u64 {
+            server.broadcast(custom_event(400u64))
+            assert server.peers[0u64].outbox.len() <= 1_024u64
+        }
+        assert server.peers[0u64].stage == .Dead
+        assert server.peers[0u64].outbox.is_empty()
+        let _ = server.poll_once(mut state)
+        assert server.client_count() == 0u64
+        hang_up(move client)
+        server.close()
+    }
+}
+
+priv fn readable_within_patience(fd: std.os.Fd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let events: Vec<std.sys.PollEvent> = []
+    let outcome = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.wait(mut poller, mut events, .Some(PATIENCE_NS))?
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    match outcome {
+        .Ok(ready) => ready > 0u64
+        .Err(error) => fail error
+    }
+}
+
+test "a closing peer is no longer drained" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { close_timeout_ms: 5_000u64 })?
+        let client = identified_client(mut server, mut state)
+        send_frame(client, true, 2u8, std.bytes.of_str("x").view_of())
+        assert next_frame(mut server, mut state, mut client).code == 1003u64
+        send_bytes(client, std.bytes.of_str("still talking").view_of())
+        assert readable_within_patience(server.peers[0u64].fd) ?? false
+        read_peer(mut server.peers[0u64], server.options)
+        assert server.peers[0u64].inbound.is_empty()
+        hang_up(move client)
+        server.close()
+    }
+}
+
+test "extreme frame rates and timeouts saturate instead of overflowing" {
+    let slowest = bobs.ctl.VideoSettings { fps_numerator: 1u64, fps_denominator: 4_294_967_295u64 }
+    assert wait_nanos(.Frames(10_000u64), slowest) == MAX_PAUSE_NS
+    let unit_rate = bobs.ctl.VideoSettings { fps_numerator: 4_294_967_295u64, fps_denominator: 4_294_967_295u64 }
+    assert wait_nanos(.Frames(10_000u64), unit_rate) == 10_000u64 * NANOS_PER_SECOND
+    assert wait_nanos(.Frames(30u64), bobs.ctl.VideoSettings { fps_numerator: 60u64 }) == NANOS_PER_SECOND / 2u64
+    assert wait_nanos(.Millis(std.u64.MAX), slowest) == MAX_PAUSE_NS
+    assert deadline_after(std.u64.MAX - 1u64, std.u64.MAX) == std.u64.MAX
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { handshake_timeout_ms: std.u64.MAX, close_timeout_ms: std.u64.MAX })?
+        let client = identified_client(mut server, mut state)
+        send_json(client, r#"{"op":6,"d":{"requestType":"SetVideoSettings","requestId":"rate","requestData":{"fpsNumerator":1,"fpsDenominator":4294967295}}}"#)
+        assert next_frame(mut server, mut state, mut client).text.contains("\"result\":true")
+        send_json(client, r#"{"op":8,"d":{"requestId":"nap","executionType":1,"requests":[{"requestType":"Sleep","requestData":{"sleepFrames":10000}}]}}"#)
+        send_json(client, r#"{"op":6,"d":{"requestType":"GetVersion","requestId":"alive"}}"#)
+        assert next_frame(mut server, mut state, mut client).text.contains("\"requestId\":\"alive\"")
+        assert server.peers[0u64].pauses.len() == 1u64
+        send_frame(client, true, 8u8, std.bytes.of_str("").view_of())
+        assert next_frame(mut server, mut state, mut client).code == 1000u64
+        hang_up(move client)
+        server.close()
+    }
+}
+
+test "a congested publisher stops queueing audio" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let publisher = open_publisher("rtmp://127.0.0.1:$port/live", PublisherOptions { congestion_limit_bytes: 1u64, stall_timeout_ms: std.u64.MAX, connect_timeout_ms: std.u64.MAX })?
+        defer close_publisher(move publisher)
+        let server = accept_within(listener)?
+        let ingest = mock_ingest(false)
+        assert drive_publisher(mut publisher, server, mut ingest, .Publishing) == .Publishing
+        let started = std.sys.Clock.now()
+        while publisher.stats().pending_bytes > 0u64 && still_waiting(started) {
+            let _ = publisher.poll_once()
+        }
+        let key = key_frame()
+        assert publisher.publish_video(key.view_of(), 0i64, 0i64) ?? false
+        let before = publisher.stats()
+        assert before.pending_bytes >= 2u64
+        for _ in 0u64..100u64 {
+            let voiced: Option<()> = try publisher.publish_audio(AAC_FRAME, 21_333_333i64)
+            assert voiced.is_some()
+        }
+        let after = publisher.stats()
+        assert after.pending_bytes == before.pending_bytes
+        assert after.packets_sent == before.packets_sent
+        std.sys.Net.close_quiet(move server)
+        let waited = std.sys.Clock.now()
+        while publisher.poll_once() != .Failed && still_waiting(waited) {}
+        assert publisher.needs_reconnect()
+    }
+}
+
+priv layer std.sys.Random.Exhausted: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: 5i32 }
+    }
+}
+
+test "a tls link fails loudly when no handshake seed can be drawn" {
+    provide { std.sys.Net.Live, std.sys.TlsRoots.Test, std.sys.Random.Exhausted, std.sys.Clock.Live } {
+        std.sys.TlsRoots.TestControl.set_der([std.text.from_hex(TLS_ROOT_HEX) ?? []])
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let security = Option<tls.ClientConfig>.Some(client_security(TLS_HOST)?)
+        let fd = dial_socket(port_of(listener))?
+        let established = try link_established(mut security, move fd)
+        match move established {
+            .Ok(stage) => {
+                discard_stage(move stage)
+                assert false
+            }
+            .Err(error) => assert error == .TlsFailed
+        }
+    }
+}
+
+test "crlf in a bearer token never reaches a whip request" {
+    let endpoint = parse_web_url("https://media.example.com/whip")?
+    let hostile = Option<str>.Some("a\r\nX-Injected: 1")
+    let offered = try whip_offer_request(endpoint, "v=0", hostile)
+    assert offered.is_err()
+    let torn = try whip_teardown_request(endpoint, hostile)
+    assert torn.is_err()
+}
+
+test "whip chunked bodies require exact chunk and trailer terminators" {
+    let head = "HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let malformed: Vec<str> = ["3\r\nv=0XX0\r\n\r\n", "3\r\nv=0\r\r0\r\n\r\n", "3\r\nv=0\r\n0\r\nXX\r\n\r\n"]
+    for body in malformed {
+        let outcome = try reply_of("$head$body", true)
+        assert outcome.is_err()
+    }
+    assert reply_of("${head}3\r\nv=0\r\n0\r\n", false)?.is_none()
+    assert reply_of("${head}3\r\nv=0\r\n0\r\n\r", false)?.is_none()
+    assert reply_of("${head}3\r\nv=0\r\n0\r\nX-Checksum: 1\r\n\r\n", false)?.is_some()
+}
+
+test "whip origins compare scheme, host and effective port" {
+    let base = parse_web_url("https://Media.example.com/whip")?
+    assert same_origin(base, parse_web_url("https://media.EXAMPLE.com:443/r")?)
+    assert !same_origin(base, parse_web_url("http://media.example.com:443/r")?)
+    assert !same_origin(base, parse_web_url("https://media.example.com:8443/r")?)
+    assert !same_origin(base, parse_web_url("https://edge.example.com/r")?)
+}
+
+test "whip withholds the bearer token from a cross origin resource" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let elsewhere = loopback_listener()?
+        defer std.sys.Net.close_quiet(move elsewhere)
+        let port = port_of(listener)
+        let foreign_port = port_of(elsewhere)
+        let client = WhipClient.new("http://127.0.0.1:$port/whip", Option<str>.Some("token-123"), 5_000u64)?
+        defer client.close()
+        client.start_publish("v=0\r\n")?
+        let created = "HTTP/1.1 201 Created\r\nLocation: http://127.0.0.1:$foreign_port/resource/7\r\nContent-Length: 3\r\n\r\nv=0"
+        let post = serve_one_request(mut client, listener, created)?
+        assert post.head.contains("\r\nAuthorization: Bearer token-123\r\n")
+        assert settle_whip(mut client) == .Live
+        client.start_teardown()?
+        let delete = serve_one_request(mut client, elsewhere, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")?
+        assert delete.head.starts_with("DELETE /resource/7 HTTP/1.1\r\n")
+        assert !delete.head.contains("Authorization")
+        assert !delete.head.contains("token-123")
+        assert settle_whip(mut client) == .Ended
     }
 }
