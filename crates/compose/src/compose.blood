@@ -38,6 +38,12 @@ pub struct EncodeTarget {
     pub view: ProjectorView = ProjectorView.Program
 }
 
+@derive(Copy, Eq)
+pub struct EffectBinding {
+    pub code: u32
+    pub handle: u32
+}
+
 @derive(Copy)
 pub struct TransitionAssets {
     pub fade_color: u32 = 0x000000ffu32
@@ -61,6 +67,7 @@ pub struct RenderTargets {
     pub projectors: Vec<EncodeTarget> = []
     pub multiview: Option<EncodeTarget> = .None
     pub transition_assets: TransitionAssets = TransitionAssets {}
+    pub effect_handles: Vec<EffectBinding> = []
 }
 
 pub fn RenderTargets.none() -> RenderTargets {
@@ -87,6 +94,10 @@ pub fn RenderTargets.copy_from(mut targets: RenderTargets, other: RenderTargets)
     }
     targets.multiview = other.multiview
     targets.transition_assets = other.transition_assets
+    targets.effect_handles.clear()
+    for binding in other.effect_handles {
+        targets.effect_handles.push(binding)
+    }
 }
 
 pub struct SnapItem {
@@ -137,6 +148,7 @@ pub struct SceneSnapshot {
     pub targets: RenderTargets
     pub tbar_progress: Option<f32> = .None
     pub tbar_kind: bobs.doc.TransitionKind = bobs.doc.TransitionKind.Fade
+    layouts: Vec<FilterLayout> = []
 }
 
 @derive(Copy)
@@ -144,10 +156,11 @@ pub struct SnapshotCapacity {
     pub scenes: u64 = 64u64
     pub items: u64 = 512u64
     pub filters: u64 = 512u64
-    pub uniform_bytes: u64 = 4096u64
+    pub uniform_bytes: u64 = 16384u64
     pub bindings: u64 = 256u64
     pub encoders: u64 = 8u64
     pub projectors: u64 = 8u64
+    pub effect_handles: u64 = 32u64
 }
 
 pub fn SceneSnapshot.with_capacity(capacity: SnapshotCapacity) -> SceneSnapshot {
@@ -155,6 +168,7 @@ pub fn SceneSnapshot.with_capacity(capacity: SnapshotCapacity) -> SceneSnapshot 
     let targets = RenderTargets.none()
     targets.encoders.reserve(capacity.encoders)
     targets.projectors.reserve(capacity.projectors)
+    targets.effect_handles.reserve(capacity.effect_handles)
     SceneSnapshot {
         rev: 0u64
         canvas_w: 0u32
@@ -169,6 +183,7 @@ pub fn SceneSnapshot.with_capacity(capacity: SnapshotCapacity) -> SceneSnapshot 
         uniforms: Vec.with_capacity<u8>(capacity.uniform_bytes)
         bindings: Vec.with_capacity<SourceBinding>(capacity.bindings)
         targets
+        layouts: filter_layouts()
     }
 }
 
@@ -290,10 +305,19 @@ priv fn append_scene_items(doc: bobs.doc.Document, scene: bobs.base.SceneId, par
 
 priv fn append_item(doc: bobs.doc.Document, item: bobs.doc.Item, xform: bobs.base.Affine, opacity: f32, uniform_off: u32, uniform_len: u32, solid: bool, shown: bool, mut out: SceneSnapshot) {
     let filter_first = out.filters.len().to_u32()
-    for filter in doc.filters {
-        if filter.source == item.source && filter.enabled {
-            out.filters.push(SnapFilter { filter: filter.id, effect: effect_code(filter.effect), uniform_off: 0u32, uniform_len: 0u32, aux_texture: 0u64 })
+    for filter_at in 0u64..doc.filters.len() {
+        if doc.filters[filter_at].source != item.source || !doc.filters[filter_at].enabled {
+            continue
         }
+        let effect = effect_code(doc.filters[filter_at].effect)
+        let packed_off: u32 = 0u32
+        let packed_len: u32 = 0u32
+        if is_video_effect(effect) {
+            let kind_index = (effect - bobs.hostabi.EFFECT_FX_BASE).to_u64()
+            packed_off = append_filter_uniforms(out.layouts, kind_index, doc.filters[filter_at].params, mut out.uniforms)
+            packed_len = out.uniforms.len().to_u32() - packed_off
+        }
+        out.filters.push(SnapFilter { filter: doc.filters[filter_at].id, effect, uniform_off: packed_off, uniform_len: packed_len, aux_texture: 0u64 })
     }
     out.items.push(SnapItem {
         item: item.id
@@ -389,7 +413,7 @@ pub struct FramePlan {
 pub struct PlanCapacity {
     pub passes: u64 = 64u64
     pub items: u64 = 1024u64
-    pub uniform_bytes: u64 = 4096u64
+    pub uniform_bytes: u64 = 16384u64
     pub drawn_sources: u64 = 1024u64
 }
 
@@ -655,6 +679,9 @@ priv fn view_fingerprint(targets: RenderTargets) -> u64 {
     if targets.multiview is .Some(grid) {
         hash = fingerprint_target(mix_fingerprint(hash, 1u64), grid)
     }
+    for binding in targets.effect_handles {
+        hash = mix_fingerprint(hash, (binding.code.to_u64() << 32u32) | binding.handle.to_u64())
+    }
     hash
 }
 
@@ -822,8 +849,17 @@ priv fn video_filter_chain(snap: SceneSnapshot, item: SnapItem) -> Option<Filter
     if chain.count == 0u32 { .None } else { .Some(chain) }
 }
 
-priv fn apply_filter(mut draw: bobs.hostabi.BhDrawItem, filter: SnapFilter) {
-    draw.effect = filter.effect
+priv fn host_effect(targets: RenderTargets, code: u32) -> u32 {
+    for binding in targets.effect_handles {
+        if binding.code == code {
+            return binding.handle
+        }
+    }
+    code
+}
+
+priv fn apply_filter(targets: RenderTargets, mut draw: bobs.hostabi.BhDrawItem, filter: SnapFilter) {
+    draw.effect = host_effect(targets, filter.effect)
     draw.uniform_off = filter.uniform_off
     draw.uniform_len = filter.uniform_len
     draw.aux_texture = filter.aux_texture
@@ -866,14 +902,14 @@ priv fn append_item_draw(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFram
     let filter_passes = if last_in_composite { chain.count - 1u32 } else { chain.count }
     let scratch_writes = filter_passes + if item.solid { 1u32 } else { 0u32 }
     if scratch_writes == 0u32 {
-        apply_filter(mut draw, last)
+        apply_filter(snap.targets, mut draw, last)
         plan.items.push(draw)
         return
     }
     let scratch_ready = snap.targets.filter_scratch_a != 0u64 && (scratch_writes < 2u32 || snap.targets.filter_scratch_b != 0u64)
     if !scratch_ready {
         if !item.solid {
-            apply_filter(mut draw, snap.filters[chain.first_at])
+            apply_filter(snap.targets, mut draw, snap.filters[chain.first_at])
         }
         plan.items.push(draw)
         return
@@ -913,9 +949,9 @@ priv fn append_item_draw(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFram
             stage.flags = draw.flags
             stage.sampler = draw.sampler
         }
-        apply_filter(mut stage, filter)
+        apply_filter(snap.targets, mut stage, filter)
         if written > 0u32 {
-            bound_scratch_sampling(mut stage, sampled_bound, mut plan)
+            bound_scratch_sampling(mut stage, filter.effect, sampled_bound, mut plan)
         }
         input = append_scratch_pass(snap, stage, written, pass.pts_ns, mut plan)
         written += 1u32
@@ -927,8 +963,8 @@ priv fn append_item_draw(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFram
     draw.uniform_off = 0u32
     draw.uniform_len = 0u32
     if last_in_composite {
-        apply_filter(mut draw, last)
-        bound_scratch_sampling(mut draw, sampled_bound, mut plan)
+        apply_filter(snap.targets, mut draw, last)
+        bound_scratch_sampling(mut draw, last.effect, sampled_bound, mut plan)
     }
     draw.uv = [item.crop_uv[0] * occupied_u, item.crop_uv[1] * occupied_v, item.crop_uv[2] * occupied_u, item.crop_uv[3] * occupied_v]
     draw.xform = xform_lanes(affine_compose(affine_compose(view.place, item.xform), affine_scale(1.0f32 / fit, 1.0f32 / fit)))
@@ -948,11 +984,11 @@ priv fn active_bounds_offset(effect: u32) -> Option<u64> {
     kinds[(effect - bobs.hostabi.EFFECT_FX_BASE).to_u64()].active_bounds_offset()
 }
 
-priv fn bound_scratch_sampling(mut draw: bobs.hostabi.BhDrawItem, bound: [f32; 2], mut plan: FramePlan) {
+priv fn bound_scratch_sampling(mut draw: bobs.hostabi.BhDrawItem, effect: u32, bound: [f32; 2], mut plan: FramePlan) {
     if bound[0] >= 1.0f32 && bound[1] >= 1.0f32 {
         return
     }
-    let .Some(offset) = active_bounds_offset(draw.effect) else {
+    let .Some(offset) = active_bounds_offset(effect) else {
         return
     }
     align_uniforms(mut plan)
@@ -1079,7 +1115,7 @@ priv fn append_luma_wipe_layers(snap: SceneSnapshot, progress: f32, mut plan: Fr
     }
     append_whole_layer(snap, snap.targets.transition_from, 1.0f32, mut plan)
     let wipe = textured_quad(snap.targets.transition_to, bobs.base.Affine.identity(), FULL_UV, [0u32, 0u32, snap.canvas_w, snap.canvas_h])
-    wipe.effect = EFFECT_LUMA_WIPE
+    wipe.effect = host_effect(snap.targets, EFFECT_LUMA_WIPE)
     wipe.aux_texture = assets.wipe_texture
     wipe.uniform_off = append_uniform_block(mut plan, [progress, assets.wipe_softness, 0.0f32, 0.0f32])
     wipe.uniform_len = UNIFORM_BLOCK_ALIGNMENT.to_u32()

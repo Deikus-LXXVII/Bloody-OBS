@@ -824,9 +824,14 @@ test "a source that fills the canvas keeps its filter uniforms untouched" {
     let snap = bleed_snapshot(mut stage)?
     let plan = empty_plan()
     render_once(snap, mut plan)
-    assert item_in_pass(plan, 1u64, 0u64).uniform_len == 0u32
-    assert item_in_pass(plan, 3u64, 0u64).uniform_len == 0u32
+    let sharpened = item_in_pass(plan, 1u64, 0u64)
+    let composite = item_in_pass(plan, 3u64, 0u64)
+    assert sharpened.uniform_off == snap.filters[1u64].uniform_off && sharpened.uniform_len == snap.filters[1u64].uniform_len
+    assert composite.uniform_off == snap.filters[3u64].uniform_off && composite.uniform_len == snap.filters[3u64].uniform_len
     assert plan.uniforms.len() == snap.uniforms.len()
+    for index in 0u64..snap.uniforms.len() {
+        assert plan.uniforms[index] == snap.uniforms[index]
+    }
 }
 
 test "a zero sized canvas is never planned and a zero sized view draws no solid" {
@@ -936,4 +941,172 @@ test "warm filtered views with a partly filled scratch allocate nothing" {
         let _ = plan_frame(snap, frames, tick_at(index, index * 16u64), mut state, mut plan)
     }
     assert std.perf.heap_allocs() - before == 0u64
+}
+
+priv fn filter_names() -> [str; 12] {
+    ["color_correction", "chroma_key", "luma_key", "crop_pad", "sharpen", "lut_3d", "color_key", "scroll", "image_mask_blend", "scaling_aspect", "hdr_tone_map", "deinterlace"]
+}
+
+priv fn packed_bytes(snap: SceneSnapshot, at: u64) -> Vec<u8> {
+    let filter = snap.filters[at]
+    let bytes: Vec<u8> = []
+    for index in 0u64..filter.uniform_len.to_u64() {
+        bytes.push(snap.uniforms[filter.uniform_off.to_u64() + index])
+    }
+    bytes
+}
+
+priv fn same_bytes(left: Vec<u8>, right: Vec<u8>) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for index in 0u64..left.len() {
+        if left[index] != right[index] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fx_packs(kind: bobs.fx.EffectKind, values: [[f32; 4]]) -> Vec<u8> fails { bobs.fx.FxError } {
+    let clean = kind.sanitize(values)?
+    kind.pack_uniforms(clean.view_of())?
+}
+
+priv fn out_of_range_text(spec: bobs.fx.ParamSpec) -> str {
+    if spec.kind == bobs.fx.ParamType.Color { "#10203040" } else { "1000000" }
+}
+
+priv fn out_of_range_lanes(spec: bobs.fx.ParamSpec) -> [f32; 4] {
+    if spec.kind == bobs.fx.ParamType.Color {
+        [16.0f32 / 255.0f32, 32.0f32 / 255.0f32, 48.0f32 / 255.0f32, 64.0f32 / 255.0f32]
+    } else {
+        [1000000.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+test "every video filter packs the same uniform bytes as bobs.fx for omitted and explicit params" {
+    let stage = stage()?
+    let kinds = bobs.fx.EffectKind.all()
+    let names = filter_names()
+    for name in names {
+        let _ = add_filter(mut stage, name)?
+    }
+    for name in names {
+        let id = bobs.base.FilterId { raw: add_filter(mut stage, name)? }
+        for spec in kinds[(effect_code(name) - bobs.hostabi.EFFECT_FX_BASE).to_u64()].parameters() {
+            let _ = apply(mut stage.doc, bobs.doc.Cmd.SetFilterParam { filter: id, name: spec.name.clone(), value: out_of_range_text(spec) })?
+        }
+    }
+    let snap = snapshot_of(stage)
+    assert snap.filters.len() == 24u64
+    for index in 0u64..12u64 {
+        let kind = kinds[index]
+        let defaults = kind.defaults()
+        let explicit: Vec<[f32; 4]> = [out_of_range_lanes(spec) for spec in kind.parameters()]
+        assert snap.filters[index].uniform_off % 16u32 == 0u32 && snap.filters[index + 12u64].uniform_off % 16u32 == 0u32
+        assert snap.filters[index].uniform_len.to_u64() == kind.uniform_size()
+        assert same_bytes(packed_bytes(snap, index), fx_packs(kind, defaults.view_of())?)
+        assert same_bytes(packed_bytes(snap, index + 12u64), fx_packs(kind, explicit.view_of())?)
+    }
+}
+
+test "packed filter params read packed colors and ignore unparsable values" {
+    let stage = stage()?
+    let key = bobs.base.FilterId { raw: add_filter(mut stage, "color_key")? }
+    let _ = apply(mut stage.doc, bobs.doc.Cmd.SetFilterParam { filter: key, name: "key_color", value: "4278255360" })?
+    let _ = apply(mut stage.doc, bobs.doc.Cmd.SetFilterParam { filter: key, name: "similarity", value: "0.25" })?
+    let _ = apply(mut stage.doc, bobs.doc.Cmd.SetFilterParam { filter: key, name: "smoothness", value: "wide" })?
+    let snap = snapshot_of(stage)
+    let expected: [[f32; 4]; 5] = [[0.0f32, 1.0f32, 0.0f32, 1.0f32], [0.25f32, 0.0f32, 0.0f32, 0.0f32], [0.05f32, 0.0f32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32]]
+    assert same_bytes(packed_bytes(snap, 0u64), fx_packs(bobs.fx.EffectKind.ColorKey, expected)?)
+}
+
+priv fn bind_all_effects(mut snap: SceneSnapshot) {
+    for code in bobs.hostabi.EFFECT_FX_BASE..EFFECT_LUMA_WIPE + 1u32 {
+        snap.targets.effect_handles.push(EffectBinding { code, handle: 900u32 + code })
+    }
+}
+
+test "bound effect codes become host handles and keep the logical scratch sampling bound" {
+    let stage = stage()?
+    let snap = bleed_snapshot(mut stage)?
+    bind_all_effects(mut snap)
+    let frames = camera_frames(640u32, 480u32)
+    let state = planner()
+    let plan = empty_plan()
+    let _ = plan_frame(snap, frames, tick_at(0u64, 0u64), mut state, mut plan)
+    let sharpened = item_in_pass(plan, 1u64, 0u64)
+    let composite = item_in_pass(plan, 3u64, 0u64)
+    assert item_in_pass(plan, 0u64, 0u64).effect == 900u32 + effect_code("chroma_key")
+    assert sharpened.effect == 900u32 + effect_code("sharpen") && composite.effect == 900u32 + effect_code("scaling_aspect")
+    assert uniform_lane(plan, sharpened, 4u64) == 640.0f32 / 1920.0f32 && uniform_lane(plan, sharpened, 8u64) == 480.0f32 / 1080.0f32
+    assert uniform_lane(plan, composite, 20u64) == 640.0f32 / 1920.0f32 && uniform_lane(plan, composite, 24u64) == 480.0f32 / 1080.0f32
+    assert sharpened.uniform_len == snap.filters[1u64].uniform_len && composite.uniform_len == snap.filters[3u64].uniform_len
+    assert uniform_lane(plan, sharpened, 0u64) == 0.08f32
+}
+
+test "effect bindings reach the luma wipe, survive copies and count as damage" {
+    let stage = stage()?
+    let _ = add_filter(mut stage, "chroma_key")?
+    let snap = snapshot_of(stage)
+    let state = planner()
+    let plan = empty_plan()
+    let frames = screen_frames()
+    assert plan_frame(snap, frames, tick_at(0u64, 0u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.items[0u64].effect == effect_code("chroma_key")
+    assert plan_frame(snap, frames, tick_at(1u64, 16u64), mut state, mut plan) == PlanOutcome.SkipUnchanged
+    let bound = targets()
+    bound.effect_handles.push(EffectBinding { code: effect_code("chroma_key"), handle: 41u32 })
+    bound.effect_handles.push(EffectBinding { code: EFFECT_LUMA_WIPE, handle: 42u32 })
+    snap.targets.copy_from(bound)
+    assert plan_frame(snap, frames, tick_at(2u64, 32u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.items[0u64].effect == 41u32
+    snap.targets.transition_assets.wipe_texture = 55u64
+    snap.preview_scene = .Some(stage.other)
+    snap.tbar_kind = bobs.doc.TransitionKind.LumaWipe
+    snap.tbar_progress = .Some(0.5f32)
+    let _ = plan_frame(snap, frames, tick_at(3u64, 48u64), mut state, mut plan)
+    let wipe = plan.items[plan.passes[2].first_item.to_u64() + 1u64]
+    assert wipe.effect == 42u32 && wipe.aux_texture == 55u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn replan(snap: SceneSnapshot, mut frames: Vec<bobs.hostabi.BhSourceFrame>, first_tick: u64, ticks: u64, mut state: PlannerState, mut plan: FramePlan) -> u64 {
+    let rendered: u64 = 0u64
+    for index in first_tick..first_tick + ticks {
+        frames[0].seq = index + 1u64
+        if plan_frame(snap, frames, tick_at(index, index * 16u64), mut state, mut plan) == PlanOutcome.Render {
+            rendered += 1u64
+        }
+    }
+    rendered
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rebuild(doc: bobs.doc.Document, mut snap: SceneSnapshot, times: u64) {
+    for _ in 0u64..times {
+        build_snapshot(doc, mut snap)
+    }
+}
+
+test "packing every filter and resolving bound handles allocates nothing once warm" {
+    let stage = stage()?
+    for name in filter_names() {
+        let id = bobs.base.FilterId { raw: add_filter(mut stage, name)? }
+        let _ = apply(mut stage.doc, bobs.doc.Cmd.SetFilterParam { filter: id, name: "key_color", value: "#10203040" })?
+        let _ = apply(mut stage.doc, bobs.doc.Cmd.SetFilterParam { filter: id, name: "opacity", value: "0.123456789012345678901234567890" })?
+    }
+    let snap = snapshot_of(stage)
+    scratch_targets(mut snap)
+    bind_all_effects(mut snap)
+    let state = planner()
+    let plan = empty_plan()
+    let frames = camera_frames(640u32, 480u32)
+    let _ = plan_frame(snap, frames, tick_at(0u64, 0u64), mut state, mut plan)
+    let before = std.perf.heap_allocs()
+    rebuild(stage.doc, mut snap, 100u64)
+    let rendered = replan(snap, mut frames, 1u64, 100u64, mut state, mut plan)
+    assert std.perf.heap_allocs() - before == 0u64
+    assert rendered == 100u64
 }
