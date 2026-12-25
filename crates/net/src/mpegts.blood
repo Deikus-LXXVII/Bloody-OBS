@@ -1,0 +1,542 @@
+namespace bobs.net;
+
+pub const TS_PACKET_BYTES: u64 = 188u64
+pub const TS_DATAGRAM_BYTES: u64 = 1_316u64
+pub const TS_PAT_PID: u16 = 0x0000u16
+pub const TS_PMT_PID: u16 = 0x1000u16
+pub const TS_VIDEO_PID: u16 = 0x0100u16
+pub const TS_AUDIO_PID: u16 = 0x0101u16
+pub const TS_STREAM_TYPE_H264: u8 = 0x1Bu8
+pub const TS_STREAM_TYPE_HEVC: u8 = 0x24u8
+pub const TS_STREAM_TYPE_AAC_ADTS: u8 = 0x0Fu8
+pub const TS_STREAM_TYPE_PRIVATE: u8 = 0x06u8
+pub const TS_MAX_ACCESS_UNIT_BYTES: u64 = 16_777_216u64
+
+priv const TS_SYNC_BYTE: u8 = 0x47u8
+priv const TS_PAYLOAD_CAPACITY: u64 = 184u64
+priv const TS_PROGRAM_NUMBER: u16 = 1u16
+priv const TS_TRANSPORT_STREAM_ID: u16 = 1u16
+priv const PES_VIDEO_STREAM_ID: u8 = 0xE0u8
+priv const PES_AUDIO_STREAM_ID: u8 = 0xC0u8
+priv const PES_PRIVATE_STREAM_ID: u8 = 0xBDu8
+priv const PSI_INTERVAL_TICKS: u64 = 9_000u64
+priv const PRESENTATION_DELAY_TICKS: i64 = 126_000i64
+priv const CLOCK_REFERENCE_DELAY_TICKS: i64 = 63_000i64
+priv const TIMESTAMP_MASK: u64 = 0x1_FFFF_FFFFu64
+priv const ADTS_HEADER_BYTES: u64 = 7u64
+priv const ADTS_MAX_FRAME_BYTES: u64 = 8_191u64
+priv const MAX_OPUS_PACKET_BYTES: u64 = 61_440u64
+priv const MAX_TIMESTAMP_NS: i64 = 1_000_000_000_000_000_000i64
+priv const CRC32_MPEG2_POLYNOMIAL: u32 = 0x04C1_1DB7u32
+
+@derive(Copy, Eq, Show)
+pub enum TsError {
+    NoElementaryStream,
+    UnsupportedCodec,
+    UnsupportedAudioConfig,
+    MissingTrack,
+    EmptyAccessUnit,
+    OversizedAccessUnit,
+    MissingParameterSets,
+    AwaitingKeyframe,
+    InvalidTimestamp,
+    NonMonotonicTimestamp,
+    UnalignedStream,
+}
+
+@derive(Copy)
+pub struct TsStreams {
+    pub video: Option<bobs.mux.VideoCodec>
+    pub audio: Option<bobs.mux.AudioConfig>
+}
+
+pub struct TsMuxer {
+    priv streams: TsStreams
+    priv pat_continuity: u8
+    priv pmt_continuity: u8
+    priv video_continuity: u8
+    priv audio_continuity: u8
+    priv tables_at: Option<u64>
+    priv parameter_sets: std.bytes.Bytes
+    priv started: bool
+    priv last_video_dts_ns: Option<i64>
+    priv last_audio_pts_ns: Option<i64>
+}
+
+priv struct AccessUnit {
+    payload: std.bytes.Bytes
+    keyframe: bool
+}
+
+@derive(Copy)
+priv struct PesPacket {
+    pid: u16
+    clock_reference: Option<u64>
+    random_access: bool
+}
+
+pub fn TsMuxer.new(streams: TsStreams) -> TsMuxer fails { TsError } {
+    if streams.video.is_none() && streams.audio.is_none() {
+        fail .NoElementaryStream
+    }
+    if streams.video is .Some(codec) {
+        if codec == bobs.mux.VideoCodec.Av1 {
+            fail .UnsupportedCodec
+        }
+    }
+    if streams.audio is .Some(audio) {
+        require_ts_audio(audio)?
+    }
+    TsMuxer {
+        streams,
+        pat_continuity: 0u8,
+        pmt_continuity: 0u8,
+        video_continuity: 0u8,
+        audio_continuity: 0u8,
+        tables_at: Option<u64>.None,
+        parameter_sets: std.bytes.Bytes.new(),
+        started: false,
+        last_video_dts_ns: Option<i64>.None,
+        last_audio_pts_ns: Option<i64>.None,
+    }
+}
+
+priv fn require_ts_audio(audio: bobs.mux.AudioConfig) fails { TsError } {
+    match audio.codec {
+        .Aac => {
+            let checked = try bobs.mux.audio_specific_config(audio)
+            if checked.is_err() {
+                fail .UnsupportedAudioConfig
+            }
+        }
+        .Opus => {
+            if audio.channels == 0u32 || audio.channels > 2u32 {
+                fail .UnsupportedAudioConfig
+            }
+        }
+        .Flac | .Pcm16 => fail .UnsupportedCodec
+    }
+}
+
+pub fn crc32_mpeg2(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    for index in 0u64..data.len() {
+        crc = crc ^ (data[index].to_u32() << 24u32)
+        for _ in 0u64..8u64 {
+            let carry = crc & 0x8000_0000u32 != 0u32
+            crc = crc << 1u32
+            if carry {
+                crc = crc ^ CRC32_MPEG2_POLYNOMIAL
+            }
+        }
+    }
+    crc
+}
+
+priv fn ticks_of(nanos: i64) -> i64 fails { TsError } {
+    if nanos > MAX_TIMESTAMP_NS || nanos < -MAX_TIMESTAMP_NS {
+        fail .InvalidTimestamp
+    }
+    nanos / 100_000i64 * 9i64 + nanos % 100_000i64 * 9i64 / 100_000i64
+}
+
+priv fn wire_ticks(ticks: i64, delay: i64) -> u64 fails { TsError } {
+    let shifted = ticks + delay
+    if shifted < 0i64 {
+        fail .InvalidTimestamp
+    }
+    shifted.to_u64() & TIMESTAMP_MASK
+}
+
+priv fn push_psi_packet(mut out: std.bytes.Bytes, pid: u16, mut continuity: u8, section: std.bytes.Bytes) {
+    let start = out.len()
+    out.push_byte(TS_SYNC_BYTE)
+    out.push_byte(0x40u8 | (pid >> 8u16).to_u8())
+    out.push_byte((pid & 0xFFu16).to_u8())
+    out.push_byte(0x10u8 | continuity)
+    continuity = (continuity + 1u8) & 0x0Fu8
+    out.push_byte(0u8)
+    out.push_bytes(section.view_of())
+    while out.len() - start < TS_PACKET_BYTES {
+        out.push_byte(0xFFu8)
+    }
+}
+
+priv fn psi_section(table_id: u8, table_key: u16, body: std.bytes.Bytes) -> std.bytes.Bytes {
+    let section = std.bytes.Bytes.new()
+    let section_length = (body.len() + 9u64).to_u16()
+    section.push_byte(table_id)
+    section.push_u16_be(0xB000u16 | section_length)
+    section.push_u16_be(table_key)
+    section.push_byte(0xC1u8)
+    section.push_byte(0u8)
+    section.push_byte(0u8)
+    section.push_bytes(body.view_of())
+    let checksum = crc32_mpeg2(section.view_of())
+    section.push_u32_be(checksum)
+    section
+}
+
+priv fn program_association() -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(TS_PROGRAM_NUMBER)
+    body.push_u16_be(0xE000u16 | TS_PMT_PID)
+    psi_section(0x00u8, TS_TRANSPORT_STREAM_ID, body)
+}
+
+priv fn push_elementary(mut body: std.bytes.Bytes, stream_type: u8, pid: u16, descriptors: std.bytes.Bytes) {
+    body.push_byte(stream_type)
+    body.push_u16_be(0xE000u16 | pid)
+    body.push_u16_be(0xF000u16 | descriptors.len().to_u16())
+    body.push_bytes(descriptors.view_of())
+}
+
+priv fn opus_descriptors(channels: u32) -> std.bytes.Bytes {
+    let descriptors = std.bytes.Bytes.new()
+    descriptors.push_byte(0x05u8)
+    descriptors.push_byte(4u8)
+    descriptors.push_str("Opus")
+    descriptors.push_byte(0x7Fu8)
+    descriptors.push_byte(2u8)
+    descriptors.push_byte(0x80u8)
+    descriptors.push_byte(channels.to_u8())
+    descriptors
+}
+
+priv fn program_map(streams: TsStreams) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    let clock_pid: u16 = if streams.video.is_some() { TS_VIDEO_PID } else { TS_AUDIO_PID }
+    body.push_u16_be(0xE000u16 | clock_pid)
+    body.push_u16_be(0xF000u16)
+    if streams.video is .Some(codec) {
+        let stream_type: u8 = if codec == bobs.mux.VideoCodec.Hevc { TS_STREAM_TYPE_HEVC } else { TS_STREAM_TYPE_H264 }
+        push_elementary(mut body, stream_type, TS_VIDEO_PID, std.bytes.Bytes.new())
+    }
+    if streams.audio is .Some(audio) {
+        if audio.codec == bobs.mux.AudioCodec.Opus {
+            push_elementary(mut body, TS_STREAM_TYPE_PRIVATE, TS_AUDIO_PID, opus_descriptors(audio.channels))
+        } else {
+            push_elementary(mut body, TS_STREAM_TYPE_AAC_ADTS, TS_AUDIO_PID, std.bytes.Bytes.new())
+        }
+    }
+    psi_section(0x02u8, TS_PROGRAM_NUMBER, body)
+}
+
+priv fn push_tables(mut muxer: TsMuxer, ticks: u64, forced: bool, mut out: std.bytes.Bytes) {
+    let due = match muxer.tables_at {
+        .None => true
+        .Some(previous) => ((ticks + TIMESTAMP_MASK + 1u64 - previous) & TIMESTAMP_MASK) >= PSI_INTERVAL_TICKS
+    }
+    if !due && !forced {
+        return
+    }
+    muxer.tables_at = .Some(ticks)
+    push_psi_packet(mut out, TS_PAT_PID, mut muxer.pat_continuity, program_association())
+    push_psi_packet(mut out, TS_PMT_PID, mut muxer.pmt_continuity, program_map(muxer.streams))
+}
+
+priv fn push_clock_reference(mut out: std.bytes.Bytes, base: u64) {
+    out.push_byte(((base >> 25u64) & 0xFFu64).to_u8())
+    out.push_byte(((base >> 17u64) & 0xFFu64).to_u8())
+    out.push_byte(((base >> 9u64) & 0xFFu64).to_u8())
+    out.push_byte(((base >> 1u64) & 0xFFu64).to_u8())
+    out.push_byte((((base & 1u64) << 7u64) | 0x7Eu64).to_u8())
+    out.push_byte(0u8)
+}
+
+priv fn push_pes_timestamp(mut out: std.bytes.Bytes, marker: u64, ticks: u64) {
+    out.push_byte(((marker << 4u64) | (((ticks >> 30u64) & 0x07u64) << 1u64) | 1u64).to_u8())
+    out.push_byte(((ticks >> 22u64) & 0xFFu64).to_u8())
+    out.push_byte(((((ticks >> 15u64) & 0x7Fu64) << 1u64) | 1u64).to_u8())
+    out.push_byte(((ticks >> 7u64) & 0xFFu64).to_u8())
+    out.push_byte((((ticks & 0x7Fu64) << 1u64) | 1u64).to_u8())
+}
+
+priv fn pes_header(stream_id: u8, payload_bytes: u64, bounded: bool, pts: u64, dts: u64) -> std.bytes.Bytes fails { TsError } {
+    let split = pts != dts
+    let timestamp_bytes: u64 = if split { 10u64 } else { 5u64 }
+    let length: u64 = 0u64
+    if bounded {
+        length = payload_bytes + timestamp_bytes + 3u64
+        if length > 65_535u64 {
+            fail .OversizedAccessUnit
+        }
+    }
+    let header = std.bytes.Bytes.new()
+    header.push_byte(0u8)
+    header.push_byte(0u8)
+    header.push_byte(1u8)
+    header.push_byte(stream_id)
+    header.push_u16_be(length.to_u16())
+    header.push_byte(0x84u8)
+    header.push_byte(if split { 0xC0u8 } else { 0x80u8 })
+    header.push_byte(timestamp_bytes.to_u8())
+    push_pes_timestamp(mut header, if split { 3u64 } else { 2u64 }, pts)
+    if split {
+        push_pes_timestamp(mut header, 1u64, dts)
+    }
+    header
+}
+
+priv fn push_pes(mut out: std.bytes.Bytes, mut continuity: u8, packet: PesPacket, header: std.bytes.Bytes, payload: std.bytes.Bytes) {
+    let total = header.len() + payload.len()
+    let sent: u64 = 0u64
+    while sent < total {
+        let first = sent == 0u64
+        let flagged = first && (packet.clock_reference.is_some() || packet.random_access)
+        let adaptation: u64 = 0u64
+        if flagged {
+            adaptation = if packet.clock_reference.is_some() { 8u64 } else { 2u64 }
+        }
+        let remaining = total - sent
+        if remaining < TS_PAYLOAD_CAPACITY - adaptation {
+            adaptation = TS_PAYLOAD_CAPACITY - remaining
+        }
+        let take = TS_PAYLOAD_CAPACITY - adaptation
+        let unit_start: u8 = if first { 0x40u8 } else { 0u8 }
+        out.push_byte(TS_SYNC_BYTE)
+        out.push_byte(unit_start | (packet.pid >> 8u16).to_u8())
+        out.push_byte((packet.pid & 0xFFu16).to_u8())
+        let control: u8 = if adaptation > 0u64 { 0x30u8 } else { 0x10u8 }
+        out.push_byte(control | continuity)
+        continuity = (continuity + 1u8) & 0x0Fu8
+        if adaptation > 0u64 {
+            out.push_byte((adaptation - 1u64).to_u8())
+        }
+        if adaptation > 1u64 {
+            let flags: u8 = 0u8
+            let used: u64 = 2u64
+            if flagged && packet.random_access {
+                flags = flags | 0x40u8
+            }
+            if flagged && packet.clock_reference.is_some() {
+                flags = flags | 0x10u8
+            }
+            out.push_byte(flags)
+            if flagged {
+                if packet.clock_reference is .Some(base) {
+                    push_clock_reference(mut out, base)
+                    used += 6u64
+                }
+            }
+            for _ in used..adaptation {
+                out.push_byte(0xFFu8)
+            }
+        }
+        let end = sent + take
+        let split = header.len()
+        if sent < split {
+            out.push_bytes(header.view_of()[sent..std.num.min(end, split)])
+        }
+        if end > split {
+            out.push_bytes(payload.view_of()[std.num.max(sent, split) - split..end - split])
+        }
+        sent = end
+    }
+}
+
+priv fn nal_kind(codec: bobs.mux.VideoCodec, first_byte: u8) -> u8 {
+    if codec == bobs.mux.VideoCodec.Hevc {
+        (first_byte >> 1u8) & 0x3Fu8
+    } else {
+        first_byte & 0x1Fu8
+    }
+}
+
+priv fn is_delimiter(codec: bobs.mux.VideoCodec, kind: u8) -> bool {
+    if codec == bobs.mux.VideoCodec.Hevc { kind == 35u8 } else { kind == 9u8 }
+}
+
+priv fn is_parameter_set(codec: bobs.mux.VideoCodec, kind: u8) -> bool {
+    if codec == bobs.mux.VideoCodec.Hevc {
+        kind >= 32u8 && kind <= 34u8
+    } else {
+        kind == 7u8 || kind == 8u8
+    }
+}
+
+priv fn is_sequence_set(codec: bobs.mux.VideoCodec, kind: u8) -> bool {
+    if codec == bobs.mux.VideoCodec.Hevc { kind == 33u8 } else { kind == 7u8 }
+}
+
+priv fn is_random_access(codec: bobs.mux.VideoCodec, kind: u8) -> bool {
+    if codec == bobs.mux.VideoCodec.Hevc {
+        kind >= 16u8 && kind <= 23u8
+    } else {
+        kind == 5u8
+    }
+}
+
+priv fn push_start_code(mut out: std.bytes.Bytes) {
+    out.push_u32_be(1u32)
+}
+
+priv fn push_delimiter(codec: bobs.mux.VideoCodec, mut out: std.bytes.Bytes) {
+    push_start_code(mut out)
+    if codec == bobs.mux.VideoCodec.Hevc {
+        out.push_byte(0x46u8)
+        out.push_byte(0x01u8)
+        out.push_byte(0x50u8)
+    } else {
+        out.push_byte(0x09u8)
+        out.push_byte(0xF0u8)
+    }
+}
+
+priv fn prepare_access_unit(mut muxer: TsMuxer, codec: bobs.mux.VideoCodec, data: [u8]) -> AccessUnit fails { TsError } {
+    if data.len() > TS_MAX_ACCESS_UNIT_BYTES {
+        fail .OversizedAccessUnit
+    }
+    let units = bobs.mux.annex_b_units(data)
+    let keyframe = false
+    let carries_sequence_set = false
+    let pictures: u64 = 0u64
+    let found = std.bytes.Bytes.new()
+    for span in units {
+        let kind = nal_kind(codec, data[span.start])
+        if is_parameter_set(codec, kind) {
+            push_start_code(mut found)
+            found.push_bytes(data[span.start..span.end])
+            carries_sequence_set = carries_sequence_set || is_sequence_set(codec, kind)
+        } else if !is_delimiter(codec, kind) {
+            pictures += 1u64
+            keyframe = keyframe || is_random_access(codec, kind)
+        }
+    }
+    if pictures == 0u64 {
+        fail .EmptyAccessUnit
+    }
+    if !muxer.started && !keyframe {
+        fail .AwaitingKeyframe
+    }
+    if keyframe && !carries_sequence_set && muxer.parameter_sets.is_empty() {
+        fail .MissingParameterSets
+    }
+    if carries_sequence_set {
+        muxer.parameter_sets = found
+    }
+    let payload = std.bytes.Bytes.with_capacity(data.len() + muxer.parameter_sets.len() + 16u64)
+    push_delimiter(codec, mut payload)
+    if keyframe && !carries_sequence_set {
+        payload.push_bytes(muxer.parameter_sets.view_of())
+    }
+    for span in units {
+        if !is_delimiter(codec, nal_kind(codec, data[span.start])) {
+            push_start_code(mut payload)
+            payload.push_bytes(data[span.start..span.end])
+        }
+    }
+    AccessUnit { payload, keyframe }
+}
+
+pub fn TsMuxer.push_video(mut muxer: TsMuxer, data: [u8], dts_ns: i64, pts_ns: i64, mut out: std.bytes.Bytes) -> bool fails { TsError } {
+    let .Some(codec) = muxer.streams.video else {
+        fail .MissingTrack
+    }
+    if muxer.last_video_dts_ns is .Some(previous) {
+        if dts_ns <= previous {
+            fail .NonMonotonicTimestamp
+        }
+    }
+    if pts_ns < dts_ns {
+        fail .InvalidTimestamp
+    }
+    let decode = ticks_of(dts_ns)?
+    let dts = wire_ticks(decode, PRESENTATION_DELAY_TICKS)?
+    let pts = wire_ticks(ticks_of(pts_ns)?, PRESENTATION_DELAY_TICKS)?
+    let clock = wire_ticks(decode, CLOCK_REFERENCE_DELAY_TICKS)?
+    let unit = prepare_access_unit(mut muxer, codec, data)?
+    let header = pes_header(PES_VIDEO_STREAM_ID, unit.payload.len(), false, pts, dts)?
+    push_tables(mut muxer, clock, unit.keyframe, mut out)
+    let packet = PesPacket { pid: TS_VIDEO_PID, clock_reference: Option<u64>.Some(clock), random_access: unit.keyframe }
+    push_pes(mut out, mut muxer.video_continuity, packet, header, unit.payload)
+    muxer.started = true
+    muxer.last_video_dts_ns = .Some(dts_ns)
+    unit.keyframe
+}
+
+priv fn adts_frame(audio: bobs.mux.AudioConfig, frame: [u8]) -> std.bytes.Bytes fails { TsError } {
+    let length = frame.len() + ADTS_HEADER_BYTES
+    if length > ADTS_MAX_FRAME_BYTES {
+        fail .OversizedAccessUnit
+    }
+    let described = try bobs.mux.audio_specific_config(audio)
+    let .Ok(config) = described else { fail .UnsupportedAudioConfig }
+    let frequency = ((config[0u64] & 0x07u8) << 1u8) | (config[1u64] >> 7u8)
+    let channels = audio.channels.to_u8()
+    let out = std.bytes.Bytes.with_capacity(length)
+    out.push_byte(0xFFu8)
+    out.push_byte(0xF1u8)
+    out.push_byte(0x40u8 | (frequency << 2u8) | (channels >> 2u8))
+    out.push_byte(((channels & 3u8) << 6u8) | (length >> 11u64).to_u8())
+    out.push_byte(((length >> 3u64) & 0xFFu64).to_u8())
+    out.push_byte((((length & 7u64) << 5u64) | 0x1Fu64).to_u8())
+    out.push_byte(0xFCu8)
+    out.push_bytes(frame)
+    out
+}
+
+priv fn opus_access_unit(packet: [u8]) -> std.bytes.Bytes fails { TsError } {
+    if packet.len() > MAX_OPUS_PACKET_BYTES {
+        fail .OversizedAccessUnit
+    }
+    let out = std.bytes.Bytes.with_capacity(packet.len() + 256u64)
+    out.push_byte(0x7Fu8)
+    out.push_byte(0xE0u8)
+    let remaining = packet.len()
+    while remaining >= 255u64 {
+        out.push_byte(0xFFu8)
+        remaining -= 255u64
+    }
+    out.push_byte(remaining.to_u8())
+    out.push_bytes(packet)
+    out
+}
+
+pub fn TsMuxer.push_audio(mut muxer: TsMuxer, frame: [u8], pts_ns: i64, mut out: std.bytes.Bytes) fails { TsError } {
+    let .Some(audio) = muxer.streams.audio else {
+        fail .MissingTrack
+    }
+    if frame.is_empty() {
+        fail .EmptyAccessUnit
+    }
+    if muxer.last_audio_pts_ns is .Some(previous) {
+        if pts_ns <= previous {
+            fail .NonMonotonicTimestamp
+        }
+    }
+    let ticks = ticks_of(pts_ns)?
+    let pts = wire_ticks(ticks, PRESENTATION_DELAY_TICKS)?
+    let clock = wire_ticks(ticks, CLOCK_REFERENCE_DELAY_TICKS)?
+    let opus = audio.codec == bobs.mux.AudioCodec.Opus
+    let payload = if opus { opus_access_unit(frame)? } else { adts_frame(audio, frame)? }
+    let stream_id = if opus { PES_PRIVATE_STREAM_ID } else { PES_AUDIO_STREAM_ID }
+    let header = pes_header(stream_id, payload.len(), true, pts, pts)?
+    let carries_clock = muxer.streams.video.is_none()
+    if carries_clock || muxer.tables_at.is_none() {
+        push_tables(mut muxer, clock, false, mut out)
+    }
+    let packet = PesPacket {
+        pid: TS_AUDIO_PID,
+        clock_reference: if carries_clock { Option<u64>.Some(clock) } else { Option<u64>.None },
+        random_access: true,
+    }
+    push_pes(mut out, mut muxer.audio_continuity, packet, header, payload)
+    muxer.last_audio_pts_ns = .Some(pts_ns)
+}
+
+pub fn ts_datagrams(stream: [u8]) -> Vec<Vec<u8>> fails { TsError } {
+    if stream.len() % TS_PACKET_BYTES != 0u64 {
+        fail .UnalignedStream
+    }
+    let datagrams: Vec<Vec<u8>> = []
+    let at: u64 = 0u64
+    while at < stream.len() {
+        let end = std.num.min(at + TS_DATAGRAM_BYTES, stream.len())
+        let datagram = std.bytes.Bytes.with_capacity(end - at)
+        datagram.push_bytes(stream[at..end])
+        datagrams.push(std.bytes.Bytes.into_vec(move datagram))
+        at = end
+    }
+    datagrams
+}

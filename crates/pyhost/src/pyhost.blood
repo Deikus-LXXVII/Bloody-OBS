@@ -1,0 +1,1548 @@
+namespace bobs.pyhost;
+
+pub const MAX_REPLY_BYTES: u64 = 2_097_152u64
+pub const DEFAULT_CALL_TIMEOUT_MS: u64 = 2_000u64
+pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 10_000u64
+pub const MAX_CALL_TIMEOUT_MS: u64 = 600_000u64
+pub const MAX_SCRIPT_PATH_BYTES: u64 = 4_096u64
+
+priv const NANOS_PER_MILLI: u64 = 1_000_000u64
+priv const WRITE_RETRY_NS: u64 = 1_000_000u64
+priv const EXIT_GRACE_NS: u64 = 500_000_000u64
+priv const WATCHDOG_MARGIN_MS: u64 = 2_000u64
+priv const MAX_TICK_SECONDS: f64 = 3_600.0
+
+priv const OBSPYTHON_SHIM: str = r#"
+import io
+import json
+import math
+import os
+import signal
+import sys
+import traceback
+import types
+
+MAX_TIMERS = 16
+MAX_HOTKEYS = 64
+MAX_LOGS = 256
+MAX_LOG_CHARS = 1024
+MAX_COMMANDS = 256
+MAX_PROPERTIES = 128
+MAX_OPTIONS = 256
+MAX_SETTINGS = 256
+MAX_KEY_CHARS = 128
+MAX_TEXT_CHARS = 4096
+MAX_REQUEST_BYTES = 8388608
+MAX_VOLUME = 20.0
+
+protocol_in = os.fdopen(os.dup(0), "rb")
+protocol_out = os.fdopen(os.dup(1), "wb")
+discard = os.open(os.devnull, os.O_RDWR)
+os.dup2(discard, 0)
+os.dup2(discard, 1)
+
+
+class HostLimit(Exception):
+    pass
+
+
+def clean_text(value, limit=MAX_TEXT_CHARS):
+    return str(value).encode("utf-8", "replace").decode("utf-8")[:limit]
+
+
+def finite(value, fallback=0.0):
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+    return number if math.isfinite(number) else fallback
+
+
+def whole(value):
+    number = finite(value)
+    return int(max(min(number, 9007199254740991.0), -9007199254740991.0))
+
+
+class Outbox:
+    def __init__(self):
+        self.logs = []
+        self.commands = []
+
+    def log(self, level, message):
+        if len(self.logs) < MAX_LOGS:
+            self.logs.append({"level": whole(level), "message": clean_text(message, MAX_LOG_CHARS)})
+
+    def command(self, kind, name="", scene="", value=0.0, flag=False):
+        if len(self.commands) >= MAX_COMMANDS:
+            raise HostLimit("too many host commands in one call")
+        self.commands.append({
+            "kind": kind,
+            "name": clean_text(name),
+            "scene": clean_text(scene),
+            "value": finite(value),
+            "flag": bool(flag),
+        })
+
+
+outbox = Outbox()
+
+
+class LineLogger(io.TextIOBase):
+    def __init__(self, level):
+        self.level = level
+        self.partial = ""
+
+    def writable(self):
+        return True
+
+    def write(self, text):
+        self.partial += str(text)
+        *lines, self.partial = self.partial.split("\n")
+        self.partial = self.partial[-MAX_LOG_CHARS:]
+        for line in lines:
+            outbox.log(self.level, line)
+        return len(text)
+
+
+class DataArray:
+    def __init__(self, items=None):
+        self.items = list(items or [])
+
+
+class Data:
+    def __init__(self):
+        self.values = {}
+        self.defaults = {}
+        self.arrays = {}
+
+    def store(self, table, name, value):
+        key = str(name)
+        if not key or len(key) > MAX_KEY_CHARS:
+            raise HostLimit("setting names must be 1 to 128 characters")
+        if key not in table and len(table) >= MAX_SETTINGS:
+            raise HostLimit("too many settings")
+        table[key] = value
+
+    def look(self, name, fallback):
+        key = str(name)
+        if key in self.values:
+            return self.values[key]
+        return self.defaults.get(key, fallback)
+
+
+def obs_data_create():
+    return Data()
+
+
+def obs_data_release(data):
+    return None
+
+
+def obs_data_get_string(data, name):
+    value = data.look(name, "")
+    return value if isinstance(value, str) else ""
+
+
+def obs_data_get_int(data, name):
+    value = data.look(name, 0)
+    return 0 if isinstance(value, str) else whole(value)
+
+
+def obs_data_get_double(data, name):
+    value = data.look(name, 0.0)
+    return 0.0 if isinstance(value, str) else finite(value)
+
+
+def obs_data_get_bool(data, name):
+    value = data.look(name, False)
+    return False if isinstance(value, str) else bool(value)
+
+
+def obs_data_set_string(data, name, value):
+    data.store(data.values, name, clean_text(value))
+
+
+def obs_data_set_int(data, name, value):
+    data.store(data.values, name, whole(value))
+
+
+def obs_data_set_double(data, name, value):
+    data.store(data.values, name, finite(value))
+
+
+def obs_data_set_bool(data, name, value):
+    data.store(data.values, name, bool(value))
+
+
+def obs_data_set_default_string(data, name, value):
+    data.store(data.defaults, name, clean_text(value))
+
+
+def obs_data_set_default_int(data, name, value):
+    data.store(data.defaults, name, whole(value))
+
+
+def obs_data_set_default_double(data, name, value):
+    data.store(data.defaults, name, finite(value))
+
+
+def obs_data_set_default_bool(data, name, value):
+    data.store(data.defaults, name, bool(value))
+
+
+def obs_data_has_user_value(data, name):
+    return str(name) in data.values
+
+
+def obs_data_get_array(data, name):
+    return DataArray(data.arrays.get(str(name), []))
+
+
+def obs_data_set_array(data, name, array):
+    data.store(data.arrays, name, list(array.items))
+
+
+def obs_data_array_release(array):
+    return None
+
+
+def obs_data_array_count(array):
+    return len(array.items)
+
+
+class Frontend:
+    def __init__(self):
+        self.scenes = []
+        self.sources = {}
+        self.current_scene = ""
+        self.recording = False
+        self.streaming = False
+        self.replay_buffer = False
+
+    def refresh(self, engine):
+        self.scenes = list(engine["scenes"])
+        self.sources = {entry["name"]: dict(entry) for entry in engine["sources"]}
+        self.current_scene = engine["current_scene"]
+        self.recording = engine["recording"]
+        self.streaming = engine["streaming"]
+        self.replay_buffer = engine["replay_buffer"]
+
+
+frontend = Frontend()
+
+
+class Source:
+    def __init__(self, name):
+        self.name = name
+
+
+def obs_get_source_by_name(name):
+    if name in frontend.sources or name in frontend.scenes:
+        return Source(name)
+    return None
+
+
+def obs_enum_sources():
+    return [Source(name) for name in frontend.sources]
+
+
+def obs_source_get_name(source):
+    return source.name if source is not None else None
+
+
+def obs_source_release(source):
+    return None
+
+
+def source_list_release(sources):
+    return None
+
+
+def obs_source_get_volume(source):
+    entry = frontend.sources.get(obs_source_get_name(source))
+    return entry["volume"] if entry else 1.0
+
+
+def obs_source_set_volume(source, volume):
+    entry = frontend.sources.get(obs_source_get_name(source))
+    if entry is None:
+        return
+    level = max(0.0, min(finite(volume, entry["volume"]), MAX_VOLUME))
+    outbox.command("set_source_volume", name=source.name, value=level)
+    entry["volume"] = level
+
+
+def obs_source_muted(source):
+    entry = frontend.sources.get(obs_source_get_name(source))
+    return entry["muted"] if entry else False
+
+
+def obs_source_set_muted(source, muted):
+    entry = frontend.sources.get(obs_source_get_name(source))
+    if entry is None:
+        return
+    outbox.command("set_source_muted", name=source.name, flag=muted)
+    entry["muted"] = bool(muted)
+
+
+def obs_source_enabled(source):
+    entry = frontend.sources.get(obs_source_get_name(source))
+    return entry["enabled"] if entry else False
+
+
+def obs_source_set_enabled(source, enabled):
+    entry = frontend.sources.get(obs_source_get_name(source))
+    if entry is None:
+        return
+    outbox.command("set_source_enabled", name=source.name, flag=enabled)
+    entry["enabled"] = bool(enabled)
+
+
+def obs_frontend_get_scene_names():
+    return list(frontend.scenes)
+
+
+def obs_frontend_get_scenes():
+    return [Source(name) for name in frontend.scenes]
+
+
+def obs_frontend_get_current_scene():
+    return Source(frontend.current_scene) if frontend.current_scene else None
+
+
+def obs_frontend_set_current_scene(scene):
+    name = obs_source_get_name(scene)
+    if name in frontend.scenes:
+        outbox.command("set_current_scene", scene=name)
+        frontend.current_scene = name
+
+
+def obs_frontend_recording_start():
+    outbox.command("start_recording")
+    frontend.recording = True
+
+
+def obs_frontend_recording_stop():
+    outbox.command("stop_recording")
+    frontend.recording = False
+
+
+def obs_frontend_recording_active():
+    return frontend.recording
+
+
+def obs_frontend_streaming_start():
+    outbox.command("start_streaming")
+    frontend.streaming = True
+
+
+def obs_frontend_streaming_stop():
+    outbox.command("stop_streaming")
+    frontend.streaming = False
+
+
+def obs_frontend_streaming_active():
+    return frontend.streaming
+
+
+def obs_frontend_replay_buffer_save():
+    outbox.command("save_replay_buffer")
+
+
+def obs_frontend_replay_buffer_active():
+    return frontend.replay_buffer
+
+
+class Timers:
+    def __init__(self):
+        self.entries = {}
+        self.current = None
+
+    def add(self, callback, interval_ms):
+        if not callable(callback):
+            raise TypeError("timer callback must be callable")
+        if callback not in self.entries and len(self.entries) >= MAX_TIMERS:
+            raise HostLimit("too many timers")
+        interval = max(1.0, finite(interval_ms, 1.0))
+        self.entries[callback] = [interval, 0.0]
+
+    def remove(self, callback):
+        self.entries.pop(callback, None)
+
+    def advance(self, seconds):
+        for callback in list(self.entries):
+            entry = self.entries.get(callback)
+            if entry is None:
+                continue
+            entry[1] += seconds * 1000.0
+            if entry[1] + 1e-6 < entry[0]:
+                continue
+            entry[1] = min(max(entry[1] - entry[0], 0.0), entry[0])
+            self.current = callback
+            try:
+                callback()
+            finally:
+                self.current = None
+
+
+timers = Timers()
+
+
+def timer_add(callback, interval_ms):
+    timers.add(callback, interval_ms)
+
+
+def timer_remove(callback):
+    timers.remove(callback)
+
+
+def remove_current_callback():
+    if timers.current is not None:
+        timers.remove(timers.current)
+
+
+class Hotkeys:
+    def __init__(self):
+        self.entries = {}
+        self.next_id = 1
+
+    def register(self, name, description, callback):
+        if not callable(callback):
+            raise TypeError("hotkey callback must be callable")
+        if len(self.entries) >= MAX_HOTKEYS:
+            raise HostLimit("too many hotkeys")
+        identifier = self.next_id
+        self.next_id += 1
+        self.entries[identifier] = {
+            "name": clean_text(name, MAX_KEY_CHARS),
+            "description": clean_text(description),
+            "callback": callback,
+            "bindings": [],
+        }
+        return identifier
+
+    def press(self, name):
+        matches = [entry for entry in self.entries.values() if entry["name"] == name]
+        if not matches:
+            raise KeyError("no hotkey named " + name)
+        for entry in matches:
+            entry["callback"](True)
+            entry["callback"](False)
+
+
+hotkeys = Hotkeys()
+
+
+def obs_hotkey_register_frontend(name, description, callback):
+    return hotkeys.register(name, description, callback)
+
+
+def obs_hotkey_unregister(callback):
+    for identifier in [key for key, entry in hotkeys.entries.items() if entry["callback"] == callback]:
+        del hotkeys.entries[identifier]
+
+
+def obs_hotkey_save(identifier):
+    entry = hotkeys.entries.get(identifier)
+    return DataArray(entry["bindings"] if entry else [])
+
+
+def obs_hotkey_load(identifier, array):
+    entry = hotkeys.entries.get(identifier)
+    if entry is not None:
+        entry["bindings"] = list(array.items)
+
+
+class Property:
+    def __init__(self, name, label, kind, minimum=0.0, maximum=0.0, step=0.0, path_filter="", callback=None):
+        self.name = clean_text(name, MAX_KEY_CHARS)
+        self.label = clean_text(label)
+        self.kind = kind
+        self.minimum = finite(minimum)
+        self.maximum = finite(maximum)
+        self.step = finite(step)
+        self.path_filter = clean_text(path_filter)
+        self.callback = callback
+        self.options = []
+
+    def export(self):
+        return {
+            "name": self.name,
+            "label": self.label,
+            "kind": self.kind,
+            "min": self.minimum,
+            "max": self.maximum,
+            "step": self.step,
+            "filter": self.path_filter,
+            "options": self.options,
+        }
+
+
+class Properties:
+    def __init__(self):
+        self.entries = []
+
+    def add(self, entry):
+        if len(self.entries) >= MAX_PROPERTIES:
+            raise HostLimit("too many properties")
+        self.entries.append(entry)
+        return entry
+
+    def find(self, name):
+        return next((entry for entry in self.entries if entry.name == name), None)
+
+
+def obs_properties_create():
+    return Properties()
+
+
+def obs_properties_destroy(properties):
+    return None
+
+
+def obs_properties_get(properties, name):
+    return properties.find(name)
+
+
+def obs_properties_add_bool(properties, name, description):
+    return properties.add(Property(name, description, "bool"))
+
+
+def obs_properties_add_int(properties, name, description, minimum, maximum, step):
+    return properties.add(Property(name, description, "int", minimum, maximum, step))
+
+
+def obs_properties_add_float(properties, name, description, minimum, maximum, step):
+    return properties.add(Property(name, description, "float", minimum, maximum, step))
+
+
+def obs_properties_add_text(properties, name, description, text_type):
+    return properties.add(Property(name, description, "text"))
+
+
+def obs_properties_add_color(properties, name, description):
+    return properties.add(Property(name, description, "color"))
+
+
+def obs_properties_add_path(properties, name, description, path_type, path_filter="", default_path=""):
+    return properties.add(Property(name, description, "path", path_filter=path_filter or ""))
+
+
+def obs_properties_add_list(properties, name, description, combo_type, combo_format):
+    return properties.add(Property(name, description, "list"))
+
+
+def obs_properties_add_button(properties, name, text, callback):
+    return properties.add(Property(name, text, "button", callback=callback))
+
+
+def add_option(entry, label, kind, text="", number=0.0, flag=False):
+    if len(entry.options) >= MAX_OPTIONS:
+        raise HostLimit("too many list options")
+    entry.options.append({"label": clean_text(label), "kind": kind, "text": text, "number": number, "flag": flag})
+    return len(entry.options) - 1
+
+
+def obs_property_list_add_string(entry, label, value):
+    return add_option(entry, label, "string", text=clean_text(value))
+
+
+def obs_property_list_add_int(entry, label, value):
+    return add_option(entry, label, "number", number=float(whole(value)))
+
+
+def obs_property_list_add_float(entry, label, value):
+    return add_option(entry, label, "number", number=finite(value))
+
+
+def obs_property_list_add_bool(entry, label, value):
+    return add_option(entry, label, "bool", flag=bool(value))
+
+
+def obs_property_set_long_description(entry, text):
+    return None
+
+
+def obs_property_set_visible(entry, visible):
+    return None
+
+
+def script_log(level, message):
+    outbox.log(level, message)
+
+
+obspython = types.ModuleType("obspython")
+for exported_name, exported in list(globals().items()):
+    if exported_name.startswith("obs_") or exported_name in ("timer_add", "timer_remove", "remove_current_callback", "script_log", "source_list_release"):
+        setattr(obspython, exported_name, exported)
+obspython.blog = script_log
+for constant_name, constant in {
+    "LOG_ERROR": 100,
+    "LOG_WARNING": 200,
+    "LOG_INFO": 300,
+    "LOG_DEBUG": 400,
+    "OBS_TEXT_DEFAULT": 0,
+    "OBS_TEXT_PASSWORD": 1,
+    "OBS_TEXT_MULTILINE": 2,
+    "OBS_TEXT_INFO": 3,
+    "OBS_COMBO_TYPE_EDITABLE": 1,
+    "OBS_COMBO_TYPE_LIST": 2,
+    "OBS_COMBO_FORMAT_INT": 1,
+    "OBS_COMBO_FORMAT_FLOAT": 2,
+    "OBS_COMBO_FORMAT_STRING": 3,
+    "OBS_PATH_FILE": 0,
+    "OBS_PATH_FILE_SAVE": 1,
+    "OBS_PATH_DIRECTORY": 2,
+}.items():
+    setattr(obspython, constant_name, constant)
+obspython.obs_properties_add_int_slider = obs_properties_add_int
+obspython.obs_properties_add_float_slider = obs_properties_add_float
+sys.modules["obspython"] = obspython
+
+
+class Script:
+    def __init__(self):
+        self.module = None
+        self.settings = Data()
+        self.properties = None
+
+    def hook(self, name):
+        if self.module is None:
+            return None
+        found = self.module.__dict__.get(name)
+        return found if callable(found) else None
+
+    def apply(self, entries):
+        for entry in entries:
+            kind = entry["kind"]
+            if kind == "string":
+                value = entry["text"]
+            elif kind == "bool":
+                value = entry["flag"]
+            else:
+                number = entry["number"]
+                value = int(number) if number.is_integer() else number
+            self.settings.store(self.settings.values, entry["name"], value)
+
+    def export_settings(self):
+        exported = []
+        for name, value in self.settings.values.items():
+            item = {"name": clean_text(name, MAX_KEY_CHARS), "kind": "number", "text": "", "number": 0.0, "flag": False}
+            if isinstance(value, bool):
+                item["kind"] = "bool"
+                item["flag"] = value
+            elif isinstance(value, str):
+                item["kind"] = "string"
+                item["text"] = clean_text(value)
+            else:
+                item["number"] = finite(value)
+            exported.append(item)
+        return exported
+
+    def refresh_properties(self):
+        build = self.hook("script_properties")
+        built = build() if build else None
+        self.properties = built if isinstance(built, Properties) else Properties()
+        return [entry.export() for entry in self.properties.entries]
+
+
+script = Script()
+
+
+def handle(request, reply):
+    operation = request["op"]
+    frontend.refresh(request["engine"])
+    if operation == "load":
+        code = compile(request["source"], request["name"], "exec")
+        script.module = types.ModuleType("bobs_obs_script")
+        script.module.__file__ = request["name"]
+        sys.modules[script.module.__name__] = script.module
+        exec(code, script.module.__dict__)
+        script.apply(request["settings"])
+        for name in ("script_defaults",):
+            hook = script.hook(name)
+            if hook:
+                hook(script.settings)
+        describe = script.hook("script_description")
+        if describe:
+            reply["description"] = clean_text(describe() or "")
+        for name in ("script_load", "script_update"):
+            hook = script.hook(name)
+            if hook:
+                hook(script.settings)
+        reply["properties"] = script.refresh_properties()
+    elif operation == "update":
+        script.apply(request["settings"])
+        hook = script.hook("script_update")
+        if hook:
+            hook(script.settings)
+    elif operation == "properties":
+        reply["properties"] = script.refresh_properties()
+    elif operation == "tick":
+        seconds = request["seconds"]
+        hook = script.hook("script_tick")
+        if hook:
+            hook(seconds)
+        timers.advance(seconds)
+    elif operation == "hotkey":
+        hotkeys.press(request["key"])
+    elif operation == "button":
+        entry = script.properties.find(request["key"]) if script.properties else None
+        if entry is None or entry.callback is None:
+            raise KeyError("no button named " + request["key"])
+        entry.callback(script.properties, entry)
+    elif operation == "save":
+        hook = script.hook("script_save")
+        if hook:
+            hook(script.settings)
+        reply["settings"] = script.export_settings()
+    elif operation == "unload":
+        hook = script.hook("script_unload")
+        if hook:
+            hook()
+    else:
+        raise ValueError("unknown operation")
+
+
+def describe_failure(error):
+    frames = [frame for frame in traceback.extract_tb(error.__traceback__) if frame.filename != "<string>"]
+    location = " at line %d" % frames[-1].lineno if frames else ""
+    return clean_text("%s: %s%s" % (type(error).__name__, error, location))
+
+
+def serve():
+    signal_supported = hasattr(signal, "setitimer")
+    if signal_supported:
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    sys.stdout = LineLogger(300)
+    sys.stderr = LineLogger(200)
+    while True:
+        line = protocol_in.readline(MAX_REQUEST_BYTES)
+        if not line.endswith(b"\n"):
+            return
+        request = json.loads(line)
+        if signal_supported:
+            signal.setitimer(signal.ITIMER_REAL, request["budget_ms"] / 1000.0)
+        reply = {"id": request["id"], "ok": True}
+        try:
+            handle(request, reply)
+        except SyntaxError as error:
+            reply.update(ok=False, error_kind="syntax", error=clean_text("SyntaxError: %s at line %s" % (error.msg, error.lineno)))
+        except (HostLimit, MemoryError, RecursionError) as error:
+            reply.update(ok=False, error_kind="limit", error=describe_failure(error))
+        except BaseException as error:
+            reply.update(ok=False, error_kind="runtime", error=describe_failure(error))
+        reply["logs"] = outbox.logs
+        reply["commands"] = outbox.commands
+        reply["hotkeys"] = [{"name": entry["name"], "description": entry["description"]} for entry in hotkeys.entries.values()]
+        outbox.logs = []
+        outbox.commands = []
+        protocol_out.write(json.dumps(reply, allow_nan=False).encode("ascii") + b"\n")
+        protocol_out.flush()
+        if signal_supported:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        if request["op"] == "unload":
+            return
+
+
+serve()
+"#
+
+@derive(std.Json)
+priv struct WireSetting {
+    name: str
+    kind: str
+    text: str = ""
+    number: f64 = 0.0
+    flag: bool = false
+}
+
+@derive(std.Json)
+priv struct WireSource {
+    name: str
+    enabled: bool
+    muted: bool
+    volume: f64
+}
+
+@derive(std.Json)
+priv struct WireEngine {
+    scenes: Vec<str>
+    sources: Vec<WireSource>
+    current_scene: str
+    recording: bool
+    streaming: bool
+    replay_buffer: bool
+}
+
+@derive(std.Json)
+priv struct WireRequest {
+    id: u64
+    op: str
+    name: str
+    source: str
+    key: str
+    seconds: f64
+    budget_ms: u64
+    settings: Vec<WireSetting>
+    engine: WireEngine
+}
+
+@derive(std.Json)
+priv struct WireLog {
+    level: i64
+    message: str
+}
+
+@derive(std.Json)
+priv struct WireCommand {
+    kind: str
+    name: str
+    scene: str
+    value: f64
+    flag: bool
+}
+
+@derive(std.Json)
+priv struct WireOption {
+    label: str
+    kind: str
+    text: str
+    number: f64
+    flag: bool
+}
+
+@derive(std.Json)
+priv struct WireProperty {
+    name: str
+    label: str
+    kind: str
+    min: f64
+    max: f64
+    step: f64
+    filter: str
+    options: Vec<WireOption>
+}
+
+@derive(std.Json)
+priv struct WireHotkey {
+    name: str
+    description: str
+}
+
+@derive(std.Json)
+priv struct WireReply {
+    id: u64
+    ok: bool
+    error_kind: str = ""
+    error: str = ""
+    description: str = ""
+    logs: Vec<WireLog> = []
+    commands: Vec<WireCommand> = []
+    properties: Option<Vec<WireProperty>>
+    hotkeys: Vec<WireHotkey> = []
+    settings: Vec<WireSetting> = []
+}
+
+pub struct PyHostConfig {
+    pub python: str = "python3"
+    pub call_timeout_ms: u64 = DEFAULT_CALL_TIMEOUT_MS
+    pub startup_timeout_ms: u64 = DEFAULT_STARTUP_TIMEOUT_MS
+}
+
+@derive(Eq, Show)
+pub struct PyLogLine {
+    pub script: str
+    pub level: i64
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct PyHotkey {
+    pub name: str
+    pub description: str
+}
+
+priv struct PyScript {
+    id: u64
+    name: str
+    child: std.sys.IoChild
+    inbound: std.bytes.Bytes
+    description: str
+    properties: Vec<bobs.script.ScriptProperty>
+    hotkeys: Vec<PyHotkey>
+    saved: Vec<bobs.script.Setting>
+    next_request: u64
+}
+
+pub linear struct PyScriptManager {
+    priv config: PyHostConfig
+    priv engine: bobs.script.EngineState
+    priv scripts: Vec<PyScript>
+    priv commands: Vec<bobs.script.ScriptCommand>
+    priv logs: Vec<PyLogLine>
+    priv next_id: u64
+}
+
+priv struct Call {
+    op: str
+    source: str
+    key: str
+    seconds: f64
+    settings: Vec<WireSetting>
+    timeout_ms: u64
+}
+
+@derive(Copy, Eq)
+priv enum Severed {
+    TimedOut,
+    Exited,
+    Oversized,
+    Broken,
+}
+
+priv fn call_of(op: str, timeout_ms: u64) -> Call {
+    Call { op: op.clone(), source: "", key: "", seconds: 0.0, settings: [], timeout_ms }
+}
+
+priv fn refusal(kind: bobs.script.ScriptErrorKind, script: str, message: str) -> bobs.script.ScriptError {
+    bobs.script.ScriptError { kind, script: script.clone(), message: message.clone() }
+}
+
+priv fn is_finite_number(value: f64) -> bool {
+    value - value == 0.0
+}
+
+priv fn clipped(text: str, limit: u64) -> str {
+    if text.len() <= limit {
+        return text.clone()
+    }
+    text[0u64..text.floor_char_boundary(limit)].clone()
+}
+
+priv fn wire_setting(setting: bobs.script.Setting) -> WireSetting fails { bobs.script.ScriptError } {
+    if setting.name.is_empty() || setting.name.len() > bobs.script.MAX_SETTING_KEY_BYTES {
+        fail refusal(.Limit, "", "setting names must be 1 to 128 bytes")
+    }
+    let out = WireSetting { name: setting.name.clone(), kind: "number" }
+    match setting.value {
+        .Bool(flag) => {
+            out.kind = "bool"
+            out.flag = flag
+        }
+        .Number(number) => {
+            if !is_finite_number(number) {
+                fail refusal(.Limit, "", "setting numbers must be finite")
+            }
+            out.number = number
+        }
+        .Text(text) => {
+            if text.len() > bobs.script.MAX_SETTING_TEXT_BYTES {
+                fail refusal(.Limit, "", "setting text is longer than 4096 bytes")
+            }
+            out.kind = "string"
+            out.text = text.clone()
+        }
+    }
+    out
+}
+
+priv fn wire_settings(settings: [bobs.script.Setting]) -> Vec<WireSetting> fails { bobs.script.ScriptError } {
+    if settings.len() > bobs.script.MAX_SETTINGS {
+        fail refusal(.Limit, "", "too many settings")
+    }
+    let out: Vec<WireSetting> = []
+    for index in 0u64..settings.len() {
+        out.push(wire_setting(settings[index])?)
+    }
+    out
+}
+
+priv fn setting_value(kind: str, text: str, number: f64, flag: bool) -> bobs.script.SettingValue {
+    if kind == "bool" {
+        return bobs.script.SettingValue.Bool(flag)
+    }
+    if kind == "string" {
+        return bobs.script.SettingValue.Text(clipped(text, bobs.script.MAX_SETTING_TEXT_BYTES))
+    }
+    bobs.script.SettingValue.Number(number)
+}
+
+priv fn wire_engine(engine: bobs.script.EngineState) -> WireEngine {
+    let scenes: Vec<str> = []
+    for index in 0u64..engine.scenes.len() {
+        scenes.push(engine.scenes[index].name.clone())
+    }
+    let sources: Vec<WireSource> = []
+    for index in 0u64..engine.sources.len() {
+        let volume = engine.sources[index].volume
+        sources.push(WireSource {
+            name: engine.sources[index].name.clone(),
+            enabled: engine.sources[index].enabled,
+            muted: engine.sources[index].muted,
+            volume: if is_finite_number(volume) { volume } else { 1.0 },
+        })
+    }
+    WireEngine {
+        scenes,
+        sources,
+        current_scene: engine.current_scene.clone(),
+        recording: engine.recording,
+        streaming: engine.streaming,
+        replay_buffer: engine.replay_buffer,
+    }
+}
+
+priv fn would_block(error: std.sys.IoError) -> bool {
+    error.kind is .WouldBlock
+}
+
+priv fn timed_out(error: std.sys.IoError) -> bool {
+    error.kind is .TimedOut
+}
+
+priv fn send_line(mut child: std.sys.IoChild, mut inbound: std.bytes.Bytes, line: std.bytes.Bytes, deadline_ns: u64) needs { std.sys.Clock } fails { Severed } {
+    let sent: u64 = 0u64
+    while sent < line.len() {
+        let written = try child.write_some(line.view_of()[sent..line.len()])
+        match written {
+            .Ok(count) => {
+                sent += count
+            }
+            .Err(error) => {
+                if !would_block(error) {
+                    fail .Exited
+                }
+                if std.sys.Clock.now() >= deadline_ns {
+                    fail .TimedOut
+                }
+                let drained = try child.read_stdout_within(mut inbound, WRITE_RETRY_NS)
+                if drained is .Err(failure) {
+                    if !timed_out(failure) {
+                        fail .Broken
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn newline_at(bytes: [u8], from: u64) -> Option<u64> {
+    for index in from..bytes.len() {
+        if bytes[index] == '\n' {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+priv fn receive_line(mut child: std.sys.IoChild, mut inbound: std.bytes.Bytes, deadline_ns: u64) -> str needs { std.sys.Clock } fails { Severed } {
+    let scanned: u64 = 0u64
+    loop {
+        if newline_at(inbound.view_of(), scanned) is .Some(end) {
+            let decoded = try std.text.from_utf8_slice(inbound.view_of()[0u64..end])
+            let .Ok(line) = decoded else { fail .Broken }
+            return line.clone()
+        }
+        scanned = inbound.len()
+        if inbound.len() > MAX_REPLY_BYTES {
+            fail .Oversized
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            fail .TimedOut
+        }
+        let received = try child.read_stdout_within(mut inbound, deadline_ns - now)
+        match received {
+            .Ok(count) => {
+                if count == 0u64 {
+                    fail .Exited
+                }
+            }
+            .Err(error) => {
+                if timed_out(error) {
+                    fail .TimedOut
+                }
+                fail .Broken
+            }
+        }
+    }
+}
+
+priv fn exchange(mut script: PyScript, move engine: WireEngine, move call: Call) -> WireReply needs { std.sys.Clock } fails { Severed } {
+    let request_id = script.next_request
+    script.next_request += 1u64
+    let Call { op, source, key, seconds, settings, timeout_ms } = move call
+    let request = WireRequest {
+        id: request_id,
+        op,
+        name: script.name.clone(),
+        source,
+        key,
+        seconds,
+        budget_ms: timeout_ms * 2u64 + WATCHDOG_MARGIN_MS,
+        settings,
+        engine,
+    }
+    let line = std.bytes.Bytes.new()
+    line.push_str(std.json.encode(request))
+    line.push_byte('\n')
+    let deadline = std.sys.Clock.now() + timeout_ms * NANOS_PER_MILLI
+    script.inbound.clear()
+    send_line(mut script.child, mut script.inbound, line, deadline)?
+    let answer = receive_line(mut script.child, mut script.inbound, deadline)?
+    let decoded = try std.json.decode<WireReply>(answer)
+    let .Ok(reply) = move decoded else { fail .Broken }
+    if reply.id != request_id {
+        fail .Broken
+    }
+    reply
+}
+
+priv fn severed_error(reason: Severed, script: str, timeout_ms: u64) -> bobs.script.ScriptError {
+    match reason {
+        .TimedOut => refusal(.Limit, script, "script did not answer within $timeout_ms ms and was killed")
+        .Exited => refusal(.Runtime, script, "the Python process exited unexpectedly")
+        .Oversized => refusal(.Limit, script, "script reply was larger than 2 MiB and the process was killed")
+        .Broken => refusal(.Host, script, "script broke the host protocol and was killed")
+    }
+}
+
+priv fn reply_error(reply: WireReply, script: str) -> bobs.script.ScriptError {
+    let kind: bobs.script.ScriptErrorKind = if reply.error_kind == "syntax" {
+        .Syntax
+    } else if reply.error_kind == "limit" {
+        .Limit
+    } else {
+        .Runtime
+    }
+    refusal(kind, script, clipped(reply.error, bobs.script.MAX_DESCRIPTION_BYTES))
+}
+
+priv fn command_of(wire: WireCommand) -> Option<bobs.script.ScriptCommand> {
+    let name = clipped(wire.name, bobs.script.MAX_NAME_BYTES)
+    if wire.kind == "set_current_scene" {
+        return .Some(bobs.script.ScriptCommand.SetCurrentScene { scene: clipped(wire.scene, bobs.script.MAX_NAME_BYTES) })
+    }
+    if wire.kind == "start_recording" {
+        return .Some(bobs.script.ScriptCommand.StartRecording)
+    }
+    if wire.kind == "stop_recording" {
+        return .Some(bobs.script.ScriptCommand.StopRecording)
+    }
+    if wire.kind == "start_streaming" {
+        return .Some(bobs.script.ScriptCommand.StartStreaming)
+    }
+    if wire.kind == "stop_streaming" {
+        return .Some(bobs.script.ScriptCommand.StopStreaming)
+    }
+    if wire.kind == "save_replay_buffer" {
+        return .Some(bobs.script.ScriptCommand.SaveReplayBuffer)
+    }
+    if wire.kind == "set_source_enabled" {
+        return .Some(bobs.script.ScriptCommand.SetSourceEnabled { source: name, enabled: wire.flag })
+    }
+    if wire.kind == "set_source_muted" {
+        return .Some(bobs.script.ScriptCommand.SetSourceMuted { source: name, muted: wire.flag })
+    }
+    if wire.kind == "set_source_volume" && is_finite_number(wire.value) {
+        let volume = std.num.clamp(wire.value, 0.0, bobs.script.MAX_VOLUME_MULTIPLIER)
+        return .Some(bobs.script.ScriptCommand.SetSourceVolume { source: name, volume })
+    }
+    .None
+}
+
+priv fn predict(mut engine: bobs.script.EngineState, command: bobs.script.ScriptCommand) {
+    match command {
+        .SetCurrentScene { scene } => {
+            engine.current_scene = scene.clone()
+        }
+        .StartRecording => {
+            engine.recording = true
+        }
+        .StopRecording => {
+            engine.recording = false
+        }
+        .StartStreaming => {
+            engine.streaming = true
+        }
+        .StopStreaming => {
+            engine.streaming = false
+        }
+        .SetSourceEnabled { source, enabled } => {
+            for index in 0u64..engine.sources.len() {
+                if engine.sources[index].name == source {
+                    engine.sources[index].enabled = enabled
+                }
+            }
+        }
+        .SetSourceMuted { source, muted } => {
+            for index in 0u64..engine.sources.len() {
+                if engine.sources[index].name == source {
+                    engine.sources[index].muted = muted
+                }
+            }
+        }
+        .SetSourceVolume { source, volume } => {
+            for index in 0u64..engine.sources.len() {
+                if engine.sources[index].name == source {
+                    engine.sources[index].volume = volume
+                }
+            }
+        }
+        .SaveReplayBuffer | .SetSceneItemVisible { .. } => {}
+    }
+}
+
+priv fn property_of(wire: WireProperty) -> bobs.script.ScriptProperty {
+    let kind: bobs.script.PropertyKind = if wire.kind == "bool" {
+        .Bool
+    } else if wire.kind == "int" {
+        .Int { min: wire.min.to_i64(), max: wire.max.to_i64(), step: wire.step.to_i64() }
+    } else if wire.kind == "float" {
+        .Float { min: wire.min, max: wire.max, step: wire.step }
+    } else if wire.kind == "list" {
+        let options: Vec<bobs.script.ListOption> = []
+        for index in 0u64..std.num.min(wire.options.len(), bobs.script.MAX_LIST_OPTIONS) {
+            options.push(bobs.script.ListOption {
+                label: clipped(wire.options[index].label, bobs.script.MAX_NAME_BYTES),
+                value: setting_value(wire.options[index].kind, wire.options[index].text, wire.options[index].number, wire.options[index].flag),
+            })
+        }
+        .List { options }
+    } else if wire.kind == "button" {
+        .Button
+    } else if wire.kind == "color" {
+        .Color
+    } else if wire.kind == "path" {
+        .Path { filter: clipped(wire.filter, bobs.script.MAX_NAME_BYTES) }
+    } else {
+        .Text
+    }
+    bobs.script.ScriptProperty {
+        name: clipped(wire.name, bobs.script.MAX_SETTING_KEY_BYTES),
+        label: clipped(wire.label, bobs.script.MAX_NAME_BYTES),
+        kind,
+    }
+}
+
+priv fn push_log(mut logs: Vec<PyLogLine>, line: PyLogLine) {
+    if logs.len() >= bobs.script.MAX_LOG_LINES {
+        logs.reverse()
+        let dropped = try logs.pop()
+        logs.reverse()
+        if dropped.is_err() {
+            return
+        }
+    }
+    logs.push(line.clone())
+}
+
+priv fn absorb(mut script: PyScript, reply: WireReply, mut engine: bobs.script.EngineState, mut commands: Vec<bobs.script.ScriptCommand>, mut logs: Vec<PyLogLine>) {
+    for index in 0u64..std.num.min(reply.logs.len(), bobs.script.MAX_LOG_LINES) {
+        push_log(mut logs, PyLogLine {
+            script: script.name.clone(),
+            level: reply.logs[index].level,
+            message: clipped(reply.logs[index].message, bobs.script.MAX_LOG_LINE_BYTES),
+        })
+    }
+    for index in 0u64..std.num.min(reply.commands.len(), bobs.script.MAX_EFFECTS_PER_CALL) {
+        if command_of(reply.commands[index]) is .Some(command) {
+            predict(mut engine, command)
+            if commands.len() < bobs.script.MAX_PENDING_COMMANDS {
+                commands.push(command.clone())
+            }
+        }
+    }
+    script.hotkeys.clear()
+    for index in 0u64..std.num.min(reply.hotkeys.len(), bobs.script.MAX_HOTKEYS_PER_SCRIPT) {
+        script.hotkeys.push(PyHotkey {
+            name: clipped(reply.hotkeys[index].name, bobs.script.MAX_SETTING_KEY_BYTES),
+            description: clipped(reply.hotkeys[index].description, bobs.script.MAX_NAME_BYTES),
+        })
+    }
+    if reply.properties is .Some(wires) {
+        script.properties.clear()
+        for index in 0u64..std.num.min(wires.len(), bobs.script.MAX_PROPERTIES) {
+            script.properties.push(property_of(wires[index]))
+        }
+    }
+}
+
+priv fn launch(config: PyHostConfig) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(config.python)
+    for argument in ["-I", "-u", "-B", "-c"] {
+        std.sys.arg(mut command, argument)
+    }
+    std.sys.arg(mut command, OBSPYTHON_SHIM)
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = std.sys.Stream.Null
+    std.sys.spawn_io(command, options)?
+}
+
+priv fn kill_script(move script: PyScript) needs { std.sys.Process } {
+    let PyScript { id: _, name: _, child, inbound: _, description: _, properties: _, hotkeys: _, saved: _, next_request: _ } = move script
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn index_of(manager: PyScriptManager, id: u64) -> u64 fails { bobs.script.ScriptError } {
+    for index in 0u64..manager.scripts.len() {
+        if manager.scripts[index].id == id {
+            return index
+        }
+    }
+    fail refusal(.UnknownScript, "", "no script with id $id")
+}
+
+priv fn evict(mut manager: PyScriptManager, id: u64) needs { std.sys.Process } {
+    let kept: Vec<PyScript> = []
+    let held = std.mem.replace(mut manager.scripts, move kept)
+    for script in move held {
+        if script.id == id {
+            kill_script(move script)
+        } else {
+            manager.scripts.push(move script)
+        }
+    }
+}
+
+priv fn call_script(mut manager: PyScriptManager, id: u64, move call: Call) -> WireReply needs { std.sys.Process, std.sys.Clock } fails { bobs.script.ScriptError } {
+    let at = index_of(manager, id)?
+    let name = manager.scripts[at].name.clone()
+    let timeout_ms = call.timeout_ms
+    let engine = wire_engine(manager.engine)
+    let outcome = try exchange(mut manager.scripts[at], move engine, move call)
+    match move outcome {
+        .Ok(reply) => {
+            absorb(mut manager.scripts[at], reply, mut manager.engine, mut manager.commands, mut manager.logs)
+            if !reply.ok {
+                fail reply_error(reply, name)
+            }
+            reply
+        }
+        .Err(reason) => {
+            evict(mut manager, id)
+            fail severed_error(reason, name, timeout_ms)
+        }
+    }
+}
+
+pub fn PyScriptManager.new(config: PyHostConfig) -> PyScriptManager fails { bobs.script.ScriptError } {
+    if config.python.is_empty() {
+        fail refusal(.Host, "", "no Python interpreter configured")
+    }
+    if config.call_timeout_ms == 0u64 || config.call_timeout_ms > MAX_CALL_TIMEOUT_MS || config.startup_timeout_ms == 0u64 || config.startup_timeout_ms > MAX_CALL_TIMEOUT_MS {
+        fail refusal(.Limit, "", "timeouts must be 1 to 600000 ms")
+    }
+    PyScriptManager {
+        config: PyHostConfig { python: config.python.clone(), call_timeout_ms: config.call_timeout_ms, startup_timeout_ms: config.startup_timeout_ms },
+        engine: bobs.script.EngineState.empty(),
+        scripts: [],
+        commands: [],
+        logs: [],
+        next_id: 1u64,
+    }
+}
+
+pub fn PyScriptManager.set_engine(mut manager: PyScriptManager, move engine: bobs.script.EngineState) {
+    manager.engine = engine
+}
+
+pub fn PyScriptManager.current_scene(manager: PyScriptManager) -> str {
+    manager.engine.current_scene.clone()
+}
+
+pub fn PyScriptManager.load(mut manager: PyScriptManager, name: str, source: str, settings: [bobs.script.Setting]) -> u64 needs { std.sys.Process, std.sys.Clock } fails { bobs.script.ScriptError } {
+    if manager.scripts.len() >= bobs.script.MAX_SCRIPTS {
+        fail refusal(.Capacity, name, "too many scripts are loaded")
+    }
+    if name.is_empty() || name.len() > bobs.script.MAX_NAME_BYTES {
+        fail refusal(.Limit, "", "script names must be 1 to 1024 bytes")
+    }
+    if source.len() > bobs.script.MAX_SOURCE_BYTES {
+        fail refusal(.Limit, name, "script source is larger than 256 KiB")
+    }
+    let call = call_of("load", manager.config.startup_timeout_ms)
+    call.source = source.clone()
+    call.settings = wire_settings(settings)?
+    let spawned = try launch(manager.config)
+    let .Ok(child) = move spawned else {
+        fail refusal(.Host, name, "could not start the Python interpreter")
+    }
+    let id = manager.next_id
+    manager.next_id += 1u64
+    manager.scripts.push(PyScript {
+        id,
+        name: name.clone(),
+        child,
+        inbound: std.bytes.Bytes.new(),
+        description: "",
+        properties: [],
+        hotkeys: [],
+        saved: [],
+        next_request: 1u64,
+    })
+    let loaded = try call_script(mut manager, id, move call)
+    match move loaded {
+        .Ok(reply) => {
+            let at = index_of(manager, id)?
+            manager.scripts[at].description = clipped(reply.description, bobs.script.MAX_DESCRIPTION_BYTES)
+            id
+        }
+        .Err(error) => {
+            evict(mut manager, id)
+            fail error
+        }
+    }
+}
+
+pub fn PyScriptManager.load_file(mut manager: PyScriptManager, path: str, settings: [bobs.script.Setting]) -> u64 needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { bobs.script.ScriptError } {
+    if path.len() > MAX_SCRIPT_PATH_BYTES {
+        fail refusal(.Limit, "", "script path is too long")
+    }
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(source) = read else {
+        fail refusal(.Host, path, "could not read the script file")
+    }
+    manager.load(path, source, settings)?
+}
+
+pub fn PyScriptManager.update(mut manager: PyScriptManager, id: u64, settings: [bobs.script.Setting]) needs { std.sys.Process, std.sys.Clock } fails { bobs.script.ScriptError } {
+    let call = call_of("update", manager.config.call_timeout_ms)
+    call.settings = wire_settings(settings)?
+    let _ = call_script(mut manager, id, move call)?
+}
+
+pub fn PyScriptManager.properties(mut manager: PyScriptManager, id: u64) -> Vec<bobs.script.ScriptProperty> needs { std.sys.Process, std.sys.Clock } fails { bobs.script.ScriptError } {
+    let call = call_of("properties", manager.config.call_timeout_ms)
+    let reply = call_script(mut manager, id, move call)?
+    let out: Vec<bobs.script.ScriptProperty> = []
+    if reply.properties is .Some(wires) {
+        for index in 0u64..std.num.min(wires.len(), bobs.script.MAX_PROPERTIES) {
+            out.push(property_of(wires[index]))
+        }
+    }
+    out
+}
+
+pub fn PyScriptManager.press_hotkey(mut manager: PyScriptManager, id: u64, name: str) needs { std.sys.Process, std.sys.Clock } fails { bobs.script.ScriptError } {
+    let call = call_of("hotkey", manager.config.call_timeout_ms)
+    call.key = clipped(name, bobs.script.MAX_SETTING_KEY_BYTES)
+    let _ = call_script(mut manager, id, move call)?
+}
+
+pub fn PyScriptManager.press_button(mut manager: PyScriptManager, id: u64, name: str) needs { std.sys.Process, std.sys.Clock } fails { bobs.script.ScriptError } {
+    let call = call_of("button", manager.config.call_timeout_ms)
+    call.key = clipped(name, bobs.script.MAX_SETTING_KEY_BYTES)
+    let _ = call_script(mut manager, id, move call)?
+}
+
+pub fn PyScriptManager.save(mut manager: PyScriptManager, id: u64) -> Vec<bobs.script.Setting> needs { std.sys.Process, std.sys.Clock } fails { bobs.script.ScriptError } {
+    let call = call_of("save", manager.config.call_timeout_ms)
+    let reply = call_script(mut manager, id, move call)?
+    let out: Vec<bobs.script.Setting> = []
+    for index in 0u64..std.num.min(reply.settings.len(), bobs.script.MAX_SETTINGS) {
+        out.push(bobs.script.Setting {
+            name: clipped(reply.settings[index].name, bobs.script.MAX_SETTING_KEY_BYTES),
+            value: setting_value(reply.settings[index].kind, reply.settings[index].text, reply.settings[index].number, reply.settings[index].flag),
+        })
+    }
+    out
+}
+
+pub fn PyScriptManager.tick(mut manager: PyScriptManager, seconds: f64) -> Vec<bobs.script.ScriptError> needs { std.sys.Process, std.sys.Clock } {
+    let errors: Vec<bobs.script.ScriptError> = []
+    if !is_finite_number(seconds) || seconds < 0.0 || seconds > MAX_TICK_SECONDS {
+        errors.push(refusal(.Limit, "", "tick seconds must be 0 to 3600"))
+        return errors
+    }
+    let ids: Vec<u64> = []
+    for index in 0u64..manager.scripts.len() {
+        ids.push(manager.scripts[index].id)
+    }
+    for id in ids {
+        let call = call_of("tick", manager.config.call_timeout_ms)
+        call.seconds = seconds
+        let ticked = try call_script(mut manager, id, move call)
+        if ticked is .Err(error) {
+            errors.push(refusal(error.kind, error.script, error.message))
+        }
+    }
+    errors
+}
+
+pub fn PyScriptManager.unload(mut manager: PyScriptManager, id: u64) needs { std.sys.Process, std.sys.Clock } fails { bobs.script.ScriptError } {
+    let call = call_of("unload", manager.config.call_timeout_ms)
+    let finished = try call_script(mut manager, id, move call)
+    let unreaped = false
+    let found = try index_of(manager, id)
+    if found is .Ok(at) {
+        let exited = try manager.scripts[at].child.wait_within(EXIT_GRACE_NS)
+        unreaped = exited.is_err()
+    }
+    evict(mut manager, id)
+    if finished is .Err(error) {
+        fail refusal(error.kind, error.script, error.message)
+    }
+    if unreaped {
+        fail refusal(.Host, "", "the Python process could not be reaped cleanly")
+    }
+}
+
+pub fn PyScriptManager.unload_all(mut manager: PyScriptManager) -> Vec<bobs.script.ScriptError> needs { std.sys.Process, std.sys.Clock } {
+    let errors: Vec<bobs.script.ScriptError> = []
+    let ids: Vec<u64> = []
+    for index in 0u64..manager.scripts.len() {
+        ids.push(manager.scripts[index].id)
+    }
+    for id in ids {
+        let unloaded = try manager.unload(id)
+        if unloaded is .Err(error) {
+            errors.push(refusal(error.kind, error.script, error.message))
+        }
+    }
+    errors
+}
+
+pub fn PyScriptManager.close(move manager: PyScriptManager) -> Vec<bobs.script.ScriptError> needs { std.sys.Process, std.sys.Clock } {
+    let closing = manager
+    let errors = closing.unload_all()
+    let PyScriptManager { config: _, engine: _, scripts, commands: _, logs: _, next_id: _ } = move closing
+    for script in move scripts {
+        kill_script(move script)
+    }
+    errors
+}
+
+pub fn PyScriptManager.len(manager: PyScriptManager) -> u64 {
+    manager.scripts.len()
+}
+
+pub fn PyScriptManager.pid(manager: PyScriptManager, id: u64) -> u32 fails { bobs.script.ScriptError } {
+    let at = index_of(manager, id)?
+    manager.scripts[at].child.pid()
+}
+
+pub fn PyScriptManager.description(manager: PyScriptManager, id: u64) -> str fails { bobs.script.ScriptError } {
+    let at = index_of(manager, id)?
+    manager.scripts[at].description.clone()
+}
+
+pub fn PyScriptManager.hotkeys(manager: PyScriptManager, id: u64) -> Vec<PyHotkey> fails { bobs.script.ScriptError } {
+    let at = index_of(manager, id)?
+    let out: Vec<PyHotkey> = []
+    for index in 0u64..manager.scripts[at].hotkeys.len() {
+        out.push(manager.scripts[at].hotkeys[index].clone())
+    }
+    out
+}
+
+pub fn PyScriptManager.drain_commands(mut manager: PyScriptManager) -> Vec<bobs.script.ScriptCommand> {
+    let empty: Vec<bobs.script.ScriptCommand> = []
+    std.mem.replace(mut manager.commands, move empty)
+}
+
+pub fn PyScriptManager.drain_logs(mut manager: PyScriptManager) -> Vec<PyLogLine> {
+    let empty: Vec<PyLogLine> = []
+    std.mem.replace(mut manager.logs, move empty)
+}

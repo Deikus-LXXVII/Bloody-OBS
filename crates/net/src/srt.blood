@@ -1,0 +1,1537 @@
+namespace bobs.net;
+
+pub const SRT_VERSION: u32 = 0x0001_0500u32
+pub const SRT_PAYLOAD_BYTES: u64 = 1_316u64
+pub const SRT_SEND_CAPACITY: u64 = 8_192u64
+pub const SRT_DEFAULT_LATENCY_MS: u64 = 120u64
+pub const SRT_MIN_LATENCY_MS: u64 = 20u64
+pub const SRT_MAX_LATENCY_MS: u64 = 8_000u64
+pub const SRT_MAX_STREAM_ID_BYTES: u64 = 512u64
+pub const SRT_CONTROL_HANDSHAKE: u16 = 0x0000u16
+pub const SRT_CONTROL_KEEPALIVE: u16 = 0x0001u16
+pub const SRT_CONTROL_ACK: u16 = 0x0002u16
+pub const SRT_CONTROL_NAK: u16 = 0x0003u16
+pub const SRT_CONTROL_SHUTDOWN: u16 = 0x0005u16
+pub const SRT_CONTROL_ACKACK: u16 = 0x0006u16
+pub const SRT_CONTROL_DROP_REQUEST: u16 = 0x0007u16
+pub const SRT_HANDSHAKE_INDUCTION: u32 = 0x0000_0001u32
+pub const SRT_HANDSHAKE_CONCLUSION: u32 = 0xFFFF_FFFFu32
+
+priv const SRT_HEADER_BYTES: u64 = 16u64
+priv const SRT_HANDSHAKE_BYTES: u64 = 48u64
+priv const SRT_MTU_BYTES: u32 = 1_500u32
+priv const SRT_FLOW_WINDOW: u32 = 8_192u32
+priv const SRT_SEQUENCE_MASK: u32 = 0x7FFF_FFFFu32
+priv const SRT_SEQUENCE_HALF: u32 = 0x4000_0000u32
+priv const SRT_MESSAGE_MASK: u32 = 0x03FF_FFFFu32
+priv const SRT_SINGLE_PACKET_IN_ORDER: u32 = 0xE000_0000u32
+priv const SRT_RETRANSMIT_FLAG: u32 = 0x0400_0000u32
+priv const SRT_MAGIC: u16 = 0x4A17u16
+priv const SRT_LEGACY_DATAGRAM: u16 = 2u16
+priv const SRT_INDUCTION_VERSION: u32 = 4u32
+priv const SRT_HANDSHAKE_VERSION: u32 = 5u32
+priv const SRT_EXTENSION_FIELD_HSREQ: u16 = 1u16
+priv const SRT_EXTENSION_FIELD_CONFIG: u16 = 4u16
+priv const SRT_EXTENSION_HSREQ: u16 = 1u16
+priv const SRT_EXTENSION_HSRSP: u16 = 2u16
+priv const SRT_EXTENSION_STREAM_ID: u16 = 5u16
+priv const SRT_FLAGS: u32 = 0x0000_003Fu32
+priv const SRT_REJECTION_BASE: u32 = 1_000u32
+priv const SRT_REJECTION_LIMIT: u32 = 10_000u32
+priv const SRT_MAX_EXTENSIONS: u64 = 16u64
+priv const HANDSHAKE_RESEND_US: u64 = 250_000u64
+priv const CONNECT_TIMEOUT_US: u64 = 3_000_000u64
+priv const PEER_IDLE_TIMEOUT_US: u64 = 5_000_000u64
+priv const KEEPALIVE_INTERVAL_US: u64 = 1_000_000u64
+priv const ACK_INTERVAL_US: u64 = 10_000u64
+priv const MIN_LOSS_REPORT_INTERVAL_US: u64 = 20_000u64
+priv const MIN_PROBE_INTERVAL_US: u64 = 100_000u64
+priv const INITIAL_RTT_US: u64 = 100_000u64
+priv const INITIAL_RTT_VARIANCE_US: u64 = 50_000u64
+priv const MAX_RTT_US: u64 = 10_000_000u64
+priv const ACK_HISTORY: u64 = 64u64
+priv const MAX_RETRANSMITS_PER_NAK: u64 = 1_024u64
+priv const MAX_LOSS_REPORT_BYTES: u64 = 1_400u64
+priv const MAX_DATAGRAMS_PER_POLL: u64 = 512u64
+priv const DATAGRAM_READ_BYTES: u64 = 2_048u64
+
+@derive(Copy, Eq, Show)
+pub enum SrtMode {
+    Caller,
+    Listener,
+}
+
+pub struct SrtUrl {
+    pub host: str
+    pub port: u16
+    pub stream_id: str
+    pub latency_ms: u64
+    pub passphrase: Option<str>
+    pub key_bytes: u64
+    pub mode: SrtMode
+}
+
+priv struct QueryPair {
+    key: str
+    value: str
+}
+
+priv fn hex_digit(byte: u8) -> u8 fails { NetError } {
+    if byte >= '0' && byte <= '9' {
+        return byte - '0'
+    }
+    if byte >= 'a' && byte <= 'f' {
+        return byte - 'a' + 10u8
+    }
+    if byte >= 'A' && byte <= 'F' {
+        return byte - 'A' + 10u8
+    }
+    fail .InvalidUrl
+}
+
+priv fn percent_decode(text: str) -> str fails { NetError } {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0u64
+    while at < text.len() {
+        let byte = text.byte(at)
+        if byte == '%' {
+            if at + 2u64 >= text.len() {
+                fail .InvalidUrl
+            }
+            byte = hex_digit(text.byte(at + 1u64))? * 16u8 + hex_digit(text.byte(at + 2u64))?
+            at += 2u64
+        }
+        if byte < 0x20u8 || byte == 0x7Fu8 {
+            fail .InvalidUrl
+        }
+        out.push_byte(byte)
+        at += 1u64
+    }
+    let decoded = try out.to_str()
+    let .Ok(value) = decoded else { fail .InvalidUrl }
+    value.clone()
+}
+
+priv fn parse_query(query: str) -> Vec<QueryPair> fails { NetError } {
+    let pairs: Vec<QueryPair> = []
+    if query.is_empty() {
+        return pairs
+    }
+    for part in query.split("&") {
+        let split = try std.text.split_once(part, "=")
+        let .Ok(found) = split else { fail .InvalidUrl }
+        let key = found.before.clone()
+        for index in 0u64..pairs.len() {
+            if pairs[index].key == key {
+                fail .InvalidUrl
+            }
+        }
+        pairs.push(QueryPair { key, value: percent_decode(found.after)? })
+    }
+    pairs
+}
+
+priv struct TransportUrl {
+    authority: Authority
+    query: Vec<QueryPair>
+}
+
+priv fn parse_transport_url(url: str, scheme: str) -> TransportUrl fails { NetError } {
+    if !is_visible_ascii(url) || !url.starts_with(scheme) {
+        fail .InvalidUrl
+    }
+    let rest = url[scheme.len()..url.len()].clone()
+    let location = rest.clone()
+    let query = ""
+    let split = try std.text.split_once(rest, "?")
+    if split is .Ok(found) {
+        location = found.before.clone()
+        query = found.after.clone()
+    }
+    if location.ends_with("/") {
+        location = location[0u64..location.len() - 1u64].clone()
+    }
+    if location.contains("/") {
+        fail .InvalidUrl
+    }
+    let authority = parse_authority(location, 0u16)?
+    if authority.port == 0u16 {
+        fail .InvalidUrl
+    }
+    TransportUrl { authority, query: parse_query(query)? }
+}
+
+priv fn parse_bounded(text: str, lowest: u64, highest: u64) -> u64 fails { NetError } {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let .Some(number) = parsed else { fail .InvalidUrl }
+    if number < lowest || number > highest {
+        fail .InvalidUrl
+    }
+    number
+}
+
+pub fn SrtUrl.parse(url: str) -> SrtUrl fails { NetError } {
+    let parsed = parse_transport_url(url, "srt://")?
+    let out = SrtUrl {
+        host: parsed.authority.host.clone(),
+        port: parsed.authority.port,
+        stream_id: "",
+        latency_ms: SRT_DEFAULT_LATENCY_MS,
+        passphrase: Option<str>.None,
+        key_bytes: 0u64,
+        mode: SrtMode.Caller,
+    }
+    for index in 0u64..parsed.query.len() {
+        let key = parsed.query[index].key.clone()
+        let value = parsed.query[index].value.clone()
+        if key == "streamid" {
+            if value.len() > SRT_MAX_STREAM_ID_BYTES {
+                fail .InvalidUrl
+            }
+            out.stream_id = value
+        } else if key == "latency" {
+            out.latency_ms = parse_bounded(value, SRT_MIN_LATENCY_MS, SRT_MAX_LATENCY_MS)?
+        } else if key == "passphrase" {
+            if !value.is_empty() {
+                if value.len() < 10u64 || value.len() > 79u64 {
+                    fail .InvalidCredential
+                }
+                out.passphrase = .Some(value)
+            }
+        } else if key == "pbkeylen" {
+            let length = parse_bounded(value, 0u64, 32u64)?
+            if length != 0u64 && length != 16u64 && length != 24u64 && length != 32u64 {
+                fail .InvalidUrl
+            }
+            out.key_bytes = length
+        } else if key == "mode" {
+            if value == "caller" {
+                out.mode = SrtMode.Caller
+            } else if value == "listener" {
+                out.mode = SrtMode.Listener
+            } else {
+                fail .InvalidUrl
+            }
+        } else {
+            fail .InvalidUrl
+        }
+    }
+    out
+}
+
+pub struct SrtData {
+    pub sequence: u32
+    pub message: u32
+    pub retransmitted: bool
+    pub timestamp: u32
+    pub destination: u32
+    pub payload: Vec<u8>
+}
+
+pub struct SrtControl {
+    pub kind: u16
+    pub info: u32
+    pub timestamp: u32
+    pub destination: u32
+    pub body: Vec<u8>
+}
+
+pub enum SrtPacket {
+    Data(SrtData),
+    Control(SrtControl),
+}
+
+pub struct SrtExtension {
+    pub kind: u16
+    pub body: Vec<u8>
+}
+
+pub struct SrtHandshake {
+    pub version: u32
+    pub encryption: u16
+    pub extension_field: u16
+    pub initial_sequence: u32
+    pub mtu: u32
+    pub flow_window: u32
+    pub kind: u32
+    pub socket_id: u32
+    pub cookie: u32
+    pub extensions: Vec<SrtExtension>
+}
+
+priv fn read_u32(data: [u8], at: u64) -> u32 {
+    (data[at].to_u32() << 24u32) | (data[at + 1u64].to_u32() << 16u32) | (data[at + 2u64].to_u32() << 8u32) | data[at + 3u64].to_u32()
+}
+
+priv fn read_u16(data: [u8], at: u64) -> u16 {
+    (data[at].to_u16() << 8u16) | data[at + 1u64].to_u16()
+}
+
+priv fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn SrtPacket.decode(datagram: [u8]) -> SrtPacket fails { NetError } {
+    if datagram.len() < SRT_HEADER_BYTES {
+        fail .ProtocolViolation
+    }
+    let first = read_u32(datagram, 0u64)
+    let second = read_u32(datagram, 4u64)
+    let timestamp = read_u32(datagram, 8u64)
+    let destination = read_u32(datagram, 12u64)
+    let body = copy_bytes(datagram[SRT_HEADER_BYTES..datagram.len()])
+    if first & 0x8000_0000u32 != 0u32 {
+        return SrtPacket.Control(SrtControl {
+            kind: ((first >> 16u32) & 0x7FFFu32).to_u16(),
+            info: second,
+            timestamp,
+            destination,
+            body,
+        })
+    }
+    SrtPacket.Data(SrtData {
+        sequence: first,
+        message: second & SRT_MESSAGE_MASK,
+        retransmitted: second & SRT_RETRANSMIT_FLAG != 0u32,
+        timestamp,
+        destination,
+        payload: body,
+    })
+}
+
+pub fn SrtData.encode(packet: SrtData) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(SRT_HEADER_BYTES + packet.payload.len())
+    let flags = SRT_SINGLE_PACKET_IN_ORDER | (if packet.retransmitted { SRT_RETRANSMIT_FLAG } else { 0u32 })
+    out.push_u32_be(packet.sequence & SRT_SEQUENCE_MASK)
+    out.push_u32_be(flags | (packet.message & SRT_MESSAGE_MASK))
+    out.push_u32_be(packet.timestamp)
+    out.push_u32_be(packet.destination)
+    out.push_bytes(packet.payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn SrtControl.encode(packet: SrtControl) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(SRT_HEADER_BYTES + packet.body.len())
+    out.push_u32_be(0x8000_0000u32 | (packet.kind.to_u32() << 16u32))
+    out.push_u32_be(packet.info)
+    out.push_u32_be(packet.timestamp)
+    out.push_u32_be(packet.destination)
+    out.push_bytes(packet.body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn SrtHandshake.decode(body: [u8]) -> SrtHandshake fails { NetError } {
+    if body.len() < SRT_HANDSHAKE_BYTES {
+        fail .ProtocolViolation
+    }
+    let extensions: Vec<SrtExtension> = []
+    let at = SRT_HANDSHAKE_BYTES
+    while at + 4u64 <= body.len() {
+        let kind = read_u16(body, at)
+        let length = read_u16(body, at + 2u64).to_u64() * 4u64
+        at += 4u64
+        if length > body.len() - at || extensions.len() >= SRT_MAX_EXTENSIONS {
+            fail .ProtocolViolation
+        }
+        extensions.push(SrtExtension { kind, body: copy_bytes(body[at..at + length]) })
+        at += length
+    }
+    SrtHandshake {
+        version: read_u32(body, 0u64),
+        encryption: read_u16(body, 4u64),
+        extension_field: read_u16(body, 6u64),
+        initial_sequence: read_u32(body, 8u64),
+        mtu: read_u32(body, 12u64),
+        flow_window: read_u32(body, 16u64),
+        kind: read_u32(body, 20u64),
+        socket_id: read_u32(body, 24u64),
+        cookie: read_u32(body, 28u64),
+        extensions,
+    }
+}
+
+pub fn SrtHandshake.encode(handshake: SrtHandshake) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(SRT_HANDSHAKE_BYTES)
+    out.push_u32_be(handshake.version)
+    out.push_u16_be(handshake.encryption)
+    out.push_u16_be(handshake.extension_field)
+    out.push_u32_be(handshake.initial_sequence)
+    out.push_u32_be(handshake.mtu)
+    out.push_u32_be(handshake.flow_window)
+    out.push_u32_be(handshake.kind)
+    out.push_u32_be(handshake.socket_id)
+    out.push_u32_be(handshake.cookie)
+    for _ in 0u64..4u64 {
+        out.push_u32_be(0u32)
+    }
+    for index in 0u64..handshake.extensions.len() {
+        out.push_u16_be(handshake.extensions[index].kind)
+        out.push_u16_be((handshake.extensions[index].body.len() / 4u64).to_u16())
+        out.push_bytes(handshake.extensions[index].body.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_stream_id(stream_id: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(stream_id.len() + 3u64)
+    let at: u64 = 0u64
+    while at < stream_id.len() {
+        for reverse in 0u64..4u64 {
+            let index = at + 3u64 - reverse
+            out.push_byte(if index < stream_id.len() { stream_id.byte(index) } else { 0u8 })
+        }
+        at += 4u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_stream_id(body: [u8]) -> str fails { NetError } {
+    if body.len() > SRT_MAX_STREAM_ID_BYTES {
+        fail .ProtocolViolation
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let at: u64 = 0u64
+    while at + 4u64 <= body.len() {
+        for reverse in 0u64..4u64 {
+            let byte = body[at + 3u64 - reverse]
+            if byte != 0u8 {
+                if byte < 0x20u8 || byte == 0x7Fu8 {
+                    fail .ProtocolViolation
+                }
+                out.push_byte(byte)
+            }
+        }
+        at += 4u64
+    }
+    let decoded = try out.to_str()
+    let .Ok(value) = decoded else { fail .ProtocolViolation }
+    value.clone()
+}
+
+priv fn latency_extension(kind: u16, receive_ms: u64, send_ms: u64) -> SrtExtension {
+    let body = std.bytes.Bytes.with_capacity(12u64)
+    body.push_u32_be(SRT_VERSION)
+    body.push_u32_be(SRT_FLAGS)
+    body.push_u32_be((receive_ms.to_u32() << 16u32) | send_ms.to_u32())
+    SrtExtension { kind, body: std.bytes.Bytes.into_vec(move body) }
+}
+
+@derive(Copy)
+priv struct SrtLatency {
+    receive_ms: u64
+    send_ms: u64
+}
+
+priv fn find_latency(handshake: SrtHandshake, kind: u16) -> Option<SrtLatency> {
+    for index in 0u64..handshake.extensions.len() {
+        if handshake.extensions[index].kind == kind && handshake.extensions[index].body.len() >= 12u64 {
+            let word = read_u32(handshake.extensions[index].body.view_of(), 8u64)
+            return .Some(SrtLatency {
+                receive_ms: (word >> 16u32).to_u64(),
+                send_ms: (word & 0xFFFFu32).to_u64(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn sequence_add(sequence: u32, count: u32) -> u32 {
+    std.u32.wrapping_add(sequence, count) & SRT_SEQUENCE_MASK
+}
+
+priv fn sequence_offset(from: u32, to: u32) -> u32 {
+    std.u32.wrapping_sub(to, from) & SRT_SEQUENCE_MASK
+}
+
+priv struct SrtStored {
+    sequence: u32
+    datagram: Vec<u8>
+}
+
+pub struct SrtSendBuffer {
+    priv slots: Vec<Option<SrtStored>>
+    priv first: u32
+    priv next: u32
+}
+
+pub fn SrtSendBuffer.new(initial_sequence: u32) -> SrtSendBuffer {
+    let slots: Vec<Option<SrtStored>> = Vec.with_capacity(SRT_SEND_CAPACITY)
+    for _ in 0u64..SRT_SEND_CAPACITY {
+        slots.push(Option<SrtStored>.None)
+    }
+    let start = initial_sequence & SRT_SEQUENCE_MASK
+    SrtSendBuffer { slots, first: start, next: start }
+}
+
+priv fn slot_of(sequence: u32) -> u64 {
+    sequence.to_u64() % SRT_SEND_CAPACITY
+}
+
+pub fn SrtSendBuffer.next_sequence(buffer: SrtSendBuffer) -> u32 {
+    buffer.next
+}
+
+pub fn SrtSendBuffer.first_sequence(buffer: SrtSendBuffer) -> u32 {
+    buffer.first
+}
+
+pub fn SrtSendBuffer.pending(buffer: SrtSendBuffer) -> u64 {
+    sequence_offset(buffer.first, buffer.next).to_u64()
+}
+
+pub fn SrtSendBuffer.push(mut buffer: SrtSendBuffer, move datagram: Vec<u8>) {
+    let sequence = buffer.next
+    buffer.slots[slot_of(sequence)] = .Some(SrtStored { sequence, datagram })
+    buffer.next = sequence_add(sequence, 1u32)
+    if buffer.pending() > SRT_SEND_CAPACITY {
+        buffer.first = sequence_add(buffer.first, 1u32)
+    }
+}
+
+pub fn SrtSendBuffer.fetch(buffer: SrtSendBuffer, sequence: u32) -> Option<Vec<u8>> {
+    if sequence_offset(buffer.first, sequence).to_u64() >= buffer.pending() {
+        return .None
+    }
+    match buffer.slots[slot_of(sequence)] {
+        .Some(stored) => if stored.sequence == sequence { .Some(copy_bytes(stored.datagram.view_of())) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn SrtSendBuffer.acknowledge(mut buffer: SrtSendBuffer, sequence: u32) -> bool {
+    let advance = sequence_offset(buffer.first, sequence).to_u64()
+    if advance == 0u64 || advance > buffer.pending() {
+        return false
+    }
+    while buffer.first != sequence {
+        buffer.slots[slot_of(buffer.first)] = .None
+        buffer.first = sequence_add(buffer.first, 1u32)
+    }
+    true
+}
+
+@derive(Copy)
+priv struct AckRecord {
+    number: u32 = 0u32
+    sent_us: u64 = 0u64
+}
+
+@derive(Copy)
+pub struct SrtStats {
+    pub sent: u64
+    pub retransmitted: u64
+    pub received: u64
+    pub lost_reported: u64
+    pub dropped: u64
+    pub rtt_us: u64
+}
+
+priv struct SrtLink {
+    local_id: u32
+    peer_id: u32
+    epoch_us: u64
+    latency_us: u64
+    send: SrtSendBuffer
+    message: u32
+    rtt_us: u64
+    rtt_variance_us: u64
+    progress_us: u64
+    probe_us: u64
+    receive_next: u32
+    receive_edge: u32
+    reorder: Map<u32, Vec<u8>>
+    delivered: Vec<Vec<u8>>
+    ack_number: u32
+    acknowledged: u32
+    ack_sent_us: u64
+    ack_owed: bool
+    ack_history: Vec<AckRecord>
+    gap_since_us: Option<u64>
+    loss_report_us: u64
+    last_sent_us: u64
+    last_received_us: u64
+    sent: u64
+    retransmitted: u64
+    received: u64
+    lost_reported: u64
+    dropped: u64
+}
+
+priv fn link_new(local_id: u32, initial_sequence: u32, latency_ms: u64) -> SrtLink {
+    let history: Vec<AckRecord> = []
+    for _ in 0u64..ACK_HISTORY {
+        history.push(AckRecord {})
+    }
+    let start = initial_sequence & SRT_SEQUENCE_MASK
+    SrtLink {
+        local_id,
+        peer_id: 0u32,
+        epoch_us: 0u64,
+        latency_us: latency_ms * 1_000u64,
+        send: SrtSendBuffer.new(start),
+        message: 1u32,
+        rtt_us: INITIAL_RTT_US,
+        rtt_variance_us: INITIAL_RTT_VARIANCE_US,
+        progress_us: 0u64,
+        probe_us: 0u64,
+        receive_next: start,
+        receive_edge: start,
+        reorder: Map.new(),
+        delivered: [],
+        ack_number: 0u32,
+        acknowledged: start,
+        ack_sent_us: 0u64,
+        ack_owed: false,
+        ack_history: history,
+        gap_since_us: Option<u64>.None,
+        loss_report_us: 0u64,
+        last_sent_us: 0u64,
+        last_received_us: 0u64,
+        sent: 0u64,
+        retransmitted: 0u64,
+        received: 0u64,
+        lost_reported: 0u64,
+        dropped: 0u64,
+    }
+}
+
+priv fn link_restart(mut link: SrtLink, initial_sequence: u32) {
+    let start = initial_sequence & SRT_SEQUENCE_MASK
+    link.send = SrtSendBuffer.new(start)
+    link.receive_next = start
+    link.receive_edge = start
+    link.acknowledged = start
+}
+
+priv fn link_timestamp(link: SrtLink, now_us: u64) -> u32 {
+    (std.u64.saturating_sub(now_us, link.epoch_us) & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn control_datagram(mut link: SrtLink, kind: u16, info: u32, move body: Vec<u8>, now_us: u64) -> Vec<u8> {
+    link.last_sent_us = now_us
+    let packet = SrtControl { kind, info, timestamp: link_timestamp(link, now_us), destination: link.peer_id, body }
+    packet.encode()
+}
+
+priv fn zero_word() -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(4u64)
+    body.push_u32_be(0u32)
+    std.bytes.Bytes.into_vec(move body)
+}
+
+priv fn link_send(mut link: SrtLink, payload: [u8], now_us: u64) -> Vec<u8> fails { NetError } {
+    if payload.is_empty() || payload.len() > SRT_PAYLOAD_BYTES {
+        fail .ProtocolViolation
+    }
+    let packet = SrtData {
+        sequence: link.send.next_sequence(),
+        message: link.message,
+        retransmitted: false,
+        timestamp: link_timestamp(link, now_us),
+        destination: link.peer_id,
+        payload: copy_bytes(payload),
+    }
+    let datagram = packet.encode()
+    if link.send.pending() == 0u64 {
+        link.progress_us = now_us
+    }
+    link.send.push(copy_bytes(datagram.view_of()))
+    link.message = if link.message >= SRT_MESSAGE_MASK { 1u32 } else { link.message + 1u32 }
+    link.sent += 1u64
+    link.last_sent_us = now_us
+    datagram
+}
+
+priv fn link_retransmit(mut link: SrtLink, sequence: u32, now_us: u64, mut replies: Vec<Vec<u8>>) -> bool {
+    let .Some(datagram) = link.send.fetch(sequence) else {
+        return false
+    }
+    let marked = datagram.clone()
+    marked[4u64] = marked[4u64] | 0x04u8
+    replies.push(marked)
+    link.retransmitted += 1u64
+    link.last_sent_us = now_us
+    true
+}
+
+priv fn link_drop_request(mut link: SrtLink, first: u32, last: u32, now_us: u64, mut replies: Vec<Vec<u8>>) {
+    let body = std.bytes.Bytes.with_capacity(8u64)
+    body.push_u32_be(first)
+    body.push_u32_be(last)
+    replies.push(control_datagram(mut link, SRT_CONTROL_DROP_REQUEST, 0u32, std.bytes.Bytes.into_vec(move body), now_us))
+}
+
+priv fn link_resend_range(mut link: SrtLink, from: u32, to: u32, mut budget: u64, now_us: u64, mut replies: Vec<Vec<u8>>) {
+    if sequence_offset(from, to) >= SRT_SEQUENCE_HALF {
+        return
+    }
+    let first = link.send.first_sequence()
+    let start = from
+    let behind = sequence_offset(start, first)
+    if behind != 0u32 && behind < SRT_SEQUENCE_HALF {
+        let gone = if sequence_offset(start, to) < behind { to } else { sequence_add(start, behind - 1u32) }
+        link_drop_request(mut link, start, gone, now_us, mut replies)
+        if gone == to {
+            return
+        }
+        start = first
+    }
+    let at = start
+    while budget > 0u64 {
+        if sequence_offset(first, at).to_u64() >= link.send.pending() {
+            break
+        }
+        if link_retransmit(mut link, at, now_us, mut replies) {
+            budget -= 1u64
+        }
+        if at == to {
+            break
+        }
+        at = sequence_add(at, 1u32)
+    }
+}
+
+priv fn link_on_nak(mut link: SrtLink, body: [u8], now_us: u64, mut replies: Vec<Vec<u8>>) {
+    let budget = MAX_RETRANSMITS_PER_NAK
+    let at: u64 = 0u64
+    while at + 4u64 <= body.len() && budget > 0u64 {
+        let word = read_u32(body, at)
+        at += 4u64
+        let from = word & SRT_SEQUENCE_MASK
+        let to = from
+        if word & 0x8000_0000u32 != 0u32 {
+            if at + 4u64 > body.len() {
+                break
+            }
+            to = read_u32(body, at) & SRT_SEQUENCE_MASK
+            at += 4u64
+        }
+        link_resend_range(mut link, from, to, mut budget, now_us, mut replies)
+    }
+}
+
+priv fn smooth_rtt(mut link: SrtLink, sample_us: u64) {
+    let sample = std.num.min(sample_us, MAX_RTT_US)
+    let deviation = if sample > link.rtt_us { sample - link.rtt_us } else { link.rtt_us - sample }
+    link.rtt_variance_us = (link.rtt_variance_us * 3u64 + deviation) / 4u64
+    link.rtt_us = (link.rtt_us * 7u64 + sample) / 8u64
+}
+
+priv fn link_on_ack(mut link: SrtLink, number: u32, body: [u8], now_us: u64, mut replies: Vec<Vec<u8>>) {
+    if body.len() < 4u64 {
+        return
+    }
+    if link.send.acknowledge(read_u32(body, 0u64) & SRT_SEQUENCE_MASK) {
+        link.progress_us = now_us
+    }
+    if body.len() >= 12u64 {
+        link.rtt_us = std.num.min(read_u32(body, 4u64).to_u64(), MAX_RTT_US)
+        link.rtt_variance_us = std.num.min(read_u32(body, 8u64).to_u64(), MAX_RTT_US)
+    }
+    if number != 0u32 {
+        replies.push(control_datagram(mut link, SRT_CONTROL_ACKACK, number, zero_word(), now_us))
+    }
+}
+
+priv fn link_on_ackack(mut link: SrtLink, number: u32, now_us: u64) {
+    let record = link.ack_history[number.to_u64() % ACK_HISTORY]
+    if number != 0u32 && record.number == number {
+        smooth_rtt(mut link, std.u64.saturating_sub(now_us, record.sent_us))
+    }
+}
+
+priv fn link_loss_report(mut link: SrtLink, from: u32, to: u32, mut body: std.bytes.Bytes) {
+    if from == to {
+        body.push_u32_be(from)
+    } else {
+        body.push_u32_be(0x8000_0000u32 | from)
+        body.push_u32_be(to)
+    }
+    link.lost_reported += sequence_offset(from, to).to_u64() + 1u64
+}
+
+priv fn link_report_missing(mut link: SrtLink, now_us: u64, mut replies: Vec<Vec<u8>>) {
+    let body = std.bytes.Bytes.new()
+    let span = sequence_offset(link.receive_next, link.receive_edge)
+    let offset: u32 = 0u32
+    while offset < span && body.len() + 8u64 <= MAX_LOSS_REPORT_BYTES {
+        if link.reorder.contains(sequence_add(link.receive_next, offset)) {
+            offset += 1u32
+            continue
+        }
+        let end = offset
+        while end + 1u32 < span && !link.reorder.contains(sequence_add(link.receive_next, end + 1u32)) {
+            end += 1u32
+        }
+        link_loss_report(mut link, sequence_add(link.receive_next, offset), sequence_add(link.receive_next, end), mut body)
+        offset = end + 1u32
+    }
+    if body.is_empty() {
+        return
+    }
+    link.loss_report_us = now_us
+    replies.push(control_datagram(mut link, SRT_CONTROL_NAK, 0u32, std.bytes.Bytes.into_vec(move body), now_us))
+}
+
+priv fn link_drain(mut link: SrtLink) {
+    let advanced = false
+    while link.reorder.contains(link.receive_next) {
+        if link.reorder.remove(link.receive_next) is .Some(payload) {
+            if link.delivered.len() < SRT_FLOW_WINDOW.to_u64() {
+                link.delivered.push(payload.clone())
+            } else {
+                link.dropped += 1u64
+            }
+        }
+        link.receive_next = sequence_add(link.receive_next, 1u32)
+        advanced = true
+    }
+    if advanced {
+        link.gap_since_us = .None
+    }
+}
+
+priv fn link_on_data(mut link: SrtLink, sequence: u32, move payload: Vec<u8>, now_us: u64, mut replies: Vec<Vec<u8>>) {
+    if sequence_offset(link.receive_next, sequence) >= SRT_SEQUENCE_HALF {
+        link.ack_owed = true
+        return
+    }
+    if sequence_offset(link.receive_next, sequence) >= SRT_FLOW_WINDOW {
+        link_resynchronize(mut link, sequence)
+    }
+    let offset = sequence_offset(link.receive_next, sequence)
+    let edge = sequence_offset(link.receive_next, link.receive_edge)
+    if offset >= edge {
+        if offset > edge {
+            let body = std.bytes.Bytes.new()
+            link_loss_report(mut link, link.receive_edge, sequence_add(sequence, SRT_SEQUENCE_MASK), mut body)
+            replies.push(control_datagram(mut link, SRT_CONTROL_NAK, 0u32, std.bytes.Bytes.into_vec(move body), now_us))
+            link.loss_report_us = now_us
+        }
+        link.receive_edge = sequence_add(sequence, 1u32)
+    }
+    if !link.reorder.contains(sequence) {
+        link.reorder.insert(sequence, payload)
+        link.received += 1u64
+    }
+    link_drain(mut link)
+    if link.reorder.len() > 0u64 && link.gap_since_us.is_none() {
+        link.gap_since_us = .Some(now_us)
+    }
+}
+
+priv fn link_skip_to(mut link: SrtLink, sequence: u32) {
+    while link.receive_next != sequence {
+        if !link.reorder.contains(link.receive_next) {
+            link.dropped += 1u64
+            link.receive_next = sequence_add(link.receive_next, 1u32)
+        } else {
+            link_drain(mut link)
+            if sequence_offset(link.receive_next, sequence) >= SRT_SEQUENCE_HALF {
+                break
+            }
+        }
+    }
+    if sequence_offset(link.receive_next, link.receive_edge) >= SRT_SEQUENCE_HALF {
+        link.receive_edge = link.receive_next
+    }
+    link_drain(mut link)
+}
+
+priv fn link_resynchronize(mut link: SrtLink, sequence: u32) {
+    link_skip_to(mut link, sequence_add(link.receive_next, SRT_FLOW_WINDOW))
+    link.dropped += sequence_offset(link.receive_next, sequence).to_u64()
+    link.receive_next = sequence
+    link.receive_edge = sequence
+    link.gap_since_us = .None
+}
+
+priv fn link_on_drop_request(mut link: SrtLink, body: [u8]) {
+    if body.len() < 8u64 {
+        return
+    }
+    let first = read_u32(body, 0u64) & SRT_SEQUENCE_MASK
+    let past = sequence_add(read_u32(body, 4u64) & SRT_SEQUENCE_MASK, 1u32)
+    let starts_behind = sequence_offset(first, link.receive_next) < SRT_SEQUENCE_HALF
+    let reach = sequence_offset(link.receive_next, past)
+    if starts_behind && reach != 0u32 && reach < SRT_FLOW_WINDOW {
+        link_skip_to(mut link, past)
+    }
+}
+
+priv fn link_on_control(mut link: SrtLink, kind: u16, info: u32, body: [u8], now_us: u64, mut replies: Vec<Vec<u8>>) -> bool {
+    if kind == SRT_CONTROL_ACK {
+        link_on_ack(mut link, info, body, now_us, mut replies)
+    } else if kind == SRT_CONTROL_NAK {
+        link_on_nak(mut link, body, now_us, mut replies)
+    } else if kind == SRT_CONTROL_ACKACK {
+        link_on_ackack(mut link, info, now_us)
+    } else if kind == SRT_CONTROL_DROP_REQUEST {
+        link_on_drop_request(mut link, body)
+    } else if kind == SRT_CONTROL_SHUTDOWN {
+        return true
+    }
+    false
+}
+
+priv fn link_acknowledge(mut link: SrtLink, now_us: u64, mut replies: Vec<Vec<u8>>) {
+    let nothing_new = link.acknowledged == link.receive_next && !link.ack_owed
+    if nothing_new || now_us - link.ack_sent_us < ACK_INTERVAL_US {
+        return
+    }
+    link.ack_number = if link.ack_number == std.u32.MAX { 1u32 } else { link.ack_number + 1u32 }
+    link.ack_history[link.ack_number.to_u64() % ACK_HISTORY] = AckRecord { number: link.ack_number, sent_us: now_us }
+    link.acknowledged = link.receive_next
+    link.ack_sent_us = now_us
+    link.ack_owed = false
+    let body = std.bytes.Bytes.with_capacity(28u64)
+    body.push_u32_be(link.receive_next)
+    body.push_u32_be(link.rtt_us.to_u32())
+    body.push_u32_be(link.rtt_variance_us.to_u32())
+    body.push_u32_be(SRT_FLOW_WINDOW - std.num.min(link.reorder.len().to_u32(), SRT_FLOW_WINDOW - 2u32))
+    body.push_u32_be(0u32)
+    body.push_u32_be(0u32)
+    body.push_u32_be(0u32)
+    replies.push(control_datagram(mut link, SRT_CONTROL_ACK, link.ack_number, std.bytes.Bytes.into_vec(move body), now_us))
+}
+
+priv fn link_tick(mut link: SrtLink, now_us: u64, mut replies: Vec<Vec<u8>>) fails { NetError } {
+    if now_us - link.last_received_us > PEER_IDLE_TIMEOUT_US {
+        fail .TimedOut
+    }
+    if link.gap_since_us is .Some(since) {
+        if now_us - since > link.latency_us && link.reorder.len() > 0u64 {
+            let ahead = link.receive_next
+            while !link.reorder.contains(ahead) && ahead != link.receive_edge {
+                ahead = sequence_add(ahead, 1u32)
+            }
+            link_skip_to(mut link, ahead)
+        }
+    }
+    link_acknowledge(mut link, now_us, mut replies)
+    let report_interval = std.num.max(link.rtt_us + 4u64 * link.rtt_variance_us, MIN_LOSS_REPORT_INTERVAL_US)
+    if link.receive_next != link.receive_edge && now_us - link.loss_report_us >= report_interval {
+        link_report_missing(mut link, now_us, mut replies)
+    }
+    let probe_interval = std.num.max(link.rtt_us + 4u64 * link.rtt_variance_us + 2u64 * ACK_INTERVAL_US, MIN_PROBE_INTERVAL_US)
+    if link.send.pending() > 0u64 && now_us - link.progress_us > probe_interval && now_us - link.probe_us > probe_interval {
+        link.probe_us = now_us
+        let newest = sequence_add(link.send.next_sequence(), SRT_SEQUENCE_MASK)
+        let _ = link_retransmit(mut link, newest, now_us, mut replies)
+    }
+    if now_us - link.last_sent_us >= KEEPALIVE_INTERVAL_US {
+        replies.push(control_datagram(mut link, SRT_CONTROL_KEEPALIVE, 0u32, zero_word(), now_us))
+    }
+}
+
+priv fn link_stats(link: SrtLink) -> SrtStats {
+    SrtStats {
+        sent: link.sent,
+        retransmitted: link.retransmitted,
+        received: link.received,
+        lost_reported: link.lost_reported,
+        dropped: link.dropped,
+        rtt_us: link.rtt_us,
+    }
+}
+
+priv fn link_take_payloads(mut link: SrtLink) -> Vec<Vec<u8>> {
+    let empty: Vec<Vec<u8>> = []
+    std.mem.replace(mut link.delivered, move empty)
+}
+
+@derive(Copy, Eq, Show)
+pub enum SrtPhase {
+    Idle,
+    Inducting,
+    Concluding,
+    Connected,
+    Closed,
+    Failed,
+}
+
+pub struct SrtCaller {
+    priv phase: SrtPhase
+    priv link: SrtLink
+    priv stream_id: str
+    priv latency_ms: u64
+    priv initial_sequence: u32
+    priv cookie: u32
+    priv started_us: u64
+    priv resent_us: u64
+}
+
+priv fn require_plaintext(url: SrtUrl) fails { NetError } {
+    if url.passphrase.is_some() || url.key_bytes != 0u64 {
+        fail .InvalidCredential
+    }
+}
+
+pub fn SrtCaller.new(url: SrtUrl, socket_id: u32, initial_sequence: u32) -> SrtCaller fails { NetError } {
+    require_plaintext(url)?
+    SrtCaller {
+        phase: .Idle,
+        link: link_new(socket_id, initial_sequence, url.latency_ms),
+        stream_id: url.stream_id.clone(),
+        latency_ms: url.latency_ms,
+        initial_sequence: initial_sequence & SRT_SEQUENCE_MASK,
+        cookie: 0u32,
+        started_us: 0u64,
+        resent_us: 0u64,
+    }
+}
+
+priv fn handshake_datagram(mut link: SrtLink, handshake: SrtHandshake, now_us: u64) -> Vec<u8> {
+    control_datagram(mut link, SRT_CONTROL_HANDSHAKE, 0u32, handshake.encode(), now_us)
+}
+
+priv fn caller_request(mut caller: SrtCaller, now_us: u64) -> Vec<u8> {
+    let extensions: Vec<SrtExtension> = []
+    let inducting = caller.phase == .Inducting
+    let extension_field = SRT_LEGACY_DATAGRAM
+    if !inducting {
+        extension_field = SRT_EXTENSION_FIELD_HSREQ
+        extensions.push(latency_extension(SRT_EXTENSION_HSREQ, caller.latency_ms, caller.latency_ms))
+        if !caller.stream_id.is_empty() {
+            extension_field = extension_field | SRT_EXTENSION_FIELD_CONFIG
+            extensions.push(SrtExtension { kind: SRT_EXTENSION_STREAM_ID, body: encode_stream_id(caller.stream_id) })
+        }
+    }
+    caller.resent_us = now_us
+    let handshake = SrtHandshake {
+        version: if inducting { SRT_INDUCTION_VERSION } else { SRT_HANDSHAKE_VERSION },
+        encryption: 0u16,
+        extension_field,
+        initial_sequence: caller.initial_sequence,
+        mtu: SRT_MTU_BYTES,
+        flow_window: SRT_FLOW_WINDOW,
+        kind: if inducting { SRT_HANDSHAKE_INDUCTION } else { SRT_HANDSHAKE_CONCLUSION },
+        socket_id: caller.link.local_id,
+        cookie: caller.cookie,
+        extensions,
+    }
+    handshake_datagram(mut caller.link, handshake, now_us)
+}
+
+pub fn SrtCaller.start(mut caller: SrtCaller, now_us: u64, mut replies: Vec<Vec<u8>>) fails { NetError } {
+    if caller.phase != .Idle {
+        fail .NotReady
+    }
+    caller.phase = .Inducting
+    caller.link.epoch_us = now_us
+    caller.started_us = now_us
+    caller.link.last_received_us = now_us
+    replies.push(caller_request(mut caller, now_us))
+}
+
+priv fn caller_on_handshake(mut caller: SrtCaller, handshake: SrtHandshake, now_us: u64, mut replies: Vec<Vec<u8>>) fails { NetError } {
+    if handshake.kind >= SRT_REJECTION_BASE && handshake.kind < SRT_REJECTION_LIMIT {
+        caller.phase = .Failed
+        fail .ServerRejected
+    }
+    if caller.phase == .Inducting && handshake.kind == SRT_HANDSHAKE_INDUCTION {
+        if handshake.version != SRT_HANDSHAKE_VERSION || handshake.extension_field != SRT_MAGIC {
+            caller.phase = .Failed
+            fail .ProtocolViolation
+        }
+        caller.cookie = handshake.cookie
+        caller.phase = .Concluding
+        replies.push(caller_request(mut caller, now_us))
+        return
+    }
+    if caller.phase == .Concluding && handshake.kind == SRT_HANDSHAKE_CONCLUSION {
+        let .Some(latency) = find_latency(handshake, SRT_EXTENSION_HSRSP) else {
+            return
+        }
+        caller.link.peer_id = handshake.socket_id
+        caller.link.latency_us = std.num.max(latency.send_ms, caller.latency_ms) * 1_000u64
+        caller.latency_ms = std.num.max(latency.receive_ms, caller.latency_ms)
+        link_restart(mut caller.link, handshake.initial_sequence)
+        caller.phase = .Connected
+    }
+}
+
+pub fn SrtCaller.receive(mut caller: SrtCaller, datagram: [u8], now_us: u64, mut replies: Vec<Vec<u8>>) fails { NetError } {
+    if caller.phase == .Idle || caller.phase == .Closed || caller.phase == .Failed {
+        return
+    }
+    let decoded = try SrtPacket.decode(datagram)
+    let .Ok(packet) = move decoded else { return }
+    match move packet {
+        .Data(data) => {
+            if caller.phase == .Connected && data.destination == caller.link.local_id {
+                caller.link.last_received_us = now_us
+                let sequence = data.sequence
+                link_on_data(mut caller.link, sequence, copy_bytes(data.payload.view_of()), now_us, mut replies)
+            }
+        }
+        .Control(control) => {
+            if control.destination != caller.link.local_id {
+                return
+            }
+            caller.link.last_received_us = now_us
+            if control.kind == SRT_CONTROL_HANDSHAKE {
+                let shake = try SrtHandshake.decode(control.body.view_of())
+                if shake is .Ok(handshake) {
+                    caller_on_handshake(mut caller, handshake, now_us, mut replies)?
+                }
+            } else if caller.phase == .Connected {
+                if link_on_control(mut caller.link, control.kind, control.info, control.body.view_of(), now_us, mut replies) {
+                    caller.phase = .Closed
+                }
+            }
+        }
+    }
+}
+
+pub fn SrtCaller.tick(mut caller: SrtCaller, now_us: u64, mut replies: Vec<Vec<u8>>) fails { NetError } {
+    if caller.phase == .Inducting || caller.phase == .Concluding {
+        if now_us - caller.started_us > CONNECT_TIMEOUT_US {
+            caller.phase = .Failed
+            fail .TimedOut
+        }
+        if now_us - caller.resent_us >= HANDSHAKE_RESEND_US {
+            replies.push(caller_request(mut caller, now_us))
+        }
+    } else if caller.phase == .Connected {
+        let ticked = try link_tick(mut caller.link, now_us, mut replies)
+        if ticked is .Err(error) {
+            caller.phase = .Failed
+            fail error
+        }
+    }
+}
+
+pub fn SrtCaller.send(mut caller: SrtCaller, payload: [u8], now_us: u64) -> Vec<u8> fails { NetError } {
+    if caller.phase != .Connected {
+        fail .NotReady
+    }
+    link_send(mut caller.link, payload, now_us)?
+}
+
+pub fn SrtCaller.close(mut caller: SrtCaller, now_us: u64, mut replies: Vec<Vec<u8>>) {
+    if caller.phase == .Connected {
+        replies.push(control_datagram(mut caller.link, SRT_CONTROL_SHUTDOWN, 0u32, zero_word(), now_us))
+    }
+    caller.phase = .Closed
+}
+
+pub fn SrtCaller.phase(caller: SrtCaller) -> SrtPhase {
+    caller.phase
+}
+
+pub fn SrtCaller.stats(caller: SrtCaller) -> SrtStats {
+    link_stats(caller.link)
+}
+
+pub fn SrtCaller.take_payloads(mut caller: SrtCaller) -> Vec<Vec<u8>> {
+    link_take_payloads(mut caller.link)
+}
+
+pub fn SrtCaller.unacknowledged(caller: SrtCaller) -> u64 {
+    caller.link.send.pending()
+}
+
+pub struct SrtListener {
+    priv phase: SrtPhase
+    priv link: SrtLink
+    priv latency_ms: u64
+    priv cookie_key: std.crypto.SipKey
+    priv stream_id: str
+    priv source: Vec<u8>
+    priv response: Vec<u8>
+}
+
+pub fn SrtListener.new(url: SrtUrl, socket_id: u32, cookie_key: std.crypto.SipKey) -> SrtListener fails { NetError } {
+    require_plaintext(url)?
+    SrtListener {
+        phase: .Idle,
+        link: link_new(socket_id, 0u32, url.latency_ms),
+        latency_ms: url.latency_ms,
+        cookie_key,
+        stream_id: "",
+        source: [],
+        response: [],
+    }
+}
+
+priv fn cookie_for(listener: SrtListener, source: [u8], socket_id: u32) -> u32 {
+    let material = std.bytes.Bytes.with_capacity(source.len() + 4u64)
+    material.push_bytes(source)
+    material.push_u32_be(socket_id)
+    (listener.cookie_key.hash24(material.view_of()) & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn listener_induct(mut listener: SrtListener, source: [u8], request: SrtHandshake, now_us: u64, mut replies: Vec<Vec<u8>>) {
+    let handshake = SrtHandshake {
+        version: SRT_HANDSHAKE_VERSION,
+        encryption: 0u16,
+        extension_field: SRT_MAGIC,
+        initial_sequence: request.initial_sequence,
+        mtu: SRT_MTU_BYTES,
+        flow_window: SRT_FLOW_WINDOW,
+        kind: SRT_HANDSHAKE_INDUCTION,
+        socket_id: request.socket_id,
+        cookie: cookie_for(listener, source, request.socket_id),
+        extensions: [],
+    }
+    listener.link.peer_id = request.socket_id
+    replies.push(handshake_datagram(mut listener.link, handshake, now_us))
+}
+
+priv fn listener_conclude(mut listener: SrtListener, source: [u8], request: SrtHandshake, now_us: u64, mut replies: Vec<Vec<u8>>) fails { NetError } {
+    if request.version != SRT_HANDSHAKE_VERSION || request.cookie != cookie_for(listener, source, request.socket_id) {
+        return
+    }
+    let .Some(wanted) = find_latency(request, SRT_EXTENSION_HSREQ) else {
+        return
+    }
+    let stream_id = ""
+    for index in 0u64..request.extensions.len() {
+        if request.extensions[index].kind == SRT_EXTENSION_STREAM_ID {
+            stream_id = decode_stream_id(request.extensions[index].body.view_of())?
+        }
+    }
+    let receive_ms = std.num.max(wanted.send_ms, listener.latency_ms)
+    let send_ms = std.num.max(wanted.receive_ms, listener.latency_ms)
+    let extensions: Vec<SrtExtension> = []
+    extensions.push(latency_extension(SRT_EXTENSION_HSRSP, receive_ms, send_ms))
+    let handshake = SrtHandshake {
+        version: SRT_HANDSHAKE_VERSION,
+        encryption: 0u16,
+        extension_field: SRT_EXTENSION_FIELD_HSREQ,
+        initial_sequence: request.initial_sequence,
+        mtu: SRT_MTU_BYTES,
+        flow_window: SRT_FLOW_WINDOW,
+        kind: SRT_HANDSHAKE_CONCLUSION,
+        socket_id: listener.link.local_id,
+        cookie: request.cookie,
+        extensions,
+    }
+    listener.link.peer_id = request.socket_id
+    listener.link.latency_us = receive_ms * 1_000u64
+    link_restart(mut listener.link, request.initial_sequence)
+    listener.stream_id = stream_id
+    listener.source = copy_bytes(source)
+    let datagram = handshake_datagram(mut listener.link, handshake, now_us)
+    listener.response = copy_bytes(datagram.view_of())
+    replies.push(datagram)
+    listener.phase = .Connected
+}
+
+priv fn same_bytes_as(left: [u8], right: [u8]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for index in 0u64..left.len() {
+        if left[index] != right[index] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn SrtListener.receive(mut listener: SrtListener, source: [u8], datagram: [u8], now_us: u64, mut replies: Vec<Vec<u8>>) fails { NetError } {
+    if listener.phase == .Closed || listener.phase == .Failed {
+        return
+    }
+    let connected = listener.phase == .Connected
+    if connected && !same_bytes_as(source, listener.source.view_of()) {
+        return
+    }
+    let decoded = try SrtPacket.decode(datagram)
+    let .Ok(packet) = move decoded else { return }
+    if !connected {
+        listener.link.epoch_us = now_us
+    }
+    match move packet {
+        .Data(data) => {
+            if connected && data.destination == listener.link.local_id {
+                listener.link.last_received_us = now_us
+                let sequence = data.sequence
+                link_on_data(mut listener.link, sequence, copy_bytes(data.payload.view_of()), now_us, mut replies)
+            }
+        }
+        .Control(control) => {
+            if control.kind == SRT_CONTROL_HANDSHAKE {
+                let shake = try SrtHandshake.decode(control.body.view_of())
+                let .Ok(handshake) = move shake else { return }
+                listener.link.last_received_us = now_us
+                if handshake.kind == SRT_HANDSHAKE_INDUCTION && !connected {
+                    listener_induct(mut listener, source, handshake, now_us, mut replies)
+                } else if handshake.kind == SRT_HANDSHAKE_CONCLUSION {
+                    if !connected {
+                        listener_conclude(mut listener, source, handshake, now_us, mut replies)?
+                    } else if handshake.socket_id == listener.link.peer_id {
+                        replies.push(copy_bytes(listener.response.view_of()))
+                    }
+                }
+            } else if connected && control.destination == listener.link.local_id {
+                listener.link.last_received_us = now_us
+                if link_on_control(mut listener.link, control.kind, control.info, control.body.view_of(), now_us, mut replies) {
+                    listener.phase = .Closed
+                }
+            }
+        }
+    }
+}
+
+pub fn SrtListener.tick(mut listener: SrtListener, now_us: u64, mut replies: Vec<Vec<u8>>) fails { NetError } {
+    if listener.phase != .Connected {
+        return
+    }
+    let ticked = try link_tick(mut listener.link, now_us, mut replies)
+    if ticked is .Err(error) {
+        listener.phase = .Failed
+        fail error
+    }
+}
+
+pub fn SrtListener.send(mut listener: SrtListener, payload: [u8], now_us: u64) -> Vec<u8> fails { NetError } {
+    if listener.phase != .Connected {
+        fail .NotReady
+    }
+    link_send(mut listener.link, payload, now_us)?
+}
+
+pub fn SrtListener.close(mut listener: SrtListener, now_us: u64, mut replies: Vec<Vec<u8>>) {
+    if listener.phase == .Connected {
+        replies.push(control_datagram(mut listener.link, SRT_CONTROL_SHUTDOWN, 0u32, zero_word(), now_us))
+    }
+    listener.phase = .Closed
+}
+
+pub fn SrtListener.phase(listener: SrtListener) -> SrtPhase {
+    listener.phase
+}
+
+pub fn SrtListener.stats(listener: SrtListener) -> SrtStats {
+    link_stats(listener.link)
+}
+
+pub fn SrtListener.stream_id(listener: SrtListener) -> str {
+    listener.stream_id.clone()
+}
+
+pub fn SrtListener.take_payloads(mut listener: SrtListener) -> Vec<Vec<u8>> {
+    link_take_payloads(mut listener.link)
+}
+
+pub linear struct SrtSocket {
+    priv fd: std.os.Fd
+    priv callers: Vec<SrtCaller>
+    priv listeners: Vec<SrtListener>
+    priv remote: Option<std.sys.SocketAddr>
+    priv inbound: std.bytes.Bytes
+}
+
+priv fn now_micros() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000u64
+}
+
+priv fn family_of(address: std.sys.SocketAddr) -> std.sys.IpFamily {
+    match address {
+        .V4 { .. } => std.sys.IpFamily.V4
+        .V6 { .. } => std.sys.IpFamily.V6
+    }
+}
+
+priv fn wildcard_address(family: std.sys.IpFamily) -> std.sys.SocketAddr fails { NetError } {
+    let text = if family == std.sys.IpFamily.V4 { "0.0.0.0" } else { "::" }
+    let parsed = try std.sys.IpAddr.parse(text)
+    let .Ok(ip) = parsed else { fail .SocketFailed }
+    std.sys.SocketAddr.from_ip(ip, 0u16)
+}
+
+priv fn open_datagram(local: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { NetError } {
+    let opened = try std.sys.Net.socket(family_of(local), std.sys.SockKind.Datagram)
+    let .Ok(fd) = move opened else { fail .SocketFailed }
+    let prepared = try {
+        std.sys.Net.bind(fd, local)?
+        std.sys.Net.set_nonblocking(fd, true)?
+    }
+    if prepared is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        fail .SocketFailed
+    }
+    fd
+}
+
+priv fn send_datagrams(fd: std.os.Fd, address: std.sys.SocketAddr, datagrams: Vec<Vec<u8>>) needs { std.sys.Net } fails { NetError } {
+    for index in 0u64..datagrams.len() {
+        let sent = try std.sys.Net.send_to(fd, address, datagrams[index].view_of())
+        if sent is .Err(error) {
+            if !would_block(error) {
+                fail .SocketFailed
+            }
+        }
+    }
+}
+
+priv fn address_bytes(address: std.sys.SocketAddr) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    match address {
+        .V4 { ip, port } => {
+            out.push_u32_be(ip.addr)
+            out.push_u16_be(port)
+        }
+        .V6 { ip, port, .. } => {
+            out.push_u64_be(ip.hi)
+            out.push_u64_be(ip.lo)
+            out.push_u16_be(port)
+        }
+    }
+    out
+}
+
+pub fn SrtSocket.open(url: SrtUrl) -> SrtSocket needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock } fails { NetError } {
+    let drawn = try std.sys.Random.bytes(24u64)
+    let .Ok(entropy) = drawn else { fail .SocketFailed }
+    let socket_id = (read_u32(entropy.view_of(), 0u64) & 0x3FFF_FFFFu32) | 1u32
+    let initial_sequence = read_u32(entropy.view_of(), 4u64) & SRT_SEQUENCE_MASK
+    let address = resolve_address(url.host, url.port)?
+    if url.mode == SrtMode.Listener {
+        let key: [u8; 16] = [0u8; 16]
+        for index in 0u64..16u64 {
+            key[index] = entropy[8u64 + index]
+        }
+        let listener = SrtListener.new(url, socket_id, std.crypto.SipKey.from_bytes(key))?
+        return SrtSocket {
+            fd: open_datagram(address)?,
+            callers: [],
+            listeners: [listener],
+            remote: Option<std.sys.SocketAddr>.None,
+            inbound: std.bytes.Bytes.new(),
+        }
+    }
+    let caller = SrtCaller.new(url, socket_id, initial_sequence)?
+    let replies: Vec<Vec<u8>> = []
+    caller.start(now_micros(), mut replies)?
+    let local = wildcard_address(family_of(address))?
+    let socket = SrtSocket {
+        fd: open_datagram(local)?,
+        callers: [caller],
+        listeners: [],
+        remote: Option<std.sys.SocketAddr>.Some(address),
+        inbound: std.bytes.Bytes.new(),
+    }
+    let sent = try send_datagrams(socket.fd, address, replies)
+    if sent is .Err(error) {
+        let _announced = socket.close()
+        fail error
+    }
+    socket
+}
+
+pub fn SrtSocket.phase(socket: SrtSocket) -> SrtPhase {
+    if socket.callers.is_empty() { socket.listeners[0u64].phase() } else { socket.callers[0u64].phase() }
+}
+
+pub fn SrtSocket.stats(socket: SrtSocket) -> SrtStats {
+    if socket.callers.is_empty() { socket.listeners[0u64].stats() } else { socket.callers[0u64].stats() }
+}
+
+pub fn SrtSocket.stream_id(socket: SrtSocket) -> str {
+    if socket.callers.is_empty() { socket.listeners[0u64].stream_id() } else { socket.callers[0u64].stream_id.clone() }
+}
+
+pub fn SrtSocket.local_port(socket: SrtSocket) -> u16 needs { std.sys.Net } fails { NetError } {
+    let found = try std.sys.Net.local_port(socket.fd)
+    let .Ok(port) = found else { fail .SocketFailed }
+    port
+}
+
+pub fn SrtSocket.take_payloads(mut socket: SrtSocket) -> Vec<Vec<u8>> {
+    if socket.callers.is_empty() { socket.listeners[0u64].take_payloads() } else { socket.callers[0u64].take_payloads() }
+}
+
+priv fn endpoint_receive(mut socket: SrtSocket, from: std.sys.SocketAddr, now_us: u64, mut replies: Vec<Vec<u8>>) fails { NetError } {
+    if socket.remote is .Some(remote) {
+        if !socket.callers.is_empty() && remote != from {
+            return
+        }
+    }
+    for caller in mut socket.callers {
+        caller.receive(socket.inbound.view_of(), now_us, mut replies)?
+    }
+    for listener in mut socket.listeners {
+        listener.receive(address_bytes(from).view_of(), socket.inbound.view_of(), now_us, mut replies)?
+        if listener.phase() == .Idle || socket.remote.is_none() {
+            socket.remote = .Some(from)
+        }
+    }
+}
+
+priv fn drive_socket(mut socket: SrtSocket) needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    for _ in 0u64..MAX_DATAGRAMS_PER_POLL {
+        socket.inbound.clear()
+        let received = try std.sys.Net.recv_from(socket.fd, mut socket.inbound, DATAGRAM_READ_BYTES)
+        match received {
+            .Ok(info) => {
+                let replies: Vec<Vec<u8>> = []
+                endpoint_receive(mut socket, info.addr, now_micros(), mut replies)?
+                send_datagrams(socket.fd, info.addr, replies)?
+            }
+            .Err(error) => {
+                if would_block(error) {
+                    break
+                }
+            }
+        }
+    }
+    let replies: Vec<Vec<u8>> = []
+    for caller in mut socket.callers {
+        caller.tick(now_micros(), mut replies)?
+    }
+    for listener in mut socket.listeners {
+        listener.tick(now_micros(), mut replies)?
+    }
+    if socket.remote is .Some(remote) {
+        send_datagrams(socket.fd, remote, replies)?
+    }
+}
+
+pub fn SrtSocket.poll_once(mut socket: SrtSocket) -> SrtPhase needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    drive_socket(mut socket)?
+    socket.phase()
+}
+
+pub fn SrtSocket.publish(mut socket: SrtSocket, ts_stream: [u8]) -> u64 needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    let chunked = try ts_datagrams(ts_stream)
+    let .Ok(chunks) = move chunked else { fail .ProtocolViolation }
+    let .Some(remote) = socket.remote else { fail .NotReady }
+    let datagrams: Vec<Vec<u8>> = []
+    for index in 0u64..chunks.len() {
+        for caller in mut socket.callers {
+            datagrams.push(caller.send(chunks[index].view_of(), now_micros())?)
+        }
+        for listener in mut socket.listeners {
+            datagrams.push(listener.send(chunks[index].view_of(), now_micros())?)
+        }
+    }
+    send_datagrams(socket.fd, remote, datagrams)?
+    chunks.len()
+}
+
+pub fn SrtSocket.close(move socket: SrtSocket) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let SrtSocket { fd, callers, listeners, remote, inbound: _ } = move socket
+    let replies: Vec<Vec<u8>> = []
+    for caller in move callers {
+        let closing = caller
+        closing.close(now_micros(), mut replies)
+    }
+    for listener in move listeners {
+        let closing = listener
+        closing.close(now_micros(), mut replies)
+    }
+    let announced = if remote is .Some(address) {
+        let farewell = try send_datagrams(fd, address, replies)
+        farewell.is_ok()
+    } else {
+        false
+    }
+    std.sys.Net.close_quiet(move fd)
+    announced
+}
