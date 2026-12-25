@@ -1,0 +1,1027 @@
+namespace bobs.net;
+
+priv const PATIENCE_NS: u64 = 5_000_000_000u64
+priv const CLIENT_NONCE: str = "dGhlIHNhbXBsZSBub25jZQ=="
+priv const CLIENT_ACCEPT: str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+priv const PASSWORD: str = "porphyry"
+
+priv const TLS_HOST: str = "example.test"
+priv const TLS_LEAF_HEX: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+priv const TLS_ROOT_HEX: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+priv const TLS_KEY_HEX: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+
+priv fn still_waiting(started: u64) -> bool needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(1i64))
+    std.sys.Clock.now() - started < PATIENCE_NS
+}
+
+priv fn contains_bytes(haystack: [u8], needle: [u8]) -> bool {
+    std.bytes.find(haystack, 0u64, haystack.len(), needle) < haystack.len()
+}
+
+priv fn loopback_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    open_listener(0u16)?
+}
+
+priv fn accept_within(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    loop {
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        match move accepted {
+            .Ok(fd) => break fd
+            .Err(error) => {
+                if !still_waiting(started) {
+                    fail error
+                }
+            }
+        }
+    }
+}
+
+priv fn port_of(listener: std.os.Fd) -> u16 needs { std.sys.Net, std.test.Asserts } {
+    let bound: Option<u16> = try std.sys.Net.local_port(listener)
+    assert bound.is_some()
+    bound ?? 0u16
+}
+
+priv fn platform() -> bobs.ctl.Platform {
+    bobs.ctl.Platform { name: "macos", description: "macOS", obs_version: "33.0.0", websocket_version: "5.5.0" }
+}
+
+priv fn studio_state() -> bobs.ctl.State {
+    let scenes: Vec<bobs.ctl.Scene> = []
+    scenes.push(bobs.ctl.Scene { id: bobs.base.SceneId { raw: 1u32 }, uuid: "scene-1", name: "Gameplay", items: [] })
+    scenes.push(bobs.ctl.Scene { id: bobs.base.SceneId { raw: 2u32 }, uuid: "scene-2", name: "Intermission", items: [] })
+    bobs.ctl.State {
+        platform: platform(),
+        stats: bobs.ctl.Stats { cpu_percent: 0.0, memory_megabytes: 0.0, free_disk_megabytes: 0.0, active_fps: 60.0, average_render_ms: 0.0, render_skipped_frames: 0u64, render_total_frames: 0u64, output_skipped_frames: 0u64, output_total_frames: 0u64 },
+        scenes,
+        inputs: [],
+        program: bobs.base.SceneId { raw: 1u32 },
+        preview: bobs.base.SceneId { raw: 1u32 },
+        studio_mode: false,
+        record: bobs.ctl.Output.idle(),
+        record_path: "/tmp/take.mp4",
+        stream: bobs.ctl.Output.idle(),
+        replay_buffer_available: false,
+        replay_buffer_active: false,
+        profiles: bobs.ctl.Catalog { current: "Default", names: ["Default", "Travel"] },
+        collections: bobs.ctl.Catalog { current: "Default", names: ["Default"] },
+    }
+}
+
+priv linear struct SocketClient {
+    fd: Option<std.os.Fd>
+    inbound: std.bytes.Bytes
+    actions: Vec<bobs.ctl.Action>
+}
+
+priv struct ServerFrame {
+    opcode: u8
+    text: str
+    code: u64
+}
+
+priv fn dial_socket(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option<std.os.Timespec>.Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+    let configured = try std.sys.Net.set_nonblocking(fd, true)
+    match configured {
+        .Ok(_) => fd
+        .Err(error) => {
+            std.sys.Net.close_quiet(move fd)
+            fail error
+        }
+    }
+}
+
+priv fn dial_server(port: u16) -> SocketClient needs { std.sys.Net, std.test.Asserts } {
+    let dialed = try dial_socket(port)
+    match move dialed {
+        .Ok(fd) => SocketClient { fd: Option<std.os.Fd>.Some(move fd), inbound: std.bytes.Bytes.new(), actions: [] }
+        .Err(_) => {
+            assert false
+            SocketClient { fd: Option<std.os.Fd>.None, inbound: std.bytes.Bytes.new(), actions: [] }
+        }
+    }
+}
+
+priv fn hang_up(move client: SocketClient) needs { std.sys.Net } {
+    let SocketClient { fd, inbound: _, actions: _ } = move client
+    match move fd {
+        .Some(socket) => std.sys.Net.close_quiet(move socket)
+        .None => ()
+    }
+}
+
+priv fn send_bytes(client: SocketClient, data: [u8]) needs { std.sys.Net, std.test.Asserts } {
+    if client.fd is .Some(socket) {
+        let sent: Option<()> = try std.sys.Net.send(socket, data)
+        assert sent.is_some()
+    }
+}
+
+priv fn drain_socket(mut client: SocketClient) -> bool needs { std.sys.Net } {
+    if client.fd is .Some(socket) {
+        let received = try std.sys.Net.recv_upto(socket, mut client.inbound, 65_536u64)
+        return match received {
+            .Ok(count) => count == 0u64
+            .Err(_) => false
+        }
+    }
+    true
+}
+
+priv fn pump_server(mut server: WsServer, mut state: bobs.ctl.State, mut client: SocketClient) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    for action in move server.poll_once(mut state) {
+        client.actions.push(move action)
+    }
+    drain_socket(mut client)
+}
+
+priv fn upgrade_request(extra: str) -> str {
+    "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: $CLIENT_NONCE\r\nSec-WebSocket-Version: 13\r\n$extra\r\n"
+}
+
+priv fn read_response_head(mut server: WsServer, mut state: bobs.ctl.State, mut client: SocketClient) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let started = std.sys.Clock.now()
+    loop {
+        let _ = pump_server(mut server, mut state, mut client)
+        if find_head_end(client.inbound.view_of()) is .Some(end) {
+            let head = std.text.from_utf8_lossy(client.inbound.view_of()[0u64..end])
+            client.inbound.consume(end + 4u64)
+            break head
+        }
+        if !still_waiting(started) {
+            assert false
+            break ""
+        }
+    }
+}
+
+priv fn next_frame(mut server: WsServer, mut state: bobs.ctl.State, mut client: SocketClient) -> ServerFrame needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let started = std.sys.Clock.now()
+    loop {
+        match move http.ws_decode_frame(client.inbound.view_of(), 1_048_576u64) {
+            .Frame { frame, consumed } => {
+                client.inbound.consume(consumed)
+                assert !frame.masked
+                let code: u64 = 0u64
+                let text: str = ""
+                if frame.opcode == 8u8 && frame.payload.len() >= 2u64 {
+                    code = frame.payload[0u64].to_u64() * 256u64 + frame.payload[1u64].to_u64()
+                } else {
+                    text = std.text.from_utf8_lossy(frame.payload.view_of())
+                }
+                break ServerFrame { opcode: frame.opcode, text, code }
+            }
+            .Incomplete => ()
+            .TooLarge { .. } | .Malformed => {
+                assert false
+            }
+        }
+        let _ = pump_server(mut server, mut state, mut client)
+        if !still_waiting(started) {
+            assert false
+            break ServerFrame { opcode: 255u8, text: "", code: 0u64 }
+        }
+    }
+}
+
+priv fn await_hang_up(mut server: WsServer, mut state: bobs.ctl.State, mut client: SocketClient, remaining: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let started = std.sys.Clock.now()
+    let ended = false
+    loop {
+        if pump_server(mut server, mut state, mut client) {
+            ended = true
+        }
+        if ended && server.client_count() == remaining {
+            break
+        }
+        if !still_waiting(started) {
+            assert false
+            break
+        }
+    }
+}
+
+priv fn send_frame(client: SocketClient, fin: bool, opcode: u8, payload: [u8]) needs { std.sys.Net, std.test.Asserts } {
+    let mask: [u8; 4] = [0x1fu8, 0x2eu8, 0x3du8, 0x4cu8]
+    let frame = http.ws_encode_frame(fin, opcode, payload, Option<[u8; 4]>.Some(mask))
+    send_bytes(client, frame.view_of())
+}
+
+priv fn send_json(client: SocketClient, text: str) needs { std.sys.Net, std.test.Asserts } {
+    send_frame(client, true, 1u8, std.bytes.of_str(text).view_of())
+}
+
+priv fn member(value: std.json.Value, key: str) -> std.json.Value {
+    if value.get_view(key) is .Some(found) {
+        found.to_owned()
+    } else {
+        std.json.Value.Null
+    }
+}
+
+priv fn parsed(message: str) -> std.json.Value needs { std.test.Asserts } {
+    let outcome = try std.json.Value.parse(message)
+    let .Ok(value) = outcome else {
+        assert false
+        return std.json.Value.Null
+    }
+    value.clone()
+}
+
+priv fn open_client(mut server: WsServer, mut state: bobs.ctl.State) -> SocketClient needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let client = dial_server(server.port())
+    send_bytes(client, std.bytes.of_str(upgrade_request("Sec-WebSocket-Protocol: obswebsocket.json\r\n")).view_of())
+    let head = read_response_head(mut server, mut state, mut client)
+    assert head.starts_with("HTTP/1.1 101 ")
+    assert head.contains("Sec-WebSocket-Accept: $CLIENT_ACCEPT")
+    assert head.contains("Sec-WebSocket-Protocol: obswebsocket.json")
+    client
+}
+
+priv fn identify_client(mut server: WsServer, mut state: bobs.ctl.State, mut client: SocketClient, password: str) -> ServerFrame needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let hello = next_frame(mut server, mut state, mut client)
+    let greeting = member(parsed(hello.text), "d")
+    let challenge = member(greeting, "authentication")
+    let salt = member(challenge, "salt").as_str() ?? ""
+    let nonce = member(challenge, "challenge").as_str() ?? ""
+    assert !salt.is_empty() && !nonce.is_empty()
+    let answer = bobs.ctl.authentication_string(password, salt, nonce)
+    send_json(client, "{\"op\":1,\"d\":{\"rpcVersion\":1,\"authentication\":\"$answer\"}}")
+    next_frame(mut server, mut state, mut client)
+}
+
+test "the accept key matches the RFC 6455 example" {
+    assert websocket_accept_key(CLIENT_NONCE) == CLIENT_ACCEPT
+}
+
+test "stream urls split into endpoint, app and security, and reject malformed input" {
+    let plain = RtmpUrl.parse("rtmp://live.example.com/app/")?
+    assert !plain.secure && plain.host == "live.example.com" && plain.port == 1935u16 && plain.app == "app"
+    assert plain.server_url == "rtmp://live.example.com/app"
+    let secure = RtmpUrl.parse("rtmps://[::1]:8443/live/instance")?
+    assert secure.secure && secure.host == "::1" && secure.port == 8443u16 && secure.app == "live/instance"
+    let default_secure = RtmpUrl.parse("rtmps://ingest.example.com/app")?
+    assert default_secure.port == 443u16
+    let rejected: Vec<str> = ["http://host/app", "rtmp://host", "rtmp://host/", "rtmp:///app", "rtmp://host:0/app", "rtmp://host:70000/app", "rtmp://user@host/app", "rtmp://ho st/app", "rtmp://[::1/app"]
+    for url in rejected {
+        let outcome = try RtmpUrl.parse(url)
+        assert outcome.is_err()
+    }
+}
+
+test "websocket clients authenticate, query scenes, switch program and receive the broadcast" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.Some(PASSWORD), WsServerOptions {})?
+        assert server.port() != 0u16
+        let controller = open_client(mut server, mut state)
+        let observer = open_client(mut server, mut state)
+        let identified = identify_client(mut server, mut state, mut controller, PASSWORD)
+        assert member(parsed(identified.text), "op").as_u64() == Option<u64>.Some(2u64)
+        let watching = identify_client(mut server, mut state, mut observer, PASSWORD)
+        assert member(parsed(watching.text), "op").as_u64() == Option<u64>.Some(2u64)
+        assert server.client_count() == 2u64
+
+        send_json(controller, r#"{"op":6,"d":{"requestType":"GetSceneList","requestId":"list"}}"#)
+        let listing = next_frame(mut server, mut state, mut controller)
+        assert listing.text.contains("\"requestId\":\"list\"") && listing.text.contains("Gameplay") && listing.text.contains("Intermission")
+
+        send_json(controller, r#"{"op":6,"d":{"requestType":"SetCurrentProgramScene","requestId":"cut","requestData":{"sceneName":"Intermission"}}}"#)
+        let answer = next_frame(mut server, mut state, mut controller)
+        assert answer.text.contains("\"requestId\":\"cut\"") && answer.text.contains("\"result\":true")
+        let own_event = next_frame(mut server, mut state, mut controller)
+        assert own_event.text.contains("CurrentProgramSceneChanged") && own_event.text.contains("Intermission")
+        let other_event = next_frame(mut server, mut state, mut observer)
+        assert other_event.text.contains("CurrentProgramSceneChanged") && other_event.text.contains("Intermission")
+        assert state.program.raw == 2u32
+        assert controller.actions.len() == 1u64
+
+        server.broadcast(bobs.ctl.Event { kind: "CustomEvent", intent: bobs.ctl.SUBSCRIPTION_GENERAL, data: "{\"eventData\":{}}" })
+        assert next_frame(mut server, mut state, mut observer).text.contains("CustomEvent")
+        assert next_frame(mut server, mut state, mut controller).text.contains("CustomEvent")
+
+        send_json(controller, r#"{"op":6,"d":{"requestType":"SetCurrentProfile","requestId":"profile","requestData":{"profileName":"Travel"}}}"#)
+        assert next_frame(mut server, mut state, mut controller).text.contains("\"result\":true")
+        let changing = next_frame(mut server, mut state, mut observer)
+        assert changing.text.contains("CurrentProfileChanging") && changing.text.contains("Default")
+        let changed = next_frame(mut server, mut state, mut observer)
+        assert changed.text.contains("CurrentProfileChanged") && changed.text.contains("Travel")
+
+        hang_up(move controller)
+        hang_up(move observer)
+        server.close()
+    }
+}
+
+test "websocket control frames, fragments and close codes follow RFC 6455" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions {})?
+        let client = open_client(mut server, mut state)
+        let _ = next_frame(mut server, mut state, mut client)
+        send_json(client, r#"{"op":1,"d":{"rpcVersion":1}}"#)
+        assert next_frame(mut server, mut state, mut client).text.contains("negotiatedRpcVersion")
+
+        let request = r#"{"op":6,"d":{"requestType":"GetVersion","requestId":"split"}}"#
+        send_frame(client, false, 1u8, std.bytes.of_str(request[0u64..10u64].clone()).view_of())
+        send_frame(client, true, 9u8, std.bytes.of_str("beat").view_of())
+        send_frame(client, true, 0u8, std.bytes.of_str(request[10u64..request.len()].clone()).view_of())
+        let pong = next_frame(mut server, mut state, mut client)
+        assert pong.opcode == 10u8 && pong.text == "beat"
+        assert next_frame(mut server, mut state, mut client).text.contains("\"requestId\":\"split\"")
+
+        let normal: [u8; 2] = [0x03u8, 0xe8u8]
+        send_frame(client, true, 8u8, normal)
+        let farewell = next_frame(mut server, mut state, mut client)
+        assert farewell.opcode == 8u8 && farewell.code == 1000u64
+        await_hang_up(mut server, mut state, mut client, 0u64)
+        hang_up(move client)
+        server.close()
+    }
+}
+
+priv fn expect_close(mut server: WsServer, mut state: bobs.ctl.State, mut client: SocketClient, code: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let close = next_frame(mut server, mut state, mut client)
+    assert close.opcode == 8u8
+    assert close.code == code
+    await_hang_up(mut server, mut state, mut client, 0u64)
+}
+
+priv fn greeted_client(mut server: WsServer, mut state: bobs.ctl.State) -> SocketClient needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    let client = open_client(mut server, mut state)
+    let _ = next_frame(mut server, mut state, mut client)
+    client
+}
+
+test "bad credentials, hostile frames and bad upgrades are refused with the right codes" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.Some(PASSWORD), WsServerOptions { max_message_bytes: 256u64 })?
+
+        let intruder = open_client(mut server, mut state)
+        let refusal = identify_client(mut server, mut state, mut intruder, "guess")
+        assert refusal.opcode == 8u8 && refusal.code == 4009u64
+        await_hang_up(mut server, mut state, mut intruder, 0u64)
+        hang_up(move intruder)
+
+        let unmasked = greeted_client(mut server, mut state)
+        let bare = http.ws_encode_frame(true, 1u8, std.bytes.of_str("{}").view_of(), Option<[u8; 4]>.None)
+        send_bytes(unmasked, bare.view_of())
+        expect_close(mut server, mut state, mut unmasked, 1002u64)
+        hang_up(move unmasked)
+
+        let binary = greeted_client(mut server, mut state)
+        send_frame(binary, true, 2u8, std.bytes.of_str("x").view_of())
+        expect_close(mut server, mut state, mut binary, 1003u64)
+        hang_up(move binary)
+
+        let garbled = greeted_client(mut server, mut state)
+        let invalid: [u8; 2] = [0xffu8, 0xfeu8]
+        send_frame(garbled, true, 1u8, invalid)
+        expect_close(mut server, mut state, mut garbled, 1007u64)
+        hang_up(move garbled)
+
+        let shredded = greeted_client(mut server, mut state)
+        send_frame(shredded, false, 1u8, invalid)
+        send_frame(shredded, true, 0u8, invalid)
+        expect_close(mut server, mut state, mut shredded, 1007u64)
+        hang_up(move shredded)
+
+        let flooding = greeted_client(mut server, mut state)
+        let oversized = std.bytes.Bytes.new()
+        for _ in 0u64..400u64 {
+            oversized.push_byte('a')
+        }
+        send_frame(flooding, true, 1u8, oversized.view_of())
+        expect_close(mut server, mut state, mut flooding, 1009u64)
+        hang_up(move flooding)
+
+        let plain = dial_server(server.port())
+        send_bytes(plain, std.bytes.of_str("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").view_of())
+        assert read_response_head(mut server, mut state, mut plain).starts_with("HTTP/1.1 400 ")
+        await_hang_up(mut server, mut state, mut plain, 0u64)
+        hang_up(move plain)
+
+        let msgpack = dial_server(server.port())
+        send_bytes(msgpack, std.bytes.of_str(upgrade_request("Sec-WebSocket-Protocol: obswebsocket.msgpack\r\n")).view_of())
+        assert read_response_head(mut server, mut state, mut msgpack).starts_with("HTTP/1.1 400 ")
+        await_hang_up(mut server, mut state, mut msgpack, 0u64)
+        hang_up(move msgpack)
+        server.close()
+    }
+}
+
+test "a sleeping batch resumes on a later poll and an abrupt disconnect is reaped" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions {})?
+        let client = greeted_client(mut server, mut state)
+        send_json(client, r#"{"op":1,"d":{"rpcVersion":1}}"#)
+        let _ = next_frame(mut server, mut state, mut client)
+        let vanishing = greeted_client(mut server, mut state)
+        send_json(vanishing, r#"{"op":1,"d":{"rpcVersion":1}}"#)
+        let _ = next_frame(mut server, mut state, mut vanishing)
+        hang_up(move vanishing)
+
+        send_json(client, r#"{"op":8,"d":{"requestId":"nap","requests":[{"requestType":"Sleep","requestData":{"sleepMillis":20}},{"requestType":"SetCurrentProgramScene","requestData":{"sceneName":"Intermission"}}]}}"#)
+        let first = next_frame(mut server, mut state, mut client)
+        let second = next_frame(mut server, mut state, mut client)
+        assert first.text.contains("\"requestId\":\"nap\"")
+        assert second.text.contains("CurrentProgramSceneChanged")
+        assert server.client_count() == 1u64
+
+        server.close()
+        let started = std.sys.Clock.now()
+        while !drain_socket(mut client) && still_waiting(started) {}
+        match move http.ws_decode_frame(client.inbound.view_of(), 1_024u64) {
+            .Frame { frame, .. } => {
+                assert frame.opcode == 8u8 && frame.payload[1u64] == 0xe9u8
+            }
+            .Incomplete | .TooLarge { .. } | .Malformed => {
+                assert false
+            }
+        }
+        hang_up(move client)
+    }
+}
+
+priv fn amf_string(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte(2u8)
+    out.push_u16_be(text.len().to_u16())
+    out.push_str(text)
+}
+
+priv fn amf_number(mut out: std.bytes.Bytes, value: f64) {
+    out.push_byte(0u8)
+    out.push_u64_be(std.f64.to_bits(value))
+}
+
+priv fn amf_status(mut out: std.bytes.Bytes, level: str, code: str) {
+    out.push_byte(3u8)
+    out.push_u16_be(5u16)
+    out.push_str("level")
+    amf_string(mut out, level)
+    out.push_u16_be(4u16)
+    out.push_str("code")
+    amf_string(mut out, code)
+    out.push_u16_be(0u16)
+    out.push_byte(9u8)
+}
+
+priv struct MockIngest {
+    raw: std.bytes.Bytes
+    reader: bobs.mux.ChunkReader
+    greeted: bool
+    acknowledged: bool
+    refuse_connect: bool
+    commands: Vec<str>
+    publish_payload: std.bytes.Bytes
+    media: Vec<bobs.mux.RtmpMessage>
+}
+
+priv fn mock_ingest(refuse_connect: bool) -> MockIngest {
+    MockIngest {
+        raw: std.bytes.Bytes.new(),
+        reader: bobs.mux.ChunkReader.new(),
+        greeted: false,
+        acknowledged: false,
+        refuse_connect,
+        commands: [],
+        publish_payload: std.bytes.Bytes.new(),
+        media: [],
+    }
+}
+
+priv fn mock_reply(mut out: std.bytes.Bytes, stream_id: u32, payload: std.bytes.Bytes) fails { bobs.mux.MuxError } {
+    bobs.mux.push_rtmp_message(mut out, 3u32, bobs.mux.RTMP_COMMAND_AMF0, stream_id, 0u32, payload.view_of(), 128u64)?
+}
+
+priv fn mock_command(mut ingest: MockIngest, message: bobs.mux.RtmpMessage, mut out: std.bytes.Bytes) fails { bobs.mux.MuxError } {
+    let command = bobs.mux.parse_server_command(message.payload.view_of())?
+    ingest.commands.push(command.name.clone())
+    let payload = std.bytes.Bytes.new()
+    if command.name == "connect" {
+        amf_string(mut payload, if ingest.refuse_connect { "_error" } else { "_result" })
+        amf_number(mut payload, command.transaction)
+        payload.push_byte(5u8)
+        amf_status(mut payload, if ingest.refuse_connect { "error" } else { "status" }, "NetConnection.Connect")
+        mock_reply(mut out, 0u32, payload)?
+    } else if command.name == "createStream" {
+        amf_string(mut payload, "_result")
+        amf_number(mut payload, command.transaction)
+        payload.push_byte(5u8)
+        amf_number(mut payload, 1.0)
+        mock_reply(mut out, 0u32, payload)?
+    } else if command.name == "publish" {
+        ingest.publish_payload.push_bytes(message.payload.view_of())
+        amf_string(mut payload, "onStatus")
+        amf_number(mut payload, 0.0)
+        payload.push_byte(5u8)
+        amf_status(mut payload, "status", "NetStream.Publish.Start")
+        mock_reply(mut out, 1u32, payload)?
+    }
+}
+
+priv fn mock_consume(mut ingest: MockIngest, incoming: [u8], mut out: std.bytes.Bytes) fails { bobs.mux.MuxError } {
+    let block = bobs.mux.RTMP_HANDSHAKE_BYTES
+    ingest.raw.push_bytes(incoming)
+    if !ingest.greeted {
+        if ingest.raw.len() < 1u64 + block {
+            return
+        }
+        out.push_byte(3u8)
+        for index in 0u64..block {
+            out.push_byte((index % 251u64).to_u8())
+        }
+        out.push_bytes(ingest.raw.view_of()[1u64..1u64 + block])
+        ingest.raw.consume(1u64 + block)
+        ingest.greeted = true
+    }
+    if !ingest.acknowledged {
+        if ingest.raw.len() < block {
+            return
+        }
+        ingest.raw.consume(block)
+        ingest.acknowledged = true
+    }
+    ingest.reader.feed(ingest.raw.view_of())
+    ingest.raw.clear()
+    loop {
+        let next = ingest.reader.next_message()?
+        let .Some(message) = move next else { break }
+        if message.message_type == bobs.mux.RTMP_COMMAND_AMF0 {
+            mock_command(mut ingest, message, mut out)?
+        } else if message.message_type == bobs.mux.RTMP_AUDIO || message.message_type == bobs.mux.RTMP_VIDEO || message.message_type == bobs.mux.RTMP_DATA_AMF0 {
+            ingest.media.push(move message)
+        }
+    }
+}
+
+priv fn exchange_with_publisher(fd: std.os.Fd, mut ingest: MockIngest) needs { std.sys.Net } fails { std.sys.IoError, bobs.mux.MuxError } {
+    let incoming = std.bytes.Bytes.new()
+    let received = try std.sys.Net.recv_upto(fd, mut incoming, 65_536u64)
+    if received is .Err(_) {
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    mock_consume(mut ingest, incoming.view_of(), mut out)?
+    if !out.is_empty() {
+        std.sys.Net.send(fd, out.view_of())?
+    }
+}
+
+priv fn serve_ingest(fd: std.os.Fd, mut ingest: MockIngest) needs { std.sys.Net, std.test.Asserts } {
+    let served: Option<()> = try exchange_with_publisher(fd, mut ingest)
+    assert served.is_some()
+}
+
+priv fn annex_b(units: [[u8; 6]]) -> std.bytes.Bytes {
+    let stream = std.bytes.Bytes.new()
+    for unit in units {
+        stream.push_u32_be(1u32)
+        stream.push_bytes(unit)
+    }
+    stream
+}
+
+priv const SEQUENCE_UNIT: [u8; 6] = [0x67u8, 0x42u8, 0xc0u8, 0x1eu8, 0xdau8, 0x79u8]
+priv const PICTURE_UNIT: [u8; 6] = [0x68u8, 0xceu8, 0x3cu8, 0x80u8, 0x11u8, 0x22u8]
+priv const KEY_SLICE: [u8; 6] = [0x65u8, 0x88u8, 0x84u8, 0x11u8, 0x22u8, 0x33u8]
+priv const DELTA_SLICE: [u8; 6] = [0x41u8, 0x9au8, 0x21u8, 0x6cu8, 0x44u8, 0x55u8]
+priv const AAC_FRAME: [u8; 9] = [0x21u8, 0x00u8, 0x49u8, 0x90u8, 0x02u8, 0x19u8, 0x00u8, 0x23u8, 0x80u8]
+
+priv fn key_frame() -> std.bytes.Bytes {
+    annex_b([SEQUENCE_UNIT, PICTURE_UNIT, KEY_SLICE])
+}
+
+priv fn delta_frame() -> std.bytes.Bytes {
+    annex_b([DELTA_SLICE])
+}
+
+priv fn test_video() -> bobs.mux.VideoConfig {
+    bobs.mux.VideoConfig { width: 64u32, height: 64u32, frame_rate: bobs.base.Rational { num: 30u32, den: 1u32 } }
+}
+
+priv fn open_publisher(url: str, options: PublisherOptions) -> RtmpPublisher needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } fails { NetError } {
+    RtmpPublisher.open(url, "live_key_7", test_video(), Option<bobs.mux.AudioConfig>.Some(bobs.mux.AudioConfig {}), options)?
+}
+
+priv fn close_publisher(move publisher: RtmpPublisher) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.test.Asserts } {
+    let unpublished = publisher.close()
+    assert !unpublished
+}
+
+priv fn drive_publisher(mut publisher: RtmpPublisher, fd: std.os.Fd, mut ingest: MockIngest, goal: PublisherPhase) -> PublisherPhase
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.test.Asserts } {
+    let started = std.sys.Clock.now()
+    loop {
+        let phase = publisher.poll_once()
+        if phase == goal || phase == .Failed {
+            break phase
+        }
+        serve_ingest(fd, mut ingest)
+        if !still_waiting(started) {
+            break phase
+        }
+    }
+}
+
+priv fn collect_media(mut publisher: RtmpPublisher, fd: std.os.Fd, mut ingest: MockIngest, count: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.test.Asserts } {
+    let started = std.sys.Clock.now()
+    while ingest.media.len() < count {
+        let _ = publisher.poll_once()
+        serve_ingest(fd, mut ingest)
+        if !still_waiting(started) {
+            assert false
+            break
+        }
+    }
+}
+
+priv fn assert_delivered(ingest: MockIngest) needs { std.test.Asserts } {
+    assert ingest.commands.len() == 5u64
+    assert ingest.commands[0u64] == "connect" && ingest.commands[3u64] == "createStream" && ingest.commands[4u64] == "publish"
+    assert contains_bytes(ingest.publish_payload.view_of(), std.bytes.of_str("live_key_7").view_of())
+    assert ingest.media.len() == 5u64
+    assert ingest.media[0u64].message_type == bobs.mux.RTMP_DATA_AMF0
+    assert ingest.media[1u64].message_type == bobs.mux.RTMP_VIDEO && ingest.media[1u64].payload.byte(1u64) == 0u8
+    assert ingest.media[2u64].message_type == bobs.mux.RTMP_AUDIO && ingest.media[2u64].payload.byte(1u64) == 0u8
+    assert ingest.media[3u64].message_type == bobs.mux.RTMP_VIDEO && ingest.media[3u64].payload.byte(0u64) == 0x17u8
+    assert contains_bytes(ingest.media[3u64].payload.view_of(), KEY_SLICE)
+    assert ingest.media[4u64].message_type == bobs.mux.RTMP_AUDIO && contains_bytes(ingest.media[4u64].payload.view_of(), AAC_FRAME)
+    for index in 0u64..ingest.media.len() {
+        assert ingest.media[index].stream_id == 1u32
+    }
+}
+
+priv fn deliver_over_tcp(move publisher: RtmpPublisher, move server: std.os.Fd)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.test.Asserts } {
+    defer std.sys.Net.close_quiet(move server)
+    let ingest = mock_ingest(false)
+    assert drive_publisher(mut publisher, server, mut ingest, .Publishing) == .Publishing
+
+    let key = key_frame()
+    assert publisher.publish_video(key.view_of(), 0i64, 0i64) ?? false
+    let voiced: Option<()> = try publisher.publish_audio(AAC_FRAME, 21_333_333i64)
+    assert voiced.is_some()
+    collect_media(mut publisher, server, mut ingest, 5u64)
+    assert_delivered(ingest)
+
+    let stats = publisher.stats()
+    assert stats.connected && stats.packets_sent == 2u64 && stats.dropped_frames == 0u64
+    assert stats.bytes_sent > 2u64 * bobs.mux.RTMP_HANDSHAKE_BYTES && stats.pending_bytes == 0u64
+    assert !publisher.needs_reconnect()
+    assert publisher.close()
+    let started = std.sys.Clock.now()
+    while ingest.commands.len() < 7u64 && still_waiting(started) {
+        serve_ingest(server, mut ingest)
+    }
+    assert ingest.commands.len() == 7u64
+    assert ingest.commands[5u64] == "FCUnpublish" && ingest.commands[6u64] == "deleteStream"
+}
+
+test "rtmp publisher handshakes over loopback tcp, delivers video and audio, then unpublishes" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let publisher = open_publisher("rtmp://127.0.0.1:$port/live", PublisherOptions {})?
+        let early: Option<()> = try publisher.publish_audio(AAC_FRAME, 0i64)
+        assert early.is_none()
+        let accepted = try accept_within(listener)
+        match move accepted {
+            .Ok(server) => deliver_over_tcp(move publisher, move server)
+            .Err(_) => {
+                close_publisher(move publisher)
+                assert false
+            }
+        }
+    }
+}
+
+test "a congested publisher drops frames until the next keyframe and reports a vanished server" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let publisher = open_publisher("rtmp://127.0.0.1:$port/live", PublisherOptions { congestion_limit_bytes: 1u64 })?
+        defer close_publisher(move publisher)
+        let server = accept_within(listener)?
+        let ingest = mock_ingest(false)
+        assert drive_publisher(mut publisher, server, mut ingest, .Publishing) == .Publishing
+        collect_media(mut publisher, server, mut ingest, 0u64)
+
+        let key = key_frame()
+        let delta = delta_frame()
+        let started = std.sys.Clock.now()
+        while publisher.stats().pending_bytes > 0u64 && still_waiting(started) {
+            let _ = publisher.poll_once()
+        }
+        assert publisher.publish_video(key.view_of(), 0i64, 0i64) ?? false
+        assert publisher.stats().congestion == 1.0
+        assert !(publisher.publish_video(delta.view_of(), 33_000_000i64, 33_000_000i64) ?? true)
+        collect_media(mut publisher, server, mut ingest, 4u64)
+        assert !(publisher.publish_video(delta.view_of(), 66_000_000i64, 66_000_000i64) ?? true)
+        assert publisher.publish_video(key.view_of(), 99_000_000i64, 99_000_000i64) ?? false
+        assert publisher.stats().dropped_frames == 2u64
+
+        std.sys.Net.close_quiet(move server)
+        let waited = std.sys.Clock.now()
+        while publisher.poll_once() != .Failed && still_waiting(waited) {}
+        assert publisher.needs_reconnect()
+        let failure = publisher.stats().failure ?? .NotReady
+        assert failure == .PeerClosed || failure == .SocketFailed
+    }
+}
+
+test "a refused connect and a silent server both trigger reconnect" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let refused = open_publisher("rtmp://127.0.0.1:$port/live", PublisherOptions {})?
+        defer close_publisher(move refused)
+        let server = accept_within(listener)?
+        let ingest = mock_ingest(true)
+        assert drive_publisher(mut refused, server, mut ingest, .Publishing) == .Failed
+        assert (refused.stats().failure ?? .NotReady) == .ServerRejected
+        std.sys.Net.close_quiet(move server)
+
+        let ignored = open_publisher("rtmp://127.0.0.1:$port/live", PublisherOptions { connect_timeout_ms: 30u64 })?
+        defer close_publisher(move ignored)
+        let started = std.sys.Clock.now()
+        while ignored.poll_once() != .Failed && still_waiting(started) {}
+        assert (ignored.stats().failure ?? .NotReady) == .TimedOut
+    }
+}
+
+priv linear enum TlsIngestStage {
+    Handshaking { handshake: tls.io.Handshake },
+    Serving { stream: tls.io.Stream },
+}
+
+priv fn ingest_identity() -> tls.TlsServer fails { tls.ServerConfigError } {
+    let raw_key = std.text.from_hex(TLS_KEY_HEX) ?? []
+    let key = tls.ServerKey.ed25519(tls.array32(raw_key.view_of()))
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [std.text.from_hex(TLS_LEAF_HEX) ?? []], key, names: [TLS_HOST] }],
+        fallback: .Some(0),
+    })?
+}
+
+priv fn step_tls_ingest(move stage: TlsIngestStage, mut ingest: MockIngest) -> TlsIngestStage
+    needs { std.sys.Net, std.test.Asserts }
+    fails { tls.Error } {
+    match move stage {
+        .Handshaking { handshake } => match move handshake.advance()? {
+            .Waiting { hs } => TlsIngestStage.Handshaking { handshake: hs }
+            .Open { stream } => TlsIngestStage.Serving { stream }
+        }
+        .Serving { stream } => {
+            let incoming = std.bytes.Bytes.new()
+            let (reading, _) = stream.read(mut incoming)
+            let out = std.bytes.Bytes.new()
+            let consumed: Option<()> = try mock_consume(mut ingest, incoming.view_of(), mut out)
+            assert consumed.is_some()
+            if out.is_empty() {
+                TlsIngestStage.Serving { stream: reading }
+            } else {
+                let (writing, _) = reading.write(out.view_of())
+                TlsIngestStage.Serving { stream: writing }
+            }
+        }
+    }
+}
+
+priv fn close_tls_ingest(move stage: TlsIngestStage) needs { std.sys.Net } {
+    match move stage {
+        .Handshaking { handshake } => handshake.close()
+        .Serving { stream } => stream.close()
+    }
+}
+
+test "rtmps publisher verifies the certificate and publishes over tls" {
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Test, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        std.sys.DnsTable.set(TLS_HOST, ["127.0.0.1"])
+        let root = std.text.from_hex(TLS_ROOT_HEX) ?? []
+        std.sys.TlsRoots.TestControl.set_der([root])
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let publisher = open_publisher("rtmps://$TLS_HOST:$port/live", PublisherOptions {})?
+        defer close_publisher(move publisher)
+        let identity = ingest_identity()?
+        defer identity.close()
+        let accepted = accept_within(listener)?
+        let seed: [u8; 32] = [7u8; 32]
+        let handshake = tls.io.Handshake.server_manual(identity, move accepted, seed)
+        let ingest = mock_ingest(false)
+        let started = std.sys.Clock.now()
+        let sent = false
+        let stage = TlsIngestStage.Handshaking { handshake }
+        loop (current: TlsIngestStage = stage) {
+            if publisher.poll_once() == .Publishing && !sent {
+                let key = key_frame()
+                assert publisher.publish_video(key.view_of(), 0i64, 0i64) ?? false
+                let voiced: Option<()> = try publisher.publish_audio(AAC_FRAME, 21_333_333i64)
+                assert voiced.is_some()
+                sent = true
+            }
+            if ingest.media.len() >= 5u64 || publisher.needs_reconnect() || !still_waiting(started) {
+                close_tls_ingest(move current)
+                break
+            }
+            let stepped: Option<TlsIngestStage> = try step_tls_ingest(move current, mut ingest)
+            match move stepped {
+                .Some(next) => continue(move next)
+                .None => {
+                    assert false
+                    break
+                }
+            }
+        }
+        assert sent
+        assert_delivered(ingest)
+    }
+}
+
+test "rtmps publisher refuses a server whose certificate is not trusted" {
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Test, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("impostor.test", ["127.0.0.1"])
+        let root = std.text.from_hex(TLS_ROOT_HEX) ?? []
+        std.sys.TlsRoots.TestControl.set_der([root])
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let publisher = open_publisher("rtmps://impostor.test:$port/live", PublisherOptions {})?
+        defer close_publisher(move publisher)
+        let identity = ingest_identity()?
+        defer identity.close()
+        let accepted = accept_within(listener)?
+        let seed: [u8; 32] = [7u8; 32]
+        let handshake = tls.io.Handshake.server_manual(identity, move accepted, seed)
+        let ingest = mock_ingest(false)
+        let started = std.sys.Clock.now()
+        let stage = TlsIngestStage.Handshaking { handshake }
+        loop (current: Option<TlsIngestStage> = Option<TlsIngestStage>.Some(move stage)) {
+            let failed = publisher.poll_once() == .Failed
+            match move current {
+                .Some(live) => {
+                    if failed || !still_waiting(started) {
+                        close_tls_ingest(move live)
+                        break
+                    }
+                    let stepped: Option<TlsIngestStage> = try step_tls_ingest(move live, mut ingest)
+                    continue(move stepped)
+                }
+                .None => {
+                    if failed || !still_waiting(started) {
+                        break
+                    }
+                    continue(Option<TlsIngestStage>.None)
+                }
+            }
+        }
+        assert (publisher.stats().failure ?? .NotReady) == .TlsFailed
+        assert ingest.commands.is_empty()
+    }
+}
+
+priv struct ReceivedRequest {
+    head: str
+    body: str
+}
+
+priv fn serve_one_request(mut client: WhipClient, listener: std.os.Fd, response: str) -> ReceivedRequest
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.test.Asserts }
+    fails { std.sys.IoError, NetError } {
+    let server = accept_within(listener)?
+    defer std.sys.Net.close_quiet(move server)
+    let inbound = std.bytes.Bytes.new()
+    let request = ReceivedRequest { head: "", body: "" }
+    let started = std.sys.Clock.now()
+    loop {
+        let _ = client.poll_once()
+        let received = try std.sys.Net.recv_upto(server, mut inbound, 65_536u64)
+        let _ = received.is_ok()
+        if find_head_end(inbound.view_of()) is .Some(end) {
+            let head = parse_head(inbound.view_of(), end)?
+            let declared = head_value(head, "Content-Length") ?? "0"
+            let length: u64 = std.num.parse_u64(declared) ?? 0u64
+            if inbound.len() >= head.body_start + length {
+                request.head = std.text.from_utf8_lossy(inbound.view_of()[0u64..end])
+                request.body = std.text.from_utf8_lossy(inbound.view_of()[head.body_start..inbound.len()])
+                break
+            }
+        }
+        if !still_waiting(started) {
+            assert false
+            break
+        }
+    }
+    std.sys.Net.send(server, std.bytes.of_str(response).view_of())?
+    request
+}
+
+priv fn settle_whip(mut client: WhipClient) -> WhipPhase needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    loop {
+        let phase = client.poll_once()
+        if (phase != .Offering && phase != .Deleting) || !still_waiting(started) {
+            break phase
+        }
+    }
+}
+
+test "whip offers sdp, reads the answer and tears the session down over loopback" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let client = WhipClient.new("http://127.0.0.1:$port/whip/live", Option<str>.Some("token-123"), 5_000u64)?
+        defer client.close()
+        let offer = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=offer\r\n"
+        client.start_publish(offer)?
+        let created = "HTTP/1.1 201 Created\r\nContent-Type: application/sdp\r\nlocation: resource/42\r\nContent-Length: 14\r\n\r\nv=0\r\ns=answer\r"
+        let post = serve_one_request(mut client, listener, created)?
+        assert post.head.starts_with("POST /whip/live HTTP/1.1\r\n")
+        assert post.head.contains("\r\nHost: 127.0.0.1:$port\r\n")
+        assert post.head.contains("\r\nContent-Type: application/sdp\r\n")
+        assert post.head.contains("\r\nAuthorization: Bearer token-123\r\n")
+        assert post.body == offer
+        assert settle_whip(mut client) == .Live
+        assert (client.answer() ?? "") == "v=0\r\ns=answer\r"
+        assert (client.resource_url() ?? "") == "http://127.0.0.1:$port/whip/resource/42"
+
+        let republish = try client.start_publish(offer)
+        assert republish.is_err()
+        client.start_teardown()?
+        let delete = serve_one_request(mut client, listener, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")?
+        assert delete.head.starts_with("DELETE /whip/resource/42 HTTP/1.1\r\n")
+        assert delete.head.contains("\r\nAuthorization: Bearer token-123")
+        assert settle_whip(mut client) == .Ended
+        assert client.resource_url().is_none()
+
+        client.start_publish(offer)?
+        let _ = serve_one_request(mut client, listener, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")?
+        assert settle_whip(mut client) == .Failed
+        assert (client.failure() ?? .NotReady) == .ServerRejected
+    }
+}
+
+priv fn reply_of(text: str, closed: bool) -> Option<HttpReply> fails { NetError } {
+    parse_reply(std.bytes.of_str(text).view_of(), closed)?
+}
+
+test "whip replies are framed by chunks, length or close and never read short" {
+    let chunked = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nv=0\r\n2;x=1\r\n\r\n\r\n0\r\n\r\n"
+    for cut in 0u64..chunked.len() - 2u64 {
+        assert reply_of(chunked[0u64..cut].clone(), false)?.is_none()
+    }
+    let whole = reply_of(chunked, false)?
+    let .Some(reply) = move whole else {
+        assert false
+        return
+    }
+    assert reply.status == 201u64 && reply.body == "v=0\r\n"
+
+    let until_close = "HTTP/1.1 201 Created\r\n\r\nv=0"
+    assert reply_of(until_close, false)?.is_none()
+    assert reply_of(until_close, true)?.is_some()
+    let short = "HTTP/1.1 201 Created\r\nContent-Length: 10\r\n\r\nv=0"
+    assert reply_of(short, true)?.is_none()
+    let junk = try reply_of("SIP/2.0 200 OK\r\n\r\n", true)
+    assert junk.is_err()
+}
+
+test "whip dials the bare address of a bracketed ipv6 endpoint" {
+    let endpoint = parse_web_url("http://[::1]:8080/whip")?
+    assert dial_host(endpoint) == "::1"
+    assert web_origin(endpoint) == "http://[::1]:8080"
+}
+
+test "whip locations resolve against the endpoint and never downgrade to plain http" {
+    let endpoint = parse_web_url("https://media.example.com/a/b/whip?x=/y")?
+    assert resolve_location(endpoint, "/res/1")? == "https://media.example.com/res/1"
+    assert resolve_location(endpoint, "res/1")? == "https://media.example.com/a/b/res/1"
+    assert resolve_location(endpoint, "//edge.example.com/r")? == "https://edge.example.com/r"
+    assert resolve_location(endpoint, "https://edge.example.com:8443/r")? == "https://edge.example.com:8443/r"
+    let downgraded = try resolve_location(endpoint, "http://edge.example.com/r")
+    assert downgraded.is_err()
+    let injected = try WhipClient.new("https://media.example.com/whip", Option<str>.Some("a\r\nX: 1"), 1_000u64)
+    match move injected {
+        .Ok(client) => {
+            provide { std.sys.Net.Live } {
+                client.close()
+            }
+            assert false
+        }
+        .Err(error) => {
+            assert error == .InvalidCredential
+        }
+    }
+}

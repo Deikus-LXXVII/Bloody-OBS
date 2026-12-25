@@ -1,0 +1,378 @@
+namespace bobs.net;
+
+priv const HTTP_REPLY_LIMIT: u64 = 1_048_576u64
+priv const LINE_BREAK: str = "\r\n"
+
+priv fn parse_web_url(url: str) -> http.Url fails { NetError } {
+    if !is_visible_ascii(url) {
+        fail .InvalidUrl
+    }
+    let parsed = try http.parse_url(url)
+    match move parsed {
+        .Ok(found) => found
+        .Err(_) => fail .InvalidUrl
+    }
+}
+
+priv fn is_secure(url: http.Url) -> bool {
+    url.scheme is .Https
+}
+
+priv fn web_authority(url: http.Url) -> str {
+    let default_port: u16 = if is_secure(url) { 443u16 } else { 80u16 }
+    let host = if url.host.contains(":") && !url.host.starts_with("[") { "[${url.host}]" } else { url.host.clone() }
+    if url.port == default_port {
+        host
+    } else {
+        "$host:${url.port}"
+    }
+}
+
+priv fn dial_host(url: http.Url) -> str {
+    if url.host.starts_with("[") && url.host.ends_with("]") {
+        url.host[1u64..url.host.len() - 1u64].clone()
+    } else {
+        url.host.clone()
+    }
+}
+
+priv fn web_origin(url: http.Url) -> str {
+    let scheme = if is_secure(url) { "https" } else { "http" }
+    "$scheme://${web_authority(url)}"
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    out.push_str(": ")
+    out.push_str(value)
+    out.push_str(LINE_BREAK)
+}
+
+priv fn begin_request(method: str, url: http.Url, token: Option<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$method ${url.target} HTTP/1.1\r\n")
+    push_header(mut out, "Host", web_authority(url))
+    push_header(mut out, "User-Agent", "Bloody-OBS")
+    if token is .Some(secret) {
+        push_header(mut out, "Authorization", "Bearer $secret")
+    }
+    push_header(mut out, "Connection", "close")
+    out
+}
+
+pub fn whip_offer_request(url: http.Url, offer: str, token: Option<str>) -> std.bytes.Bytes {
+    let out = begin_request("POST", url, token)
+    push_header(mut out, "Content-Type", "application/sdp")
+    push_header(mut out, "Accept", "application/sdp")
+    push_header(mut out, "Content-Length", "${offer.len()}")
+    out.push_str(LINE_BREAK)
+    out.push_str(offer)
+    out
+}
+
+pub fn whip_teardown_request(url: http.Url, token: Option<str>) -> std.bytes.Bytes {
+    let out = begin_request("DELETE", url, token)
+    push_header(mut out, "Content-Length", "0")
+    out.push_str(LINE_BREAK)
+    out
+}
+
+priv struct HttpReply {
+    status: u64
+    head: HttpHead
+    body: str
+}
+
+priv fn parse_status(line: str) -> u64 fails { NetError } {
+    if !line.starts_with("HTTP/1.") || line.len() < 12u64 {
+        fail .ProtocolViolation
+    }
+    let status: Option<u64> = try std.num.parse_u64(line[9u64..12u64].clone())
+    let .Some(code) = status else { fail .ProtocolViolation }
+    code
+}
+
+priv fn hex_value(byte: u8) -> Option<u64> {
+    if byte >= '0' && byte <= '9' {
+        Option<u64>.Some((byte - '0').to_u64())
+    } else if byte >= 'a' && byte <= 'f' {
+        Option<u64>.Some((byte - 'a').to_u64() + 10u64)
+    } else if byte >= 'A' && byte <= 'F' {
+        Option<u64>.Some((byte - 'A').to_u64() + 10u64)
+    } else {
+        Option<u64>.None
+    }
+}
+
+priv fn chunk_size(line: [u8]) -> u64 fails { NetError } {
+    let size: u64 = 0u64
+    let digits: u64 = 0u64
+    for index in 0u64..line.len() {
+        if line[index] == ';' {
+            break
+        }
+        let .Some(value) = hex_value(line[index]) else { fail .ProtocolViolation }
+        size = size * 16u64 + value
+        digits += 1u64
+        if size > HTTP_REPLY_LIMIT {
+            fail .ProtocolViolation
+        }
+    }
+    if digits == 0u64 {
+        fail .ProtocolViolation
+    }
+    size
+}
+
+priv fn decode_chunks(data: [u8], from: u64) -> Option<std.bytes.Bytes> fails { NetError } {
+    let body = std.bytes.Bytes.new()
+    let at = from
+    loop {
+        let line_end = std.bytes.find(data, at, data.len(), std.bytes.of_str(LINE_BREAK).view_of())
+        if line_end == data.len() {
+            break Option<std.bytes.Bytes>.None
+        }
+        let size = chunk_size(data[at..line_end])?
+        at = line_end + LINE_BREAK.len()
+        if size == 0u64 {
+            break Option<std.bytes.Bytes>.Some(move body)
+        }
+        if data.len() - at < size + LINE_BREAK.len() {
+            break Option<std.bytes.Bytes>.None
+        }
+        body.push_bytes(data[at..at + size])
+        at += size + LINE_BREAK.len()
+    }
+}
+
+priv fn reply_body(data: [u8], head: HttpHead, status: u64, peer_closed: bool) -> Option<std.bytes.Bytes> fails { NetError } {
+    let body = std.bytes.Bytes.new()
+    if status == 204u64 || status == 304u64 {
+        return Option<std.bytes.Bytes>.Some(move body)
+    }
+    if head_lists_token(head, "Transfer-Encoding", "chunked") {
+        return decode_chunks(data, head.body_start)?
+    }
+    let available = data.len() - head.body_start
+    if head_value(head, "Content-Length") is .Some(declared) {
+        let parsed: Option<u64> = try std.num.parse_u64(declared)
+        let .Some(length) = parsed else { fail .ProtocolViolation }
+        if length > HTTP_REPLY_LIMIT {
+            fail .ProtocolViolation
+        }
+        if available < length {
+            return Option<std.bytes.Bytes>.None
+        }
+        body.push_bytes(data[head.body_start..head.body_start + length])
+        return Option<std.bytes.Bytes>.Some(move body)
+    }
+    if !peer_closed {
+        return Option<std.bytes.Bytes>.None
+    }
+    body.push_bytes(data[head.body_start..data.len()])
+    Option<std.bytes.Bytes>.Some(move body)
+}
+
+priv fn parse_reply(data: [u8], peer_closed: bool) -> Option<HttpReply> fails { NetError } {
+    if data.len() > HTTP_REPLY_LIMIT {
+        fail .ProtocolViolation
+    }
+    let from: u64 = 0u64
+    loop {
+        let rest = data[from..data.len()]
+        let .Some(end) = find_head_end(rest) else { break Option<HttpReply>.None }
+        let head = parse_head(rest, end)?
+        let status = parse_status(head.start_line)?
+        if status >= 100u64 && status < 200u64 {
+            from += head.body_start
+            continue
+        }
+        let decoded = reply_body(rest, head, status, peer_closed)?
+        let .Some(body) = move decoded else { break Option<HttpReply>.None }
+        let text = try body.to_str()
+        let .Ok(content) = text else { fail .ProtocolViolation }
+        break Option<HttpReply>.Some(HttpReply { status, head: move head, body: content })
+    }
+}
+
+priv fn directory_of(target: str) -> str {
+    let end: u64 = 0u64
+    for index in 0u64..target.len() {
+        if target.byte(index) == '?' {
+            break
+        }
+        if target.byte(index) == '/' {
+            end = index + 1u64
+        }
+    }
+    if end == 0u64 {
+        "/"
+    } else {
+        target[0u64..end].clone()
+    }
+}
+
+priv fn resolve_location(endpoint: http.Url, location: str) -> str fails { NetError } {
+    let resolved = if location.contains("://") && !location.starts_with("/") {
+        location.clone()
+    } else if location.starts_with("//") {
+        let scheme = if is_secure(endpoint) { "https" } else { "http" }
+        "$scheme:$location"
+    } else if location.starts_with("/") {
+        "${web_origin(endpoint)}$location"
+    } else {
+        "${web_origin(endpoint)}${directory_of(endpoint.target)}$location"
+    }
+    let target = parse_web_url(resolved)?
+    if is_secure(endpoint) && !is_secure(target) {
+        fail .ProtocolViolation
+    }
+    resolved
+}
+
+pub struct WhipAnswer {
+    pub sdp: str
+    pub resource_url: str
+}
+
+priv fn read_answer(endpoint: http.Url, reply: HttpReply) -> WhipAnswer fails { NetError } {
+    if reply.status != 201u64 {
+        fail .ServerRejected
+    }
+    let .Some(location) = head_value(reply.head, "Location") else { fail .ProtocolViolation }
+    if !reply.body.starts_with("v=") {
+        fail .ProtocolViolation
+    }
+    let resource_url = resolve_location(endpoint, location)?
+    WhipAnswer { sdp: reply.body.clone(), resource_url }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WhipPhase { Idle, Offering, Live, Deleting, Ended, Failed }
+
+pub linear struct WhipClient {
+    priv endpoint: str
+    priv token: Option<str>
+    priv timeout_ms: u64
+    priv phase: WhipPhase
+    priv failure: Option<NetError>
+    priv link: ClientLink
+    priv inbound: std.bytes.Bytes
+    priv answer: Option<str>
+    priv resource: Option<str>
+    priv started_ns: u64
+}
+
+pub fn WhipClient.new(endpoint: str, token: Option<str>, timeout_ms: u64) -> WhipClient fails { NetError } {
+    let _ = parse_web_url(endpoint)?
+    if token is .Some(secret) {
+        if !is_visible_ascii(secret) {
+            fail .InvalidCredential
+        }
+    }
+    WhipClient {
+        endpoint: endpoint.clone(),
+        token: token.clone(),
+        timeout_ms,
+        phase: .Idle,
+        failure: Option<NetError>.None,
+        link: link_idle(),
+        inbound: std.bytes.Bytes.new(),
+        answer: Option<str>.None,
+        resource: Option<str>.None,
+        started_ns: 0u64,
+    }
+}
+
+priv fn begin_exchange(mut client: WhipClient, url: http.Url, request: std.bytes.Bytes, phase: WhipPhase) needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } fails { NetError } {
+    let link = link_dial(dial_host(url), url.port, is_secure(url))?
+    link.outbox.push_bytes(request.view_of())
+    let previous = std.mem.replace(mut client.link, move link)
+    link_close(move previous)
+    client.inbound.clear()
+    client.failure = Option<NetError>.None
+    client.started_ns = std.sys.Clock.now()
+    client.phase = phase
+}
+
+pub fn WhipClient.start_publish(mut client: WhipClient, offer: str) needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } fails { NetError } {
+    if client.phase == .Offering || client.phase == .Deleting || client.resource.is_some() {
+        fail .NotReady
+    }
+    let url = parse_web_url(client.endpoint)?
+    let request = whip_offer_request(url, offer, client.token)
+    client.answer = Option<str>.None
+    begin_exchange(mut client, url, request, .Offering)?
+}
+
+pub fn WhipClient.start_teardown(mut client: WhipClient) needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } fails { NetError } {
+    if client.phase != .Live && client.phase != .Failed {
+        fail .NotReady
+    }
+    let .Some(resource) = client.resource.clone() else { fail .NotReady }
+    let url = parse_web_url(resource)?
+    let request = whip_teardown_request(url, client.token)
+    begin_exchange(mut client, url, request, .Deleting)?
+}
+
+priv fn conclude_exchange(mut client: WhipClient, reply: HttpReply) fails { NetError } {
+    if client.phase == .Offering {
+        let endpoint = parse_web_url(client.endpoint)?
+        let answer = read_answer(endpoint, reply)?
+        client.answer = .Some(answer.sdp.clone())
+        client.resource = .Some(answer.resource_url.clone())
+        client.phase = .Live
+        return
+    }
+    if reply.status < 200u64 || reply.status >= 300u64 {
+        fail .ServerRejected
+    }
+    client.resource = Option<str>.None
+    client.phase = .Ended
+}
+
+priv fn drive_exchange(mut client: WhipClient) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { NetError } {
+    link_pump(mut client.link, mut client.inbound)?
+    let parsed = parse_reply(client.inbound.view_of(), client.link.peer_closed)?
+    if move parsed is .Some(reply) {
+        conclude_exchange(mut client, reply)?
+        link_drop_connection(mut client.link)
+        return
+    }
+    if client.link.peer_closed {
+        fail .PeerClosed
+    }
+    if std.sys.Clock.now() - client.started_ns > client.timeout_ms * NANOS_PER_MILLI {
+        fail .TimedOut
+    }
+}
+
+pub fn WhipClient.poll_once(mut client: WhipClient) -> WhipPhase needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    if client.phase != .Offering && client.phase != .Deleting {
+        return client.phase
+    }
+    let driven = try drive_exchange(mut client)
+    if driven is .Err(error) {
+        client.phase = .Failed
+        client.failure = .Some(error)
+        link_drop_connection(mut client.link)
+    }
+    client.phase
+}
+
+pub fn WhipClient.answer(client: WhipClient) -> Option<str> {
+    client.answer.clone()
+}
+
+pub fn WhipClient.resource_url(client: WhipClient) -> Option<str> {
+    client.resource.clone()
+}
+
+pub fn WhipClient.failure(client: WhipClient) -> Option<NetError> {
+    client.failure
+}
+
+pub fn WhipClient.close(move client: WhipClient) needs { std.sys.Net } {
+    let WhipClient { endpoint: _, token: _, timeout_ms: _, phase: _, failure: _, link, inbound: _, answer: _, resource: _, started_ns: _ } = move client
+    link_close(move link)
+}

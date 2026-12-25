@@ -1,0 +1,619 @@
+namespace bobs.net;
+
+priv const WEBSOCKET_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+priv const WEBSOCKET_SUBPROTOCOL: str = "obswebsocket.json"
+priv const HEAD_TERMINATOR: str = "\r\n\r\n"
+priv const UPGRADE_HEAD_LIMIT: u64 = 8_192u64
+priv const FRAME_HEADER_LIMIT: u64 = 14u64
+priv const CONTROL_PAYLOAD_LIMIT: u64 = 125u64
+priv const FRAMES_PER_POLL: u64 = 64u64
+priv const NANOS_PER_SECOND: u64 = 1_000_000_000u64
+
+priv const FINAL_TEXT_HEADER: u8 = 0x81u8
+priv const OPCODE_CONTINUATION: u8 = 0u8
+priv const OPCODE_TEXT: u8 = 1u8
+priv const OPCODE_BINARY: u8 = 2u8
+priv const OPCODE_CLOSE: u8 = 8u8
+priv const OPCODE_PING: u8 = 9u8
+priv const OPCODE_PONG: u8 = 10u8
+
+priv const CLOSE_NORMAL: u16 = 1000u16
+priv const CLOSE_GOING_AWAY: u16 = 1001u16
+priv const CLOSE_PROTOCOL_ERROR: u16 = 1002u16
+priv const CLOSE_UNSUPPORTED_DATA: u16 = 1003u16
+priv const CLOSE_INVALID_PAYLOAD: u16 = 1007u16
+priv const CLOSE_MESSAGE_TOO_BIG: u16 = 1009u16
+
+priv struct HttpHead {
+    start_line: str
+    names: Vec<str>
+    values: Vec<str>
+    body_start: u64
+}
+
+priv fn find_head_end(data: [u8]) -> Option<u64> {
+    let at = std.bytes.find(data, 0u64, data.len(), std.bytes.of_str(HEAD_TERMINATOR).view_of())
+    if at == data.len() {
+        Option<u64>.None
+    } else {
+        Option<u64>.Some(at)
+    }
+}
+
+priv fn parse_head(data: [u8], end: u64) -> HttpHead fails { NetError } {
+    let decoded = try std.text.from_utf8_slice(data[0u64..end])
+    let .Ok(text) = decoded else { fail .ProtocolViolation }
+    let start_line: str = ""
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    let first = true
+    for line in text.split("\r\n") {
+        if first {
+            start_line = line.clone()
+            first = false
+            continue
+        }
+        let parts = try std.text.split_once(line, ":")
+        let .Ok(pair) = parts else { fail .ProtocolViolation }
+        names.push(pair.before.clone())
+        values.push(pair.after.trim())
+    }
+    HttpHead { start_line, names, values, body_start: end + HEAD_TERMINATOR.len() }
+}
+
+priv fn head_value(head: HttpHead, name: str) -> Option<str> {
+    for index in 0u64..head.names.len() {
+        if std.text.eq_ignore_ascii_case(head.names[index], name) {
+            return Option<str>.Some(head.values[index].clone())
+        }
+    }
+    Option<str>.None
+}
+
+priv fn head_lists_token(head: HttpHead, name: str, token: str) -> bool {
+    let value = head_value(head, name) ?? ""
+    for part in value.split(",") {
+        if std.text.eq_ignore_ascii_case(part.trim(), token) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn websocket_accept_key(key: str) -> str {
+    let digest = std.crypto.sha1(std.bytes.of_str("$key$WEBSOCKET_GUID"))
+    std.enc.base64_str(digest, .Standard)
+}
+
+priv struct UpgradeAnswer {
+    accepted: bool
+    response: str
+}
+
+priv fn refused(status: str) -> UpgradeAnswer {
+    UpgradeAnswer { accepted: false, response: "HTTP/1.1 $status\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\nContent-Length: 0\r\n\r\n" }
+}
+
+priv fn is_client_nonce(key: str) -> bool {
+    let decoded = try std.enc.base64_decode_vec(std.bytes.of_str(key).view_of(), .Standard)
+    match decoded {
+        .Ok(bytes) => bytes.len() == 16u64
+        .Err(_) => false
+    }
+}
+
+priv fn answer_upgrade(head: HttpHead) -> UpgradeAnswer {
+    if !head.start_line.starts_with("GET ") || !head.start_line.ends_with(" HTTP/1.1") {
+        return refused("400 Bad Request")
+    }
+    if !head_lists_token(head, "Upgrade", "websocket") || !head_lists_token(head, "Connection", "Upgrade") {
+        return refused("400 Bad Request")
+    }
+    let version = head_value(head, "Sec-WebSocket-Version") ?? ""
+    if version != "13" {
+        return refused("426 Upgrade Required")
+    }
+    let key = head_value(head, "Sec-WebSocket-Key") ?? ""
+    if !is_client_nonce(key) {
+        return refused("400 Bad Request")
+    }
+    let protocol_line = ""
+    if head_value(head, "Sec-WebSocket-Protocol").is_some() {
+        if !head_lists_token(head, "Sec-WebSocket-Protocol", WEBSOCKET_SUBPROTOCOL) {
+            return refused("400 Bad Request")
+        }
+        protocol_line = "Sec-WebSocket-Protocol: $WEBSOCKET_SUBPROTOCOL\r\n"
+    }
+    let accept = websocket_accept_key(key)
+    UpgradeAnswer { accepted: true, response: "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n$protocol_line\r\n" }
+}
+
+@derive(Copy)
+pub struct WsServerOptions {
+    pub max_clients: u64 = 16u64
+    pub max_message_bytes: u64 = 1_048_576u64
+    pub max_backlog_bytes: u64 = 8_388_608u64
+    pub handshake_timeout_ms: u64 = 5_000u64
+    pub close_timeout_ms: u64 = 1_000u64
+}
+
+@derive(Copy, Eq)
+priv enum PeerStage { Upgrading, Open, Closing, Dead }
+
+@derive(Copy)
+priv struct PendingPause {
+    token: u64
+    due_ns: u64
+}
+
+priv linear struct WsPeer {
+    fd: std.os.Fd
+    session: bobs.ctl.Session
+    hello: str
+    stage: PeerStage
+    inbound: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    fragments: std.bytes.Bytes
+    fragmented: bool
+    peer_closed: bool
+    write_closed: bool
+    deadline_ns: u64
+    pauses: Vec<PendingPause>
+}
+
+pub linear struct WsServer {
+    priv listener: std.os.Fd
+    priv port: u16
+    priv password: Option<str>
+    priv options: WsServerOptions
+    priv peers: Vec<WsPeer>
+}
+
+priv struct Served {
+    advanced: bool
+    events: Vec<bobs.ctl.Event>
+}
+
+priv fn open_listener(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    let configured = try std.sys.Net.set_nonblocking(listener, true)
+    match configured {
+        .Ok(_) => listener
+        .Err(error) => {
+            std.sys.Net.close_quiet(move listener)
+            fail error
+        }
+    }
+}
+
+pub fn WsServer.listen(port: u16, password: Option<str>, options: WsServerOptions) -> WsServer needs { std.sys.Net } fails { NetError } {
+    let opened = try open_listener(port)
+    match move opened {
+        .Ok(listener) => {
+            let bound = try std.sys.Net.local_port(listener)
+            match bound {
+                .Ok(actual) => WsServer {
+                    listener,
+                    port: actual,
+                    password: password.clone(),
+                    options,
+                    peers: Vec.new_linear<WsPeer>(),
+                }
+                .Err(_) => {
+                    std.sys.Net.close_quiet(move listener)
+                    fail .SocketFailed
+                }
+            }
+        }
+        .Err(_) => fail .SocketFailed
+    }
+}
+
+pub fn WsServer.port(server: WsServer) -> u16 {
+    server.port
+}
+
+pub fn WsServer.client_count(server: WsServer) -> u64 {
+    server.peers.len()
+}
+
+priv fn random_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let entropy = std.sys.Random.bytes(32u64)?
+    std.enc.base64_str(entropy.view_of(), .Standard)
+}
+
+priv fn issue_credentials(password: Option<str>) -> Option<bobs.ctl.Credentials> needs { std.sys.Random } fails { std.os.Errno } {
+    let .Some(secret) = password else { return Option<bobs.ctl.Credentials>.None }
+    let salt = random_token()?
+    let challenge = random_token()?
+    Option<bobs.ctl.Credentials>.Some(bobs.ctl.Credentials { password: secret.clone(), salt, challenge })
+}
+
+priv fn admit(mut server: WsServer, platform: bobs.ctl.Platform, move fd: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Random } {
+    if server.peers.len() >= server.options.max_clients {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let issued = try issue_credentials(server.password)
+    match issued {
+        .Ok(credentials) => {
+            let greeting = bobs.ctl.Session.open(platform, credentials)
+            let bobs.ctl.Greeting { session, hello } = move greeting
+            server.peers.push_linear(WsPeer {
+                fd,
+                session,
+                hello,
+                stage: .Upgrading,
+                inbound: std.bytes.Bytes.new(),
+                outbox: std.bytes.Bytes.new(),
+                fragments: std.bytes.Bytes.new(),
+                fragmented: false,
+                peer_closed: false,
+                write_closed: false,
+                deadline_ns: now + server.options.handshake_timeout_ms * NANOS_PER_MILLI,
+                pauses: [],
+            })
+        }
+        .Err(_) => std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn accept_pending(mut server: WsServer, platform: bobs.ctl.Platform, now: u64) needs { std.sys.Net, std.sys.Random } {
+    for _ in 0u64..server.options.max_clients {
+        let accepted = try std.sys.Net.accept_nonblocking(server.listener)
+        match move accepted {
+            .Ok(fd) => admit(mut server, platform, move fd, now)
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn read_peer(mut peer: WsPeer, options: WsServerOptions) needs { std.sys.Net } {
+    if peer.stage == .Dead || peer.peer_closed || peer.inbound.len() > options.max_message_bytes + FRAME_HEADER_LIMIT {
+        return
+    }
+    let received = try read_available(peer.fd, mut peer.inbound)
+    match received {
+        .Ok(closed) => {
+            peer.peer_closed = closed
+        }
+        .Err(_) => {
+            peer.stage = .Dead
+        }
+    }
+}
+
+priv fn queue_frame(mut peer: WsPeer, opcode: u8, payload: [u8]) {
+    http.ws_encode_frame_into(mut peer.outbox, true, opcode, payload, Option<[u8; 4]>.None)
+}
+
+priv fn queue_text(mut peer: WsPeer, text: str) {
+    queue_frame(mut peer, OPCODE_TEXT, std.bytes.of_str(text).view_of())
+}
+
+priv fn enter_closing(mut peer: WsPeer, options: WsServerOptions, now: u64) {
+    peer.stage = .Closing
+    peer.deadline_ns = now + options.close_timeout_ms * NANOS_PER_MILLI
+    peer.inbound.clear()
+    peer.fragments.clear()
+}
+
+priv fn start_close(mut peer: WsPeer, code: u16, reason: str, options: WsServerOptions, now: u64) {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_be(code)
+    payload.push_str(reason)
+    queue_frame(mut peer, OPCODE_CLOSE, payload.view_of())
+    enter_closing(mut peer, options, now)
+}
+
+priv fn upgrade_peer(mut peer: WsPeer, options: WsServerOptions, now: u64) -> bool {
+    let .Some(end) = find_head_end(peer.inbound.view_of()) else {
+        if peer.inbound.len() > UPGRADE_HEAD_LIMIT {
+            peer.outbox.push_str(refused("431 Request Header Fields Too Large").response)
+            enter_closing(mut peer, options, now)
+        }
+        return false
+    }
+    let parsed = try parse_head(peer.inbound.view_of(), end)
+    match parsed {
+        .Ok(head) => {
+            let answer = answer_upgrade(head)
+            peer.outbox.push_str(answer.response)
+            if !answer.accepted {
+                enter_closing(mut peer, options, now)
+                return false
+            }
+            peer.inbound.consume(head.body_start)
+            peer.stage = .Open
+            let hello = peer.hello.clone()
+            queue_text(mut peer, hello)
+            true
+        }
+        .Err(_) => {
+            peer.outbox.push_str(refused("400 Bad Request").response)
+            enter_closing(mut peer, options, now)
+            false
+        }
+    }
+}
+
+priv fn wait_nanos(wait: bobs.ctl.Wait, video: bobs.ctl.VideoSettings) -> u64 {
+    match wait {
+        .Millis(millis) => millis * NANOS_PER_MILLI
+        .Frames(frames) => frames * NANOS_PER_SECOND * video.fps_denominator / std.num.max(video.fps_numerator, 1u64)
+    }
+}
+
+priv fn events_for(mut state: bobs.ctl.State, actions: Vec<bobs.ctl.Action>, move profile_before: str, move collection_before: str) -> Vec<bobs.ctl.Event> {
+    let events: Vec<bobs.ctl.Event> = []
+    let profile_after = std.mem.replace(mut state.profiles.current, move profile_before)
+    let collection_after = std.mem.replace(mut state.collections.current, move collection_before)
+    for index in 0u64..actions.len() {
+        if bobs.ctl.Event.before(state, actions[index]) is .Some(event) {
+            events.push(bobs.ctl.Event { kind: event.kind.clone(), intent: event.intent, data: event.data.clone() })
+        }
+    }
+    state.profiles.current = move profile_after
+    state.collections.current = move collection_after
+    for index in 0u64..actions.len() {
+        for event in move bobs.ctl.Event.all_after(state, actions[index]) {
+            events.push(move event)
+        }
+    }
+    events
+}
+
+priv fn settle(
+    mut peer: WsPeer,
+    mut state: bobs.ctl.State,
+    move reply: bobs.ctl.Reply,
+    mut actions: Vec<bobs.ctl.Action>,
+    move profile_before: str,
+    move collection_before: str,
+    options: WsServerOptions,
+    now: u64,
+) -> Vec<bobs.ctl.Event> {
+    let bobs.ctl.Reply { messages, actions: issued, close, pause } = move reply
+    for message in messages {
+        queue_text(mut peer, message)
+    }
+    if pause is .Some(suspended) {
+        peer.pauses.push(PendingPause { token: suspended.token, due_ns: now + wait_nanos(suspended.wait, state.video) })
+    }
+    if close is .Some(code) {
+        start_close(mut peer, code.code().to_u16(), "$code", options, now)
+    }
+    let events = events_for(mut state, issued, move profile_before, move collection_before)
+    for action in move issued {
+        actions.push(move action)
+    }
+    events
+}
+
+priv fn serve_text(mut peer: WsPeer, payload: [u8], mut state: bobs.ctl.State, mut actions: Vec<bobs.ctl.Action>, options: WsServerOptions, now: u64) -> Vec<bobs.ctl.Event> {
+    let decoded = try std.text.from_utf8_slice(payload)
+    let .Ok(text) = decoded else {
+        start_close(mut peer, CLOSE_INVALID_PAYLOAD, "invalid UTF-8", options, now)
+        return []
+    }
+    let profile_before = state.profiles.current.clone()
+    let collection_before = state.collections.current.clone()
+    let reply = peer.session.receive(mut state, text)
+    settle(mut peer, mut state, move reply, mut actions, move profile_before, move collection_before, options, now)
+}
+
+priv fn serve_close(mut peer: WsPeer, payload: [u8], options: WsServerOptions, now: u64) {
+    if payload.len() == 0u64 {
+        start_close(mut peer, CLOSE_NORMAL, "", options, now)
+        return
+    }
+    if payload.len() == 1u64 {
+        start_close(mut peer, CLOSE_PROTOCOL_ERROR, "truncated close code", options, now)
+        return
+    }
+    let code = (payload[0u64].to_u16() << 8u16) | payload[1u64].to_u16()
+    if !http.WsClose.is_valid_send_code(code) {
+        start_close(mut peer, CLOSE_PROTOCOL_ERROR, "invalid close code", options, now)
+        return
+    }
+    start_close(mut peer, code, "", options, now)
+}
+
+priv fn serve_data(
+    mut peer: WsPeer,
+    fin: bool,
+    opcode: u8,
+    payload: [u8],
+    mut state: bobs.ctl.State,
+    mut actions: Vec<bobs.ctl.Action>,
+    options: WsServerOptions,
+    now: u64,
+) -> Vec<bobs.ctl.Event> {
+    if opcode == OPCODE_BINARY {
+        start_close(mut peer, CLOSE_UNSUPPORTED_DATA, "only JSON text frames are supported", options, now)
+        return []
+    }
+    let continues = opcode == OPCODE_CONTINUATION
+    if continues != peer.fragmented {
+        start_close(mut peer, CLOSE_PROTOCOL_ERROR, "broken fragmentation", options, now)
+        return []
+    }
+    if fin && !continues {
+        return serve_text(mut peer, payload, mut state, mut actions, options, now)
+    }
+    if peer.fragments.len() + payload.len() > options.max_message_bytes {
+        start_close(mut peer, CLOSE_MESSAGE_TOO_BIG, "message too big", options, now)
+        return []
+    }
+    peer.fragments.push_bytes(payload)
+    peer.fragmented = !fin
+    if !fin {
+        return []
+    }
+    let whole = std.mem.replace(mut peer.fragments, std.bytes.Bytes.new())
+    serve_text(mut peer, whole.view_of(), mut state, mut actions, options, now)
+}
+
+priv fn serve_frame(mut peer: WsPeer, mut state: bobs.ctl.State, mut actions: Vec<bobs.ctl.Action>, options: WsServerOptions, now: u64) -> Served {
+    if peer.stage == .Upgrading {
+        let upgraded = upgrade_peer(mut peer, options, now)
+        return Served { advanced: upgraded, events: [] }
+    }
+    if peer.stage != .Open {
+        peer.inbound.clear()
+        return Served { advanced: false, events: [] }
+    }
+    let decoded = http.ws_decode_frame(peer.inbound.view_of(), options.max_message_bytes)
+    match move decoded {
+        .Incomplete => Served { advanced: false, events: [] }
+        .TooLarge { .. } => {
+            start_close(mut peer, CLOSE_MESSAGE_TOO_BIG, "message too big", options, now)
+            Served { advanced: false, events: [] }
+        }
+        .Malformed => {
+            let code = if peer.inbound.byte(0u64) == FINAL_TEXT_HEADER { CLOSE_INVALID_PAYLOAD } else { CLOSE_PROTOCOL_ERROR }
+            start_close(mut peer, code, "malformed frame", options, now)
+            Served { advanced: false, events: [] }
+        }
+        .Frame { frame, consumed } => {
+            peer.inbound.consume(consumed)
+            let control = frame.opcode >= OPCODE_CLOSE
+            if !frame.masked || (control && (!frame.fin || frame.payload.len() > CONTROL_PAYLOAD_LIMIT)) {
+                start_close(mut peer, CLOSE_PROTOCOL_ERROR, "invalid client frame", options, now)
+                return Served { advanced: false, events: [] }
+            }
+            let events: Vec<bobs.ctl.Event> = []
+            if frame.opcode == OPCODE_CONTINUATION || frame.opcode == OPCODE_TEXT || frame.opcode == OPCODE_BINARY {
+                events = serve_data(mut peer, frame.fin, frame.opcode, frame.payload.view_of(), mut state, mut actions, options, now)
+            } else if frame.opcode == OPCODE_PING {
+                queue_frame(mut peer, OPCODE_PONG, frame.payload.view_of())
+            } else if frame.opcode == OPCODE_CLOSE {
+                serve_close(mut peer, frame.payload.view_of(), options, now)
+            } else if frame.opcode != OPCODE_PONG {
+                start_close(mut peer, CLOSE_PROTOCOL_ERROR, "unknown opcode", options, now)
+            }
+            Served { advanced: true, events }
+        }
+    }
+}
+
+priv fn publish_to(mut peers: Vec<WsPeer>, events: Vec<bobs.ctl.Event>) {
+    for event_index in 0u64..events.len() {
+        for index in 0u64..peers.len() {
+            if peers[index].stage == .Open {
+                if peers[index].session.publish(events[event_index]) is .Some(message) {
+                    queue_text(mut peers[index], message)
+                }
+            }
+        }
+    }
+}
+
+priv fn due_pause(peer: WsPeer, now: u64) -> Option<u64> {
+    for index in 0u64..peer.pauses.len() {
+        if peer.pauses[index].due_ns <= now {
+            return Option<u64>.Some(index)
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn resume_due(mut peer: WsPeer, mut state: bobs.ctl.State, mut actions: Vec<bobs.ctl.Action>, options: WsServerOptions, now: u64) -> Served {
+    if peer.stage != .Open {
+        return Served { advanced: false, events: [] }
+    }
+    let .Some(position) = due_pause(peer, now) else { return Served { advanced: false, events: [] } }
+    let taken = try std.Vec.remove(mut peer.pauses, position)
+    let .Ok(pause) = taken else { return Served { advanced: false, events: [] } }
+    let profile_before = state.profiles.current.clone()
+    let collection_before = state.collections.current.clone()
+    let reply = peer.session.resume(mut state, pause.token)
+    let events = settle(mut peer, mut state, move reply, mut actions, move profile_before, move collection_before, options, now)
+    Served { advanced: true, events }
+}
+
+priv fn flush_peer(mut peer: WsPeer, options: WsServerOptions, now: u64) needs { std.sys.Net } {
+    if peer.stage == .Dead {
+        return
+    }
+    let written = try write_available(peer.fd, mut peer.outbox)
+    if written is .Err(_) || peer.outbox.len() > options.max_backlog_bytes {
+        peer.stage = .Dead
+        return
+    }
+    if peer.stage == .Closing && peer.outbox.is_empty() && !peer.write_closed {
+        let half_closed: Option<()> = try std.sys.Net.shutdown_write(peer.fd)
+        peer.write_closed = true
+        if half_closed.is_none() {
+            peer.stage = .Dead
+        }
+    }
+    let expired = (peer.stage == .Upgrading || peer.stage == .Closing) && now > peer.deadline_ns
+    if peer.peer_closed || expired {
+        peer.stage = .Dead
+    }
+}
+
+priv fn close_peer(move peer: WsPeer) needs { std.sys.Net } {
+    let WsPeer { fd, session: _, hello: _, stage: _, inbound: _, outbox: _, fragments: _, fragmented: _, peer_closed: _, write_closed: _, deadline_ns: _, pauses: _ } = move peer
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn flush_and_reap(mut peers: Vec<WsPeer>, options: WsServerOptions, now: u64) needs { std.sys.Net } {
+    let index: u64 = 0u64
+    while index < peers.len() {
+        flush_peer(mut peers[index], options, now)
+        if peers[index].stage != .Dead {
+            index += 1u64
+            continue
+        }
+        let removed = try std.Vec.remove(mut peers, index)
+        match move removed {
+            .Ok(peer) => close_peer(move peer)
+            .Err(_) => break
+        }
+    }
+}
+
+pub fn WsServer.poll_once(mut server: WsServer, mut state: bobs.ctl.State) -> Vec<bobs.ctl.Action> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let actions: Vec<bobs.ctl.Action> = []
+    let now = std.sys.Clock.now()
+    accept_pending(mut server, state.platform, now)
+    for index in 0u64..server.peers.len() {
+        read_peer(mut server.peers[index], server.options)
+        for _ in 0u64..FRAMES_PER_POLL {
+            let served = serve_frame(mut server.peers[index], mut state, mut actions, server.options, now)
+            publish_to(mut server.peers, served.events)
+            if !served.advanced {
+                break
+            }
+        }
+        for _ in 0u64..FRAMES_PER_POLL {
+            let resumed = resume_due(mut server.peers[index], mut state, mut actions, server.options, now)
+            publish_to(mut server.peers, resumed.events)
+            if !resumed.advanced {
+                break
+            }
+        }
+    }
+    flush_and_reap(mut server.peers, server.options, now)
+    actions
+}
+
+pub fn WsServer.broadcast(mut server: WsServer, event: bobs.ctl.Event) {
+    let events: Vec<bobs.ctl.Event> = [bobs.ctl.Event { kind: event.kind.clone(), intent: event.intent, data: event.data.clone() }]
+    publish_to(mut server.peers, events)
+}
+
+pub fn WsServer.close(move server: WsServer) needs { std.sys.Net, std.sys.Clock } {
+    let WsServer { listener, port: _, password: _, options, peers } = move server
+    let now = std.sys.Clock.now()
+    peers.drain_with() { move peer =>
+        if peer.stage == .Open {
+            start_close(mut peer, CLOSE_GOING_AWAY, "server stopping", options, now)
+            flush_peer(mut peer, options, now)
+        }
+        close_peer(move peer)
+    }
+    std.sys.Net.close_quiet(move listener)
+}

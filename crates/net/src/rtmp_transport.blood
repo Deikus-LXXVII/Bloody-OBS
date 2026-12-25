@@ -1,0 +1,641 @@
+namespace bobs.net;
+
+priv const RTMP_PLAIN_PORT: u16 = 1935u16
+priv const RTMP_SECURE_PORT: u16 = 443u16
+priv const LINK_READ_BUDGET: u64 = 262_144u64
+priv const LINK_READ_CHUNK: u64 = 65_536u64
+priv const LINK_WRITE_CHUNK: u64 = 65_536u64
+priv const NANOS_PER_MILLI: u64 = 1_000_000u64
+
+@derive(Copy, Eq, Show)
+pub enum NetError {
+    InvalidUrl,
+    InvalidCredential,
+    ResolveFailed,
+    SocketFailed,
+    TlsFailed,
+    PeerClosed,
+    ProtocolViolation,
+    ServerRejected,
+    TimedOut,
+    Stalled,
+    NotReady,
+}
+
+priv struct Authority {
+    host: str
+    port: u16
+}
+
+priv fn is_visible_ascii(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    for index in 0u64..text.len() {
+        let byte = text.byte(index)
+        if byte < 0x21u8 || byte > 0x7eu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_port(text: str) -> u16 fails { NetError } {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let .Some(number) = parsed else { fail .InvalidUrl }
+    if number == 0u64 || number > 65_535u64 {
+        fail .InvalidUrl
+    }
+    number.to_u16()
+}
+
+priv fn parse_authority(text: str, default_port: u16) -> Authority fails { NetError } {
+    if text.contains("@") {
+        fail .InvalidUrl
+    }
+    let host: str = ""
+    let rest: str = ""
+    if text.starts_with("[") {
+        let parts = try std.text.split_once(text[1u64..text.len()], "]")
+        let .Ok(pair) = parts else { fail .InvalidUrl }
+        host = pair.before.clone()
+        rest = pair.after.clone()
+    } else {
+        let parts = try std.text.split_once(text, ":")
+        match parts {
+            .Ok(pair) => {
+                host = pair.before.clone()
+                rest = ":${pair.after}"
+            }
+            .Err(_) => {
+                host = text.clone()
+            }
+        }
+    }
+    if host.is_empty() {
+        fail .InvalidUrl
+    }
+    if rest.is_empty() {
+        return Authority { host, port: default_port }
+    }
+    if !rest.starts_with(":") {
+        fail .InvalidUrl
+    }
+    let port = parse_port(rest[1u64..rest.len()])?
+    Authority { host, port }
+}
+
+pub struct RtmpUrl {
+    pub secure: bool
+    pub host: str
+    pub port: u16
+    pub app: str
+    pub server_url: str
+}
+
+pub fn RtmpUrl.parse(url: str) -> RtmpUrl fails { NetError } {
+    if !is_visible_ascii(url) {
+        fail .InvalidUrl
+    }
+    let secure = url.starts_with("rtmps://")
+    if !secure && !url.starts_with("rtmp://") {
+        fail .InvalidUrl
+    }
+    let scheme_length: u64 = if secure { 8u64 } else { 7u64 }
+    let end = url.len()
+    while end > scheme_length && url.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let server_url = url[0u64..end].clone()
+    let location = url[scheme_length..end].clone()
+    let parts = try std.text.split_once(location, "/")
+    let .Ok(pair) = parts else { fail .InvalidUrl }
+    let app = pair.after.clone()
+    if app.is_empty() {
+        fail .InvalidUrl
+    }
+    let authority = parse_authority(pair.before, if secure { RTMP_SECURE_PORT } else { RTMP_PLAIN_PORT })?
+    RtmpUrl { secure, host: authority.host.clone(), port: authority.port, app, server_url }
+}
+
+priv linear enum LinkStage {
+    Dialing { fd: std.os.Fd },
+    Plain { fd: std.os.Fd },
+    Handshaking { handshake: tls.io.Handshake },
+    Encrypted { stream: tls.io.Stream },
+    Down,
+}
+
+priv linear struct ClientLink {
+    stage: LinkStage
+    security: Option<tls.ClientConfig>
+    outbox: std.bytes.Bytes
+    bytes_sent: u64
+    peer_closed: bool
+}
+
+priv fn link_idle() -> ClientLink {
+    ClientLink { stage: LinkStage.Down, security: Option<tls.ClientConfig>.None, outbox: std.bytes.Bytes.new(), bytes_sent: 0u64, peer_closed: false }
+}
+
+priv fn resolve_address(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { NetError } {
+    let literal = try std.sys.IpAddr.parse(host)
+    if literal is .Ok(ip) {
+        return std.sys.SocketAddr.from_ip(ip, port)
+    }
+    let resolved = try std.sys.Dns.resolve(host)
+    let .Ok(addresses) = resolved else { fail .ResolveFailed }
+    if addresses.is_empty() {
+        fail .ResolveFailed
+    }
+    let chosen: u64 = 0u64
+    for index in 0u64..addresses.len() {
+        if !addresses[index].contains(":") {
+            chosen = index
+            break
+        }
+    }
+    let parsed = try std.sys.IpAddr.parse(addresses[chosen])
+    let .Ok(ip) = parsed else { fail .ResolveFailed }
+    std.sys.SocketAddr.from_ip(ip, port)
+}
+
+priv fn client_security(host: str) -> tls.ClientConfig needs { std.sys.TlsRoots } fails { NetError } {
+    let named = try tls.ServerName.parse(host)
+    let .Ok(server_name) = named else { fail .InvalidUrl }
+    let loaded = try tls.TrustStore.system()
+    match move loaded {
+        .Ok(roots) => tls.ClientConfig { server_name, roots }
+        .Err(_) => fail .TlsFailed
+    }
+}
+
+priv fn link_dial(host: str, port: u16, secure: bool) -> ClientLink needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } fails { NetError } {
+    let security: Option<tls.ClientConfig> = .None
+    if secure {
+        security = .Some(client_security(host)?)
+    }
+    let address = resolve_address(host, port)?
+    let started = try std.sys.Net.connect_start(address)
+    match move started {
+        .Ok(start) => {
+            let link = link_idle()
+            link.security = move security
+            match move start {
+                .Connected { fd } => link_store(mut link, link_established(mut link.security, move fd))
+                .InProgress { fd } => link_store(mut link, LinkStage.Dialing { fd })
+            }
+            link
+        }
+        .Err(_) => fail .SocketFailed
+    }
+}
+
+priv fn link_established(mut security: Option<tls.ClientConfig>, move fd: std.os.Fd) -> LinkStage needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let taken = std.mem.replace(mut security, Option<tls.ClientConfig>.None)
+    match move taken {
+        .None => LinkStage.Plain { fd }
+        .Some(config) => {
+            let drawn = try std.sys.Random.bytes(32u64)
+            if drawn is .Ok(entropy) {
+                let seed: [u8; 32] = [0u8; 32]
+                for index in 0u64..32u64 {
+                    seed[index] = entropy[index]
+                }
+                LinkStage.Handshaking { handshake: tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall()) }
+            } else {
+                std.sys.Net.close_quiet(move fd)
+                LinkStage.Down
+            }
+        }
+    }
+}
+
+priv fn discard_stage(move stage: LinkStage) needs { std.sys.Net } {
+    match move stage {
+        .Dialing { fd } => std.sys.Net.close_quiet(move fd)
+        .Plain { fd } => std.sys.Net.close_quiet(move fd)
+        .Handshaking { handshake } => handshake.close()
+        .Encrypted { stream } => {
+            let _ = stream.shutdown_write().close()
+        }
+        .Down => ()
+    }
+}
+
+priv fn link_store(mut link: ClientLink, move stage: LinkStage) needs { std.sys.Net } {
+    let previous = std.mem.replace(mut link.stage, move stage)
+    discard_stage(move previous)
+}
+
+priv fn link_take(mut link: ClientLink) -> LinkStage {
+    std.mem.replace(mut link.stage, LinkStage.Down)
+}
+
+priv fn link_drop_connection(mut link: ClientLink) needs { std.sys.Net } {
+    link_store(mut link, LinkStage.Down)
+    link.outbox.clear()
+}
+
+priv fn link_close(move link: ClientLink) needs { std.sys.Net } {
+    let ClientLink { stage, security: _, outbox: _, bytes_sent: _, peer_closed: _ } = move link
+    discard_stage(move stage)
+}
+
+priv fn link_is_open(link: ClientLink) -> bool {
+    match link.stage {
+        .Plain { .. } | .Encrypted { .. } => true
+        .Dialing { .. } | .Handshaking { .. } | .Down => false
+    }
+}
+
+priv fn link_pending(link: ClientLink) -> u64 {
+    let queued = link.outbox.len()
+    match link.stage {
+        .Encrypted { stream } => queued + stream.pending_write()
+        .Dialing { .. } | .Plain { .. } | .Handshaking { .. } | .Down => queued
+    }
+}
+
+priv fn probe_writable(fd: std.os.Fd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let events: Vec<std.sys.PollEvent> = []
+    let outcome = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+        std.sys.Poll.wait(mut poller, mut events, .Some(0u64))?
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    match outcome {
+        .Ok(ready) => ready > 0u64
+        .Err(error) => fail error
+    }
+}
+
+priv fn would_block(error: std.sys.IoError) -> bool {
+    error.kind is .WouldBlock
+}
+
+priv fn read_available(fd: std.os.Fd, mut inbound: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { NetError } {
+    let total: u64 = 0u64
+    while total < LINK_READ_BUDGET {
+        let received = try std.sys.Net.recv_upto(fd, mut inbound, LINK_READ_CHUNK)
+        match received {
+            .Ok(count) => {
+                if count == 0u64 {
+                    return true
+                }
+                total += count
+            }
+            .Err(error) => {
+                if would_block(error) {
+                    break
+                }
+                fail .SocketFailed
+            }
+        }
+    }
+    false
+}
+
+priv fn write_available(fd: std.os.Fd, mut outbox: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { NetError } {
+    let total: u64 = 0u64
+    while !outbox.is_empty() {
+        let sent = try std.sys.Net.send_from(fd, outbox, 0u64)
+        match sent {
+            .Ok(count) => {
+                if count == 0u64 {
+                    break
+                }
+                outbox.consume(count)
+                total += count
+            }
+            .Err(error) => {
+                if would_block(error) {
+                    break
+                }
+                fail .SocketFailed
+            }
+        }
+    }
+    total
+}
+
+priv fn pump_plain(mut link: ClientLink, move fd: std.os.Fd, mut inbound: std.bytes.Bytes) needs { std.sys.Net } fails { NetError } {
+    let outcome = try {
+        let closed = read_available(fd, mut inbound)?
+        link.peer_closed = closed
+        if !closed {
+            link.bytes_sent += write_available(fd, mut link.outbox)?
+        }
+    }
+    match outcome {
+        .Ok(_) => link_store(mut link, LinkStage.Plain { fd })
+        .Err(error) => {
+            std.sys.Net.close_quiet(move fd)
+            fail error
+        }
+    }
+}
+
+priv fn pump_encrypted(mut link: ClientLink, move stream: tls.io.Stream, mut inbound: std.bytes.Bytes) needs { std.sys.Net } fails { NetError } {
+    let start = inbound.len()
+    let reading = stream
+    loop (more: bool = true) {
+        if !more {
+            break
+        }
+        let (next, flow) = reading.read(mut inbound)
+        reading = move next
+        match flow {
+            .Moved { .. } => continue(inbound.len() - start < LINK_READ_BUDGET)
+            .Blocked => continue(false)
+            .Ended => {
+                link.peer_closed = true
+                continue(false)
+            }
+            .Failed { .. } => {
+                reading.close()
+                fail .TlsFailed
+            }
+        }
+    }
+    loop (sending: bool = !link.peer_closed) {
+        if !sending || link.outbox.is_empty() || reading.wants_write() {
+            break
+        }
+        let length = std.num.min(link.outbox.len(), LINK_WRITE_CHUNK)
+        let (next, flow) = reading.write(link.outbox.view_of()[0u64..length])
+        reading = move next
+        match flow {
+            .Moved { n } => {
+                link.outbox.consume(n)
+                link.bytes_sent += n
+                continue(true)
+            }
+            .Blocked | .Ended => continue(false)
+            .Failed { .. } => {
+                reading.close()
+                fail .TlsFailed
+            }
+        }
+    }
+    if reading.flush() is .Failed { .. } {
+        reading.close()
+        fail .TlsFailed
+    }
+    link_store(mut link, LinkStage.Encrypted { stream: reading })
+}
+
+priv fn link_pump(mut link: ClientLink, mut inbound: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { NetError } {
+    let stage = link_take(mut link)
+    match move stage {
+        .Dialing { fd } => {
+            let probed = try probe_writable(fd)
+            let ready = match probed {
+                .Ok(writable) => writable
+                .Err(_) => true
+            }
+            if !ready {
+                link_store(mut link, LinkStage.Dialing { fd })
+                return
+            }
+            let finished = try std.sys.Net.connect_finish(fd)
+            match finished {
+                .Ok(_) => link_store(mut link, link_established(mut link.security, move fd))
+                .Err(_) => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail .SocketFailed
+                }
+            }
+        }
+        .Plain { fd } => pump_plain(mut link, move fd, mut inbound)?
+        .Handshaking { handshake } => {
+            let advanced = try handshake.advance()
+            match move advanced {
+                .Ok(drive) => match move drive {
+                    .Waiting { hs } => link_store(mut link, LinkStage.Handshaking { handshake: hs })
+                    .Open { stream } => link_store(mut link, LinkStage.Encrypted { stream })
+                }
+                .Err(_) => fail .TlsFailed
+            }
+        }
+        .Encrypted { stream } => pump_encrypted(mut link, move stream, mut inbound)?
+        .Down => fail .NotReady
+    }
+}
+
+@derive(Copy)
+pub struct PublisherOptions {
+    pub connect_timeout_ms: u64 = 5_000u64
+    pub stall_timeout_ms: u64 = 10_000u64
+    pub congestion_limit_bytes: u64 = 4_194_304u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum PublisherPhase { Connecting, Publishing, Failed }
+
+@derive(Copy)
+pub struct PublisherStats {
+    pub phase: PublisherPhase
+    pub connected: bool
+    pub bytes_sent: u64
+    pub packets_sent: u64
+    pub dropped_frames: u64
+    pub pending_bytes: u64
+    pub congestion: f64
+    pub failure: Option<NetError>
+}
+
+pub linear struct RtmpPublisher {
+    priv link: ClientLink
+    priv session: bobs.mux.RtmpSession
+    priv packager: bobs.mux.FlvPackager
+    priv options: PublisherOptions
+    priv phase: PublisherPhase
+    priv failure: Option<NetError>
+    priv inbound: std.bytes.Bytes
+    priv outbound: std.bytes.Bytes
+    priv opened_ns: u64
+    priv progressed_ns: u64
+    priv observed_bytes_sent: u64
+    priv observed_pending: u64
+    priv packets_sent: u64
+    priv dropped_frames: u64
+    priv awaiting_keyframe: bool
+}
+
+pub fn RtmpPublisher.open(
+    url: str,
+    stream_key: str,
+    video: bobs.mux.VideoConfig,
+    audio: Option<bobs.mux.AudioConfig>,
+    options: PublisherOptions,
+) -> RtmpPublisher
+    needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Clock }
+    fails { NetError } {
+    let target = RtmpUrl.parse(url)?
+    if !is_visible_ascii(stream_key) {
+        fail .InvalidCredential
+    }
+    let drawn = try std.sys.Random.bytes(8u64)
+    let .Ok(entropy) = drawn else { fail .SocketFailed }
+    let seed: u64 = 0u64
+    for byte in entropy {
+        seed = (seed << 8u64) | byte.to_u64()
+    }
+    let session = bobs.mux.RtmpSession.new(bobs.mux.RtmpEndpoint { app: target.app.clone(), server_url: target.server_url.clone(), stream_key: stream_key.clone() })
+    let outbound = std.bytes.Bytes.new()
+    let now = std.sys.Clock.now()
+    session.start(((now / NANOS_PER_MILLI) & 0xffff_ffffu64).to_u32(), seed, mut outbound)
+    let link = link_dial(target.host, target.port, target.secure)?
+    link.outbox.push_bytes(outbound.view_of())
+    RtmpPublisher {
+        link,
+        session,
+        packager: bobs.mux.FlvPackager.new(video, audio),
+        options,
+        phase: .Connecting,
+        failure: Option<NetError>.None,
+        inbound: std.bytes.Bytes.new(),
+        outbound,
+        opened_ns: now,
+        progressed_ns: now,
+        observed_bytes_sent: 0u64,
+        observed_pending: 0u64,
+        packets_sent: 0u64,
+        dropped_frames: 0u64,
+        awaiting_keyframe: false,
+    }
+}
+
+priv fn publisher_drive(mut publisher: RtmpPublisher) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { NetError } {
+    publisher.inbound.clear()
+    link_pump(mut publisher.link, mut publisher.inbound)?
+    if !publisher.inbound.is_empty() {
+        publisher.outbound.clear()
+        let received = try publisher.session.receive(publisher.inbound.view_of(), mut publisher.outbound)
+        if received is .Err(error) {
+            if error.kind is .ServerRejected {
+                fail .ServerRejected
+            }
+            fail .ProtocolViolation
+        }
+        publisher.link.outbox.push_bytes(publisher.outbound.view_of())
+    }
+    if publisher.session.state() == bobs.mux.RtmpState.Publishing {
+        publisher.phase = .Publishing
+    }
+    if publisher.link.peer_closed {
+        fail .PeerClosed
+    }
+    let now = std.sys.Clock.now()
+    if publisher.phase == .Connecting && now - publisher.opened_ns > publisher.options.connect_timeout_ms * NANOS_PER_MILLI {
+        fail .TimedOut
+    }
+    let pending = link_pending(publisher.link)
+    let advanced = pending == 0u64 || pending < publisher.observed_pending || publisher.link.bytes_sent != publisher.observed_bytes_sent
+    publisher.observed_pending = pending
+    publisher.observed_bytes_sent = publisher.link.bytes_sent
+    if advanced {
+        publisher.progressed_ns = now
+    } else if now - publisher.progressed_ns > publisher.options.stall_timeout_ms * NANOS_PER_MILLI {
+        fail .Stalled
+    }
+}
+
+pub fn RtmpPublisher.poll_once(mut publisher: RtmpPublisher) -> PublisherPhase needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    if publisher.phase == .Failed {
+        return publisher.phase
+    }
+    let driven = try publisher_drive(mut publisher)
+    if driven is .Err(error) {
+        publisher.phase = .Failed
+        publisher.failure = .Some(error)
+        link_drop_connection(mut publisher.link)
+    }
+    publisher.phase
+}
+
+priv fn carries_keyframe(data: [u8]) -> bool {
+    for span in bobs.mux.annex_b_units(data) {
+        if span.end > span.start && (data[span.start] & 0x1fu8) == bobs.mux.NAL_IDR {
+            return true
+        }
+    }
+    false
+}
+
+priv fn require_live(publisher: RtmpPublisher) fails { NetError } {
+    if publisher.phase != .Publishing {
+        fail .NotReady
+    }
+}
+
+priv fn queue_media(mut publisher: RtmpPublisher) {
+    if !publisher.outbound.is_empty() {
+        publisher.link.outbox.push_bytes(publisher.outbound.view_of())
+        publisher.packets_sent += 1u64
+    }
+}
+
+pub fn RtmpPublisher.publish_video(mut publisher: RtmpPublisher, data: [u8], dts_ns: i64, pts_ns: i64) -> bool fails { NetError, bobs.mux.MuxError } {
+    require_live(publisher)?
+    if link_pending(publisher.link) >= publisher.options.congestion_limit_bytes {
+        publisher.awaiting_keyframe = true
+    } else if publisher.awaiting_keyframe && carries_keyframe(data) {
+        publisher.awaiting_keyframe = false
+    }
+    if publisher.awaiting_keyframe {
+        publisher.dropped_frames += 1u64
+        return false
+    }
+    publisher.outbound.clear()
+    publisher.session.publish_video(mut publisher.packager, data, dts_ns, pts_ns, mut publisher.outbound)?
+    queue_media(mut publisher)
+    true
+}
+
+pub fn RtmpPublisher.publish_audio(mut publisher: RtmpPublisher, frame: [u8], pts_ns: i64) fails { NetError, bobs.mux.MuxError } {
+    require_live(publisher)?
+    publisher.outbound.clear()
+    publisher.session.publish_audio(publisher.packager, frame, pts_ns, mut publisher.outbound)?
+    queue_media(mut publisher)
+}
+
+pub fn RtmpPublisher.stats(publisher: RtmpPublisher) -> PublisherStats {
+    let pending = link_pending(publisher.link)
+    let limit = std.num.max(publisher.options.congestion_limit_bytes, 1u64)
+    PublisherStats {
+        phase: publisher.phase,
+        connected: publisher.phase == .Publishing,
+        bytes_sent: publisher.link.bytes_sent,
+        packets_sent: publisher.packets_sent,
+        dropped_frames: publisher.dropped_frames,
+        pending_bytes: pending,
+        congestion: std.num.min(pending, limit).to_f64() / limit.to_f64(),
+        failure: publisher.failure,
+    }
+}
+
+pub fn RtmpPublisher.needs_reconnect(publisher: RtmpPublisher) -> bool {
+    publisher.phase == .Failed
+}
+
+priv fn publisher_farewell(mut publisher: RtmpPublisher) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { NetError, bobs.mux.MuxError } {
+    publisher.outbound.clear()
+    publisher.session.unpublish(mut publisher.outbound)?
+    publisher.link.outbox.push_bytes(publisher.outbound.view_of())
+    publisher.inbound.clear()
+    link_pump(mut publisher.link, mut publisher.inbound)?
+}
+
+pub fn RtmpPublisher.close(move publisher: RtmpPublisher) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let unpublished = false
+    if publisher.phase == .Publishing {
+        let farewell: Option<()> = try publisher_farewell(mut publisher)
+        unpublished = farewell.is_some() && !publisher.link.peer_closed && link_pending(publisher.link) == 0u64
+    }
+    let RtmpPublisher { link, session: _, packager: _, options: _, phase: _, failure: _, inbound: _, outbound: _, opened_ns: _, progressed_ns: _, observed_bytes_sent: _, observed_pending: _, packets_sent: _, dropped_frames: _, awaiting_keyframe: _ } = move publisher
+    link_close(move link)
+    unpublished
+}
