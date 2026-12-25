@@ -2,6 +2,7 @@
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #import "mac_internal.h"
 #include "bloody_plugin.h"
 
@@ -18,6 +19,7 @@ typedef enum BhMacPluginState {
 @interface BhMacPluginLibrary : NSObject {
 @public
     NSString *path;
+    NSString *cacheKey;
     void *image;
     BobsPluginExport exported;
     uint32_t users;
@@ -105,10 +107,20 @@ static NSString *bh_mac_plugin_canonical_path(NSString *path) {
     return canonical;
 }
 
+static NSString *bh_mac_plugin_cache_key(NSString *canonical) {
+    struct stat metadata;
+    if (stat(canonical.fileSystemRepresentation, &metadata) == 0) {
+        return [NSString stringWithFormat:@"%llx:%llx", (unsigned long long)metadata.st_dev,
+                                          (unsigned long long)metadata.st_ino];
+    }
+    return canonical;
+}
+
 static BhMacPluginLibrary *bh_mac_plugin_retain(NSString *path) {
     NSMutableDictionary<NSString *, BhMacPluginLibrary *> *libraries = bh_mac_plugin_libraries();
     NSCondition *changed = bh_mac_plugin_changed();
-    NSString *key = bh_mac_plugin_canonical_path(path);
+    NSString *canonical = bh_mac_plugin_canonical_path(path);
+    NSString *key = bh_mac_plugin_cache_key(canonical);
     [changed lock];
     BhMacPluginLibrary *library = libraries[key];
     while (library != nil && library->state != BH_MAC_PLUGIN_READY) {
@@ -121,7 +133,8 @@ static BhMacPluginLibrary *bh_mac_plugin_retain(NSString *path) {
         return library;
     }
     library = [[BhMacPluginLibrary alloc] init];
-    library->path = key;
+    library->path = canonical;
+    library->cacheKey = key;
     library->state = BH_MAC_PLUGIN_LOADING;
     libraries[key] = library;
     [changed unlock];
@@ -154,7 +167,7 @@ static void bh_mac_plugin_release(BhMacPluginLibrary *library) {
     }
     dlclose(library->image);
     [changed lock];
-    [bh_mac_plugin_libraries() removeObjectForKey:library->path];
+    [bh_mac_plugin_libraries() removeObjectForKey:library->cacheKey];
     [changed broadcast];
     [changed unlock];
 }

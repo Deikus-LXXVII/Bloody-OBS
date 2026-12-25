@@ -1,5 +1,6 @@
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -210,6 +211,9 @@ static NSData *bh_mac_read_at(int descriptor, off_t offset, NSUInteger wanted) {
     NSUInteger filled = 0u;
     while (filled < wanted) {
         ssize_t count = pread(descriptor, (uint8_t *)data.mutableBytes + filled, wanted - filled, offset + (off_t)filled);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
         if (count <= 0) {
             break;
         }

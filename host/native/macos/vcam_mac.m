@@ -29,6 +29,8 @@ static IOSurfaceRef bh_mac_vcam_surface(uint32_t width, uint32_t height) CF_RETU
     BhMacVcamHeader *_header;
     char _name[32];
     uint32_t _published;
+    uint64_t _nextTicket;
+    uint64_t _lastPublishedTicket;
     BOOL _rendering[BH_MAC_VCAM_BUFFERS];
     BOOL _closed;
 }
@@ -78,12 +80,14 @@ static IOSurfaceRef bh_mac_vcam_surface(uint32_t width, uint32_t height) CF_RETU
     return YES;
 }
 
-- (id<MTLTexture>)acquireBackTexture:(uint32_t *)index {
+- (id<MTLTexture>)acquireBackTexture:(uint32_t *)index ticket:(uint64_t *)ticket {
     @synchronized(self) {
         for (uint32_t back = 0; !_closed && back < BH_MAC_VCAM_BUFFERS; ++back) {
             if (back != _published && !_rendering[back] && !IOSurfaceIsInUse(_surfaces[back])) {
                 _rendering[back] = YES;
+                _nextTicket += 1u;
                 *index = back;
+                *ticket = _nextTicket;
                 return _textures[back];
             }
         }
@@ -91,12 +95,13 @@ static IOSurfaceRef bh_mac_vcam_surface(uint32_t width, uint32_t height) CF_RETU
     }
 }
 
-- (void)finishBuffer:(uint32_t)index ptsNs:(uint64_t)ptsNs completed:(BOOL)completed {
+- (void)finishBuffer:(uint32_t)index ticket:(uint64_t)ticket ptsNs:(uint64_t)ptsNs completed:(BOOL)completed {
     @synchronized(self) {
         _rendering[index] = NO;
-        if (_closed || !completed) {
+        if (_closed || !completed || ticket <= _lastPublishedTicket) {
             return;
         }
+        _lastPublishedTicket = ticket;
         _published = index;
         uint64_t version = atomic_load_explicit(&_header->lock, memory_order_relaxed);
         atomic_store_explicit(&_header->lock, version + 1u, memory_order_relaxed);

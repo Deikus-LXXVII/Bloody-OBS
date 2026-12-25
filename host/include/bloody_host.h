@@ -43,7 +43,8 @@ enum {
     BH_CODEC_HEVC = 2,
     BH_CODEC_AV1 = 3,
     BH_CODEC_AAC = 4,
-    BH_CODEC_OPUS = 5
+    BH_CODEC_OPUS = 5,
+    BH_CODEC_PRORES = 6
 };
 
 enum {
@@ -77,7 +78,8 @@ enum {
     BH_EV_WEB_STATE = 5,
     BH_EV_WEB_AUDIO_PORT = 6,
     BH_EV_PERMISSION = 7,
-    BH_EV_XRUN = 8
+    BH_EV_XRUN = 8,
+    BH_EV_HOTKEY = 9
 };
 
 enum {

@@ -876,6 +876,7 @@ static void bh_mac_present_frames(id<MTLCommandBuffer> commands, NSArray<BhMacPr
     BhMacVirtualCam *camera;
     id<MTLTexture> texture;
     uint32_t buffer;
+    uint64_t ticket;
     uint64_t ptsNs;
 }
 @end
@@ -891,7 +892,7 @@ static BhMacCameraFrame *bh_mac_camera_frame(BhMacVirtualCam *camera, NSMutableA
     }
     BhMacCameraFrame *frame = [[BhMacCameraFrame alloc] init];
     frame->camera = camera;
-    frame->texture = [camera acquireBackTexture:&frame->buffer];
+    frame->texture = [camera acquireBackTexture:&frame->buffer ticket:&frame->ticket];
     if (frame->texture == nil) {
         atomic_fetch_add_explicit(&g_skipped, 1u, memory_order_relaxed);
     }
@@ -902,7 +903,7 @@ static BhMacCameraFrame *bh_mac_camera_frame(BhMacVirtualCam *camera, NSMutableA
 static void bh_mac_publish_camera_frames(NSArray<BhMacCameraFrame *> *frames, BOOL completed) {
     for (BhMacCameraFrame *frame in frames) {
         if (frame->texture != nil) {
-            [frame->camera finishBuffer:frame->buffer ptsNs:frame->ptsNs completed:completed];
+            [frame->camera finishBuffer:frame->buffer ticket:frame->ticket ptsNs:frame->ptsNs completed:completed];
         }
     }
 }

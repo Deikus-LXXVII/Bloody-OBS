@@ -108,6 +108,9 @@ bool bh_mac_setting_flag(NSDictionary<NSString *, NSString *> *settings, NSStrin
 }
 
 static NSString *bh_mac_local_file_url_path(NSString *value) {
+    if ([value rangeOfString:@"%00" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        return nil;
+    }
     NSURL *url = [NSURL URLWithString:value];
     NSString *host = url.host;
     bool local = host.length == 0u || [host caseInsensitiveCompare:@"localhost"] == NSOrderedSame;

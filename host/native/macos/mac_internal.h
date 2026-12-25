@@ -16,8 +16,8 @@
 #define BH_MAC_NS_PER_SECOND 1000000000ull
 #define BH_MAC_FRAME_PREMULTIPLIED 1u
 #define BH_MAC_FRAME_FLIP_Y 2u
-#define BH_MAC_CODEC_PRORES 6u
-#define BH_MAC_EV_HOTKEY 9u
+#define BH_MAC_CODEC_PRORES BH_CODEC_PRORES
+#define BH_MAC_EV_HOTKEY BH_EV_HOTKEY
 
 enum {
     BH_MAC_PACKET_KEYFRAME = 1,
@@ -126,8 +126,8 @@ enum {
     uint32_t width;
     uint32_t height;
 }
-- (id<MTLTexture>)acquireBackTexture:(uint32_t *)index;
-- (void)finishBuffer:(uint32_t)index ptsNs:(uint64_t)ptsNs completed:(BOOL)completed;
+- (id<MTLTexture>)acquireBackTexture:(uint32_t *)index ticket:(uint64_t *)ticket;
+- (void)finishBuffer:(uint32_t)index ticket:(uint64_t)ticket ptsNs:(uint64_t)ptsNs completed:(BOOL)completed;
 - (void)close;
 @end
 

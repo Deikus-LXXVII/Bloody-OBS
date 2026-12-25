@@ -77,6 +77,7 @@ static NSString *const BH_MAC_INPUT_SCRIPT = @""
     id<MTLTexture> targets[BH_MAC_WEB_SURFACES];
     _Atomic uint32_t busy[BH_MAC_WEB_SURFACES];
     _Atomic int32_t latest;
+    _Atomic BOOL closed;
     NSString *css;
 }
 - (void)installScripts;
@@ -210,7 +211,8 @@ static NSString *bh_mac_css_script(NSString *css) {
     id<MTLCommandBuffer> after = [commands commandBuffer];
     BhMacWebView *owner = self;
     [after addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-        if (completed.status == MTLCommandBufferStatusCompleted && owner->host.frame != NULL) {
+        if (!atomic_load_explicit(&owner->closed, memory_order_acquire) &&
+            completed.status == MTLCommandBufferStatusCompleted && owner->host.frame != NULL) {
             atomic_store_explicit(&owner->latest, slot, memory_order_release);
             BhSurface surface = {
                 .kind = BH_SURFACE_IOSURFACE,
@@ -228,6 +230,7 @@ static NSString *bh_mac_css_script(NSString *css) {
 }
 
 - (void)close {
+    atomic_store_explicit(&closed, YES, memory_order_release);
     renderer.layer = nil;
     renderer = nil;
     web.navigationDelegate = nil;
@@ -698,7 +701,10 @@ static bool bh_mac_web_engine_ready(void) {
 }
 
 static NSString *bh_mac_web_library_path(const BhMacWebBridge *bridge, const uint8_t *path, size_t len) {
-    bool supplied = path != NULL && len > 0u;
+    if (path == NULL && len > 0u) {
+        return nil;
+    }
+    bool supplied = len > 0u;
     if (supplied && memchr(path, '\0', len) != NULL) {
         return nil;
     }
