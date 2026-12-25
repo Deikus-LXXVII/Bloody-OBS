@@ -106,7 +106,13 @@ static bool bh_capture_adapter_index(IDXGIAdapter *adapter, uint32_t *index_out)
 static IDXGIOutput1 *bh_capture_find_output(uint64_t device_id) {
     IDXGIDevice *dxgi_device = NULL;
     IDXGIAdapter *adapter = NULL;
-    if (FAILED(ID3D11Device_QueryInterface(bh_gfx_device(), &IID_IDXGIDevice, (void **)&dxgi_device))) {
+    ID3D11Device *device = bh_gfx_retain_device();
+    if (device == NULL) {
+        return NULL;
+    }
+    HRESULT queried = ID3D11Device_QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi_device);
+    ID3D11Device_Release(device);
+    if (FAILED(queried)) {
         return NULL;
     }
     HRESULT result = IDXGIDevice_GetAdapter(dxgi_device, &adapter);
@@ -168,7 +174,7 @@ static void bh_capture_publish(BhCapture *capture, IDXGIResource *resource, uint
     ID3D11Texture2D_GetDesc(frame, &desc);
     if (bh_capture_match_texture(capture, &desc)) {
         bh_gfx_lock();
-        ID3D11Texture2D *copy = bh_gfx_texture_of(capture->texture);
+        ID3D11Texture2D *copy = bh_gfx_context() != NULL ? bh_gfx_texture_of(capture->texture) : NULL;
         if (copy != NULL) {
             ID3D11DeviceContext_CopyResource(bh_gfx_context(), (ID3D11Resource *)copy, (ID3D11Resource *)frame);
         }
@@ -190,7 +196,10 @@ static void bh_capture_publish(BhCapture *capture, IDXGIResource *resource, uint
 }
 
 static void bh_capture_start_duplication(BhCapture *capture) {
-    HRESULT result = IDXGIOutput1_DuplicateOutput(capture->output, (IUnknown *)bh_gfx_device(), &capture->duplication);
+    ID3D11Device *device = bh_gfx_retain_device();
+    HRESULT result = device != NULL ? IDXGIOutput1_DuplicateOutput(capture->output, (IUnknown *)device, &capture->duplication)
+                                    : E_NOINTERFACE;
+    BH_RELEASE(device);
     if (FAILED(result)) {
         capture->duplication = NULL;
         capture->retry_at_ns = bh_now_ns() + BH_CAPTURE_RETRY_NS;

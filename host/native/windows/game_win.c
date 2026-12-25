@@ -4,6 +4,7 @@
 
 #define BH_APP_DEFAULT_PERIOD_NS 16666667ull
 #define BH_APP_RETRY_NS 250000000ull
+#define BH_APP_CAPTURE_BACKOFF_LIMIT_NS 8000000000ull
 #define BH_APP_TITLE_CAP 256
 #define BH_APP_WINDOW_ON_SCREEN 1u
 
@@ -28,7 +29,8 @@ typedef struct BhApp {
     DWORD process;
     HWND window;
     BhWgc capture;
-    bool use_print_window;
+    uint64_t capture_retry_ns;
+    uint64_t capture_backoff_ns;
     bool minimized;
 } BhApp;
 
@@ -38,17 +40,17 @@ static BOOL CALLBACK bh_app_collect(HWND window, LPARAM parameter) {
     WINDOWPLACEMENT placement = {0};
     placement.length = sizeof(placement);
     DWORD process = 0u;
-    if (!IsWindowVisible(window) || GetWindow(window, GW_OWNER) != NULL ||
+    GetWindowThreadProcessId(window, &process);
+    if (process == GetCurrentProcessId() || !IsWindowVisible(window) || GetWindow(window, GW_OWNER) != NULL ||
         (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0 || GetWindowTextW(window, title, BH_APP_TITLE_CAP) == 0 ||
         bh_dwm_cloaked(window) || !GetWindowPlacement(window, &placement)) {
         return TRUE;
     }
-    GetWindowThreadProcessId(window, &process);
     RECT bounds = placement.rcNormalPosition;
     if (!IsIconic(window)) {
         GetWindowRect(window, &bounds);
     }
-    if (process == GetCurrentProcessId() || bounds.right <= bounds.left || bounds.bottom <= bounds.top) {
+    if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) {
         return TRUE;
     }
     BhAppWindow entry = {window, process, (uint32_t)(bounds.right - bounds.left), (uint32_t)(bounds.bottom - bounds.top)};
@@ -127,7 +129,9 @@ void bh_capture_enum_apps(BhDevice *out, size_t cap, uint64_t *count) {
 static bool bh_app_start_capture(BhApp *app) {
     HRESULT result = bh_wgc_item_for_window(app->window, &app->capture.item);
     if (SUCCEEDED(result)) {
-        result = bh_wgc_start(&app->capture, bh_gfx_device());
+        ID3D11Device *device = bh_gfx_retain_device();
+        result = device != NULL ? bh_wgc_start(&app->capture, device) : E_NOINTERFACE;
+        BH_RELEASE(device);
     }
     if (FAILED(result)) {
         bh_wgc_stop(&app->capture);
@@ -149,6 +153,7 @@ static void bh_app_copy(BhApp *app, ID3D11Texture2D *source, BhSizeInt32 content
         D3D11_BOX box = {0, 0, 0, width, height, 1};
         ID3D11DeviceContext_CopySubresourceRegion(bh_gfx_context(), (ID3D11Resource *)target, 0, 0, 0, 0,
                                                   (ID3D11Resource *)source, 0, &box);
+        ID3D11DeviceContext_Flush(bh_gfx_context());
         bh_publisher_end(&app->publisher, true, bh_now_ns(), 0u);
         bh_publisher_report(&app->publisher, BH_SOURCE_STATE_ACTIVE, S_OK, 0u);
     }
@@ -172,6 +177,25 @@ static void bh_app_drain_capture(BhApp *app) {
     }
 }
 
+static void bh_app_retry_capture_now(BhApp *app) {
+    app->capture_retry_ns = 0u;
+    app->capture_backoff_ns = 0u;
+}
+
+static void bh_app_resume_capture(BhApp *app, BhWindowSurface *surface) {
+    if (bh_now_ns() < app->capture_retry_ns) {
+        return;
+    }
+    if (bh_app_start_capture(app)) {
+        bh_app_retry_capture_now(app);
+        surface->published = false;
+        return;
+    }
+    uint64_t backoff_ns = app->capture_backoff_ns != 0u ? app->capture_backoff_ns * 2u : BH_APP_RETRY_NS;
+    app->capture_backoff_ns = backoff_ns < BH_APP_CAPTURE_BACKOFF_LIMIT_NS ? backoff_ns : BH_APP_CAPTURE_BACKOFF_LIMIT_NS;
+    app->capture_retry_ns = bh_now_ns() + app->capture_backoff_ns;
+}
+
 static void bh_app_lose_window(BhApp *app, BhWindowSurface *surface) {
     bh_wgc_stop(&app->capture);
     surface->published = false;
@@ -190,23 +214,26 @@ static uint64_t bh_app_tick(BhApp *app, BhWindowSurface *surface) {
         if (app->window == NULL) {
             return BH_APP_RETRY_NS;
         }
+        bh_app_retry_capture_now(app);
     }
     bool minimized = IsIconic(app->window) != FALSE;
     if (minimized != app->minimized) {
         app->minimized = minimized;
         surface->published = false;
+        bh_app_retry_capture_now(app);
         if (minimized) {
             bh_wgc_stop(&app->capture);
+            bh_publisher_blank(&app->publisher);
             bh_publisher_report(&app->publisher, BH_SOURCE_STATE_UNAVAILABLE, S_OK, 0u);
         }
     }
     if (minimized) {
         return app->period_ns;
     }
-    if (!app->use_print_window && app->capture.session == NULL) {
-        app->use_print_window = !bh_app_start_capture(app);
+    if (app->capture.session == NULL) {
+        bh_app_resume_capture(app, surface);
     }
-    if (app->use_print_window) {
+    if (app->capture.session == NULL) {
         bh_window_capture(&app->publisher, app->window, surface);
     } else {
         bh_app_drain_capture(app);

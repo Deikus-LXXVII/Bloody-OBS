@@ -29,6 +29,7 @@
 #define BH_EV_TEXEL_PROBE 0x100u
 #define BH_IMAGE_FORMAT_RGBA8 0u
 #define BH_IMAGE_FORMAT_BGRA8 1u
+#define BH_WIN_EV_HOTKEY 9u
 
 #define BH_RELEASE(object) \
     do { \
@@ -142,6 +143,7 @@ typedef struct BhWindowSurface {
 
 uint64_t bh_handle_add(BhHandleKind kind, void *object);
 void *bh_handle_get(uint64_t handle, BhHandleKind kind);
+void *bh_handle_acquire(uint64_t handle, BhHandleKind kind, void (*retain)(void *object));
 void *bh_handle_take(uint64_t handle, BhHandleKind kind);
 void *bh_handle_take_any(BhHandleKind kind, uint64_t *handle_out);
 void bh_media_lock_shared(void);
@@ -162,6 +164,8 @@ void bh_win_utf8(const wchar_t *wide, uint8_t *out, size_t cap);
 void bh_gfx_lock(void);
 void bh_gfx_unlock(void);
 bool bh_gfx_ensure_device(void);
+bool bh_gfx_multithread_protected(void);
+ID3D11Device *bh_gfx_retain_device(void);
 ID3D11Device *bh_gfx_device(void);
 ID3D11DeviceContext *bh_gfx_context(void);
 IDXGIFactory2 *bh_gfx_factory(void);
@@ -225,6 +229,7 @@ void bh_publisher_retire(BhPublisher *publisher);
 bool bh_worker_init(BhWorker *worker, void *owner, void (*run)(void *), void (*dispose)(void *));
 bool bh_worker_start(BhWorker *worker);
 bool bh_worker_wait(BhWorker *worker, uint64_t timeout_ns);
+bool bh_worker_stopping(const BhWorker *worker);
 void bh_worker_wake(BhWorker *worker);
 void bh_worker_close(BhWorker *worker);
 
@@ -257,6 +262,22 @@ void bh_audio_enum_endpoints(uint32_t audio_kind, BhDevice *out, size_t cap, uin
 uint64_t bh_audio_open_passive(uint32_t rate, uint32_t channels);
 void bh_audio_feed_passive(uint64_t port, const float *pcm, size_t frames, uint32_t channels, uint64_t pts_ns);
 void bh_audio_close_all(void);
+
+void bh_clocks_close_all(void);
+
+uint64_t bh_win_hotkey_register(uint32_t keycode, uint32_t mods);
+uint32_t bh_win_hotkey_unregister(uint64_t handle);
+void bh_win_hotkey_close_all(void);
+
+uint64_t bh_win_fx_open_plugin(const uint8_t *path, size_t len, uint32_t rate, uint32_t channels);
+uint32_t bh_win_fx_set_param(uint64_t handle, uint32_t parameter, float value);
+uint32_t bh_win_fx_process(uint64_t handle, float *pcm, uint32_t frames);
+uint64_t bh_win_fx_save_state(uint64_t handle, uint8_t *out, size_t cap);
+uint32_t bh_win_fx_load_state(uint64_t handle, const uint8_t *state, size_t len);
+void bh_win_fx_close(uint64_t handle);
+void bh_win_fx_close_all(void);
+
+uint32_t bh_win_av1_has_sequence_header(const uint8_t *data, size_t size);
 
 void bh_web_view_close(void *view);
 void bh_web_tick_all(uint64_t target_ns);

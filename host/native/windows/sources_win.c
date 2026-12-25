@@ -3,17 +3,20 @@
 #include <string.h>
 #include "win_internal.h"
 
-#define BH_WORKER_CLOSE_TIMEOUT_MS 500u
-
 typedef struct BhSource {
     uint32_t slot;
     const BhSourceProvider *provider;
     void *impl;
+    _Atomic uint32_t users;
+    bool opening;
+    bool closing;
 } BhSource;
 
 static BhSource *g_sources[BH_MAX_SOURCES];
 static uint8_t g_slot_used[BH_MAX_SOURCES];
 static SRWLOCK g_registry_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_source_changed = CONDITION_VARIABLE_INIT;
+static uint32_t g_sources_opening;
 
 static void bh_web_source_destroy(void *impl) {
     bh_web_view_close(impl);
@@ -51,7 +54,14 @@ static void bh_source_slot_release(uint32_t slot) {
     ReleaseSRWLockExclusive(&g_registry_lock);
 }
 
-static BhSource *bh_source_reserve(const BhSourceProvider *provider, uint64_t *handle_out) {
+static void bh_source_opened(void) {
+    AcquireSRWLockExclusive(&g_registry_lock);
+    g_sources_opening -= 1u;
+    ReleaseSRWLockExclusive(&g_registry_lock);
+    WakeAllConditionVariable(&g_source_changed);
+}
+
+static BhSource *bh_source_reserve(const BhSourceProvider *provider, bool opening, uint64_t *handle_out) {
     BhSource *source = (BhSource *)calloc(1, sizeof(BhSource));
     if (source == NULL) {
         return NULL;
@@ -63,8 +73,17 @@ static BhSource *bh_source_reserve(const BhSourceProvider *provider, uint64_t *h
         free(source);
         return NULL;
     }
+    source->opening = opening;
+    if (opening) {
+        AcquireSRWLockExclusive(&g_registry_lock);
+        g_sources_opening += 1u;
+        ReleaseSRWLockExclusive(&g_registry_lock);
+    }
     *handle_out = bh_handle_add(BH_HANDLE_SOURCE, source);
     if (*handle_out == 0u) {
+        if (opening) {
+            bh_source_opened();
+        }
         bh_source_slot_release(source->slot);
         free(source);
         return NULL;
@@ -72,16 +91,32 @@ static BhSource *bh_source_reserve(const BhSourceProvider *provider, uint64_t *h
     return source;
 }
 
-static void bh_source_publish(BhSource *source, void *impl) {
-    AcquireSRWLockExclusive(&g_registry_lock);
+static void bh_source_publish_locked(BhSource *source, void *impl) {
     source->impl = impl;
-    g_sources[source->slot] = source;
+    g_sources[source->slot] = impl != NULL ? source : NULL;
+}
+
+static void bh_source_retain(void *object) {
+    atomic_fetch_add_explicit(&((BhSource *)object)->users, 1u, memory_order_acq_rel);
+}
+
+static BhSource *bh_source_acquire(uint64_t handle) {
+    return (BhSource *)bh_handle_acquire(handle, BH_HANDLE_SOURCE, bh_source_retain);
+}
+
+static void bh_source_release(BhSource *source) {
+    AcquireSRWLockExclusive(&g_registry_lock);
+    atomic_fetch_sub_explicit(&source->users, 1u, memory_order_acq_rel);
     ReleaseSRWLockExclusive(&g_registry_lock);
+    WakeAllConditionVariable(&g_source_changed);
 }
 
 static void bh_source_destroy(BhSource *source) {
     AcquireSRWLockExclusive(&g_registry_lock);
     g_sources[source->slot] = NULL;
+    while (atomic_load_explicit(&source->users, memory_order_acquire) != 0u) {
+        SleepConditionVariableSRW(&g_source_changed, &g_registry_lock, INFINITE, 0u);
+    }
     ReleaseSRWLockExclusive(&g_registry_lock);
     if (source->impl != NULL) {
         source->provider->destroy(source->impl);
@@ -90,14 +125,26 @@ static void bh_source_destroy(BhSource *source) {
     free(source);
 }
 
+static void bh_source_retire(BhSource *source) {
+    AcquireSRWLockExclusive(&g_registry_lock);
+    bool opening = source->opening;
+    source->closing = opening;
+    ReleaseSRWLockExclusive(&g_registry_lock);
+    if (!opening) {
+        bh_source_destroy(source);
+    }
+}
+
 uint64_t bh_source_add_web(void *view, uint32_t *slot_out) {
     uint64_t handle = 0u;
-    BhSource *source = bh_source_reserve(&bh_web_provider, &handle);
+    BhSource *source = bh_source_reserve(&bh_web_provider, false, &handle);
     if (source == NULL) {
         return 0u;
     }
-    bh_source_publish(source, view);
     *slot_out = source->slot;
+    AcquireSRWLockExclusive(&g_registry_lock);
+    bh_source_publish_locked(source, view);
+    ReleaseSRWLockExclusive(&g_registry_lock);
     return handle;
 }
 
@@ -111,51 +158,90 @@ uint64_t bh_source_open(const BhSourceDesc *desc, const uint8_t *config, size_t 
         return 0u;
     }
     uint64_t handle = 0u;
-    BhSource *source = bh_source_reserve(provider, &handle);
+    BhSource *source = bh_source_reserve(provider, true, &handle);
     if (source == NULL) {
         return 0u;
     }
     void *impl = provider->open(desc, config, config_len, source->slot, handle);
+    AcquireSRWLockExclusive(&g_registry_lock);
+    source->opening = false;
+    bool abandoned = source->closing;
+    if (abandoned) {
+        source->impl = impl;
+    } else {
+        bh_source_publish_locked(source, impl);
+    }
+    ReleaseSRWLockExclusive(&g_registry_lock);
+    if (abandoned) {
+        bh_source_destroy(source);
+        bh_source_opened();
+        bh_common_set_error("source was closed while it was opening");
+        return 0u;
+    }
+    bh_source_opened();
     if (impl == NULL) {
         bh_source_close(handle);
         return 0u;
     }
-    bh_source_publish(source, impl);
     return handle;
 }
 
+static void *bh_source_impl(const BhSource *source) {
+    AcquireSRWLockShared(&g_registry_lock);
+    void *impl = source->opening ? NULL : source->impl;
+    ReleaseSRWLockShared(&g_registry_lock);
+    return impl;
+}
+
 uint32_t bh_source_update(uint64_t source_handle, const uint8_t *config, size_t config_len) {
-    BhSource *source = (BhSource *)bh_handle_get(source_handle, BH_HANDLE_SOURCE);
-    if (source == NULL || source->impl == NULL) {
+    BhSource *source = bh_source_acquire(source_handle);
+    if (source == NULL) {
         return 0u;
     }
-    return source->provider->update != NULL ? source->provider->update(source->impl, config, config_len) : 1u;
+    void *impl = bh_source_impl(source);
+    uint32_t updated = 0u;
+    if (impl != NULL) {
+        updated = source->provider->update != NULL ? source->provider->update(impl, config, config_len) : 1u;
+    }
+    bh_source_release(source);
+    return updated;
 }
 
 uint32_t bh_source_active(uint64_t source_handle, uint32_t active) {
-    BhSource *source = (BhSource *)bh_handle_get(source_handle, BH_HANDLE_SOURCE);
-    if (source == NULL || source->impl == NULL) {
+    BhSource *source = bh_source_acquire(source_handle);
+    if (source == NULL) {
         return 0u;
     }
-    if (source->provider->set_active != NULL) {
-        AcquireSRWLockExclusive(&g_registry_lock);
-        source->provider->set_active(source->impl, active != 0u);
-        ReleaseSRWLockExclusive(&g_registry_lock);
+    AcquireSRWLockExclusive(&g_registry_lock);
+    void *impl = source->opening ? NULL : source->impl;
+    if (impl != NULL && source->provider->set_active != NULL) {
+        source->provider->set_active(impl, active != 0u);
     }
-    return 1u;
+    ReleaseSRWLockExclusive(&g_registry_lock);
+    bh_source_release(source);
+    return impl != NULL ? 1u : 0u;
 }
 
 void bh_source_close(uint64_t source_handle) {
     BhSource *source = (BhSource *)bh_handle_take(source_handle, BH_HANDLE_SOURCE);
     if (source != NULL) {
-        bh_source_destroy(source);
+        bh_source_retire(source);
     }
 }
 
 void bh_sources_close_all(void) {
-    BhSource *source = NULL;
-    while ((source = (BhSource *)bh_handle_take_any(BH_HANDLE_SOURCE, NULL)) != NULL) {
-        bh_source_destroy(source);
+    bool opening = true;
+    while (opening) {
+        BhSource *source = NULL;
+        while ((source = (BhSource *)bh_handle_take_any(BH_HANDLE_SOURCE, NULL)) != NULL) {
+            bh_source_retire(source);
+        }
+        AcquireSRWLockExclusive(&g_registry_lock);
+        opening = g_sources_opening != 0u;
+        if (opening) {
+            SleepConditionVariableSRW(&g_source_changed, &g_registry_lock, INFINITE, 0u);
+        }
+        ReleaseSRWLockExclusive(&g_registry_lock);
     }
 }
 
@@ -324,17 +410,29 @@ bool bh_worker_wait(BhWorker *worker, uint64_t timeout_ns) {
             immediate = (DWORD)(timeout_ns / 1000000u);
         }
     }
-    return WaitForMultipleObjects(count, events, FALSE, immediate) != WAIT_OBJECT_0;
+    DWORD waited = WaitForMultipleObjects(count, events, FALSE, immediate);
+    return waited != WAIT_OBJECT_0 && waited != WAIT_FAILED;
+}
+
+bool bh_worker_stopping(const BhWorker *worker) {
+    return WaitForSingleObject(worker->stop, 0u) == WAIT_OBJECT_0;
 }
 
 void bh_worker_wake(BhWorker *worker) {
     SetEvent(worker->wake);
 }
 
+static void bh_worker_join(HANDLE thread) {
+    while (MsgWaitForMultipleObjectsEx(1u, &thread, INFINITE, QS_SENDMESSAGE, 0u) == WAIT_OBJECT_0 + 1u) {
+        MSG message;
+        PeekMessageW(&message, NULL, 0u, 0u, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+    }
+}
+
 void bh_worker_close(BhWorker *worker) {
     if (worker->thread != NULL) {
         SetEvent(worker->stop);
-        WaitForSingleObject(worker->thread, BH_WORKER_CLOSE_TIMEOUT_MS);
+        bh_worker_join(worker->thread);
         CloseHandle(worker->thread);
         worker->thread = NULL;
     }

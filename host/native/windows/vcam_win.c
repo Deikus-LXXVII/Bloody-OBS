@@ -2,6 +2,7 @@
 #include <string.h>
 #include <wchar.h>
 #include "win_internal.h"
+#include <sddl.h>
 
 #define BH_VCAM_MAGIC 0x53424f42u
 #define BH_VCAM_VERSION 1u
@@ -13,16 +14,16 @@
 #define BH_VCAM_RETRY_NS 500000ull
 
 typedef struct BhVcamActive {
-    uint32_t magic;
+    _Atomic uint32_t magic;
     uint32_t version;
-    uint32_t process;
+    _Atomic uint32_t process;
     uint32_t width;
     uint32_t height;
     uint32_t format;
 } BhVcamActive;
 
 typedef struct BhVcamRing {
-    uint32_t magic;
+    _Atomic uint32_t magic;
     uint32_t version;
     uint32_t width;
     uint32_t height;
@@ -31,7 +32,7 @@ typedef struct BhVcamRing {
     uint32_t buffer_bytes;
     _Atomic uint32_t front;
     _Atomic uint64_t sequence;
-    uint64_t pts_ns;
+    _Atomic uint64_t pts_ns;
     uint64_t reserved[2];
 } BhVcamRing;
 
@@ -46,6 +47,11 @@ struct BhVcam {
     ID3D11Texture2D *staging[BH_VCAM_STAGING];
     uint32_t width;
     uint32_t height;
+    uint32_t stride;
+    uint32_t buffer_bytes;
+    uint32_t front;
+    uint64_t sequence;
+    bool claimed;
     int pending;
     int reading;
     uint64_t pending_pts_ns;
@@ -54,8 +60,22 @@ struct BhVcam {
 
 static _Atomic uint32_t g_vcam_open;
 
+static void bh_vcam_withdraw(BhVcam *vcam) {
+    if (!vcam->claimed) {
+        return;
+    }
+    atomic_store_explicit(&vcam->active->magic, 0u, memory_order_release);
+    if (vcam->ring != NULL) {
+        atomic_store_explicit(&vcam->ring->magic, 0u, memory_order_release);
+    }
+    uint32_t holder = GetCurrentProcessId();
+    atomic_compare_exchange_strong_explicit(&vcam->active->process, &holder, 0u, memory_order_acq_rel, memory_order_acquire);
+    vcam->claimed = false;
+}
+
 static void bh_vcam_dispose(void *owner) {
     BhVcam *vcam = (BhVcam *)owner;
+    bh_vcam_withdraw(vcam);
     for (int i = 0; i < BH_VCAM_STAGING; ++i) {
         BH_RELEASE(vcam->staging[i]);
     }
@@ -75,9 +95,33 @@ static void bh_vcam_dispose(void *owner) {
     atomic_store_explicit(&g_vcam_open, 0u, memory_order_release);
 }
 
-static void *bh_vcam_map(const wchar_t *name, uint64_t bytes, HANDLE *mapping_out) {
-    *mapping_out = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(bytes >> 32), (DWORD)bytes, name);
+static void *bh_vcam_map(const wchar_t *name, uint64_t bytes, SECURITY_ATTRIBUTES *security, HANDLE *mapping_out) {
+    *mapping_out = CreateFileMappingW(INVALID_HANDLE_VALUE, security, PAGE_READWRITE, (DWORD)(bytes >> 32), (DWORD)bytes, name);
     return *mapping_out != NULL ? MapViewOfFile(*mapping_out, FILE_MAP_ALL_ACCESS, 0, 0, (SIZE_T)bytes) : NULL;
+}
+
+static bool bh_vcam_current_user_only(SECURITY_ATTRIBUTES *security) {
+    HANDLE token = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+    union {
+        TOKEN_USER user;
+        BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    } holder;
+    DWORD needed = 0u;
+    BOOL known = GetTokenInformation(token, TokenUser, &holder, sizeof(holder), &needed);
+    CloseHandle(token);
+    wchar_t *sid = NULL;
+    if (!known || !ConvertSidToStringSidW(holder.user.User.Sid, &sid)) {
+        return false;
+    }
+    wchar_t rule[256];
+    swprintf(rule, 256, L"D:P(A;;GA;;;%ls)", sid);
+    LocalFree(sid);
+    memset(security, 0, sizeof(*security));
+    security->nLength = sizeof(*security);
+    return ConvertStringSecurityDescriptorToSecurityDescriptorW(rule, SDDL_REVISION_1, &security->lpSecurityDescriptor, NULL) != FALSE;
 }
 
 static bool bh_vcam_process_alive(uint32_t process) {
@@ -90,39 +134,69 @@ static bool bh_vcam_process_alive(uint32_t process) {
     return alive;
 }
 
-static bool bh_vcam_publish_names(BhVcam *vcam) {
+static bool bh_vcam_claim(BhVcamActive *active) {
+    uint32_t self = GetCurrentProcessId();
+    uint32_t holder = atomic_load_explicit(&active->process, memory_order_acquire);
+    for (;;) {
+        if (holder != 0u && holder != self && bh_vcam_process_alive(holder)) {
+            return false;
+        }
+        if (atomic_compare_exchange_strong_explicit(&active->process, &holder, self, memory_order_acq_rel, memory_order_acquire)) {
+            return true;
+        }
+    }
+}
+
+static bool bh_vcam_publish_secured(BhVcam *vcam, SECURITY_ATTRIBUTES *security) {
     wchar_t ring_name[64];
     swprintf(ring_name, 64, BH_VCAM_RING_PREFIX L"%lu", (unsigned long)GetCurrentProcessId());
-    uint64_t capacity = sizeof(BhVcamRing) + 2ull * BH_VCAM_MAX_WIDTH * BH_VCAM_MAX_HEIGHT * 4u;
-    vcam->active = (BhVcamActive *)bh_vcam_map(BH_VCAM_ACTIVE_NAME, sizeof(BhVcamActive), &vcam->active_mapping);
+    uint64_t capacity = sizeof(BhVcamRing) + 2ull * vcam->buffer_bytes;
+    vcam->active = (BhVcamActive *)bh_vcam_map(BH_VCAM_ACTIVE_NAME, sizeof(BhVcamActive), security, &vcam->active_mapping);
     if (vcam->active == NULL) {
         bh_win_fail("virtual camera discovery mapping", HRESULT_FROM_WIN32(GetLastError()));
         return false;
     }
-    if (vcam->active->magic == BH_VCAM_MAGIC && vcam->active->process != 0u &&
-        vcam->active->process != GetCurrentProcessId() && bh_vcam_process_alive(vcam->active->process)) {
+    vcam->claimed = bh_vcam_claim(vcam->active);
+    if (!vcam->claimed) {
         bh_common_set_error("virtual camera is already in use by another process");
         return false;
     }
-    vcam->ring = (BhVcamRing *)bh_vcam_map(ring_name, capacity, &vcam->ring_mapping);
+    atomic_store_explicit(&vcam->active->magic, 0u, memory_order_release);
+    vcam->ring = (BhVcamRing *)bh_vcam_map(ring_name, capacity, security, &vcam->ring_mapping);
     if (vcam->ring == NULL) {
-        bh_win_fail("virtual camera frame ring", HRESULT_FROM_WIN32(GetLastError()));
+        bh_win_fail("virtual camera frame ring, a reader may still hold a smaller one", HRESULT_FROM_WIN32(GetLastError()));
         return false;
     }
-    vcam->ring->version = BH_VCAM_VERSION;
-    vcam->ring->width = vcam->width;
-    vcam->ring->height = vcam->height;
-    vcam->ring->format = BH_IMAGE_FORMAT_BGRA8;
-    vcam->ring->stride = vcam->width * 4u;
-    vcam->ring->buffer_bytes = vcam->width * vcam->height * 4u;
-    vcam->ring->magic = BH_VCAM_MAGIC;
+    BhVcamRing *ring = vcam->ring;
+    atomic_store_explicit(&ring->magic, 0u, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&ring->front, 0u, memory_order_relaxed);
+    atomic_store_explicit(&ring->sequence, 0u, memory_order_relaxed);
+    atomic_store_explicit(&ring->pts_ns, 0u, memory_order_relaxed);
+    ring->version = BH_VCAM_VERSION;
+    ring->width = vcam->width;
+    ring->height = vcam->height;
+    ring->format = BH_IMAGE_FORMAT_BGRA8;
+    ring->stride = vcam->stride;
+    ring->buffer_bytes = vcam->buffer_bytes;
+    atomic_store_explicit(&ring->magic, BH_VCAM_MAGIC, memory_order_release);
     vcam->active->version = BH_VCAM_VERSION;
     vcam->active->width = vcam->width;
     vcam->active->height = vcam->height;
     vcam->active->format = BH_IMAGE_FORMAT_BGRA8;
-    vcam->active->process = GetCurrentProcessId();
-    vcam->active->magic = BH_VCAM_MAGIC;
+    atomic_store_explicit(&vcam->active->magic, BH_VCAM_MAGIC, memory_order_release);
     return true;
+}
+
+static bool bh_vcam_publish_names(BhVcam *vcam) {
+    SECURITY_ATTRIBUTES security;
+    if (!bh_vcam_current_user_only(&security)) {
+        bh_win_fail("virtual camera security descriptor", HRESULT_FROM_WIN32(GetLastError()));
+        return false;
+    }
+    bool published = bh_vcam_publish_secured(vcam, &security);
+    LocalFree(security.lpSecurityDescriptor);
+    return published;
 }
 
 static bool bh_vcam_create_staging(BhVcam *vcam) {
@@ -135,14 +209,16 @@ static bool bh_vcam_create_staging(BhVcam *vcam) {
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    for (int i = 0; i < BH_VCAM_STAGING; ++i) {
-        HRESULT result = ID3D11Device_CreateTexture2D(bh_gfx_device(), &desc, NULL, &vcam->staging[i]);
-        if (FAILED(result)) {
-            bh_win_fail("virtual camera staging texture", result);
-            return false;
-        }
+    ID3D11Device *device = bh_gfx_retain_device();
+    HRESULT result = device != NULL ? S_OK : E_NOINTERFACE;
+    for (int i = 0; i < BH_VCAM_STAGING && SUCCEEDED(result); ++i) {
+        result = ID3D11Device_CreateTexture2D(device, &desc, NULL, &vcam->staging[i]);
     }
-    return true;
+    BH_RELEASE(device);
+    if (FAILED(result)) {
+        bh_win_fail("virtual camera staging texture", result);
+    }
+    return SUCCEEDED(result);
 }
 
 void bh_vcam_frame_locked(BhVcam *vcam, ID3D11Texture2D *source, uint64_t pts_ns) {
@@ -155,15 +231,18 @@ void bh_vcam_frame_locked(BhVcam *vcam, ID3D11Texture2D *source, uint64_t pts_ns
 
 static void bh_vcam_write(BhVcam *vcam, const D3D11_MAPPED_SUBRESOURCE *mapped, uint64_t pts_ns) {
     BhVcamRing *ring = vcam->ring;
-    uint32_t back = atomic_load_explicit(&ring->front, memory_order_relaxed) ^ 1u;
-    uint8_t *pixels = (uint8_t *)ring + sizeof(BhVcamRing) + (size_t)back * ring->buffer_bytes;
-    atomic_thread_fence(memory_order_seq_cst);
+    uint32_t back = vcam->front ^ 1u;
+    uint8_t *pixels = (uint8_t *)ring + sizeof(BhVcamRing) + (size_t)back * vcam->buffer_bytes;
+    atomic_store_explicit(&ring->sequence, vcam->sequence + 1u, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
     for (uint32_t row = 0; row < vcam->height; ++row) {
-        memcpy(pixels + (size_t)row * ring->stride, (const uint8_t *)mapped->pData + (size_t)row * mapped->RowPitch, ring->stride);
+        memcpy(pixels + (size_t)row * vcam->stride, (const uint8_t *)mapped->pData + (size_t)row * mapped->RowPitch, vcam->stride);
     }
-    ring->pts_ns = pts_ns;
-    atomic_store_explicit(&ring->front, back, memory_order_release);
-    atomic_fetch_add_explicit(&ring->sequence, 1u, memory_order_release);
+    atomic_store_explicit(&ring->pts_ns, pts_ns, memory_order_relaxed);
+    atomic_store_explicit(&ring->front, back, memory_order_relaxed);
+    vcam->front = back;
+    vcam->sequence += 2u;
+    atomic_store_explicit(&ring->sequence, vcam->sequence, memory_order_release);
 }
 
 static bool bh_vcam_drain(BhVcam *vcam) {
@@ -171,7 +250,7 @@ static bool bh_vcam_drain(BhVcam *vcam) {
     bh_gfx_lock();
     int slot = vcam->pending;
     uint64_t pts_ns = vcam->pending_pts_ns;
-    if (slot < 0) {
+    if (slot < 0 || bh_gfx_context() == NULL) {
         bh_gfx_unlock();
         return true;
     }
@@ -190,7 +269,9 @@ static bool bh_vcam_drain(BhVcam *vcam) {
     }
     bh_vcam_write(vcam, &mapped, pts_ns);
     bh_gfx_lock();
-    ID3D11DeviceContext_Unmap(bh_gfx_context(), (ID3D11Resource *)vcam->staging[slot], 0);
+    if (bh_gfx_context() != NULL) {
+        ID3D11DeviceContext_Unmap(bh_gfx_context(), (ID3D11Resource *)vcam->staging[slot], 0);
+    }
     vcam->reading = -1;
     bh_gfx_count_readback((uint64_t)vcam->width * vcam->height * 4u);
     bh_gfx_unlock();
@@ -206,10 +287,6 @@ static void bh_vcam_run(void *owner) {
 }
 
 static void bh_vcam_destroy(BhVcam *vcam) {
-    if (vcam->active != NULL && vcam->active->process == GetCurrentProcessId()) {
-        vcam->active->magic = 0u;
-        vcam->active->process = 0u;
-    }
     bh_worker_close(&vcam->worker);
 }
 
@@ -234,6 +311,8 @@ uint64_t bh_vcam_open(const BhTargetDesc *desc) {
     }
     vcam->width = desc->w;
     vcam->height = desc->h;
+    vcam->stride = desc->w * 4u;
+    vcam->buffer_bytes = desc->w * desc->h * 4u;
     vcam->pending = -1;
     vcam->reading = -1;
     if (!bh_vcam_create_staging(vcam) || !bh_vcam_publish_names(vcam) || !bh_worker_start(&vcam->worker)) {
