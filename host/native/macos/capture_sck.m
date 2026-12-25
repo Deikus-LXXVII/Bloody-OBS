@@ -1,11 +1,104 @@
 #import <AVFoundation/AVFoundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#include <stdatomic.h>
 #include <string.h>
 #import "mac_internal.h"
 
 #define BH_MAC_SOURCE_HIDE_CURSOR 1u
 #define BH_MAC_CAPTURE_TIMEOUT_SECONDS 5.0
 #define BH_MAC_AUDIO_CHANNELS_MAX 2u
+
+@interface BhMacCaptureSwitch : NSObject {
+    void (^_change)(BOOL active);
+    BOOL _closed;
+}
+- (instancetype)initWithChange:(void (^)(BOOL active))change;
+- (void)setActive:(BOOL)active;
+- (void)close;
+@end
+
+@implementation BhMacCaptureSwitch
+- (instancetype)initWithChange:(void (^)(BOOL))change {
+    self = [super init];
+    if (self != nil) {
+        _change = change;
+    }
+    return self;
+}
+
+- (void)setActive:(BOOL)active {
+    @synchronized(self) {
+        if (_closed) {
+            return;
+        }
+        _change(active);
+        if (_closed) {
+            _change(NO);
+        }
+    }
+}
+
+- (void)close {
+    @synchronized(self) {
+        if (_closed) {
+            return;
+        }
+        _closed = YES;
+        _change(NO);
+    }
+    bh_mac_activity_release();
+}
+@end
+
+static bool bh_mac_install_switch(BhMacSource *source, void (^change)(BOOL active)) {
+    BhMacCaptureSwitch *control = [[BhMacCaptureSwitch alloc] initWithChange:change];
+    bh_mac_activity_retain();
+    return bh_mac_source_install(source, ^(BOOL active) {
+        [control setActive:active];
+    }, ^{
+        [control close];
+    });
+}
+
+static bool bh_mac_packed_float_audio(CMSampleBufferRef sample) {
+    CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
+    const AudioStreamBasicDescription *layout = format != NULL ? CMAudioFormatDescriptionGetStreamBasicDescription(format) : NULL;
+    AudioFormatFlags required = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+    return layout != NULL && layout->mFormatID == kAudioFormatLinearPCM && layout->mBitsPerChannel == 32u
+        && (layout->mFormatFlags & (required | kAudioFormatFlagIsBigEndian)) == required;
+}
+
+static uint32_t bh_mac_audio_lanes(const AudioBufferList *list, size_t frames) {
+    uint32_t lanes = 0u;
+    for (UInt32 plane = 0; plane < list->mNumberBuffers; ++plane) {
+        const AudioBuffer *buffer = &list->mBuffers[plane];
+        if (buffer->mData == NULL || buffer->mNumberChannels == 0u
+            || buffer->mDataByteSize < frames * buffer->mNumberChannels * sizeof(float)) {
+            return 0u;
+        }
+        lanes += buffer->mNumberChannels;
+    }
+    return lanes;
+}
+
+static void bh_mac_mix_lanes(const AudioBufferList *list, uint32_t lanes, size_t frames, uint32_t channels, float *mixed) {
+    float gain = channels == 1u ? 1.0f / (float)lanes : 1.0f;
+    memset(mixed, 0, frames * channels * sizeof(float));
+    uint32_t lane = 0u;
+    for (UInt32 plane = 0; plane < list->mNumberBuffers; ++plane) {
+        const AudioBuffer *buffer = &list->mBuffers[plane];
+        const float *samples = buffer->mData;
+        for (UInt32 offset = 0; offset < buffer->mNumberChannels; ++offset, ++lane) {
+            uint32_t first = lanes == 1u || channels == 1u ? 0u : lane;
+            uint32_t last = lanes == 1u ? channels : MIN(first + 1u, channels);
+            for (uint32_t channel = first; channel < last; ++channel) {
+                for (size_t frame = 0; frame < frames; ++frame) {
+                    mixed[frame * channels + channel] += samples[frame * buffer->mNumberChannels + offset] * gain;
+                }
+            }
+        }
+    }
+}
 
 @interface BhMacScreenStream : NSObject <SCStreamOutput, SCStreamDelegate> {
 @public
@@ -21,35 +114,29 @@
 
 @implementation BhMacScreenStream
 - (void)deliverAudio:(CMSampleBufferRef)sample {
+    CMItemCount sampleFrames = CMSampleBufferGetNumSamples(sample);
+    CMTime pts = CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(sample), (int32_t)BH_MAC_NS_PER_SECOND,
+                                    kCMTimeRoundingMethod_RoundHalfAwayFromZero);
+    if (sampleFrames <= 0 || !CMTIME_IS_NUMERIC(pts) || pts.value < 0 || !bh_mac_packed_float_audio(sample)) {
+        return;
+    }
     struct {
         AudioBufferList list;
         AudioBuffer overflow[BH_MAC_AUDIO_CHANNELS_MAX - 1u];
     } planes;
     CMBlockBufferRef block = NULL;
-    if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sample, NULL, &planes.list, sizeof(planes), NULL, NULL,
-            kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &block) != noErr) {
-        return;
+    OSStatus status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sample, NULL, &planes.list, sizeof(planes), NULL, NULL, kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &block);
+    size_t frameCount = (size_t)sampleFrames;
+    uint32_t lanes = status == noErr ? bh_mac_audio_lanes(&planes.list, frameCount) : 0u;
+    if (lanes > 0u) {
+        [interleaved setLength:frameCount * channels * sizeof(float)];
+        bh_mac_mix_lanes(&planes.list, lanes, frameCount, channels, interleaved.mutableBytes);
+        sink(interleaved.mutableBytes, frameCount, (uint64_t)pts.value);
     }
-    size_t sampleFrames = (size_t)CMSampleBufferGetNumSamples(sample);
-    [interleaved setLength:sampleFrames * channels * sizeof(float)];
-    float *mixed = interleaved.mutableBytes;
-    uint32_t channel = 0u;
-    for (UInt32 plane = 0; plane < planes.list.mNumberBuffers; ++plane) {
-        const AudioBuffer *buffer = &planes.list.mBuffers[plane];
-        const float *samples = buffer->mData;
-        for (UInt32 lane = 0; lane < buffer->mNumberChannels && channel < channels; ++lane, ++channel) {
-            for (size_t frame = 0; frame < sampleFrames; ++frame) {
-                mixed[frame * channels + channel] = samples[frame * buffer->mNumberChannels + lane];
-            }
-        }
+    if (block != NULL) {
+        CFRelease(block);
     }
-    CMTime pts = CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(sample), (int32_t)BH_MAC_NS_PER_SECOND,
-                                    kCMTimeRoundingMethod_RoundHalfAwayFromZero);
-    if (channel == channels && sampleFrames > 0u) {
-        sink(mixed, sampleFrames, (uint64_t)pts.value);
-    }
-    CFRelease(block);
 }
 
 - (void)stream:(SCStream *)capture didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
@@ -76,7 +163,7 @@
 }
 
 - (void)stream:(SCStream *)capture didStopWithError:(NSError *)error {
-    bh_mac_push_event(BH_EV_SOURCE_STATE, (uint32_t)error.code, sourceHandle, 0u, 0u);
+    bh_mac_push_event(sink != nil ? BH_EV_DEVICE_CHANGE : BH_EV_SOURCE_STATE, (uint32_t)error.code, sourceHandle, 0u, 0u);
 }
 @end
 
@@ -184,11 +271,48 @@ static CGSize bh_mac_display_pixels(SCDisplay *display) {
     return pixels;
 }
 
+static double bh_mac_visible_area(SCShareableContent *content, SCDisplay *display, NSArray<SCRunningApplication *> *applications) {
+    double area = 0.0;
+    for (SCWindow *window in content.windows) {
+        if (!window.onScreen || window.windowLayer != 0) {
+            continue;
+        }
+        for (SCRunningApplication *application in applications) {
+            if (window.owningApplication.processID == application.processID) {
+                CGRect visible = CGRectIntersection(window.frame, display.frame);
+                area += CGRectIsNull(visible) ? 0.0 : visible.size.width * visible.size.height;
+                break;
+            }
+        }
+    }
+    return area;
+}
+
+static SCDisplay *bh_mac_application_display(SCShareableContent *content, NSArray<SCRunningApplication *> *applications) {
+    SCDisplay *chosen = bh_mac_display(content, CGMainDisplayID()) ?: content.displays.firstObject;
+    double largest = chosen != nil ? bh_mac_visible_area(content, chosen, applications) : 0.0;
+    for (SCDisplay *display in content.displays) {
+        double area = bh_mac_visible_area(content, display, applications);
+        if (area > largest) {
+            chosen = display;
+            largest = area;
+        }
+    }
+    if (chosen == nil) {
+        bh_common_set_error("no display is available for capture");
+    }
+    return chosen;
+}
+
 static SCContentFilter *bh_mac_filter(SCShareableContent *content, const BhSourceDesc *desc, NSString *identifier, CGSize *pixels) {
     if (desc->kind == BH_SRC_APP) {
         NSArray<SCRunningApplication *> *applications = bh_mac_applications(content, (pid_t)desc->device, identifier);
-        SCDisplay *display = bh_mac_display(content, CGMainDisplayID());
-        if (applications.count == 0u || display == nil) {
+        if (applications.count == 0u) {
+            bh_common_set_error("requested application is not running");
+            return nil;
+        }
+        SCDisplay *display = bh_mac_application_display(content, applications);
+        if (display == nil) {
             return nil;
         }
         *pixels = bh_mac_display_pixels(display);
@@ -198,6 +322,7 @@ static SCContentFilter *bh_mac_filter(SCShareableContent *content, const BhSourc
         CGDirectDisplayID wanted = desc->device != 0u ? (CGDirectDisplayID)desc->device : CGMainDisplayID();
         SCDisplay *display = bh_mac_display(content, wanted);
         if (display == nil) {
+            bh_common_set_error("requested display does not exist");
             return nil;
         }
         *pixels = bh_mac_display_pixels(display);
@@ -212,22 +337,40 @@ static SCContentFilter *bh_mac_filter(SCShareableContent *content, const BhSourc
                              window.frame.size.height * filter.pointPixelScale);
         return filter;
     }
+    bh_common_set_error("requested window does not exist");
     return nil;
 }
+
+enum {
+    BH_MAC_CHANGE_PENDING = 0,
+    BH_MAC_CHANGE_FINISHED = 1,
+    BH_MAC_CHANGE_ABANDONED = 2
+};
 
 static bool bh_mac_change_capture(SCStream *stream, BOOL start) {
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block BOOL succeeded = NO;
+    __block _Atomic int phase = BH_MAC_CHANGE_PENDING;
     void (^finished)(NSError *) = ^(NSError *error) {
         succeeded = error == nil;
-        dispatch_semaphore_signal(done);
+        int expected = BH_MAC_CHANGE_PENDING;
+        if (atomic_compare_exchange_strong(&phase, &expected, BH_MAC_CHANGE_FINISHED)) {
+            dispatch_semaphore_signal(done);
+        } else if (start && error == nil) {
+            [stream stopCaptureWithCompletionHandler:nil];
+        }
     };
     if (start) {
         [stream startCaptureWithCompletionHandler:finished];
     } else {
         [stream stopCaptureWithCompletionHandler:finished];
     }
-    return bh_mac_wait_semaphore(done, BH_MAC_CAPTURE_TIMEOUT_SECONDS) && succeeded;
+    int expected = BH_MAC_CHANGE_PENDING;
+    if (!bh_mac_wait_semaphore(done, BH_MAC_CAPTURE_TIMEOUT_SECONDS)
+        && atomic_compare_exchange_strong(&phase, &expected, BH_MAC_CHANGE_ABANDONED)) {
+        return false;
+    }
+    return succeeded;
 }
 
 bool bh_mac_capture_attach(BhMacSource *source, const BhSourceDesc *desc, NSString *identifier) {
@@ -238,7 +381,6 @@ bool bh_mac_capture_attach(BhMacSource *source, const BhSourceDesc *desc, NSStri
     CGSize pixels = CGSizeZero;
     SCContentFilter *filter = bh_mac_filter(content, desc, identifier, &pixels);
     if (filter == nil) {
-        bh_common_set_error("requested display, window or application does not exist");
         return false;
     }
     SCStreamConfiguration *configuration = [[SCStreamConfiguration alloc] init];
@@ -263,21 +405,12 @@ bool bh_mac_capture_attach(BhMacSource *source, const BhSourceDesc *desc, NSStri
         bh_common_set_error("ScreenCaptureKit could not start the stream");
         return false;
     }
-    bh_mac_activity_retain();
     __block BOOL running = YES;
-    source->activeHandler = ^(BOOL active) {
+    return bh_mac_install_switch(source, ^(BOOL active) {
         if (active != running && bh_mac_change_capture(screen->stream, active)) {
             running = active;
         }
-    };
-    source->closeHandler = ^{
-        if (running) {
-            bh_mac_change_capture(screen->stream, NO);
-            running = NO;
-        }
-        bh_mac_activity_release();
-    };
-    return true;
+    });
 }
 
 BhMacStop bh_mac_capture_audio(uint64_t port, pid_t application, uint32_t rate, uint32_t channels, BhMacPcmSink sink) {
@@ -290,11 +423,14 @@ BhMacStop bh_mac_capture_audio(uint64_t port, pid_t application, uint32_t rate, 
     if (content == nil) {
         return nil;
     }
-    SCDisplay *display = bh_mac_display(content, CGMainDisplayID());
     NSArray<SCRunningApplication *> *applications =
         application != 0 ? bh_mac_applications(content, application, nil) : nil;
-    if (display == nil || (applications != nil && applications.count == 0u)) {
+    if (applications != nil && applications.count == 0u) {
         bh_common_set_error("requested application is not running");
+        return nil;
+    }
+    SCDisplay *display = bh_mac_application_display(content, applications);
+    if (display == nil) {
         return nil;
     }
     SCContentFilter *filter = applications != nil
@@ -416,9 +552,12 @@ static void bh_mac_camera_frame_rate(AVCaptureDevice *camera, const BhSourceDesc
         return;
     }
     double rate = (double)desc->fps_num / desc->fps_den;
+    CMTime duration = CMTimeMake(desc->fps_den, (int32_t)desc->fps_num);
     for (AVFrameRateRange *range in camera.activeFormat.videoSupportedFrameRateRanges) {
         if (rate >= range.minFrameRate && rate <= range.maxFrameRate && [camera lockForConfiguration:NULL]) {
-            camera.activeVideoMinFrameDuration = CMTimeMake(desc->fps_den, (int32_t)desc->fps_num);
+            camera.activeVideoMaxFrameDuration = kCMTimeInvalid;
+            camera.activeVideoMinFrameDuration = duration;
+            camera.activeVideoMaxFrameDuration = duration;
             [camera unlockForConfiguration];
             return;
         }
@@ -466,17 +605,11 @@ bool bh_mac_camera_attach(BhMacSource *source, const BhSourceDesc *desc, NSStrin
         bh_common_set_error("AVFoundation could not start the camera");
         return false;
     }
-    bh_mac_activity_retain();
-    source->activeHandler = ^(BOOL active) {
+    return bh_mac_install_switch(source, ^(BOOL active) {
         if (active && !stream->session.isRunning) {
             [stream->session startRunning];
         } else if (!active && stream->session.isRunning) {
             [stream->session stopRunning];
         }
-    };
-    source->closeHandler = ^{
-        [stream->session stopRunning];
-        bh_mac_activity_release();
-    };
-    return true;
+    });
 }

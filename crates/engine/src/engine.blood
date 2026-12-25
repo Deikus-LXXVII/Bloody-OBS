@@ -310,10 +310,32 @@ pub struct LoopControl {
     pub skipped: Atomic<u64>
     pub failed: Atomic<u64>
     pub seen_rev: Atomic<u64>
+    pub clock: Atomic<u64>
+    pub woken: Atomic<bool>
 }
 
 pub fn LoopControl.new() -> LoopControl {
-    LoopControl { stop: Atomic.new(false), ticks: Atomic.new(0u64), rendered: Atomic.new(0u64), skipped: Atomic.new(0u64), failed: Atomic.new(0u64), seen_rev: Atomic.new(0u64) }
+    LoopControl { stop: Atomic.new(false), ticks: Atomic.new(0u64), rendered: Atomic.new(0u64), skipped: Atomic.new(0u64), failed: Atomic.new(0u64), seen_rev: Atomic.new(0u64), clock: Atomic.new(0u64), woken: Atomic.new(false) }
+}
+
+pub fn LoopControl.wake_clock(control: LoopControl) needs { bobs.port.Clock } {
+    control.woken.store(true, .Release)
+    let raw = control.clock.load(.Acquire)
+    if raw != 0u64 {
+        let _ = bobs.port.Clock.demand(bobs.port.ClockId { raw }, 1u32)
+    }
+    control.woken.store(true, .Release)
+}
+
+pub fn LoopControl.request_stop(control: LoopControl) needs { bobs.port.Clock } {
+    control.stop.store(true, .Release)
+    control.wake_clock()
+}
+
+pub fn LoopControl.publish(control: LoopControl, link: SnapshotLink, doc: bobs.doc.Document, bindings: [bobs.compose.SourceBinding], targets: bobs.compose.RenderTargets) -> bool needs { bobs.port.Clock } {
+    let published = link.publish(doc, bindings, targets)
+    control.wake_clock()
+    published
 }
 
 pub const IDLE_GRACE_TICKS: u32 = 30u32
@@ -349,11 +371,19 @@ priv fn apply_demand(clock: bobs.port.ClockId, change: Option<u32>) needs { bobs
     }
 }
 
+priv fn settle_demand(clock: bobs.port.ClockId, control: LoopControl, change: Option<u32>) needs { bobs.port.Clock } {
+    apply_demand(clock, change)
+    if change == Option<u32>.Some(0u32) && control.woken.load(.Acquire) {
+        let _ = bobs.port.Clock.demand(clock, 1u32)
+    }
+}
+
 pub fn render_loop(link: SnapshotLink, control: LoopControl, capacity: bobs.compose.PlanCapacity) needs { bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx } fails { bobs.port.HostError } {
     let current = link.reader_buffer()
     let renderer = Renderer.with_capacity(capacity)
     let rate = current.rate
     let clock = bobs.port.Clock.open(rate)?
+    control.clock.store(clock.raw, .Release)
     let gate = DemandGate {}
     loop (running: bool = true) {
         if !running {
@@ -361,11 +391,14 @@ pub fn render_loop(link: SnapshotLink, control: LoopControl, capacity: bobs.comp
         }
         let stopping = control.stop.load(.Acquire)
         let tick = bobs.port.Clock.wait(clock)
-        let changed = latest_snapshot(link, mut current)
+        let woken = control.woken.swap(false, .AcqRel)
+        let changed = latest_snapshot(link, mut current) || woken
         if current.rate != rate {
+            control.clock.store(0u64, .Release)
             bobs.port.Clock.close(clock)
             rate = current.rate
             clock = bobs.port.Clock.open(rate)?
+            control.clock.store(clock.raw, .Release)
             gate = DemandGate {}
         }
         if changed {
@@ -388,10 +421,11 @@ pub fn render_loop(link: SnapshotLink, control: LoopControl, capacity: bobs.comp
                 let _ = control.failed.fetch_add(1u64, .Relaxed)
             }
         }
-        apply_demand(clock, gate.observe(current.targets, busy))
+        settle_demand(clock, control, gate.observe(current.targets, busy))
         let _ = control.ticks.fetch_add(1u64, .Relaxed)
         control.seen_rev.store(current.rev, .Release)
         continue(!stopping)
     }
+    control.clock.store(0u64, .Release)
     bobs.port.Clock.close(clock)
 }

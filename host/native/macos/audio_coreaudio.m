@@ -1,12 +1,15 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreAudio/CoreAudio.h>
-#include <stdlib.h>
+#include <os/lock.h>
 #include <string.h>
 #import "mac_internal.h"
 
 #define BH_MAC_AUDIO_BUFFERS 4
 #define BH_MAC_AUDIO_RENDER_BUFFERS 3
+#define BH_MAC_AUDIO_RATE_MIN 100u
+#define BH_MAC_AUDIO_RATE_MAX 384000u
+#define BH_MAC_AUDIO_CHANNELS_MAX 8u
 
 static dispatch_semaphore_t bh_mac_audio_signal(void) {
     static dispatch_semaphore_t signal;
@@ -17,6 +20,14 @@ static dispatch_semaphore_t bh_mac_audio_signal(void) {
     return signal;
 }
 
+static void bh_mac_dispose_queue(AudioQueueRef queue) {
+    if (queue != NULL) {
+        AudioQueueStop(queue, true);
+        AudioQueueDispose(queue, true);
+        bh_mac_activity_release();
+    }
+}
+
 @interface BhMacAudioPort : NSObject {
 @public
     uint64_t handle;
@@ -24,25 +35,55 @@ static dispatch_semaphore_t bh_mac_audio_signal(void) {
     uint32_t channels;
     AudioQueueRef queue;
     BhPcmRing ring;
-    _Atomic int64_t firstSampleNs;
-    _Atomic uint64_t capturedFrames;
+    os_unfair_lock anchorLock;
+    uint64_t anchorFrame;
+    uint64_t anchorNs;
+    uint64_t capturedFrames;
     uint64_t readSamples;
     BhMacStop stopCapture;
+    _Atomic uint32_t closed;
 }
+- (BOOL)adoptStop:(BhMacStop)stop;
+- (BOOL)startRegistered;
 - (void)close;
 @end
 
 @implementation BhMacAudioPort
-- (void)close {
-    if (queue != NULL) {
-        AudioQueueStop(queue, true);
-        AudioQueueDispose(queue, true);
-        queue = NULL;
-        bh_mac_activity_release();
+- (BOOL)adoptStop:(BhMacStop)stop {
+    @synchronized(self) {
+        if (atomic_load(&closed) != 0u) {
+            return NO;
+        }
+        stopCapture = stop;
+        bh_mac_activity_retain();
+        return YES;
     }
-    if (stopCapture != nil) {
-        stopCapture();
+}
+
+- (BOOL)startRegistered {
+    @synchronized(self) {
+        handle = bh_mac_register(self);
+        if (AudioQueueStart(queue, NULL) == noErr) {
+            return YES;
+        }
+    }
+    bh_mac_unregister(handle);
+    return NO;
+}
+
+- (void)close {
+    AudioQueueRef disposed = NULL;
+    BhMacStop stop = nil;
+    @synchronized(self) {
+        atomic_store(&closed, 1u);
+        disposed = queue;
+        queue = NULL;
+        stop = stopCapture;
         stopCapture = nil;
+    }
+    bh_mac_dispose_queue(disposed);
+    if (stop != nil) {
+        stop();
         bh_mac_activity_release();
     }
 }
@@ -59,18 +100,32 @@ static dispatch_semaphore_t bh_mac_audio_signal(void) {
     uint32_t channels;
     AudioQueueRef queue;
     BhPcmRing ring;
+    _Atomic uint32_t closed;
 }
+- (BOOL)startRegistered;
 - (void)close;
 @end
 
 @implementation BhMacAudioOutput
-- (void)close {
-    if (queue != NULL) {
-        AudioQueueStop(queue, true);
-        AudioQueueDispose(queue, true);
-        queue = NULL;
-        bh_mac_activity_release();
+- (BOOL)startRegistered {
+    @synchronized(self) {
+        handle = bh_mac_register(self);
+        if (AudioQueueStart(queue, NULL) == noErr) {
+            return YES;
+        }
     }
+    bh_mac_unregister(handle);
+    return NO;
+}
+
+- (void)close {
+    AudioQueueRef disposed = NULL;
+    @synchronized(self) {
+        atomic_store(&closed, 1u);
+        disposed = queue;
+        queue = NULL;
+    }
+    bh_mac_dispose_queue(disposed);
 }
 
 - (void)dealloc {
@@ -79,13 +134,30 @@ static dispatch_semaphore_t bh_mac_audio_signal(void) {
 }
 @end
 
-static void bh_mac_audio_store(BhMacAudioPort *port, const float *pcm, uint64_t frames, bool timed, uint64_t pts_ns) {
-    size_t samples = (size_t)frames * port->channels;
-    uint64_t before = atomic_load_explicit(&port->capturedFrames, memory_order_relaxed);
-    if (timed) {
-        int64_t first = (int64_t)pts_ns - (int64_t)(before * BH_MAC_NS_PER_SECOND / port->rate);
-        atomic_store_explicit(&port->firstSampleNs, first, memory_order_release);
+static uint64_t bh_mac_frames_to_ns(uint64_t frames, uint32_t rate) {
+    return (uint64_t)((__uint128_t)frames * BH_MAC_NS_PER_SECOND / rate);
+}
+
+static uint64_t bh_mac_audio_frame_ns(BhMacAudioPort *port, uint64_t frame) {
+    os_unfair_lock_lock(&port->anchorLock);
+    uint64_t anchor_frame = port->anchorFrame;
+    uint64_t anchor_ns = port->anchorNs;
+    os_unfair_lock_unlock(&port->anchorLock);
+    if (frame >= anchor_frame) {
+        return anchor_ns + bh_mac_frames_to_ns(frame - anchor_frame, port->rate);
     }
+    uint64_t earlier = bh_mac_frames_to_ns(anchor_frame - frame, port->rate);
+    return anchor_ns > earlier ? anchor_ns - earlier : 0u;
+}
+
+static void bh_mac_audio_store(BhMacAudioPort *port, const float *pcm, uint64_t frames, bool timed, uint64_t pts_ns) {
+    if (timed) {
+        os_unfair_lock_lock(&port->anchorLock);
+        port->anchorFrame = port->capturedFrames;
+        port->anchorNs = pts_ns;
+        os_unfair_lock_unlock(&port->anchorLock);
+    }
+    size_t samples = (size_t)frames * port->channels;
     size_t capacity = port->ring.capacity_mask + 1u;
     uint64_t w = atomic_load_explicit(&port->ring.write_pos, memory_order_relaxed);
     uint64_t r = atomic_load_explicit(&port->ring.read_pos, memory_order_acquire);
@@ -96,11 +168,18 @@ static void bh_mac_audio_store(BhMacAudioPort *port, const float *pcm, uint64_t 
         atomic_fetch_add_explicit(&port->ring.dropped_samples, (uint64_t)(samples - to_write), memory_order_relaxed);
     }
     size_t written = bh_pcm_ring_write(&port->ring, pcm, to_write);
-    atomic_store_explicit(&port->capturedFrames, before + written / port->channels, memory_order_relaxed);
+    port->capturedFrames += written / port->channels;
     if (written / port->channels < frames) {
         bh_mac_push_event(BH_EV_XRUN, 0u, port->handle, frames - written / port->channels, 0u);
     }
     dispatch_semaphore_signal(bh_mac_audio_signal());
+}
+
+static void bh_mac_audio_requeue(AudioQueueRef queue, AudioQueueBufferRef buffer, _Atomic uint32_t *closed, uint64_t handle) {
+    OSStatus status = AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
+    if (status != noErr && atomic_load(closed) == 0u) {
+        bh_mac_push_event(BH_EV_DEVICE_CHANGE, (uint32_t)status, handle, 0u, 0u);
+    }
 }
 
 static void bh_mac_audio_captured(
@@ -117,7 +196,21 @@ static void bh_mac_audio_captured(
     bool timed = (start->mFlags & kAudioTimeStampHostTimeValid) != 0 && packet_count > 0u;
     bh_mac_audio_store(port, (const float *)buffer->mAudioData, frames, timed,
                        timed ? bh_mac_host_time_to_ns(start->mHostTime) : 0u);
-    AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
+    bh_mac_audio_requeue(queue, buffer, &port->closed, port->handle);
+}
+
+static bool bh_mac_audio_format_valid(uint32_t rate, uint32_t channels) {
+    return rate >= BH_MAC_AUDIO_RATE_MIN && rate <= BH_MAC_AUDIO_RATE_MAX && channels != 0u
+        && channels <= BH_MAC_AUDIO_CHANNELS_MAX;
+}
+
+static UInt32 bh_mac_audio_buffer_bytes(const BhAudioDesc *desc) {
+    uint32_t quantum = desc->quantum != 0u ? desc->quantum : desc->rate / 100u;
+    if (quantum == 0u || quantum > desc->rate) {
+        bh_common_set_error("audio quantum must be at most one second");
+        return 0u;
+    }
+    return quantum * desc->channels * (UInt32)sizeof(float);
 }
 
 static size_t bh_mac_ring_capacity(uint32_t samples) {
@@ -128,15 +221,21 @@ static size_t bh_mac_ring_capacity(uint32_t samples) {
     return capacity;
 }
 
-uint64_t bh_mac_audio_open_passive(uint32_t rate, uint32_t channels) {
-    if (rate == 0u || rate > 384000u || channels == 0u || channels > 8u) {
-        return 0u;
-    }
+static BhMacAudioPort *bh_mac_audio_new_port(uint32_t rate, uint32_t channels) {
     BhMacAudioPort *port = [[BhMacAudioPort alloc] init];
     port->rate = rate;
     port->channels = channels;
+    port->anchorLock = OS_UNFAIR_LOCK_INIT;
     if (!bh_pcm_ring_init(&port->ring, bh_mac_ring_capacity(rate * channels))) {
         bh_common_set_error("cannot allocate the PCM ring");
+        return nil;
+    }
+    return port;
+}
+
+uint64_t bh_mac_audio_open_passive(uint32_t rate, uint32_t channels) {
+    BhMacAudioPort *port = bh_mac_audio_format_valid(rate, channels) ? bh_mac_audio_new_port(rate, channels) : nil;
+    if (port == nil) {
         return 0u;
     }
     port->handle = bh_mac_register(port);
@@ -169,25 +268,39 @@ static bool bh_mac_select_device(AudioQueueRef queue, const uint8_t *device_uid,
         return true;
     }
     NSString *uid = [[NSString alloc] initWithBytes:device_uid length:uid_len encoding:NSUTF8StringEncoding];
-    CFStringRef value = (__bridge CFStringRef)uid;
-    return uid != nil && AudioQueueSetProperty(queue, kAudioQueueProperty_CurrentDevice, &value, sizeof(value)) == noErr;
+    if (uid == nil) {
+        return false;
+    }
+    CFStringRef value = (CFStringRef)CFBridgingRetain(uid);
+    OSStatus status = AudioQueueSetProperty(queue, kAudioQueueProperty_CurrentDevice, &value, sizeof(value));
+    CFRelease(value);
+    return status == noErr;
 }
 
-static void bh_mac_audio_render(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer) {
-    BhMacAudioOutput *output = (__bridge BhMacAudioOutput *)context;
+static void bh_mac_audio_fill(BhMacAudioOutput *output, AudioQueueBufferRef buffer) {
     size_t capacity = buffer->mAudioDataBytesCapacity / sizeof(float);
     capacity -= capacity % output->channels;
     float *samples = buffer->mAudioData;
     size_t filled = bh_pcm_ring_read(&output->ring, samples, capacity);
     memset(samples + filled, 0, (capacity - filled) * sizeof(float));
     buffer->mAudioDataByteSize = (UInt32)(capacity * sizeof(float));
-    AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
+}
+
+static void bh_mac_audio_render(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer) {
+    BhMacAudioOutput *output = (__bridge BhMacAudioOutput *)context;
+    bh_mac_audio_fill(output, buffer);
+    bh_mac_audio_requeue(queue, buffer, &output->closed, output->handle);
 }
 
 static uint64_t bh_mac_audio_open_output(const BhAudioDesc *desc, const uint8_t *device_uid, size_t uid_len) {
+    UInt32 buffer_bytes = bh_mac_audio_buffer_bytes(desc);
+    if (buffer_bytes == 0u) {
+        return 0u;
+    }
     BhMacAudioOutput *output = [[BhMacAudioOutput alloc] init];
     output->channels = desc->channels;
-    if (!bh_pcm_ring_init(&output->ring, bh_mac_ring_capacity(desc->rate * desc->channels / 4u))) {
+    uint32_t ring_samples = MAX(desc->rate / 4u * desc->channels, buffer_bytes / (uint32_t)sizeof(float));
+    if (!bh_pcm_ring_init(&output->ring, bh_mac_ring_capacity(ring_samples))) {
         bh_common_set_error("cannot allocate the PCM ring");
         return 0u;
     }
@@ -202,20 +315,19 @@ static uint64_t bh_mac_audio_open_output(const BhAudioDesc *desc, const uint8_t 
         [output close];
         return 0u;
     }
-    uint32_t quantum = desc->quantum != 0u ? desc->quantum : desc->rate / 100u;
-    UInt32 buffer_bytes = quantum * desc->channels * (UInt32)sizeof(float);
+    uint32_t queued = 0u;
     for (int index = 0; index < BH_MAC_AUDIO_RENDER_BUFFERS; ++index) {
         AudioQueueBufferRef buffer = NULL;
         if (AudioQueueAllocateBuffer(output->queue, buffer_bytes, &buffer) == noErr) {
-            bh_mac_audio_render((__bridge void *)output, output->queue, buffer);
+            bh_mac_audio_fill(output, buffer);
+            queued += AudioQueueEnqueueBuffer(output->queue, buffer, 0, NULL) == noErr ? 1u : 0u;
         }
     }
-    if (AudioQueueStart(output->queue, NULL) != noErr) {
+    if (queued == 0u || ![output startRegistered]) {
         bh_common_set_error("CoreAudio cannot start the output queue");
         [output close];
         return 0u;
     }
-    output->handle = bh_mac_register(output);
     return output->handle;
 }
 
@@ -242,14 +354,17 @@ static uint64_t bh_mac_audio_open_system(const BhAudioDesc *desc) {
         bh_mac_unregister(handle);
         return 0u;
     }
-    port->stopCapture = stop;
-    bh_mac_activity_retain();
+    if (![port adoptStop:stop]) {
+        stop();
+        bh_common_set_error("audio port was closed while it was opening");
+        return 0u;
+    }
     return handle;
 }
 
 uint64_t bh_audio_open(const BhAudioDesc *desc, const uint8_t *device_uid, size_t uid_len) {
     @autoreleasepool {
-        if (desc == NULL || desc->rate == 0u || desc->rate > 384000u || desc->channels == 0u || desc->channels > 8u
+        if (desc == NULL || !bh_mac_audio_format_valid(desc->rate, desc->channels)
             || desc->kind < BH_AUDIO_CAPTURE || desc->kind > BH_AUDIO_RENDER) {
             bh_common_set_error("invalid audio port descriptor");
             return 0u;
@@ -265,11 +380,9 @@ uint64_t bh_audio_open(const BhAudioDesc *desc, const uint8_t *device_uid, size_
             bh_mac_push_event(BH_EV_PERMISSION, 0u, 0u, BH_MAC_PERMISSION_MICROPHONE, 0u);
             return 0u;
         }
-        BhMacAudioPort *port = [[BhMacAudioPort alloc] init];
-        port->rate = desc->rate;
-        port->channels = desc->channels;
-        if (!bh_pcm_ring_init(&port->ring, bh_mac_ring_capacity(desc->rate * desc->channels))) {
-            bh_common_set_error("cannot allocate the PCM ring");
+        UInt32 buffer_bytes = bh_mac_audio_buffer_bytes(desc);
+        BhMacAudioPort *port = buffer_bytes != 0u ? bh_mac_audio_new_port(desc->rate, desc->channels) : nil;
+        if (port == nil) {
             return 0u;
         }
         AudioStreamBasicDescription format = bh_mac_float_format(desc->rate, desc->channels);
@@ -283,18 +396,15 @@ uint64_t bh_audio_open(const BhAudioDesc *desc, const uint8_t *device_uid, size_
             [port close];
             return 0u;
         }
-        uint32_t quantum = desc->quantum != 0u ? desc->quantum : desc->rate / 100u;
-        UInt32 buffer_bytes = quantum * desc->channels * (UInt32)sizeof(float);
+        uint32_t queued = 0u;
         for (int index = 0; index < BH_MAC_AUDIO_BUFFERS; ++index) {
             AudioQueueBufferRef buffer = NULL;
             if (AudioQueueAllocateBuffer(port->queue, buffer_bytes, &buffer) == noErr) {
-                AudioQueueEnqueueBuffer(port->queue, buffer, 0, NULL);
+                queued += AudioQueueEnqueueBuffer(port->queue, buffer, 0, NULL) == noErr ? 1u : 0u;
             }
         }
-        port->handle = bh_mac_register(port);
-        if (AudioQueueStart(port->queue, NULL) != noErr) {
+        if (queued == 0u || ![port startRegistered]) {
             bh_common_set_error("CoreAudio cannot start the input queue");
-            bh_mac_unregister(port->handle);
             [port close];
             return 0u;
         }
@@ -314,8 +424,7 @@ uint64_t bh_audio_read(uint64_t port, float *pcm, size_t cap_samples, BhAudioSta
         size_t read = bh_pcm_ring_read(&capture->ring, pcm, cap_samples - cap_samples % capture->channels);
         if (stamp != NULL) {
             uint64_t frames_before = capture->readSamples / capture->channels;
-            stamp->pts_ns = (uint64_t)(atomic_load_explicit(&capture->firstSampleNs, memory_order_acquire)
-                + (int64_t)(frames_before * BH_MAC_NS_PER_SECOND / capture->rate));
+            stamp->pts_ns = bh_mac_audio_frame_ns(capture, frames_before);
             stamp->frames_total = frames_before + read / capture->channels;
             stamp->rate = capture->rate;
             stamp->dropped = (uint32_t)(atomic_load_explicit(&capture->ring.dropped_samples, memory_order_relaxed) / capture->channels);
@@ -350,24 +459,19 @@ uint32_t bh_audio_wait(uint64_t deadline_ns) {
     if (bh_mac_objects(BhMacAudioPort.class).count == 0u) {
         bh_mac_sleep_until(deadline_ns);
     } else {
-        bh_mac_wait_semaphore(bh_mac_audio_signal(), (double)(deadline_ns - now) / 1e9);
+        dispatch_semaphore_t signal = bh_mac_audio_signal();
+        if (bh_mac_wait_semaphore(signal, (double)(deadline_ns - now) / 1e9)) {
+            while (dispatch_semaphore_wait(signal, DISPATCH_TIME_NOW) == 0) {
+            }
+        }
     }
     return 1u;
 }
 
 void bh_audio_close(uint64_t port) {
     @autoreleasepool {
-        BhMacAudioPort *capture = bh_mac_lookup(port, BhMacAudioPort.class);
-        if (capture != nil) {
-            bh_mac_unregister(port);
-            [capture close];
-            return;
-        }
-        BhMacAudioOutput *output = bh_mac_lookup(port, BhMacAudioOutput.class);
-        if (output != nil) {
-            bh_mac_unregister(port);
-            [output close];
-        }
+        [(BhMacAudioPort *)bh_mac_claim(port, BhMacAudioPort.class) close];
+        [(BhMacAudioOutput *)bh_mac_claim(port, BhMacAudioOutput.class) close];
     }
 }
 

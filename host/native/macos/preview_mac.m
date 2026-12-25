@@ -94,11 +94,10 @@ uint32_t bh_preview_place(uint64_t preview, const BhRect *rect_px, uint32_t visi
 }
 
 void bh_preview_close(uint64_t preview) {
-    BhMacPreview *found = bh_mac_lookup(preview, BhMacPreview.class);
+    BhMacPreview *found = bh_mac_claim(preview, BhMacPreview.class);
     if (found == nil) {
         return;
     }
-    bh_mac_unregister(preview);
     bh_mac_on_main(^{
         [found->view removeFromSuperview];
         found->view = nil;
