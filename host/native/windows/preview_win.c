@@ -4,6 +4,17 @@
 
 #define BH_PREVIEW_CLASS L"BloodyObsPreview"
 
+extern void *ui_win_hwnd_for_host(uint64_t host);
+
+void *bh_win_hwnd_for_host_stub(uint64_t host) {
+    (void)host;
+    return NULL;
+}
+
+#if defined(_WIN32)
+#pragma comment(linker, "/alternatename:ui_win_hwnd_for_host=bh_win_hwnd_for_host_stub")
+#endif
+
 struct BhPreview {
     HWND window;
     IDXGISwapChain1 *chain;
@@ -61,10 +72,13 @@ static void bh_preview_discard(BhPreview *preview) {
 }
 
 uint64_t bh_preview_open(uint64_t ui_host, const BhRect *rect_px) {
-    HWND parent = (HWND)(uintptr_t)ui_host;
     if (rect_px == NULL || rect_px->w == 0u || rect_px->h == 0u) {
         bh_common_set_error("preview rectangle is empty");
         return 0u;
+    }
+    HWND parent = ui_host != 0u ? (HWND)ui_win_hwnd_for_host(ui_host) : NULL;
+    if (parent == NULL || !IsWindow(parent)) {
+        parent = (HWND)(uintptr_t)ui_host;
     }
     if (parent == NULL || !IsWindow(parent)) {
         bh_common_set_error("preview needs the UI window handle");
