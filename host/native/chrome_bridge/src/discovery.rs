@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const PATH_OVERRIDE_VARIABLE: &str = "BOBS_CHROME_PATH";
 
@@ -60,8 +60,22 @@ pub fn candidates(environment: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf
     requested.into_iter().chain(installed).collect()
 }
 
+#[cfg(unix)]
+fn is_launchable(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    path.metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_launchable(path: &Path) -> bool {
+    path.is_file()
+}
+
+pub fn first_launchable(paths: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    paths.into_iter().find(|path| is_launchable(path))
+}
+
 pub fn find_browser() -> Option<PathBuf> {
-    candidates(|name| std::env::var_os(name))
-        .into_iter()
-        .find(|path| path.is_file())
+    first_launchable(candidates(|name| std::env::var_os(name)))
 }

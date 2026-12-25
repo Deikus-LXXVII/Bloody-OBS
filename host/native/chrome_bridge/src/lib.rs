@@ -1,4 +1,5 @@
 pub mod abi;
+mod callbacks;
 mod discovery;
 mod image;
 mod input;
@@ -9,6 +10,7 @@ mod view;
 mod websocket;
 
 use abi::{BhInput, BhWebDesc, BhWebEngine, BhWebHost};
+use callbacks::InFlight;
 use input::InputKind;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -65,6 +67,12 @@ fn engine_slot() -> MutexGuard<'static, Option<Engine>> {
 
 fn contained<T>(fallback: T, operation: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(operation)).unwrap_or(fallback)
+}
+
+fn is_open(view: u64) -> bool {
+    engine_slot()
+        .as_ref()
+        .is_some_and(|engine| engine.views.contains_key(&view))
 }
 
 fn request_view(view: u64, request: Request) -> u32 {
@@ -158,7 +166,7 @@ unsafe extern "C" fn input_view(view: u64, event: *const BhInput) -> u32 {
 unsafe extern "C" fn tick_view(view: u64, target_ns: u64) -> u32 {
     contained(0, || {
         let mut states = Vec::new();
-        let (host, frame, alive) = {
+        let (host, frame, alive, _in_flight) = {
             let slot = engine_slot();
             let Some(engine) = slot.as_ref() else {
                 return 0;
@@ -167,12 +175,16 @@ unsafe extern "C" fn tick_view(view: u64, target_ns: u64) -> u32 {
                 return 0;
             };
             let (frame, alive) = target.drain(&mut states);
-            (engine.host, frame, alive)
+            let in_flight = (frame.is_some() || !states.is_empty()).then(|| InFlight::begin(view));
+            (engine.host, frame, alive, in_flight)
         };
         for state in &states {
+            if !is_open(view) {
+                break;
+            }
             host.deliver_state(view, state);
         }
-        if let Some(surface) = frame {
+        if let Some(surface) = frame.filter(|_| is_open(view)) {
             host.deliver_frame(view, &surface, target_ns);
         }
         u32::from(alive)
@@ -185,6 +197,7 @@ unsafe extern "C" fn close_view(view: u64) {
             .as_mut()
             .and_then(|engine| engine.views.remove(&view));
         drop(closed);
+        callbacks::wait_until_delivered(Some(view));
     });
 }
 
@@ -192,6 +205,7 @@ unsafe extern "C" fn shutdown_engine() {
     contained((), || {
         let stopped = engine_slot().take();
         drop(stopped);
+        callbacks::wait_until_delivered(None);
     });
 }
 
@@ -211,6 +225,7 @@ pub extern "C" fn bh_web_engine_entry(host: *const BhWebHost, out: *mut BhWebEng
             last_view: 0,
         });
         drop(replaced);
+        callbacks::wait_until_delivered(None);
         unsafe {
             out.write(BhWebEngine {
                 abi: abi::BH_ABI_VERSION,

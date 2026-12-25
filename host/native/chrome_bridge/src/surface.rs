@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Arc;
 
+#[cfg(all(test, target_os = "macos"))]
+pub use platform::copy_rows;
 pub use platform::SharedSurface;
 
 pub const SURFACES_SUPPORTED: bool = cfg!(target_os = "macos");
@@ -52,6 +54,26 @@ mod platform {
         fn IOSurfaceGetBytesPerRow(surface: IoSurfaceRef) -> usize;
     }
 
+    struct LockedSurface(IoSurfaceRef);
+
+    impl Drop for LockedSurface {
+        fn drop(&mut self) {
+            if unsafe { IOSurfaceUnlock(self.0, 0, ptr::null_mut()) } != 0 {
+                eprintln!("bloody_chrome_bridge: could not unlock a surface");
+            }
+        }
+    }
+
+    pub unsafe fn copy_rows(source: &[u8], row_bytes: usize, base: *mut u8, stride: usize) -> bool {
+        if base.is_null() || stride < row_bytes {
+            return false;
+        }
+        for (row, pixels) in source.chunks_exact(row_bytes).enumerate() {
+            ptr::copy_nonoverlapping(pixels.as_ptr(), base.add(row * stride), row_bytes);
+        }
+        true
+    }
+
     pub struct SharedSurface {
         raw: IoSurfaceRef,
         width: u32,
@@ -79,14 +101,18 @@ mod platform {
                 let values = numbers.map(|number| {
                     CFNumberCreate(ptr::null(), CF_NUMBER_SINT32, ptr::from_ref(&number).cast())
                 });
-                let properties = CFDictionaryCreate(
-                    ptr::null(),
-                    keys.as_ptr(),
-                    values.as_ptr(),
-                    keys.len() as isize,
-                    &raw const kCFTypeDictionaryKeyCallBacks,
-                    &raw const kCFTypeDictionaryValueCallBacks,
-                );
+                let properties = if values.iter().any(|value| value.is_null()) {
+                    ptr::null()
+                } else {
+                    CFDictionaryCreate(
+                        ptr::null(),
+                        keys.as_ptr(),
+                        values.as_ptr(),
+                        keys.len() as isize,
+                        &raw const kCFTypeDictionaryKeyCallBacks,
+                        &raw const kCFTypeDictionaryValueCallBacks,
+                    )
+                };
                 let raw = if properties.is_null() {
                     ptr::null_mut()
                 } else {
@@ -94,7 +120,7 @@ mod platform {
                     CFRelease(properties);
                     created
                 };
-                for value in values {
+                for value in values.into_iter().filter(|value| !value.is_null()) {
                     CFRelease(value);
                 }
                 (!raw.is_null()).then_some(Self { raw, width, height })
@@ -115,12 +141,10 @@ mod platform {
                 if IOSurfaceLock(self.raw, 0, ptr::null_mut()) != 0 {
                     return false;
                 }
+                let _locked = LockedSurface(self.raw);
                 let stride = IOSurfaceGetBytesPerRow(self.raw);
                 let base = IOSurfaceGetBaseAddress(self.raw).cast::<u8>();
-                for (row, source) in bgra.chunks_exact(row_bytes).enumerate() {
-                    ptr::copy_nonoverlapping(source.as_ptr(), base.add(row * stride), row_bytes);
-                }
-                IOSurfaceUnlock(self.raw, 0, ptr::null_mut()) == 0
+                copy_rows(bgra, row_bytes, base, stride)
             }
         }
 
