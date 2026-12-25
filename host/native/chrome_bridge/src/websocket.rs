@@ -15,6 +15,7 @@ const OPCODE_BINARY: u8 = 0x2;
 const OPCODE_CLOSE: u8 = 0x8;
 const OPCODE_PING: u8 = 0x9;
 const OPCODE_PONG: u8 = 0xA;
+const MAXIMUM_CONTROL_PAYLOAD_BYTES: u64 = 125;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Endpoint {
@@ -26,6 +27,9 @@ impl Endpoint {
     pub fn parse(line: &str) -> Option<Self> {
         let (_, address) = line.split_once(ENDPOINT_PREFIX)?;
         let (port, path) = address.trim_end().split_once('/')?;
+        if path.bytes().any(|byte| byte <= b' ' || byte == 0x7F) {
+            return None;
+        }
         Some(Self {
             port: port.parse().ok()?,
             path: format!("/{path}"),
@@ -52,14 +56,14 @@ fn read_array<const LENGTH: usize>(source: &mut impl Read) -> io::Result<[u8; LE
 
 pub struct MessageReader<Source> {
     source: Source,
-    partial: Vec<u8>,
+    partial: Option<Vec<u8>>,
 }
 
 impl<Source: Read> MessageReader<Source> {
     pub fn new(source: Source) -> Self {
         Self {
             source,
-            partial: Vec::new(),
+            partial: None,
         }
     }
 
@@ -74,25 +78,50 @@ impl<Source: Read> MessageReader<Source> {
                 127 => u64::from_be_bytes(read_array(&mut self.source)?),
                 short => u64::from(short),
             };
-            if length.saturating_add(self.partial.len() as u64) > MAXIMUM_MESSAGE_BYTES {
+            let opcode = first & 0x0F;
+            let is_final = first & FINAL_FRAGMENT != 0;
+            if matches!(opcode, OPCODE_CLOSE..=OPCODE_PONG)
+                && !(is_final && length <= MAXIMUM_CONTROL_PAYLOAD_BYTES)
+            {
+                return Err(invalid("control frames must be short and unfragmented"));
+            }
+            match opcode {
+                OPCODE_CONTINUATION if self.partial.is_none() => {
+                    return Err(invalid("continuation without a message"));
+                }
+                OPCODE_TEXT | OPCODE_BINARY if self.partial.is_some() => {
+                    return Err(invalid("new message inside a fragmented message"));
+                }
+                _ => {}
+            }
+            let buffered = self.partial.as_ref().map_or(0, Vec::len) as u64;
+            if length.saturating_add(buffered) > MAXIMUM_MESSAGE_BYTES {
                 return Err(invalid("message is too large"));
             }
             let mut payload = Vec::new();
+            payload
+                .try_reserve_exact(length as usize)
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
             (&mut self.source).take(length).read_to_end(&mut payload)?;
             if payload.len() as u64 != length {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            match first & 0x0F {
+            let message = match opcode {
                 OPCODE_CLOSE => return Ok(Incoming::Closed),
                 OPCODE_PING => return Ok(Incoming::Ping(payload)),
                 OPCODE_PONG => continue,
-                OPCODE_TEXT | OPCODE_BINARY => self.partial = payload,
-                OPCODE_CONTINUATION => self.partial.append(&mut payload),
+                OPCODE_TEXT | OPCODE_BINARY => payload,
+                OPCODE_CONTINUATION => {
+                    let mut message = self.partial.take().unwrap_or_default();
+                    message.append(&mut payload);
+                    message
+                }
                 _ => return Err(invalid("unknown opcode")),
+            };
+            if is_final {
+                return Ok(Incoming::Text(message));
             }
-            if first & FINAL_FRAGMENT != 0 {
-                return Ok(Incoming::Text(std::mem::take(&mut self.partial)));
-            }
+            self.partial = Some(message);
         }
     }
 }

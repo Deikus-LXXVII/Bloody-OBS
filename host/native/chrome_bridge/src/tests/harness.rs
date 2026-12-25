@@ -43,7 +43,7 @@ impl Recording {
     }
 }
 
-fn read_surface(surface: &BhSurface) -> Vec<u8> {
+pub fn read_surface(surface: &BhSurface) -> Vec<u8> {
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         fn CFRelease(object: *const c_void);

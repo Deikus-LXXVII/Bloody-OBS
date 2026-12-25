@@ -62,6 +62,68 @@ fn server_frames_are_reassembled_around_interleaved_pings() {
 }
 
 #[test]
+fn framing_violations_are_rejected() {
+    let mut oversized_ping = vec![0x89, 126, 0, 126];
+    oversized_ping.extend([0; 126]);
+    for (violation, stream) in [
+        ("orphan continuation", vec![0x80, 1, b'a']),
+        (
+            "text inside a fragmented message",
+            vec![0x01, 1, b'a', 0x81, 1, b'b'],
+        ),
+        (
+            "binary inside a fragmented message",
+            vec![0x01, 1, b'a', 0x82, 1, b'b'],
+        ),
+        ("fragmented ping", vec![0x09, 0]),
+        ("fragmented close", vec![0x08, 0]),
+        ("oversized ping", oversized_ping),
+    ] {
+        let error = MessageReader::new(stream.as_slice())
+            .next_message()
+            .expect_err(violation);
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{violation}");
+    }
+    assert_eq!(
+        MessageReader::new([0x01, 0, 0x80, 1, b'a'].as_slice())
+            .next_message()
+            .expect("an empty first fragment is valid"),
+        Incoming::Text(b"a".to_vec())
+    );
+}
+
+#[test]
+fn devtools_paths_with_whitespace_or_control_bytes_are_rejected() {
+    for path in ["a b", "a\tb", "a\rb", "a\nb", "a\0b", "a\u{1}b", "a\u{7f}b"] {
+        let line = format!("DevTools listening on ws://127.0.0.1:1/{path}");
+        assert_eq!(Endpoint::parse(&line), None, "{path:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn discovery_skips_files_that_cannot_be_executed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let file = |name: &str, mode: u32| {
+        let path = std::env::temp_dir().join(format!("bobs-{name}-{}", std::process::id()));
+        std::fs::write(&path, "").expect("file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("mode");
+        path
+    };
+    let plain = file("plain-candidate", 0o600);
+    let runnable = file("runnable-candidate", 0o700);
+    assert_eq!(
+        crate::discovery::first_launchable([plain.clone(), runnable.clone()]),
+        Some(runnable.clone())
+    );
+    assert_eq!(crate::discovery::first_launchable([plain.clone()]), None);
+    for path in [plain, runnable] {
+        std::fs::remove_file(path).expect("cleanup");
+    }
+}
+
+#[test]
 fn client_frames_are_masked_with_the_right_length_encoding() {
     let mask = [1, 2, 3, 4];
     for length in [0usize, 125, 126, 65_535, 65_536] {

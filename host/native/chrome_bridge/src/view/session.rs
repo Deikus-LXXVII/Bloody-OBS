@@ -16,6 +16,15 @@ const CALIBRATION_SIDE: u32 = 16;
 const CALIBRATION_ALPHA: std::ops::RangeInclusive<u8> = 112..=144;
 const CALIBRATION_STRAIGHT_RED: u8 = 192;
 const CALIBRATION_PAGE: &str = "data:text/html,<body style='margin:0'><div style='position:fixed;inset:0;background:rgba(255,255,255,0.5)'></div>";
+const MAXIMUM_SIGNALS_PER_STEP: usize = 64;
+const SCREENCAST_FRAME: &str = "Page.screencastFrame";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadState {
+    Loading,
+    Ready,
+    Failed,
+}
 
 fn frame_image(params: &Value) -> Option<Rgba> {
     image::decode_base64(params["data"].as_str()?).and_then(|bytes| image::decode_png(&bytes))
@@ -30,8 +39,9 @@ pub(super) struct Session<'worker> {
     main_frame: String,
     encoding: AlphaEncoding,
     css_script: Option<String>,
+    mute_script: Option<String>,
     navigation: Option<u64>,
-    loading: bool,
+    load: LoadState,
     committed: bool,
     held: HeldButtons,
     received: Option<Value>,
@@ -54,8 +64,9 @@ impl<'worker> Session<'worker> {
             main_frame: String::new(),
             encoding: AlphaEncoding::Premultiplied,
             css_script: None,
+            mute_script: None,
             navigation: None,
-            loading: true,
+            load: LoadState::Loading,
             committed: false,
             held: HeldButtons::default(),
             received: None,
@@ -78,15 +89,20 @@ impl<'worker> Session<'worker> {
 
     fn step(&mut self) -> Result<(), End> {
         let frame_waiting = self.received.is_some() || self.unpublished;
-        let wake = if frame_waiting {
+        let mut wake = if frame_waiting {
             self.next_frame_due
         } else {
             Instant::now() + IDLE_WAIT
         };
-        let mut signal = self.next(wake)?;
-        while let Some(current) = signal {
-            self.handle(current)?;
-            signal = self.next(Instant::now())?;
+        for _ in 0..MAXIMUM_SIGNALS_PER_STEP {
+            let Some(signal) = self.next(wake)? else {
+                break;
+            };
+            self.handle(signal)?;
+            wake = Instant::now();
+            if wake >= self.next_frame_due {
+                break;
+            }
         }
         self.present();
         Ok(())
@@ -128,6 +144,15 @@ impl<'worker> Session<'worker> {
     }
 
     fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value, End> {
+        self.try_call(session, method, params)?.map_err(lost)
+    }
+
+    fn try_call(
+        &mut self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Result<Value, String>, End> {
         let id = self.send(session, method, params)?;
         let deadline = Instant::now() + CALL_TIMEOUT;
         loop {
@@ -135,15 +160,52 @@ impl<'worker> Session<'worker> {
                 Some(Signal::Protocol(generation, mut message))
                     if generation == self.worker.generation && message["id"] == id =>
                 {
-                    return match message["error"]["message"].as_str() {
-                        Some(reason) => Err(lost(format!("{method} failed: {reason}"))),
+                    return Ok(match message["error"]["message"].as_str() {
+                        Some(reason) => Err(format!("{method} failed: {reason}")),
                         None => Ok(message["result"].take()),
-                    };
+                    });
                 }
-                Some(signal) => self.worker.backlog.push_back(signal),
+                Some(signal) => self.defer(signal)?,
                 None => return Err(lost(format!("{method} timed out"))),
             }
         }
+    }
+
+    fn defer(&mut self, signal: Signal) -> Result<(), End> {
+        match signal {
+            Signal::Ping(..) => return self.handle(signal),
+            Signal::Protocol(generation, ref message)
+                if generation == self.worker.generation
+                    && message["method"] == SCREENCAST_FRAME =>
+            {
+                if let Some(stale) = self.take_deferred_frame(&message["sessionId"]) {
+                    self.acknowledge_frame(&stale)?;
+                }
+            }
+            _ => {}
+        }
+        self.worker.backlog.push_back(signal);
+        Ok(())
+    }
+
+    fn take_deferred_frame(&mut self, session: &Value) -> Option<Value> {
+        let current = self.worker.generation;
+        let position = self.worker.backlog.iter().position(|signal| {
+            matches!(signal, Signal::Protocol(generation, message)
+                if *generation == current
+                    && message["method"] == SCREENCAST_FRAME
+                    && message["sessionId"] == *session)
+        })?;
+        match self.worker.backlog.remove(position) {
+            Some(Signal::Protocol(_, message)) => Some(message),
+            _ => None,
+        }
+    }
+
+    fn acknowledge_frame(&mut self, frame: &Value) -> Result<(), End> {
+        let ack = json!({ "sessionId": frame["params"]["sessionId"] });
+        self.send(frame["sessionId"].as_str(), "Page.screencastFrameAck", ack)
+            .map(drop)
     }
 
     fn page_send(&mut self, method: &str, params: Value) -> Result<u64, End> {
@@ -207,7 +269,12 @@ impl<'worker> Session<'worker> {
         )?;
         let deadline = Instant::now() + CALIBRATION_TIMEOUT;
         let encoding = loop {
-            let Some(signal) = self.worker.receive(deadline)? else {
+            let signal = if Instant::now() < deadline {
+                self.worker.receive(deadline)?
+            } else {
+                None
+            };
+            let Some(signal) = signal else {
                 eprintln!("bloody_chrome_bridge: alpha calibration timed out");
                 break AlphaEncoding::Premultiplied;
             };
@@ -216,15 +283,14 @@ impl<'worker> Session<'worker> {
                     message
                 }
                 other => {
-                    self.worker.backlog.push_back(other);
+                    self.defer(other)?;
                     continue;
                 }
             };
-            if message["method"] != "Page.screencastFrame" {
+            if message["method"] != SCREENCAST_FRAME {
                 continue;
             }
-            let ack = json!({ "sessionId": message["params"]["sessionId"] });
-            self.send(Some(session), "Page.screencastFrameAck", ack)?;
+            self.acknowledge_frame(&message)?;
             let sample = frame_image(&message["params"])
                 .and_then(|image| Some((*image.pixels.first()?, *image.pixels.get(3)?)));
             match sample {
@@ -276,6 +342,9 @@ impl<'worker> Session<'worker> {
         if !self.worker.css.is_empty() {
             self.install_css()?;
         }
+        if self.worker.muted {
+            self.install_mute()?;
+        }
         self.worker
             .backlog
             .retain(|signal| matches!(signal, Signal::Request(_)));
@@ -302,45 +371,69 @@ impl<'worker> Session<'worker> {
         Ok(())
     }
 
-    fn install_css(&mut self) -> Result<(), End> {
-        if let Some(identifier) = self.css_script.take() {
-            self.page_call(
+    fn best_effort_page_call(&mut self, method: &str, params: Value) -> Result<Option<Value>, End> {
+        let page = self.page.clone();
+        let reply = self.try_call(Some(&page), method, params)?;
+        Ok(reply
+            .map_err(|reason| eprintln!("bloody_chrome_bridge: {reason}"))
+            .ok())
+    }
+
+    fn replace_document_script(
+        &mut self,
+        previous: Option<String>,
+        source: Option<&str>,
+    ) -> Result<Option<String>, End> {
+        if let Some(identifier) = previous {
+            self.best_effort_page_call(
                 "Page.removeScriptToEvaluateOnNewDocument",
                 json!({ "identifier": identifier }),
             )?;
         }
-        let script = scripts::custom_css(&self.worker.css);
-        let added = self.page_call(
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        let added = self.best_effort_page_call(
             "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": script }),
+            json!({ "source": source }),
         )?;
-        self.css_script = added["identifier"].as_str().map(str::to_owned);
+        Ok(added.and_then(|result| result["identifier"].as_str().map(str::to_owned)))
+    }
+
+    fn install_css(&mut self) -> Result<(), End> {
+        let script = scripts::custom_css(&self.worker.css);
+        let previous = self.css_script.take();
+        self.css_script = self.replace_document_script(previous, Some(&script))?;
+        self.evaluate(&script)
+    }
+
+    fn install_mute(&mut self) -> Result<(), End> {
+        let script = scripts::mute(self.worker.muted);
+        let previous = self.mute_script.take();
+        let persistent = self.worker.muted.then_some(script.as_str());
+        self.mute_script = self.replace_document_script(previous, persistent)?;
         self.evaluate(&script)
     }
 
     fn begin_load(&mut self) {
-        self.loading = true;
+        self.load = LoadState::Loading;
         self.committed = false;
         self.worker.report_address(abi::WEB_STATE_LOADING);
     }
 
-    fn finish_load(&mut self) -> Result<(), End> {
-        if !(self.loading && self.committed) {
-            return Ok(());
+    fn finish_load(&mut self) {
+        if self.load != LoadState::Loading || !self.committed {
+            return;
         }
-        self.loading = false;
+        self.load = LoadState::Ready;
         self.worker.report_address(abi::WEB_STATE_READY);
-        if self.worker.muted {
-            self.evaluate(&scripts::mute(true))?;
-        }
-        Ok(())
     }
 
     fn fail_load(&mut self, reason: &str) {
-        if !self.loading {
+        if self.load != LoadState::Loading {
             return;
         }
-        self.loading = false;
+        self.load = LoadState::Failed;
         self.worker
             .report(abi::WEB_STATE_FAILED, reason.as_bytes().to_vec());
     }
@@ -359,7 +452,11 @@ impl<'worker> Session<'worker> {
             self.worker.report_address(abi::WEB_STATE_SUSPENDED);
         } else {
             self.start_screencast()?;
-            self.worker.report_address(abi::WEB_STATE_READY);
+            match self.load {
+                LoadState::Loading => self.worker.report_address(abi::WEB_STATE_LOADING),
+                LoadState::Ready => self.worker.report_address(abi::WEB_STATE_READY),
+                LoadState::Failed => {}
+            }
         }
         Ok(())
     }
@@ -383,7 +480,7 @@ impl<'worker> Session<'worker> {
             Request::EvaluateScript(script) => self.evaluate(&script),
             Request::SetMuted(muted) => {
                 self.worker.muted = muted;
-                self.evaluate(&scripts::mute(muted))
+                self.install_mute()
             }
             Request::SetSuspended(suspended) => self.set_suspended(suspended),
             Request::ProbeAlpha => {
@@ -405,7 +502,7 @@ impl<'worker> Session<'worker> {
         if let Some(id) = message["id"].as_u64() {
             if self.navigation == Some(id) {
                 self.navigation = None;
-                return self.observe_navigation(&message["result"]);
+                self.observe_navigation(&message);
             }
             return Ok(());
         }
@@ -419,14 +516,16 @@ impl<'worker> Session<'worker> {
         let params = message["params"].take();
         let in_main_frame = params["frameId"] == self.main_frame;
         match method.as_str() {
-            "Page.screencastFrame" => {
+            SCREENCAST_FRAME => {
                 let ack = json!({ "sessionId": params["sessionId"] });
                 self.page_send("Page.screencastFrameAck", ack)?;
                 if !self.worker.suspended {
                     self.received = Some(params);
                 }
             }
-            "Page.frameStartedLoading" if in_main_frame && !self.loading => self.begin_load(),
+            "Page.frameStartedLoading" if in_main_frame && self.load != LoadState::Loading => {
+                self.begin_load();
+            }
             "Page.frameNavigated" if params["frame"]["id"] == self.main_frame => {
                 if params["frame"]["unreachableUrl"].is_string() {
                     self.fail_load("the page could not be loaded");
@@ -442,8 +541,8 @@ impl<'worker> Session<'worker> {
                 }
                 self.committed = true;
             }
-            "Page.loadEventFired" => self.finish_load()?,
-            "Page.frameStoppedLoading" if in_main_frame => self.finish_load()?,
+            "Page.loadEventFired" => self.finish_load(),
+            "Page.frameStoppedLoading" if in_main_frame => self.finish_load(),
             "Page.javascriptDialogOpening" => {
                 self.page_send("Page.handleJavaScriptDialog", json!({ "accept": false }))?;
             }
@@ -454,16 +553,22 @@ impl<'worker> Session<'worker> {
         Ok(())
     }
 
-    fn observe_navigation(&mut self, result: &Value) -> Result<(), End> {
+    fn observe_navigation(&mut self, reply: &Value) {
+        if let Some(reason) = reply["error"]["message"].as_str() {
+            return self.fail_load(reason);
+        }
+        let result = &reply["result"];
+        if !(reply["error"].is_null() && result.is_object()) {
+            return self.fail_load("DevTools rejected the navigation");
+        }
         match result["errorText"].as_str().filter(|text| !text.is_empty()) {
             Some(reason) => self.fail_load(reason),
             None if result["loaderId"].is_null() => {
                 self.committed = true;
-                self.finish_load()?;
+                self.finish_load();
             }
             None => {}
         }
-        Ok(())
     }
 
     fn present(&mut self) {

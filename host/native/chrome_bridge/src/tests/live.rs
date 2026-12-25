@@ -277,6 +277,89 @@ fn a_transparent_overlay_renders_to_iosurfaces_and_follows_commands_and_input() 
     assert_eq!(harness.command(view, WEB_CMD_RELOAD, b""), 0);
 }
 
+fn assert_in_page(harness: &mut Harness, view: u64, condition: &str) {
+    let reset = b"document.getElementById('report').style.background='rgb(255,0,0)'";
+    assert_eq!(harness.command(view, WEB_CMD_EVAL_JS, reset), 1);
+    harness.wait_pixel(view, 30, 30, RED);
+    let report = format!(
+        "document.getElementById('report').style.background=({condition})?'rgb(0,255,0)':'rgb(0,0,255)'"
+    );
+    assert_eq!(harness.command(view, WEB_CMD_EVAL_JS, report.as_bytes()), 1);
+    harness.wait_pixel(view, 30, 30, GREEN);
+}
+
+fn reload_and_wait(harness: &mut Harness, view: u64) {
+    let ready_before = count(&harness.log().codes(view), WEB_STATE_READY);
+    assert_eq!(harness.command(view, WEB_CMD_RELOAD, b""), 1);
+    harness.wait(view, "reload", |log| {
+        count(&log.codes(view), WEB_STATE_READY) > ready_before
+    });
+}
+
+#[test]
+fn host_mute_covers_new_media_and_releases_only_what_it_muted() {
+    let site = Site::start();
+    let mut harness = Harness::start();
+    let view = harness.open(&site.url("/media"));
+    harness.wait_pixel(view, 30, 30, RED);
+    let media = |id: &str| format!("document.getElementById('{id}').muted");
+    assert_in_page(&mut harness, view, &format!("!{}", media("plain")));
+
+    assert_eq!(harness.command(view, WEB_CMD_SET_MUTED, &[1]), 1);
+    for condition in [
+        format!("{}&&{}", media("plain"), media("preset")),
+        "new Audio().muted".to_owned(),
+        "document.createElement('video').muted".to_owned(),
+        "(window.early.play().catch(()=>{}),window.early.muted)".to_owned(),
+        "(()=>{const audio=new Audio();audio.muted=false;return audio.muted;})()".to_owned(),
+        "(()=>{const plain=document.getElementById('plain');plain.muted=false;return plain.muted;})()"
+            .to_owned(),
+        "(document.body.insertAdjacentHTML('beforeend','<audio id=late></audio>'),true)".to_owned(),
+        media("late"),
+    ] {
+        assert_in_page(&mut harness, view, &condition);
+    }
+
+    reload_and_wait(&mut harness, view);
+    assert_in_page(
+        &mut harness,
+        view,
+        &format!("window.mutedAtLoad&&{}", media("plain")),
+    );
+
+    assert_eq!(harness.command(view, WEB_CMD_SET_MUTED, &[0]), 1);
+    assert_in_page(
+        &mut harness,
+        view,
+        &format!(
+            "!{}&&{}&&!new Audio().muted",
+            media("plain"),
+            media("preset")
+        ),
+    );
+    reload_and_wait(&mut harness, view);
+    assert_in_page(
+        &mut harness,
+        view,
+        &format!("!window.mutedAtLoad&&!{}", media("plain")),
+    );
+}
+
+#[test]
+fn an_invalid_address_reports_failed_and_never_ready() {
+    let mut harness = Harness::start();
+    let view = harness.open("not a url");
+    harness.wait(view, "a verdict", |log| {
+        let codes = log.codes(view);
+        codes.contains(&WEB_STATE_FAILED) || codes.contains(&WEB_STATE_READY)
+    });
+    harness.tick_for(view, Duration::from_millis(300));
+    assert_eq!(
+        harness.log().codes(view),
+        [WEB_STATE_LOADING, WEB_STATE_FAILED]
+    );
+}
+
 #[test]
 fn a_lost_browser_is_reported_once_and_reload_relaunches_it() {
     let site = Site::start();

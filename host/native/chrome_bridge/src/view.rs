@@ -151,7 +151,11 @@ impl View {
             }
             self.dead.store(false, Ordering::Release);
         }
-        self.inbox.send(Signal::Request(request)).is_ok()
+        let delivered = self.inbox.send(Signal::Request(request)).is_ok();
+        if !delivered {
+            self.dead.store(true, Ordering::Release);
+        }
+        delivered
     }
 
     pub fn drain(&self, states: &mut Vec<State>) -> (Option<Arc<SharedSurface>>, bool) {

@@ -33,6 +33,11 @@ window.obsstudio.onVisibilityChange=visible=>paint('visibility',visible?'rgb(0,2
 const SECOND: &str = r#"<!doctype html><style>html,body{margin:0;background:transparent}
 div{position:absolute;left:10px;top:10px;width:40px;height:40px;background:rgb(0,255,255)}</style><div id="opaque"></div>"#;
 
+const MEDIA: &str = r#"<!doctype html><style>html,body{margin:0;background:transparent}
+div{position:absolute;left:10px;top:10px;width:40px;height:40px;background:rgb(255,0,0)}</style>
+<div id="report"></div><video id="preset" muted></video><audio id="plain"></audio>
+<script>window.early=new Audio();window.mutedAtLoad=new Audio().muted;</script>"#;
+
 pub struct Site {
     port: u16,
     stopping: Arc<AtomicBool>,
@@ -55,6 +60,7 @@ fn serve(stream: TcpStream) {
     }
     let body = match request.split_whitespace().nth(1) {
         Some("/second") => SECOND,
+        Some("/media") => MEDIA,
         _ => OVERLAY,
     };
     let _browser_went_away = write!(
