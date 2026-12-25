@@ -6,6 +6,7 @@
 #define BH_WEB_PATH_CAP 1024
 #define BH_WEB_VIEW_SURFACES 8u
 #define BH_WEB_ENGINE_SLOTS 4u
+#define BH_WEB_RETIRED_VIEWS 16u
 
 typedef uint32_t (*BhWebEngineEntry)(const BhWebHost *host, BhWebEngine *out);
 typedef HRESULT(STDAPICALLTYPE *BhWebViewVersion)(PCWSTR browser_folder, LPWSTR *version);
@@ -19,6 +20,8 @@ typedef struct BhWebView {
     uint64_t sequence;
     uint64_t surfaces[BH_WEB_VIEW_SURFACES];
     uint32_t next_surface;
+    DWORD opening_thread;
+    bool closing;
 } BhWebView;
 
 static BhWebEngine g_engines[BH_WEB_ENGINE_SLOTS];
@@ -26,6 +29,9 @@ static BhWebHost g_hosts[BH_WEB_ENGINE_SLOTS];
 static BhWebView *g_views[BH_MAX_SOURCES];
 static CRITICAL_SECTION g_views_critical;
 static INIT_ONCE g_views_once = INIT_ONCE_STATIC_INIT;
+static SRWLOCK g_open_lock = SRWLOCK_INIT;
+static uint64_t g_retired_views[BH_WEB_ENGINE_SLOTS][BH_WEB_RETIRED_VIEWS];
+static uint32_t g_next_retired[BH_WEB_ENGINE_SLOTS];
 
 static BOOL CALLBACK bh_web_init_critical(PINIT_ONCE once, PVOID parameter, PVOID *context) {
     (void)once;
@@ -44,18 +50,43 @@ static void bh_web_unlock(void) {
     LeaveCriticalSection(&g_views_critical);
 }
 
-static BhWebView *bh_web_find_locked(uint32_t engine, uint64_t view) {
-    for (uint32_t i = 0; i < BH_MAX_SOURCES; ++i) {
-        if (g_views[i] != NULL && g_views[i]->engine == engine && g_views[i]->view == view) {
-            return g_views[i];
+static bool bh_web_retired_locked(uint32_t engine, uint64_t view) {
+    for (uint32_t i = 0; i < BH_WEB_RETIRED_VIEWS; ++i) {
+        if (g_retired_views[engine][i] == view) {
+            return true;
         }
     }
-    return NULL;
+    return false;
+}
+
+static void bh_web_retire_locked(uint32_t engine, uint64_t view) {
+    g_retired_views[engine][g_next_retired[engine]] = view;
+    g_next_retired[engine] = (g_next_retired[engine] + 1u) % BH_WEB_RETIRED_VIEWS;
+}
+
+static BhWebView *bh_web_find_locked(uint32_t engine, uint64_t view) {
+    BhWebView *opening = NULL;
+    for (uint32_t i = 0; i < BH_MAX_SOURCES; ++i) {
+        BhWebView *candidate = g_views[i];
+        if (candidate == NULL || candidate->engine != engine) {
+            continue;
+        }
+        if (candidate->view == view) {
+            return candidate->closing ? NULL : candidate;
+        }
+        if (candidate->view == 0u && !candidate->closing) {
+            opening = candidate;
+        }
+    }
+    if (opening == NULL || (opening->opening_thread != GetCurrentThreadId() && bh_web_retired_locked(engine, view))) {
+        return NULL;
+    }
+    return opening;
 }
 
 static BhWebView *bh_web_find_source_locked(uint64_t source) {
     for (uint32_t i = 0; i < BH_MAX_SOURCES; ++i) {
-        if (g_views[i] != NULL && g_views[i]->source == source) {
+        if (g_views[i] != NULL && g_views[i]->source == source && g_views[i]->view != 0u && !g_views[i]->closing) {
             return g_views[i];
         }
     }
@@ -79,7 +110,7 @@ static void bh_web_on_frame(void *context, uint64_t view_id, const BhSurface *su
     }
     bh_web_lock();
     BhWebView *view = bh_web_find_locked((uint32_t)(uintptr_t)context, view_id);
-    if (view != NULL && view->source != 0u) {
+    if (view != NULL) {
         uint32_t width = 0u;
         uint32_t height = 0u;
         uint32_t flags = ((surface->flags & 1u) != 0u ? BH_TEXTURE_PREMULTIPLIED : 0u) |
@@ -106,7 +137,7 @@ static void bh_web_on_audio(void *context, uint64_t view_id, const float *pcm, s
                             uint64_t pts_ns) {
     bh_web_lock();
     BhWebView *view = bh_web_find_locked((uint32_t)(uintptr_t)context, view_id);
-    if (view != NULL && view->source != 0u) {
+    if (view != NULL) {
         if (view->audio_port == 0u) {
             view->audio_port = bh_audio_open_passive(rate, channels);
             if (view->audio_port != 0u) {
@@ -119,12 +150,20 @@ static void bh_web_on_audio(void *context, uint64_t view_id, const float *pcm, s
 }
 
 static void bh_web_on_event(void *context, uint64_t view_id, uint32_t kind, uint32_t code, const uint8_t *text, size_t len) {
-    (void)text;
-    (void)len;
+    BhEvent event = {0};
+    event.kind = kind;
+    event.code = code;
+    event.a = len;
+    if (code == BH_WEB_STATE_ALPHA && text != NULL && len == sizeof(event.a) + sizeof(event.b)) {
+        memcpy(&event.a, text, sizeof(event.a));
+        memcpy(&event.b, text + sizeof(event.a), sizeof(event.b));
+    }
     bh_web_lock();
     BhWebView *view = bh_web_find_locked((uint32_t)(uintptr_t)context, view_id);
     if (view != NULL) {
-        bh_win_event(BH_EV_WEB_STATE, code, view->source, kind);
+        event.subject = view->source;
+        event.t_ns = bh_now_ns();
+        bh_common_event_push(&event);
     }
     bh_web_unlock();
 }
@@ -222,15 +261,21 @@ uint64_t bh_web_engines_mask(void) {
 void bh_web_view_close(void *opaque) {
     BhWebView *view = (BhWebView *)opaque;
     bh_web_lock();
+    view->closing = true;
+    bh_web_unlock();
+    if (view->view != 0u && g_engines[view->engine].close != NULL) {
+        g_engines[view->engine].close(view->view);
+    }
+    bh_web_lock();
     for (uint32_t i = 0; i < BH_MAX_SOURCES; ++i) {
         if (g_views[i] == view) {
             g_views[i] = NULL;
         }
     }
-    bh_web_unlock();
-    if (g_engines[view->engine].close != NULL) {
-        g_engines[view->engine].close(view->view);
+    if (view->view != 0u) {
+        bh_web_retire_locked(view->engine, view->view);
     }
+    bh_web_unlock();
     if (view->audio_port != 0u) {
         bh_audio_close(view->audio_port);
     }
@@ -238,6 +283,22 @@ void bh_web_view_close(void *opaque) {
         bh_gfx_forget_shared(view->surfaces[i]);
     }
     free(view);
+}
+
+static uint64_t bh_web_reserve(BhWebView *view) {
+    bh_web_lock();
+    for (uint32_t i = 0; i < BH_MAX_SOURCES; ++i) {
+        if (g_views[i] == NULL) {
+            view->source = bh_source_add_web(view, &view->slot);
+            if (view->source != 0u) {
+                g_views[i] = view;
+            }
+            break;
+        }
+    }
+    uint64_t source = view->source;
+    bh_web_unlock();
+    return source;
 }
 
 uint64_t bh_web_open(const BhWebDesc *desc, const uint8_t *url, size_t url_len) {
@@ -255,27 +316,23 @@ uint64_t bh_web_open(const BhWebDesc *desc, const uint8_t *url, size_t url_len) 
         return 0u;
     }
     view->engine = engine;
-    view->view = g_engines[engine].open(desc, url, url_len);
-    if (view->view == 0u) {
+    view->opening_thread = GetCurrentThreadId();
+    AcquireSRWLockExclusive(&g_open_lock);
+    uint64_t source = bh_web_reserve(view);
+    if (source == 0u) {
+        ReleaseSRWLockExclusive(&g_open_lock);
         free(view);
         return 0u;
     }
-    bool registered = false;
+    uint64_t opened = g_engines[engine].open(desc, url, url_len);
     bh_web_lock();
-    for (uint32_t i = 0; i < BH_MAX_SOURCES && !registered; ++i) {
-        if (g_views[i] == NULL) {
-            g_views[i] = view;
-            registered = true;
-        }
-    }
-    uint32_t slot = 0u;
-    uint64_t source = registered ? bh_source_add_web(view, &slot) : 0u;
-    view->slot = slot;
-    view->source = source;
+    view->view = opened;
     bh_web_unlock();
-    if (source == 0u) {
-        bh_web_view_close(view);
+    if (opened == 0u) {
+        bh_source_close(source);
+        source = 0u;
     }
+    ReleaseSRWLockExclusive(&g_open_lock);
     return source;
 }
 
@@ -305,7 +362,7 @@ void bh_web_tick_all(uint64_t target_ns) {
     uint32_t count = 0u;
     bh_web_lock();
     for (uint32_t i = 0; i < BH_MAX_SOURCES; ++i) {
-        if (g_views[i] != NULL) {
+        if (g_views[i] != NULL && g_views[i]->view != 0u && !g_views[i]->closing) {
             engines[count] = g_views[i]->engine;
             views[count] = g_views[i]->view;
             count += 1u;
@@ -326,4 +383,6 @@ void bh_web_shutdown(void) {
         }
         memset(&g_engines[i], 0, sizeof(g_engines[i]));
     }
+    memset(g_retired_views, 0, sizeof(g_retired_views));
+    memset(g_next_retired, 0, sizeof(g_next_retired));
 }

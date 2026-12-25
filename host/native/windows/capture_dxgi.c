@@ -92,6 +92,29 @@ void bh_capture_enum_displays(BhDevice *out, size_t cap, uint64_t *count) {
     IDXGIFactory1_Release(factory);
 }
 
+static bool bh_capture_adapter_index(IDXGIAdapter *adapter, uint32_t *index_out) {
+    DXGI_ADAPTER_DESC wanted;
+    IDXGIFactory1 *factory = NULL;
+    if (FAILED(IDXGIAdapter_GetDesc(adapter, &wanted)) ||
+        FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory))) {
+        return false;
+    }
+    bool found = false;
+    IDXGIAdapter1 *candidate = NULL;
+    for (UINT i = 0; !found && IDXGIFactory1_EnumAdapters1(factory, i, &candidate) == S_OK; ++i) {
+        DXGI_ADAPTER_DESC1 desc;
+        if (SUCCEEDED(IDXGIAdapter1_GetDesc1(candidate, &desc)) && desc.AdapterLuid.LowPart == wanted.AdapterLuid.LowPart &&
+            desc.AdapterLuid.HighPart == wanted.AdapterLuid.HighPart) {
+            *index_out = i;
+            found = true;
+        }
+        IDXGIAdapter1_Release(candidate);
+        candidate = NULL;
+    }
+    IDXGIFactory1_Release(factory);
+    return found;
+}
+
 static IDXGIOutput1 *bh_capture_find_output(uint64_t device_id) {
     IDXGIDevice *dxgi_device = NULL;
     IDXGIAdapter *adapter = NULL;
@@ -102,6 +125,14 @@ static IDXGIOutput1 *bh_capture_find_output(uint64_t device_id) {
     IDXGIDevice_Release(dxgi_device);
     if (FAILED(result)) {
         return NULL;
+    }
+    if (device_id != 0u) {
+        uint32_t wanted_adapter = (uint32_t)(device_id >> 32) - 1u;
+        uint32_t device_adapter = 0u;
+        if (!bh_capture_adapter_index(adapter, &device_adapter) || wanted_adapter != device_adapter) {
+            IDXGIAdapter_Release(adapter);
+            return NULL;
+        }
     }
     IDXGIOutput1 *chosen = NULL;
     IDXGIOutput *output = NULL;

@@ -8,7 +8,6 @@
 #define BH_MAC_TIMING_SAMPLES 512u
 #define BH_MAC_SAMPLER_POINT 0u
 #define BH_MAC_LOAD_CLEAR 1u
-#define BH_MAC_EFFECT_SOLID 2u
 #define BH_MAC_SOLID_UNIFORM_BYTES 4u
 
 typedef struct BhMacItemUniforms {
@@ -370,7 +369,7 @@ static void bh_mac_draw_item(
     const BhMacUniformBytes uniform_bytes,
     NSMutableArray *held
 ) {
-    bool solid = item->effect == BH_MAC_EFFECT_SOLID
+    bool solid = item->effect == BH_EFFECT_SOLID
         && (uint64_t)item->uniform_off + BH_MAC_SOLID_UNIFORM_BYTES <= uniform_bytes.length;
     BhMacTexture *texture = solid ? nil : bh_mac_item_texture(item, held);
     if ((!solid && texture == nil) || !bh_mac_apply_scissor(render, item->scissor, target.width, target.height)) {
@@ -438,7 +437,7 @@ static BhMacTexture *bh_mac_passthrough_source(
         return nil;
     }
     const BhDrawItem *item = &items[pass->first_item];
-    if (item->effect != 0u && item->effect != 1u) {
+    if (item->effect != BH_EFFECT_DEFAULT && item->effect != BH_EFFECT_TEXTURE) {
         return nil;
     }
     BhMacTexture *texture = bh_mac_item_texture(item, held);

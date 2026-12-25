@@ -13,12 +13,6 @@ const ENUM_AUDIO_INPUT: u32 = 257u32
 const VENC_FLUSH: u32 = 3u32
 const PACKET_KEYFRAME: u32 = 1u32
 const PACKET_CONFIG: u32 = 2u32
-const WEB_SET_CSS: u32 = 3u32
-const WEB_EVAL_JS: u32 = 4u32
-const WEB_PROBE_ALPHA: u32 = 5u32
-const WEB_EVENT_LOADED: u32 = 1u32
-const WEB_EVENT_MESSAGE: u32 = 4u32
-const WEB_EVENT_ALPHA: u32 = 5u32
 const NAL_H264_IDR: u64 = 5u64
 const NAL_H264_SPS: u64 = 7u64
 const NAL_H264_PPS: u64 = 8u64
@@ -47,7 +41,7 @@ fn draw_item(texture: u64, scale_x: f32, scale_y: f32, x: f32, y: f32) -> bobs.h
     bobs.hostabi.BhDrawItem {
         texture: texture,
         aux_texture: 0u64,
-        effect: 0u32,
+        effect: bobs.hostabi.EFFECT_DEFAULT,
         uniform_off: 0u32,
         uniform_len: 0u32,
         blend: 0u32,
@@ -422,7 +416,7 @@ test "mac wkwebview offscreen spike delivers transparent frames with css and js 
             assert source != 0u64
             let clock = Sys.clock_open(60u32, 1u32)
             let loaded = event_buffer(1u64)[0u64]
-            assert wait_for_web_event(clock, WEB_EVENT_LOADED, mut loaded)
+            assert wait_for_web_event(clock, bobs.hostabi.WEB_STATE_READY, mut loaded)
             assert loaded.subject == source
             let first = empty_frame()
             assert wait_for_frame(clock, source, 0u64, mut first)
@@ -461,8 +455,8 @@ test "mac wkwebview offscreen spike delivers transparent frames with css and js 
 
             let alpha = event_buffer(1u64)[0u64]
             let none: Vec<u8> = []
-            assert Sys.web_command(source, WEB_PROBE_ALPHA, none) == 1u32
-            assert wait_for_web_event(clock, WEB_EVENT_ALPHA, mut alpha)
+            assert Sys.web_command(source, bobs.hostabi.WEB_CMD_PROBE_ALPHA, none) == 1u32
+            assert wait_for_web_event(clock, bobs.hostabi.WEB_STATE_ALPHA, mut alpha)
             let transparent = alpha.a
             let translucent = alpha.b
             let opaque = 230_400u64 - transparent - translucent
@@ -471,23 +465,166 @@ test "mac wkwebview offscreen spike delivers transparent frames with css and js 
             assert opaque > 13_000u64 && opaque < 16_000u64
 
             let css = std.bytes.of_str("div:nth-of-type(2){display:none !important}")
-            assert Sys.web_command(source, WEB_SET_CSS, css) == 1u32
+            assert Sys.web_command(source, bobs.hostabi.WEB_CMD_SET_CSS, css) == 1u32
             pause(clock, 30u64)
             let hidden = event_buffer(1u64)[0u64]
-            assert Sys.web_command(source, WEB_PROBE_ALPHA, none) == 1u32
-            assert wait_for_web_event(clock, WEB_EVENT_ALPHA, mut hidden)
+            assert Sys.web_command(source, bobs.hostabi.WEB_CMD_PROBE_ALPHA, none) == 1u32
+            assert wait_for_web_event(clock, bobs.hostabi.WEB_STATE_ALPHA, mut hidden)
             assert hidden.b < 2_000u64
 
             let script = std.bytes.of_str("window.webkit.messageHandlers.bloody.postMessage('hi')")
-            assert Sys.web_command(source, WEB_EVAL_JS, script) == 1u32
+            assert Sys.web_command(source, bobs.hostabi.WEB_CMD_EVAL_JS, script) == 1u32
             let message = event_buffer(1u64)[0u64]
-            assert wait_for_web_event(clock, WEB_EVENT_MESSAGE, mut message)
+            assert wait_for_web_event(clock, bobs.hostabi.WEB_STATE_MESSAGE, mut message)
             assert message.a == 2u64
 
             let _ = dbg("wkwebview 640x360 carenderer published_milli_fps=$milli_fps frames=$delivered transparent=$transparent translucent=$translucent opaque=$opaque")
             Sys.source_close(source)
             Sys.clock_close(clock)
             Sys.enc_close(encoder)
+            Sys.shutdown()
+        }
+    }
+}
+
+fn wait_for_tone_start(clock: u64, source: u64, mut ready: bobs.hostabi.BhEvent, mut announced: bobs.hostabi.BhEvent) -> bool needs { Sys } {
+    let events = event_buffer(64u64)
+    let deadline = Sys.now_ns() + 5u64 * NS_PER_SECOND
+    loop (seen_ready: bool = false, seen_port: bool = false) {
+        if (seen_ready && seen_port) || Sys.now_ns() > deadline {
+            break seen_ready && seen_port
+        }
+        pause(clock, 1u64)
+        let count = Sys.events_poll(mut events)
+        let matched_ready = seen_ready
+        let matched_port = seen_port
+        for index in 0u64..count {
+            if events[index].subject != source {
+                continue
+            }
+            if events[index].kind == bobs.hostabi.EV_WEB_STATE && events[index].code == bobs.hostabi.WEB_STATE_READY {
+                ready.a = events[index].a
+                ready.b = events[index].b
+                matched_ready = true
+            }
+            if events[index].kind == bobs.hostabi.EV_WEB_AUDIO_PORT {
+                announced.a = events[index].a
+                matched_port = true
+            }
+        }
+        continue(matched_ready, matched_port)
+    }
+}
+
+fn assert_tone_stamps_count_frames(clock: u64, port: u64) needs { Sys } {
+    let pcm: Vec<f32> = Vec.with_capacity(2_048u64)
+    for _ in 0u64..2_048u64 {
+        pcm.push(0.0)
+    }
+    let stamp = bobs.hostabi.BhAudioStamp { pts_ns: 0u64, frames_total: 0u64, rate: 0u32, dropped: 0u32 }
+    let deadline = Sys.now_ns() + 3u64 * NS_PER_SECOND
+    let peak: f32 = 0.0
+    let captured = loop (total: u64 = 0u64) {
+        if total >= 9_600u64 || Sys.now_ns() > deadline {
+            break total
+        }
+        pause(clock, 1u64)
+        let read = Sys.audio_read(port, mut pcm, mut stamp)
+        for index in 0u64..read {
+            if pcm[index] > peak {
+                peak = pcm[index]
+            }
+        }
+        assert stamp.frames_total == (total + read) / 2u64
+        continue(total + read)
+    }
+    assert captured >= 9_600u64
+    assert peak > 0.05 && peak <= 0.11
+    assert stamp.rate == 48_000u32
+    assert stamp.dropped == 0u32
+    let now = Sys.now_ns()
+    assert stamp.pts_ns > now - 5u64 * NS_PER_SECOND && stamp.pts_ns <= now
+}
+
+fn servo_bridge_loaded() -> bool needs { Sys } {
+    let debug_library = std.bytes.of_str("host/native/servo_bridge/target/debug/libbloody_servo_bridge.dylib")
+    let release_library = std.bytes.of_str("host/native/servo_bridge/target/release/libbloody_servo_bridge.dylib")
+    Sys.web_engine_load(bobs.hostabi.ENGINE_SERVO, debug_library) == 1u32
+        || Sys.web_engine_load(bobs.hostabi.ENGINE_SERVO, release_library) == 1u32
+}
+
+fn servo_desc() -> bobs.hostabi.BhWebDesc {
+    bobs.hostabi.BhWebDesc { engine: bobs.hostabi.ENGINE_SERVO, w: 320u32, h: 180u32, fps: 60u32, flags: 0u32, reserved: 0u32 }
+}
+
+test "mac loads the servo bridge and streams frames audio and canonical web events" {
+    provide { Sys } {
+        if start_mac_host() {
+            let missing: Vec<u8> = std.bytes.of_str("/nonexistent/libbloody_servo_bridge.dylib")
+            assert Sys.web_engine_load(bobs.hostabi.ENGINE_SERVO, missing) == 0u32
+            assert Sys.web_open(servo_desc(), std.bytes.of_str("bloody:tone")) == 0u64
+            if servo_bridge_loaded() {
+                let caps = bobs.hostabi.BhCaps { os: 0u32, gfx_api: 0u32, encoders: 0u64, engines: 0u64, features: 0u64, max_texture: 0u32, reserved: 0u32 }
+                assert Sys.caps(mut caps) == 1u32
+                assert (caps.engines / (1u64 << bobs.hostabi.ENGINE_SERVO.to_u64())) % 2u64 == 1u64
+
+                let unreadable: Vec<u8> = [255u8, 254u8]
+                assert Sys.web_open(servo_desc(), unreadable) == 0u64
+
+                let url = "bloody:tone"
+                let source = Sys.web_open(servo_desc(), std.bytes.of_str(url))
+                assert source != 0u64
+                let clock = Sys.clock_open(60u32, 1u32)
+                let ready = event_buffer(1u64)[0u64]
+                let announced = event_buffer(1u64)[0u64]
+                assert wait_for_tone_start(clock, source, mut ready, mut announced)
+                assert ready.a == url.len()
+                assert ready.b == 0u64
+                let port = announced.a
+                assert port != 0u64
+                assert_tone_stamps_count_frames(clock, port)
+
+                let first = empty_frame()
+                assert wait_for_frame(clock, source, 0u64, mut first)
+                assert first.width == 320u32
+                assert first.height == 180u32
+                let later = empty_frame()
+                assert wait_for_frame(clock, source, first.seq, mut later)
+
+                let canvas = canvas_target(320u32, 180u32)
+                let items: Vec<bobs.hostabi.BhDrawItem> = []
+                items.push(draw_item(later.texture, 1.0, 1.0, 0.0, 0.0))
+                let passes: Vec<bobs.hostabi.BhTargetPass> = []
+                passes.push(target_pass(canvas, later.pts_ns, 0u32, 1u32, bobs.hostabi.CONVERT_NONE, 0u32))
+                assert submit_plan(passes, items, 1u64) != 0u64
+
+                assert Sys.web_command(source, bobs.hostabi.WEB_CMD_SET_SUSPENDED, [1u8]) == 1u32
+                let suspended = event_buffer(1u64)[0u64]
+                assert wait_for_web_event(clock, bobs.hostabi.WEB_STATE_SUSPENDED, mut suspended)
+                assert suspended.subject == source
+                Sys.source_close(source)
+
+                let crashing = Sys.web_open(servo_desc(), std.bytes.of_str("bloody:crash-after/2"))
+                assert crashing != 0u64
+                let crashed = event_buffer(1u64)[0u64]
+                assert wait_for_web_event(clock, bobs.hostabi.WEB_STATE_CRASHED, mut crashed)
+                assert crashed.subject == crashing
+                let none: Vec<u8> = []
+                assert Sys.web_command(crashing, bobs.hostabi.WEB_CMD_RELOAD, none) == 1u32
+                let reloaded = event_buffer(1u64)[0u64]
+                assert wait_for_web_event(clock, bobs.hostabi.WEB_STATE_READY, mut reloaded)
+                assert reloaded.subject == crashing
+
+                let stats = bobs.hostabi.BhGfxStats { frames: 0u64, skipped: 0u64, late: 0u64, gpu_ns_p50: 0u64, gpu_ns_p99: 0u64, readback_bytes: 0u64, texture_bytes: 0u64 }
+                assert Sys.gfx_stats(mut stats) == 1u32
+                assert stats.readback_bytes == 0u64
+                Sys.source_close(crashing)
+                assert Sys.web_command(crashing, bobs.hostabi.WEB_CMD_RELOAD, none) == 0u32
+                let _ = dbg("servo bridge 320x180 seq=${later.seq} audio_port=$port")
+                Sys.clock_close(clock)
+            } else {
+                let _ = dbg("servo bridge skipped: build host/native/servo_bridge and run blood test from the repository root")
+            }
             Sys.shutdown()
         }
     }
