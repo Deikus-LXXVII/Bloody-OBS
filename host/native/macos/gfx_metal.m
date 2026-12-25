@@ -340,8 +340,9 @@ static BhMacTexture *bh_mac_item_texture(const BhDrawItem *item, NSMutableArray 
     BhMacTexture *texture = bh_mac_lookup(item->texture, BhMacTexture.class);
     if (texture != nil) {
         [held addObject:texture];
-        if (texture->backingFrame != nil) {
-            [held addObject:texture->backingFrame];
+        BhMacFrame *frame = bh_mac_texture_retain_frame(texture);
+        if (frame != nil) {
+            [held addObject:frame];
         }
     }
     return texture;
@@ -437,6 +438,9 @@ static BhMacTexture *bh_mac_passthrough_source(
         return nil;
     }
     const BhDrawItem *item = &items[pass->first_item];
+    if (item->effect != 0u && item->effect != 1u) {
+        return nil;
+    }
     BhMacTexture *texture = bh_mac_item_texture(item, held);
     if (texture == nil || texture->chroma != nil || !texture->premultiplied) {
         return nil;
@@ -493,7 +497,7 @@ static BhMacEncodeJob *bh_mac_encode_pass(
     const BhMacUniformBytes uniform_bytes,
     NSMutableArray *held
 ) {
-    CVPixelBufferRef buffer = [encoder newPixelBuffer];
+    CVPixelBufferRef buffer = [encoder beginGpuEncode];
     if (buffer == NULL) {
         return nil;
     }
@@ -504,6 +508,7 @@ static BhMacEncodeJob *bh_mac_encode_pass(
     job->keyframe = (pass->flags & BH_PASS_KEYFRAME) != 0u;
     BhMacPlanes *planes = bh_mac_encoder_planes(encoder, buffer);
     if (planes == nil) {
+        dispatch_group_leave(encoder->gpuWork);
         return nil;
     }
     [held addObject:planes];
@@ -586,7 +591,6 @@ uint64_t bh_gfx_submit(
                 if (job == nil) {
                     atomic_fetch_add_explicit(&g_skipped, 1u, memory_order_relaxed);
                 } else {
-                    dispatch_group_enter(encoder->gpuWork);
                     [jobs addObject:job];
                 }
                 continue;

@@ -64,7 +64,16 @@ static void bh_mac_audio_captured(
             - (int64_t)(before * BH_MAC_NS_PER_SECOND / port->rate);
         atomic_store_explicit(&port->firstSampleNs, first, memory_order_release);
     }
-    size_t written = bh_pcm_ring_write(&port->ring, (const float *)buffer->mAudioData, samples);
+    size_t capacity = port->ring.capacity_mask + 1u;
+    uint64_t w = atomic_load_explicit(&port->ring.write_pos, memory_order_relaxed);
+    uint64_t r = atomic_load_explicit(&port->ring.read_pos, memory_order_acquire);
+    size_t free_samples = capacity - (size_t)(w - r);
+    size_t aligned_free = (free_samples / port->channels) * port->channels;
+    size_t to_write = samples < aligned_free ? samples : aligned_free;
+    if (to_write < samples) {
+        atomic_fetch_add_explicit(&port->ring.dropped_samples, (uint64_t)(samples - to_write), memory_order_relaxed);
+    }
+    size_t written = bh_pcm_ring_write(&port->ring, (const float *)buffer->mAudioData, to_write);
     atomic_store_explicit(&port->capturedFrames, before + written / port->channels, memory_order_relaxed);
     if (written / port->channels < frames) {
         bh_mac_push_event(BH_EV_XRUN, 0u, port->handle, frames - written / port->channels, 0u);

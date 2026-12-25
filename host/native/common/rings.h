@@ -9,11 +9,12 @@
 #define BH_MAX_SOURCES 128u
 #define BH_EVENT_RING_CAP 256u
 #define BH_ERROR_BUF_CAP 256u
+#define BH_FRAME_WORDS ((sizeof(BhSourceFrame) + sizeof(uint64_t) - 1u) / sizeof(uint64_t))
 
 typedef struct BhSourceMailbox {
     _Atomic uint64_t version;
     _Atomic uint32_t occupied;
-    BhSourceFrame frame;
+    _Atomic uint64_t frame_words[BH_FRAME_WORDS];
 } BhSourceMailbox;
 
 typedef struct BhEventSlot {

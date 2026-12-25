@@ -10,7 +10,7 @@ static BhEventRing g_event_ring;
 static _Atomic uint32_t g_event_ring_ready = 0u;
 
 static void bh_event_ring_ensure_init(void) {
-    if (atomic_load_explicit(&g_event_ring_ready, memory_order_acquire) != 0u) {
+    if (atomic_load_explicit(&g_event_ring_ready, memory_order_acquire) == 2u) {
         return;
     }
     uint32_t expected = 0u;
@@ -60,7 +60,9 @@ void bh_common_reset(void) {
     for (uint32_t i = 0; i < BH_MAX_SOURCES; ++i) {
         atomic_store_explicit(&g_mailboxes[i].occupied, 0u, memory_order_relaxed);
         atomic_store_explicit(&g_mailboxes[i].version, 0u, memory_order_relaxed);
-        memset(&g_mailboxes[i].frame, 0, sizeof(g_mailboxes[i].frame));
+        for (size_t w = 0; w < BH_FRAME_WORDS; ++w) {
+            atomic_store_explicit(&g_mailboxes[i].frame_words[w], 0u, memory_order_relaxed);
+        }
     }
     for (uint64_t i = 0; i < BH_EVENT_RING_CAP; ++i) {
         atomic_store_explicit(&g_event_ring.entries[i].seq, i, memory_order_relaxed);
@@ -74,11 +76,16 @@ void bh_common_mailbox_publish(uint32_t slot_index, const BhSourceFrame *frame) 
     if (slot_index >= BH_MAX_SOURCES || frame == NULL) {
         return;
     }
+    uint64_t words[BH_FRAME_WORDS];
+    memset(words, 0, sizeof(words));
+    memcpy(words, frame, sizeof(*frame));
     BhSourceMailbox *box = &g_mailboxes[slot_index];
     uint64_t v = atomic_load_explicit(&box->version, memory_order_relaxed);
     atomic_store_explicit(&box->version, v + 1u, memory_order_release);
     atomic_thread_fence(memory_order_release);
-    box->frame = *frame;
+    for (size_t w = 0; w < BH_FRAME_WORDS; ++w) {
+        atomic_store_explicit(&box->frame_words[w], words[w], memory_order_relaxed);
+    }
     atomic_store_explicit(&box->occupied, 1u, memory_order_relaxed);
     atomic_store_explicit(&box->version, v + 2u, memory_order_release);
 }
@@ -90,6 +97,7 @@ void bh_common_mailbox_clear(uint32_t slot_index) {
     BhSourceMailbox *box = &g_mailboxes[slot_index];
     uint64_t v = atomic_load_explicit(&box->version, memory_order_relaxed);
     atomic_store_explicit(&box->version, v + 1u, memory_order_release);
+    atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&box->occupied, 0u, memory_order_relaxed);
     atomic_store_explicit(&box->version, v + 2u, memory_order_release);
 }
@@ -101,7 +109,7 @@ uint64_t bh_common_mailbox_latch_all(BhSourceFrame *out_frames, size_t cap) {
     uint64_t written = 0;
     for (uint32_t i = 0; i < BH_MAX_SOURCES && written < cap; ++i) {
         BhSourceMailbox *box = &g_mailboxes[i];
-        BhSourceFrame snapshot;
+        uint64_t words[BH_FRAME_WORDS];
         uint32_t occupied = 0u;
         for (uint32_t tries = 0; tries < 64u; ++tries) {
             uint64_t v1 = atomic_load_explicit(&box->version, memory_order_acquire);
@@ -110,13 +118,15 @@ uint64_t bh_common_mailbox_latch_all(BhSourceFrame *out_frames, size_t cap) {
             }
             occupied = atomic_load_explicit(&box->occupied, memory_order_relaxed);
             if (occupied != 0u) {
-                snapshot = box->frame;
+                for (size_t w = 0; w < BH_FRAME_WORDS; ++w) {
+                    words[w] = atomic_load_explicit(&box->frame_words[w], memory_order_relaxed);
+                }
             }
             atomic_thread_fence(memory_order_acquire);
             uint64_t v2 = atomic_load_explicit(&box->version, memory_order_acquire);
             if (v1 == v2) {
                 if (occupied != 0u) {
-                    out_frames[written] = snapshot;
+                    memcpy(&out_frames[written], words, sizeof(BhSourceFrame));
                     written += 1;
                 }
                 break;

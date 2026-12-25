@@ -174,49 +174,65 @@ uint32_t bh_packets_wait(uint32_t queue, uint64_t deadline_ns) {
     uint64_t _frameNs;
     uint64_t _lastPtsNs;
     _Atomic uint32_t _keyframeRequested;
+    BOOL _closed;
 }
 
-- (CVPixelBufferRef)newPixelBuffer {
-    CVPixelBufferPoolRef pool = _session != NULL ? VTCompressionSessionGetPixelBufferPool(_session) : NULL;
-    if (pool == NULL) {
-        return NULL;
-    }
+- (CVPixelBufferRef)beginGpuEncode {
     CVPixelBufferRef buffer = NULL;
-    NSDictionary *limit = @{(__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: @12};
-    if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool, (__bridge CFDictionaryRef)limit,
-                                                            &buffer) != kCVReturnSuccess) {
-        return NULL;
+    @synchronized(self) {
+        if (_closed || _session == NULL) {
+            return NULL;
+        }
+        CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(_session);
+        if (pool == NULL) {
+            return NULL;
+        }
+        NSDictionary *limit = @{(__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: @12};
+        if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool, (__bridge CFDictionaryRef)limit,
+                                                                &buffer) != kCVReturnSuccess) {
+            return NULL;
+        }
+        dispatch_group_enter(gpuWork);
     }
     return buffer;
 }
 
 - (void)encodePixelBuffer:(CVPixelBufferRef)buffer ptsNs:(uint64_t)ptsNs keyframe:(BOOL)keyframe {
-    if (_session == NULL) {
-        return;
-    }
-    if (ptsNs <= _lastPtsNs && _lastPtsNs != 0u) {
-        ptsNs = _lastPtsNs + _frameNs;
-    }
-    _lastPtsNs = ptsNs;
-    BOOL force = keyframe || atomic_exchange_explicit(&_keyframeRequested, 0u, memory_order_acq_rel) != 0u;
-    NSDictionary *options = force ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES} : nil;
-    OSStatus status = VTCompressionSessionEncodeFrame(
-        _session, buffer, CMTimeMake((int64_t)ptsNs, (int32_t)BH_MAC_NS_PER_SECOND),
-        CMTimeMake((int64_t)_frameNs, (int32_t)BH_MAC_NS_PER_SECOND), (__bridge CFDictionaryRef)options, NULL, NULL);
-    if (status != noErr) {
-        bh_mac_push_event(BH_EV_ENCODER_ERROR, (uint32_t)status, handle, 0u, 0u);
+    @synchronized(self) {
+        if (_closed || _session == NULL) {
+            return;
+        }
+        if (ptsNs <= _lastPtsNs && _lastPtsNs != 0u) {
+            ptsNs = _lastPtsNs + _frameNs;
+        }
+        _lastPtsNs = ptsNs;
+        BOOL force = keyframe || atomic_exchange_explicit(&_keyframeRequested, 0u, memory_order_acq_rel) != 0u;
+        NSDictionary *options = force ? @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES} : nil;
+        OSStatus status = VTCompressionSessionEncodeFrame(
+            _session, buffer, CMTimeMake((int64_t)ptsNs, (int32_t)BH_MAC_NS_PER_SECOND),
+            CMTimeMake((int64_t)_frameNs, (int32_t)BH_MAC_NS_PER_SECOND), (__bridge CFDictionaryRef)options, NULL, NULL);
+        if (status != noErr) {
+            bh_mac_push_event(BH_EV_ENCODER_ERROR, (uint32_t)status, handle, 0u, 0u);
+        }
     }
 }
 
 - (void)close {
-    if (_session == NULL) {
-        return;
+    VTCompressionSessionRef session = NULL;
+    @synchronized(self) {
+        if (_closed || _session == NULL) {
+            return;
+        }
+        _closed = YES;
+        session = _session;
     }
-    dispatch_group_wait(gpuWork, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
-    VTCompressionSessionCompleteFrames(_session, kCMTimeInvalid);
-    VTCompressionSessionInvalidate(_session);
-    CFRelease(_session);
-    _session = NULL;
+    dispatch_group_wait(gpuWork, DISPATCH_TIME_FOREVER);
+    @synchronized(self) {
+        _session = NULL;
+    }
+    VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
+    VTCompressionSessionInvalidate(session);
+    CFRelease(session);
     atomic_store_explicit(&_ring->closed, 1u, memory_order_release);
 }
 

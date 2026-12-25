@@ -93,6 +93,16 @@ enum {
     BH_CONVERT_I420 = 3
 };
 
+enum {
+    BH_IMAGE_RGBA8 = 0,
+    BH_IMAGE_BGRA8 = 1
+};
+
+enum {
+    BH_PACKET_KEYFRAME = 1,
+    BH_PACKET_CONFIG = 2
+};
+
 uint32_t bh_abi_version(void);
 uint32_t bh_init(const BhInit *init);
 void bh_shutdown(void);

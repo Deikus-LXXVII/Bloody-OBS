@@ -293,12 +293,16 @@ void bh_clock_wait(uint64_t clock_handle, BhTick *out) {
     uint64_t index = clock->index;
     uint64_t step_ns = (uint64_t)clock->den * 1000000000ull / (uint64_t)clock->num;
     uint64_t target = clock->start_ns + index * step_ns;
+    uint64_t before = bh_now_ns();
+    uint64_t missed = before > target + step_ns ? (before - target) / step_ns : 0u;
+    index += missed;
+    target += missed * step_ns;
     bh_win_wait_until(target);
     uint64_t now = bh_now_ns();
     out->index = index;
     out->target_ns = target;
     out->woke_ns = now;
-    out->missed = now > target + step_ns ? (uint32_t)((now - target) / step_ns) : 0u;
+    out->missed = (uint32_t)missed;
     out->flags = 0u;
     clock->index = index + 1u;
 }

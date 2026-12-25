@@ -326,8 +326,10 @@ static void bh_mac_web_probe_alpha(BhMacWebView *view) {
     IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
     bh_mac_count_readback((uint64_t)view->width * view->height * 4u);
     uint64_t counts[2] = {transparent, translucent};
-    view->host.event(view->host.ctx, view->view, BH_EV_WEB_STATE, BH_MAC_WEB_EVENT_ALPHA,
-                     (const uint8_t *)counts, sizeof(counts));
+    if (view->host.event != NULL) {
+        view->host.event(view->host.ctx, view->view, BH_EV_WEB_STATE, BH_MAC_WEB_EVENT_ALPHA,
+                         (const uint8_t *)counts, sizeof(counts));
+    }
 }
 
 static uint32_t bh_mac_engine_command(uint64_t view_id, uint32_t op, const uint8_t *arg, size_t len) {

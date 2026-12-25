@@ -329,9 +329,9 @@ uint64_t bh_audio_open(const BhAudioDesc *desc, const uint8_t *device_uid, size_
     }
     port->handle = handle;
     port->thread = (HANDLE)_beginthreadex(NULL, 0, bh_audio_worker, port, 0, NULL);
-    if (port->thread == NULL || WaitForSingleObject(port->ready, BH_AUDIO_OPEN_TIMEOUT_MS) != WAIT_OBJECT_0 ||
-        FAILED(port->open_result)) {
-        HRESULT result = port->open_result;
+    DWORD waited = port->thread != NULL ? WaitForSingleObject(port->ready, BH_AUDIO_OPEN_TIMEOUT_MS) : WAIT_FAILED;
+    if (waited != WAIT_OBJECT_0 || FAILED(port->open_result)) {
+        HRESULT result = waited == WAIT_OBJECT_0 ? port->open_result : HRESULT_FROM_WIN32(ERROR_TIMEOUT);
         bh_audio_close(handle);
         bh_win_fail("WASAPI open", FAILED(result) ? result : E_FAIL);
         return 0u;

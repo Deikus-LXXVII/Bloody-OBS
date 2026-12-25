@@ -82,7 +82,8 @@ static void bh_web_on_frame(void *context, uint64_t view_id, const BhSurface *su
     if (view != NULL && view->source != 0u) {
         uint32_t width = 0u;
         uint32_t height = 0u;
-        uint32_t flags = (surface->flags & 1u) != 0u ? BH_TEXTURE_PREMULTIPLIED : 0u;
+        uint32_t flags = ((surface->flags & 1u) != 0u ? BH_TEXTURE_PREMULTIPLIED : 0u) |
+                         ((surface->flags & 2u) != 0u ? BH_TEXTURE_FLIP_Y : 0u);
         uint64_t texture = bh_gfx_import_shared(surface->handle, flags, &width, &height);
         if (texture != 0u) {
             bh_web_remember_surface(view, surface->handle);
@@ -208,7 +209,14 @@ uint32_t bh_web_engine_load(uint32_t engine, const uint8_t *library_path, size_t
 }
 
 uint64_t bh_web_engines_mask(void) {
-    return g_engines[BH_ENGINE_SERVO].open != NULL ? 1ull << BH_ENGINE_SERVO : 0u;
+    uint64_t mask = 0u;
+    if (g_engines[BH_ENGINE_SERVO].open != NULL) {
+        mask |= 1ull << BH_ENGINE_SERVO;
+    }
+    if (g_engines[BH_ENGINE_CHROME].open != NULL) {
+        mask |= 1ull << BH_ENGINE_CHROME;
+    }
+    return mask;
 }
 
 void bh_web_view_close(void *opaque) {

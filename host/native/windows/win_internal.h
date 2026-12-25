@@ -23,8 +23,8 @@
 #define BH_TEXTURE_PREMULTIPLIED 1u
 #define BH_TEXTURE_OPAQUE 2u
 #define BH_TEXTURE_FLIP_Y 4u
-#define BH_IMAGE_FORMAT_BGRA8 0u
-#define BH_IMAGE_FORMAT_RGBA8 1u
+#define BH_IMAGE_FORMAT_RGBA8 0u
+#define BH_IMAGE_FORMAT_BGRA8 1u
 
 #define BH_RELEASE(object) \
     do { \

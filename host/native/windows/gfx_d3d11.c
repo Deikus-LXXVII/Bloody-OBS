@@ -523,8 +523,10 @@ uint64_t bh_gfx_import_shared(uint64_t shared_handle, uint32_t flags, uint32_t *
             }
             entry->shared_handle = shared_handle;
             entry->object = object;
-            DuplicateHandle(GetCurrentProcess(), (HANDLE)(uintptr_t)shared_handle, GetCurrentProcess(), &entry->identity, 0,
-                            FALSE, DUPLICATE_SAME_ACCESS);
+            if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)(uintptr_t)shared_handle, GetCurrentProcess(), &entry->identity, 0,
+                                 FALSE, DUPLICATE_SAME_ACCESS)) {
+                entry->identity = NULL;
+            }
         }
     }
     uint64_t handle = 0u;
@@ -747,17 +749,24 @@ static bool bh_gfx_draw_item_locked(const BhDrawItem *item, const BhGfxObject *s
     bool is_solid = item->effect == BH_EFFECT_SOLID;
     float src_w = is_solid ? (float)width : (float)source->width;
     float src_h = is_solid ? (float)height : (float)source->height;
+    bool full_uv = item->uv[0] == 0.0f && item->uv[1] == 0.0f && item->uv[2] == 0.0f && item->uv[3] == 0.0f;
+    float left = full_uv ? 0.0f : item->uv[0];
+    float top = full_uv ? 0.0f : item->uv[1];
+    float right = full_uv ? 1.0f : item->uv[2];
+    float bottom = full_uv ? 1.0f : item->uv[3];
+    float span_w = is_solid ? src_w : src_w * (right - left);
+    float span_h = is_solid ? src_h : src_h * (bottom - top);
     D3D11_MAPPED_SUBRESOURCE mapped;
     if (FAILED(ID3D11DeviceContext_Map(g_gfx.context, (ID3D11Resource *)g_gfx.constants, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
         return false;
     }
     BhItemConstants *constants = (BhItemConstants *)mapped.pData;
     memset(constants, 0, sizeof(*constants));
-    constants->row_x[0] = item->xform[0] * src_w;
-    constants->row_x[1] = item->xform[2] * src_h;
+    constants->row_x[0] = item->xform[0] * span_w;
+    constants->row_x[1] = item->xform[2] * span_h;
     constants->row_x[2] = item->xform[4];
-    constants->row_y[0] = item->xform[1] * src_w;
-    constants->row_y[1] = item->xform[3] * src_h;
+    constants->row_y[0] = item->xform[1] * span_w;
+    constants->row_y[1] = item->xform[3] * span_h;
     constants->row_y[2] = item->xform[5];
     constants->target_width = (float)width;
     constants->target_height = (float)height;
@@ -777,11 +786,6 @@ static bool bh_gfx_draw_item_locked(const BhDrawItem *item, const BhGfxObject *s
         constants->mode = ((source->flags & BH_TEXTURE_OPAQUE) != 0u ? BH_SHADER_OPAQUE : 0u) |
                           ((source->flags & (BH_TEXTURE_PREMULTIPLIED | BH_TEXTURE_OPAQUE)) != 0u ? BH_SHADER_PREMULTIPLIED : 0u);
     }
-    bool full_uv = item->uv[0] == 0.0f && item->uv[1] == 0.0f && item->uv[2] == 0.0f && item->uv[3] == 0.0f;
-    float left = full_uv ? 0.0f : item->uv[0];
-    float top = full_uv ? 0.0f : item->uv[1];
-    float right = full_uv ? 1.0f : item->uv[2];
-    float bottom = full_uv ? 1.0f : item->uv[3];
     bool flip = !is_solid && (source->flags & BH_TEXTURE_FLIP_Y) != 0u;
     constants->uv[0] = left;
     constants->uv[1] = flip ? 1.0f - top : top;

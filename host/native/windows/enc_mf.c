@@ -118,16 +118,26 @@ static bool bh_queue_allocate(uint32_t index) {
 }
 
 static void bh_ring_copy_in(uint8_t *ring, uint64_t position, const uint8_t *source, size_t size) {
+    if (size == 0u || source == NULL) {
+        return;
+    }
     size_t at = (size_t)(position % BH_QUEUE_BYTES);
     size_t first = size < BH_QUEUE_BYTES - at ? size : BH_QUEUE_BYTES - at;
     memcpy(ring + at, source, first);
-    memcpy(ring, source + first, size - first);
+    if (size > first) {
+        memcpy(ring, source + first, size - first);
+    }
 }
 
 static void bh_ring_copy_out(const uint8_t *ring, size_t at, uint8_t *destination, size_t size) {
+    if (size == 0u || destination == NULL) {
+        return;
+    }
     size_t first = size < BH_QUEUE_BYTES - at ? size : BH_QUEUE_BYTES - at;
     memcpy(destination, ring + at, first);
-    memcpy(destination + first, ring, size - first);
+    if (size > first) {
+        memcpy(destination + first, ring, size - first);
+    }
 }
 
 static bool bh_queue_push(uint32_t index, BhPacket packet, const uint8_t *prefix, size_t prefix_size, const uint8_t *data,
@@ -785,10 +795,12 @@ uint64_t bh_venc_target(uint64_t encoder_handle) {
     BhVideoEncoder *encoder = (BhVideoEncoder *)bh_handle_get(encoder_handle, BH_HANDLE_VIDEO_ENCODER);
     uint64_t target = 0u;
     if (encoder != NULL) {
+        EnterCriticalSection(&encoder->lock);
         if (encoder->target == 0u) {
             encoder->target = bh_gfx_add_encoder_target(encoder, encoder->width, encoder->height);
         }
         target = encoder->target;
+        LeaveCriticalSection(&encoder->lock);
     }
     bh_media_unlock_shared();
     return target;

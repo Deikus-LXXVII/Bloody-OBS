@@ -21,6 +21,7 @@ typedef struct BhMacClock {
 
 static _Atomic uint64_t g_next_handle = 100u;
 static os_unfair_lock g_registry_lock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock g_backing_frame_lock = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary<NSNumber *, id> *g_registry;
 static os_unfair_lock g_source_lock = OS_UNFAIR_LOCK_INIT;
 static BhMacSource *g_sources[BH_MAX_SOURCES];
@@ -255,9 +256,31 @@ BhMacSource *bh_mac_source_find(uint64_t handle) {
     return bh_mac_lookup(handle, BhMacSource.class);
 }
 
+void bh_mac_texture_set_frame(BhMacTexture *texture, BhMacFrame *frame) {
+    if (texture == nil) {
+        return;
+    }
+    BhMacFrame *previous = nil;
+    os_unfair_lock_lock(&g_backing_frame_lock);
+    previous = texture->backingFrame;
+    texture->backingFrame = frame;
+    os_unfair_lock_unlock(&g_backing_frame_lock);
+    (void)previous;
+}
+
+BhMacFrame *bh_mac_texture_retain_frame(BhMacTexture *texture) {
+    if (texture == nil) {
+        return nil;
+    }
+    os_unfair_lock_lock(&g_backing_frame_lock);
+    BhMacFrame *frame = texture->backingFrame;
+    os_unfair_lock_unlock(&g_backing_frame_lock);
+    return frame;
+}
+
 static void bh_mac_forget_textures(BhMacSource *source) {
     if (source->currentTexture != nil) {
-        source->currentTexture->backingFrame = nil;
+        bh_mac_texture_set_frame(source->currentTexture, nil);
         source->currentTexture = nil;
     }
     for (NSNumber *handle in source->textureHandles.allValues) {
@@ -284,11 +307,11 @@ static uint64_t bh_mac_source_texture(BhMacSource *source, BhMacFrame *frame) {
     }
     if (source->currentTexture != texture) {
         if (source->currentTexture != nil) {
-            source->currentTexture->backingFrame = nil;
+            bh_mac_texture_set_frame(source->currentTexture, nil);
         }
         source->currentTexture = texture;
     }
-    texture->backingFrame = frame;
+    bh_mac_texture_set_frame(texture, frame);
     texture->premultiplied = (frame->flags & BH_MAC_FRAME_PREMULTIPLIED) != 0u;
     texture->flippedVertically = (frame->flags & BH_MAC_FRAME_FLIP_Y) != 0u;
     return existing.unsignedLongLongValue;
@@ -408,12 +431,14 @@ uint32_t bh_init(const BhInit *init) {
         bh_common_set_error("invalid BhInit or ABI mismatch");
         return 0u;
     }
+    g_rt_promoted = false;
     bh_common_reset();
     return bh_mac_gfx_start() ? 1u : 0u;
 }
 
 void bh_shutdown(void) {
     @autoreleasepool {
+        g_rt_promoted = false;
         bh_mac_web_close_all();
         bh_mac_source_close_all();
         bh_mac_audio_close_all();
@@ -462,7 +487,7 @@ uint32_t bh_thread_promote(uint32_t role) {
         policy.constraint = (uint32_t)((constraint_ns * tb.denom) / tb.numer);
         policy.preemptible = 1;
         kern_return_t kr = thread_policy_set(
-            mach_thread_self(),
+            pthread_mach_thread_np(pthread_self()),
             THREAD_TIME_CONSTRAINT_POLICY,
             (thread_policy_t)&policy,
             THREAD_TIME_CONSTRAINT_POLICY_COUNT

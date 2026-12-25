@@ -108,7 +108,7 @@ enum {
     NSMutableDictionary<NSNumber *, BhMacPlanes *> *planesBySurface;
     dispatch_group_t gpuWork;
 }
-- (CVPixelBufferRef)newPixelBuffer CF_RETURNS_RETAINED;
+- (CVPixelBufferRef)beginGpuEncode CF_RETURNS_RETAINED;
 - (void)encodePixelBuffer:(CVPixelBufferRef)buffer ptsNs:(uint64_t)ptsNs keyframe:(BOOL)keyframe;
 - (void)close;
 @end
@@ -128,6 +128,8 @@ id bh_mac_unregister(uint64_t handle);
 NSArray *bh_mac_objects(Class expected);
 
 void bh_mac_push_event(uint32_t kind, uint32_t code, uint64_t subject, uint64_t a, uint64_t b);
+void bh_mac_texture_set_frame(BhMacTexture *texture, BhMacFrame *frame);
+BhMacFrame *bh_mac_texture_retain_frame(BhMacTexture *texture);
 bool bh_mac_wait_semaphore(dispatch_semaphore_t semaphore, double seconds);
 void bh_mac_sleep_until(uint64_t deadline_ns);
 void bh_mac_on_main(dispatch_block_t block);
