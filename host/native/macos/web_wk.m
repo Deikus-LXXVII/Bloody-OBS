@@ -6,6 +6,57 @@
 #define BH_MAC_WEB_SURFACES 4u
 #define BH_MAC_OFFSCREEN_ORIGIN (-20000.0)
 
+static NSString *const BH_MAC_OBS_SHIM = @""
+    "(()=>{if(window.obsstudio)return;"
+    "const studio={pluginVersion:'2.24.0',"
+    "getControlLevel(callback){if(typeof callback==='function')callback(0);},"
+    "onActiveChange:null,onVisibilityChange:null};"
+    "Object.defineProperty(window,'obsstudio',{value:studio,enumerable:true});})()";
+
+static NSString *const BH_MAC_OBS_ACTIVITY = @""
+    "((active)=>{const studio=window.obsstudio;if(!studio)return;"
+    "for(const [callback,event,key] of [[studio.onVisibilityChange,'obsSourceVisibleChanged','visible'],"
+    "[studio.onActiveChange,'obsSourceActiveChanged','active']]){"
+    "if(typeof callback==='function')callback(active);"
+    "window.dispatchEvent(new CustomEvent(event,{detail:{[key]:active}}));}})(%@)";
+
+static NSString *const BH_MAC_INPUT_SCRIPT = @""
+    "const root=document.body||document.documentElement;"
+    "const pointed=kind<=4;"
+    "const target=(pointed?document.elementFromPoint(x,y):document.activeElement)||root;"
+    "if(!target)return;"
+    "const base={bubbles:true,cancelable:true,composed:true,"
+    "shiftKey:(mods&1)!==0,ctrlKey:(mods&2)!==0,altKey:(mods&4)!==0,metaKey:(mods&8)!==0};"
+    "if(kind<=3){"
+    "const button=kind===1?0:key;"
+    "const held=[1,4,2][key]||1;"
+    "if(kind===2){globalThis.pressedButtons=held;globalThis.pressedTarget=target;}"
+    "if(kind===3){globalThis.pressedButtons=0;}"
+    "const pointer={...base,clientX:x,clientY:y,button,buttons:globalThis.pressedButtons||0};"
+    "const suffix=['move','down','up'][kind-1];"
+    "target.dispatchEvent(new PointerEvent('pointer'+suffix,{...pointer,pointerType:'mouse',isPrimary:true}));"
+    "const proceed=target.dispatchEvent(new MouseEvent('mouse'+suffix,pointer));"
+    "if(kind===2&&proceed){const focusable=target.closest('input,textarea,select,button,a[href],[tabindex],[contenteditable]');"
+    "if(focusable)focusable.focus();else if(document.activeElement)document.activeElement.blur();}"
+    "if(kind===3){if(globalThis.pressedTarget===target){"
+    "target.dispatchEvent(new MouseEvent(key===0?'click':key===2?'contextmenu':'auxclick',pointer));}"
+    "globalThis.pressedTarget=null;}"
+    "return;}"
+    "if(kind===4){"
+    "if(!target.dispatchEvent(new WheelEvent('wheel',{...base,clientX:x,clientY:y,deltaX:dx,deltaY:dy})))return;"
+    "let box=target;"
+    "while(box&&!(box.scrollHeight>box.clientHeight&&/(auto|scroll)/.test(getComputedStyle(box).overflowY)))box=box.parentElement;"
+    "(box||document.scrollingElement||root).scrollBy(dx,dy);return;}"
+    "const names={8:'Backspace',9:'Tab',13:'Enter',27:'Escape',32:' ',37:'ArrowLeft',38:'ArrowUp',39:'ArrowRight',40:'ArrowDown',46:'Delete'};"
+    "const name=text||names[key]||String.fromCharCode(key);"
+    "const keyboard={...base,key:name,keyCode:key,which:key};"
+    "if(kind===6){target.dispatchEvent(new KeyboardEvent('keyup',keyboard));return;}"
+    "if(kind===5){if(!target.dispatchEvent(new KeyboardEvent('keydown',keyboard)))return;"
+    "if(name==='Backspace')document.execCommand('delete');"
+    "if(name==='Enter'&&target.tagName==='TEXTAREA')document.execCommand('insertLineBreak');return;}"
+    "if(!text||!target.dispatchEvent(new KeyboardEvent('keypress',keyboard)))return;"
+    "document.execCommand('insertText',false,text);";
+
 @interface BhMacWebView : NSObject <WKNavigationDelegate, WKScriptMessageHandler> {
 @public
     uint64_t view;
@@ -61,6 +112,9 @@ static NSString *bh_mac_css_script(NSString *css) {
 - (void)installScripts {
     WKUserContentController *controller = web.configuration.userContentController;
     [controller removeAllUserScripts];
+    [controller addUserScript:[[WKUserScript alloc] initWithSource:BH_MAC_OBS_SHIM
+                                                     injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                  forMainFrameOnly:NO]];
     if (css.length > 0) {
         [controller addUserScript:[[WKUserScript alloc] initWithSource:bh_mac_css_script(css)
                                                          injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
@@ -80,6 +134,10 @@ static NSString *bh_mac_css_script(NSString *css) {
             ready->renderer.layer = ready->web.layer;
         }
     }];
+}
+
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    bh_mac_web_emit(self, BH_WEB_STATE_LOADING, @"");
 }
 
 - (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
@@ -283,6 +341,7 @@ static uint64_t bh_mac_engine_open(const BhWebDesc *desc, const uint8_t *url, si
             view->window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
                 | NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
             view->window.contentView = view->web;
+            [view installScripts];
             bh_mac_web_keep_rendering_offscreen(view);
             [view->window orderFrontRegardless];
 
@@ -371,9 +430,33 @@ static uint32_t bh_mac_engine_command(uint64_t view_id, uint32_t op, const uint8
 }
 
 static uint32_t bh_mac_engine_input(uint64_t view_id, const BhInput *event) {
-    (void)view_id;
-    (void)event;
-    return 0u;
+    if (event == NULL || event->kind < BH_WEB_INPUT_MOVE || event->kind > BH_WEB_INPUT_CHAR) {
+        return 0u;
+    }
+    BhInput input = *event;
+    __block uint32_t accepted = 0u;
+    bh_mac_on_main(^{
+        @autoreleasepool {
+            BhMacWebView *view = g_views[@(view_id)];
+            if (view == nil) {
+                return;
+            }
+            uint32_t scalar = input.text_utf32;
+            NSString *text = scalar != 0u
+                ? [[NSString alloc] initWithBytes:&scalar length:sizeof(scalar) encoding:NSUTF32LittleEndianStringEncoding]
+                : @"";
+            [view->web callAsyncJavaScript:BH_MAC_INPUT_SCRIPT
+                                 arguments:@{
+                                     @"kind": @(input.kind), @"mods": @(input.mods), @"x": @(input.x), @"y": @(input.y),
+                                     @"dx": @(input.dx), @"dy": @(input.dy), @"key": @(input.key), @"text": text ?: @""
+                                 }
+                                   inFrame:nil
+                            inContentWorld:WKContentWorld.defaultClientWorld
+                         completionHandler:nil];
+            accepted = 1u;
+        }
+    });
+    return accepted;
 }
 
 static uint32_t bh_mac_engine_tick(uint64_t view_id, uint64_t target_ns) {
@@ -660,6 +743,11 @@ static uint64_t bh_mac_web_open_on_main(const BhWebDesc *desc, uint32_t engine, 
             return;
         }
         running = active;
+        if (engine == BH_ENGINE_WEBKIT) {
+            NSData *script = [[NSString stringWithFormat:BH_MAC_OBS_ACTIVITY, active ? @"true" : @"false"]
+                dataUsingEncoding:NSUTF8StringEncoding];
+            g_engines[engine].command(view, BH_WEB_CMD_EVAL_JS, script.bytes, script.length);
+        }
         if (active) {
             dispatch_resume(timer);
         } else {

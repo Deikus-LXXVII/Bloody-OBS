@@ -88,7 +88,7 @@ enum {
     uint32_t width;
     uint32_t height;
     BOOL fullRange;
-    id<MTLTexture> composite;
+    BhMacTexture *composite;
     NSMutableDictionary<NSNumber *, BhMacPlanes *> *planesBySurface;
     dispatch_group_t gpuWork;
 }
@@ -130,10 +130,19 @@ bool bh_mac_gfx_start(void);
 id<MTLDevice> bh_mac_device(void);
 BhMacTexture *bh_mac_texture_from_surface(IOSurfaceRef surface);
 void bh_mac_count_readback(uint64_t bytes);
+void bh_mac_gfx_release_scratch(void);
+uint32_t bh_mac_probe_texel(uint64_t object, uint32_t x, uint32_t y);
+
+typedef void (^BhMacPcmSink)(const float *pcm, size_t frames, uint64_t pts_ns);
+typedef void (^BhMacStop)(void);
 
 uint64_t bh_mac_enum_windows(BhDevice *out, size_t cap);
+uint64_t bh_mac_enum_apps(BhDevice *out, size_t cap);
+uint64_t bh_mac_enum_cameras(BhDevice *out, size_t cap);
 uint64_t bh_mac_enum_audio(uint32_t kind, BhDevice *out, size_t cap);
-bool bh_mac_capture_attach(BhMacSource *source, const BhSourceDesc *desc);
+bool bh_mac_capture_attach(BhMacSource *source, const BhSourceDesc *desc, NSString *identifier);
+bool bh_mac_camera_attach(BhMacSource *source, const BhSourceDesc *desc, NSString *identifier);
+BhMacStop bh_mac_capture_audio(uint64_t port, pid_t application, uint32_t rate, uint32_t channels, BhMacPcmSink sink);
 void bh_mac_encoders_close_all(void);
 void bh_mac_audio_close_all(void);
 uint64_t bh_mac_audio_open_passive(uint32_t rate, uint32_t channels);

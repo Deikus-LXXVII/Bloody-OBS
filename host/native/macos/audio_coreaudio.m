@@ -6,6 +6,7 @@
 #import "mac_internal.h"
 
 #define BH_MAC_AUDIO_BUFFERS 4
+#define BH_MAC_AUDIO_RENDER_BUFFERS 3
 
 static dispatch_semaphore_t bh_mac_audio_signal(void) {
     static dispatch_semaphore_t signal;
@@ -26,11 +27,43 @@ static dispatch_semaphore_t bh_mac_audio_signal(void) {
     _Atomic int64_t firstSampleNs;
     _Atomic uint64_t capturedFrames;
     uint64_t readSamples;
+    BhMacStop stopCapture;
 }
 - (void)close;
 @end
 
 @implementation BhMacAudioPort
+- (void)close {
+    if (queue != NULL) {
+        AudioQueueStop(queue, true);
+        AudioQueueDispose(queue, true);
+        queue = NULL;
+        bh_mac_activity_release();
+    }
+    if (stopCapture != nil) {
+        stopCapture();
+        stopCapture = nil;
+        bh_mac_activity_release();
+    }
+}
+
+- (void)dealloc {
+    [self close];
+    bh_pcm_ring_free(&ring);
+}
+@end
+
+@interface BhMacAudioOutput : NSObject {
+@public
+    uint64_t handle;
+    uint32_t channels;
+    AudioQueueRef queue;
+    BhPcmRing ring;
+}
+- (void)close;
+@end
+
+@implementation BhMacAudioOutput
 - (void)close {
     if (queue != NULL) {
         AudioQueueStop(queue, true);
@@ -118,12 +151,114 @@ void bh_mac_audio_feed_passive(uint64_t port_handle, const float *pcm, size_t fr
     bh_mac_audio_store(port, pcm, frames, true, pts_ns);
 }
 
+static AudioStreamBasicDescription bh_mac_float_format(uint32_t rate, uint32_t channels) {
+    return (AudioStreamBasicDescription){
+        .mSampleRate = rate,
+        .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+        .mBytesPerPacket = (UInt32)sizeof(float) * channels,
+        .mFramesPerPacket = 1,
+        .mBytesPerFrame = (UInt32)sizeof(float) * channels,
+        .mChannelsPerFrame = channels,
+        .mBitsPerChannel = 32
+    };
+}
+
+static bool bh_mac_select_device(AudioQueueRef queue, const uint8_t *device_uid, size_t uid_len) {
+    if (uid_len == 0u || device_uid == NULL) {
+        return true;
+    }
+    NSString *uid = [[NSString alloc] initWithBytes:device_uid length:uid_len encoding:NSUTF8StringEncoding];
+    CFStringRef value = (__bridge CFStringRef)uid;
+    return uid != nil && AudioQueueSetProperty(queue, kAudioQueueProperty_CurrentDevice, &value, sizeof(value)) == noErr;
+}
+
+static void bh_mac_audio_render(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer) {
+    BhMacAudioOutput *output = (__bridge BhMacAudioOutput *)context;
+    size_t capacity = buffer->mAudioDataBytesCapacity / sizeof(float);
+    capacity -= capacity % output->channels;
+    float *samples = buffer->mAudioData;
+    size_t filled = bh_pcm_ring_read(&output->ring, samples, capacity);
+    memset(samples + filled, 0, (capacity - filled) * sizeof(float));
+    buffer->mAudioDataByteSize = (UInt32)(capacity * sizeof(float));
+    AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
+}
+
+static uint64_t bh_mac_audio_open_output(const BhAudioDesc *desc, const uint8_t *device_uid, size_t uid_len) {
+    BhMacAudioOutput *output = [[BhMacAudioOutput alloc] init];
+    output->channels = desc->channels;
+    if (!bh_pcm_ring_init(&output->ring, bh_mac_ring_capacity(desc->rate * desc->channels / 4u))) {
+        bh_common_set_error("cannot allocate the PCM ring");
+        return 0u;
+    }
+    AudioStreamBasicDescription format = bh_mac_float_format(desc->rate, desc->channels);
+    if (AudioQueueNewOutput(&format, bh_mac_audio_render, (__bridge void *)output, NULL, NULL, 0, &output->queue) != noErr) {
+        bh_common_set_error("CoreAudio cannot create an output queue");
+        return 0u;
+    }
+    bh_mac_activity_retain();
+    if (!bh_mac_select_device(output->queue, device_uid, uid_len)) {
+        bh_common_set_error("unknown audio output device");
+        [output close];
+        return 0u;
+    }
+    uint32_t quantum = desc->quantum != 0u ? desc->quantum : desc->rate / 100u;
+    UInt32 buffer_bytes = quantum * desc->channels * (UInt32)sizeof(float);
+    for (int index = 0; index < BH_MAC_AUDIO_RENDER_BUFFERS; ++index) {
+        AudioQueueBufferRef buffer = NULL;
+        if (AudioQueueAllocateBuffer(output->queue, buffer_bytes, &buffer) == noErr) {
+            bh_mac_audio_render((__bridge void *)output, output->queue, buffer);
+        }
+    }
+    if (AudioQueueStart(output->queue, NULL) != noErr) {
+        bh_common_set_error("CoreAudio cannot start the output queue");
+        [output close];
+        return 0u;
+    }
+    output->handle = bh_mac_register(output);
+    return output->handle;
+}
+
+static uint64_t bh_mac_audio_open_system(const BhAudioDesc *desc) {
+    pid_t application = desc->kind == BH_AUDIO_APP_TAP ? (pid_t)desc->app : 0;
+    if (desc->kind == BH_AUDIO_APP_TAP && application == 0) {
+        bh_common_set_error("application audio needs a process id");
+        return 0u;
+    }
+    uint64_t handle = bh_mac_audio_open_passive(desc->rate, desc->channels);
+    BhMacAudioPort *port = bh_mac_lookup(handle, BhMacAudioPort.class);
+    if (port == nil) {
+        return 0u;
+    }
+    __weak BhMacAudioPort *receiver = port;
+    BhMacStop stop = bh_mac_capture_audio(handle, application, desc->rate, desc->channels,
+                                          ^(const float *pcm, size_t frames, uint64_t pts_ns) {
+        BhMacAudioPort *target = receiver;
+        if (target != nil) {
+            bh_mac_audio_store(target, pcm, frames, true, pts_ns);
+        }
+    });
+    if (stop == nil) {
+        bh_mac_unregister(handle);
+        return 0u;
+    }
+    port->stopCapture = stop;
+    bh_mac_activity_retain();
+    return handle;
+}
+
 uint64_t bh_audio_open(const BhAudioDesc *desc, const uint8_t *device_uid, size_t uid_len) {
     @autoreleasepool {
-        if (desc == NULL || desc->kind != BH_AUDIO_CAPTURE || desc->rate == 0u || desc->channels == 0u
-            || desc->channels > 8u) {
-            bh_common_set_error("macOS host currently opens audio capture ports only");
+        if (desc == NULL || desc->rate == 0u || desc->rate > 384000u || desc->channels == 0u || desc->channels > 8u
+            || desc->kind < BH_AUDIO_CAPTURE || desc->kind > BH_AUDIO_RENDER) {
+            bh_common_set_error("invalid audio port descriptor");
             return 0u;
+        }
+        if (desc->kind == BH_AUDIO_RENDER) {
+            return bh_mac_audio_open_output(desc, device_uid, uid_len);
+        }
+        if (desc->kind != BH_AUDIO_CAPTURE) {
+            return bh_mac_audio_open_system(desc);
         }
         if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) {
             bh_common_set_error("microphone permission is not granted");
@@ -137,30 +272,16 @@ uint64_t bh_audio_open(const BhAudioDesc *desc, const uint8_t *device_uid, size_
             bh_common_set_error("cannot allocate the PCM ring");
             return 0u;
         }
-        AudioStreamBasicDescription format = {
-            .mSampleRate = desc->rate,
-            .mFormatID = kAudioFormatLinearPCM,
-            .mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
-            .mBytesPerPacket = (UInt32)sizeof(float) * desc->channels,
-            .mFramesPerPacket = 1,
-            .mBytesPerFrame = (UInt32)sizeof(float) * desc->channels,
-            .mChannelsPerFrame = desc->channels,
-            .mBitsPerChannel = 32
-        };
+        AudioStreamBasicDescription format = bh_mac_float_format(desc->rate, desc->channels);
         if (AudioQueueNewInput(&format, bh_mac_audio_captured, (__bridge void *)port, NULL, NULL, 0, &port->queue) != noErr) {
             bh_common_set_error("CoreAudio cannot create an input queue");
             return 0u;
         }
         bh_mac_activity_retain();
-        if (uid_len > 0u && device_uid != NULL) {
-            NSString *uid = [[NSString alloc] initWithBytes:device_uid length:uid_len encoding:NSUTF8StringEncoding];
-            CFStringRef value = (__bridge CFStringRef)uid;
-            if (uid == nil
-                || AudioQueueSetProperty(port->queue, kAudioQueueProperty_CurrentDevice, &value, sizeof(value)) != noErr) {
-                bh_common_set_error("unknown audio input device");
-                [port close];
-                return 0u;
-            }
+        if (!bh_mac_select_device(port->queue, device_uid, uid_len)) {
+            bh_common_set_error("unknown audio input device");
+            [port close];
+            return 0u;
         }
         uint32_t quantum = desc->quantum != 0u ? desc->quantum : desc->rate / 100u;
         UInt32 buffer_bytes = quantum * desc->channels * (UInt32)sizeof(float);
@@ -205,12 +326,20 @@ uint64_t bh_audio_read(uint64_t port, float *pcm, size_t cap_samples, BhAudioSta
 }
 
 uint64_t bh_audio_write(uint64_t port, const float *pcm, size_t samples, uint64_t pts_ns) {
-    (void)port;
-    (void)pcm;
-    (void)samples;
     (void)pts_ns;
-    bh_common_set_error("audio render ports are not implemented on the macOS host");
-    return 0u;
+    @autoreleasepool {
+        BhMacAudioOutput *output = bh_mac_lookup(port, BhMacAudioOutput.class);
+        if (output == nil || pcm == NULL) {
+            bh_common_set_error("audio write needs a render port");
+            return 0u;
+        }
+        uint64_t written = atomic_load_explicit(&output->ring.write_pos, memory_order_relaxed);
+        uint64_t played = atomic_load_explicit(&output->ring.read_pos, memory_order_acquire);
+        size_t space = output->ring.capacity_mask + 1u - (size_t)(written - played);
+        size_t accepted = MIN(samples, space);
+        accepted -= accepted % output->channels;
+        return bh_pcm_ring_write(&output->ring, pcm, accepted);
+    }
 }
 
 uint32_t bh_audio_wait(uint64_t deadline_ns) {
@@ -232,6 +361,12 @@ void bh_audio_close(uint64_t port) {
         if (capture != nil) {
             bh_mac_unregister(port);
             [capture close];
+            return;
+        }
+        BhMacAudioOutput *output = bh_mac_lookup(port, BhMacAudioOutput.class);
+        if (output != nil) {
+            bh_mac_unregister(port);
+            [output close];
         }
     }
 }
@@ -239,6 +374,9 @@ void bh_audio_close(uint64_t port) {
 void bh_mac_audio_close_all(void) {
     for (BhMacAudioPort *port in bh_mac_objects(BhMacAudioPort.class)) {
         bh_audio_close(port->handle);
+    }
+    for (BhMacAudioOutput *output in bh_mac_objects(BhMacAudioOutput.class)) {
+        bh_audio_close(output->handle);
     }
 }
 
