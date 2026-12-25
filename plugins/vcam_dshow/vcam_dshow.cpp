@@ -25,8 +25,7 @@ constexpr REFERENCE_TIME SHORTEST_INTERVAL = UNITS_PER_SECOND / 60;
 constexpr REFERENCE_TIME LONGEST_INTERVAL = UNITS_PER_SECOND;
 constexpr LONG SMALLEST_EDGE = 16;
 constexpr long SAMPLE_BUFFERS = 3;
-constexpr int READ_ATTEMPTS = 4;
-constexpr uint64_t INTACT_SEQUENCE_DISTANCE = 2u;
+constexpr LONGLONG READ_PATIENCE_MS = 20;
 constexpr int MAX_OFFERS = 4;
 
 HMODULE g_module;
@@ -93,7 +92,8 @@ HRESULT fill_media_type(const FrameFormat &format, AM_MEDIA_TYPE &type) {
     }
     *video = VIDEOINFOHEADER{};
     video->AvgTimePerFrame = format.interval;
-    video->dwBitRate = static_cast<DWORD>(format.bytes() * 8u * static_cast<uint64_t>(UNITS_PER_SECOND / format.interval));
+    uint64_t bits_per_second = format.bytes() * 8u * static_cast<uint64_t>(UNITS_PER_SECOND / format.interval);
+    video->dwBitRate = bits_per_second < UINT32_MAX ? static_cast<DWORD>(bits_per_second) : UINT32_MAX;
     video->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     video->bmiHeader.biWidth = format.width;
     video->bmiHeader.biHeight = format.height;
@@ -132,8 +132,8 @@ bool parse_media_type(const AM_MEDIA_TYPE &type, FrameFormat &out) {
     const auto &video = *reinterpret_cast<const VIDEOINFOHEADER *>(type.pbFormat);
     const BITMAPINFOHEADER &image = video.bmiHeader;
     REFERENCE_TIME interval = video.AvgTimePerFrame > 0 ? video.AvgTimePerFrame : DEFAULT_INTERVAL;
-    if (image.biBitCount != 32 || image.biCompression != BI_RGB || image.biWidth < SMALLEST_EDGE ||
-        image.biHeight < SMALLEST_EDGE || image.biWidth > static_cast<LONG>(BH_VCAM_MAX_WIDTH) ||
+    if (video.AvgTimePerFrame < 0 || image.biPlanes != 1 || image.biBitCount != 32 || image.biCompression != BI_RGB ||
+        image.biWidth < SMALLEST_EDGE || image.biHeight < SMALLEST_EDGE || image.biWidth > static_cast<LONG>(BH_VCAM_MAX_WIDTH) ||
         image.biHeight > static_cast<LONG>(BH_VCAM_MAX_HEIGHT) || interval < SHORTEST_INTERVAL - 1 ||
         interval > LONGEST_INTERVAL) {
         return false;
@@ -184,6 +184,40 @@ template <typename T> const T *map_for_reading(const wchar_t *name, size_t &byte
     return static_cast<const T *>(view);
 }
 
+struct ActiveCamera {
+    uint32_t process;
+    uint32_t width;
+    uint32_t height;
+    uint64_t generation;
+};
+
+bool process_alive(uint32_t process, HANDLE &handle) {
+    if (handle == nullptr) {
+        handle = OpenProcess(SYNCHRONIZE, FALSE, process);
+    }
+    if (handle == nullptr) {
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    return WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+}
+
+bool read_active_camera(ActiveCamera &out) {
+    size_t bytes = 0u;
+    const BhVcamActive *active = map_for_reading<BhVcamActive>(BH_VCAM_ACTIVE_NAME, bytes);
+    if (active == nullptr) {
+        return false;
+    }
+    bool live = active->magic.load(std::memory_order_acquire) == BH_VCAM_MAGIC && active->version == BH_VCAM_VERSION;
+    out = ActiveCamera{active->process.load(std::memory_order_acquire), active->width, active->height,
+                       active->generation.load(std::memory_order_acquire)};
+    std::atomic_thread_fence(std::memory_order_acquire);
+    live = live && out.process != 0u && active->magic.load(std::memory_order_acquire) == BH_VCAM_MAGIC &&
+           active->process.load(std::memory_order_acquire) == out.process &&
+           active->generation.load(std::memory_order_acquire) == out.generation;
+    UnmapViewOfFile(active);
+    return live;
+}
+
 enum class ReadOutcome { Copied, Unavailable, Torn };
 
 class RingReader {
@@ -200,19 +234,30 @@ public:
                 return ReadOutcome::Unavailable;
             }
         }
-        for (int attempt = 0; attempt < READ_ATTEMPTS; ++attempt) {
+        LARGE_INTEGER frequency;
+        LARGE_INTEGER now;
+        QueryPerformanceFrequency(&frequency);
+        QueryPerformanceCounter(&now);
+        LONGLONG give_up = now.QuadPart + frequency.QuadPart * READ_PATIENCE_MS / 1000;
+        for (; now.QuadPart < give_up; QueryPerformanceCounter(&now)) {
             uint64_t began = ring_->sequence.load(std::memory_order_acquire);
-            uint64_t complete = began & ~1ull;
-            if (complete == 0u) {
+            if (began == 0u) {
                 return ReadOutcome::Unavailable;
+            }
+            if ((began & 1u) != 0u) {
+                SwitchToThread();
+                continue;
             }
             uint32_t front = ring_->front.load(std::memory_order_acquire) & 1u;
             const uint8_t *pixels = reinterpret_cast<const uint8_t *>(ring_) + sizeof(BhVcamRing);
             copy_upside_down(reinterpret_cast<const uint32_t *>(pixels + static_cast<size_t>(front) * buffer_bytes_), destination,
                              format);
             std::atomic_thread_fence(std::memory_order_acquire);
-            uint64_t ended = ring_->sequence.load(std::memory_order_relaxed);
-            if (ended - complete <= INTACT_SEQUENCE_DISTANCE) {
+            uint64_t ended = ring_->sequence.load(std::memory_order_acquire);
+            if (!same_publication()) {
+                return ReadOutcome::Torn;
+            }
+            if (ended == began) {
                 return ReadOutcome::Copied;
             }
         }
@@ -220,46 +265,42 @@ public:
     }
 
     static bool live_size(LONG &width, LONG &height) {
-        size_t bytes = 0u;
-        const BhVcamActive *active = map_for_reading<BhVcamActive>(BH_VCAM_ACTIVE_NAME, bytes);
-        if (active == nullptr) {
+        ActiveCamera camera{};
+        if (!read_active_camera(camera)) {
             return false;
         }
-        bool live = active->magic.load(std::memory_order_acquire) == BH_VCAM_MAGIC && active->version == BH_VCAM_VERSION;
-        uint32_t live_width = active->width;
-        uint32_t live_height = active->height;
-        UnmapViewOfFile(active);
-        width = static_cast<LONG>(live_width);
-        height = static_cast<LONG>(live_height);
-        return live && live_width >= static_cast<uint32_t>(SMALLEST_EDGE) && live_height >= static_cast<uint32_t>(SMALLEST_EDGE) &&
-               live_width <= BH_VCAM_MAX_WIDTH && live_height <= BH_VCAM_MAX_HEIGHT;
+        HANDLE owner = nullptr;
+        bool alive = process_alive(camera.process, owner);
+        close_handle(owner);
+        width = static_cast<LONG>(camera.width);
+        height = static_cast<LONG>(camera.height);
+        return alive && camera.width >= static_cast<uint32_t>(SMALLEST_EDGE) &&
+               camera.height >= static_cast<uint32_t>(SMALLEST_EDGE) && camera.width <= BH_VCAM_MAX_WIDTH &&
+               camera.height <= BH_VCAM_MAX_HEIGHT;
     }
 
 private:
-    bool still_attached() const {
-        return ring_ != nullptr && ring_->magic.load(std::memory_order_acquire) == BH_VCAM_MAGIC && ring_->width == width_ &&
-               ring_->height == height_ && (owner_ == nullptr || WaitForSingleObject(owner_, 0) == WAIT_TIMEOUT);
+    bool same_publication() const {
+        return ring_->magic.load(std::memory_order_acquire) == BH_VCAM_MAGIC &&
+               ring_->generation.load(std::memory_order_acquire) == generation_;
     }
 
+    bool still_attached() { return ring_ != nullptr && same_publication() && process_alive(process_, owner_); }
+
     bool attach() {
-        size_t bytes = 0u;
-        const BhVcamActive *active = map_for_reading<BhVcamActive>(BH_VCAM_ACTIVE_NAME, bytes);
-        if (active == nullptr) {
-            return false;
-        }
-        bool live = active->magic.load(std::memory_order_acquire) == BH_VCAM_MAGIC && active->version == BH_VCAM_VERSION;
-        uint32_t process = active->process.load(std::memory_order_acquire);
-        UnmapViewOfFile(active);
-        if (!live || process == 0u) {
+        ActiveCamera camera{};
+        if (!read_active_camera(camera)) {
             return false;
         }
         wchar_t name[64];
-        swprintf(name, 64, BH_VCAM_RING_PREFIX L"%lu", static_cast<unsigned long>(process));
+        swprintf(name, 64, BH_VCAM_RING_PREFIX L"%lu", static_cast<unsigned long>(camera.process));
+        size_t bytes = 0u;
         ring_ = map_for_reading<BhVcamRing>(name, bytes);
         if (ring_ == nullptr) {
             return false;
         }
-        owner_ = OpenProcess(SYNCHRONIZE, FALSE, process);
+        process_ = camera.process;
+        generation_ = camera.generation;
         bool published = ring_->magic.load(std::memory_order_acquire) == BH_VCAM_MAGIC && ring_->version == BH_VCAM_VERSION;
         width_ = ring_->width;
         height_ = ring_->height;
@@ -305,6 +346,8 @@ private:
 
     const BhVcamRing *ring_ = nullptr;
     HANDLE owner_ = nullptr;
+    uint32_t process_ = 0u;
+    uint64_t generation_ = 0u;
     uint32_t width_ = 0u;
     uint32_t height_ = 0u;
     uint32_t buffer_bytes_ = 0u;
@@ -443,18 +486,27 @@ public:
 private:
     CameraFilter() : pin_(*this) {
         InitializeCriticalSection(&section_);
+        InitializeCriticalSection(&transition_);
         InitializeSRWLock(&clock_lock_);
         g_live_objects.fetch_add(1);
     }
     ~CameraFilter() {
         pin_.stop();
-        release(clock_);
+        release_clock(clock_);
         release(system_clock_);
+        DeleteCriticalSection(&transition_);
         DeleteCriticalSection(&section_);
         g_live_objects.fetch_sub(1);
     }
 
+    void release_clock(IReferenceClock *clock) {
+        if (clock != static_cast<IReferenceClock *>(this)) {
+            release(clock);
+        }
+    }
+
     std::atomic<long> references_{1};
+    CRITICAL_SECTION transition_;
     CRITICAL_SECTION section_;
     SRWLOCK clock_lock_;
     FILTER_STATE state_ = State_Stopped;
@@ -706,12 +758,14 @@ HRESULT CameraPin::deliver(RingReader &reader, FrameFormat &format, bool &discon
     if (FAILED(result)) {
         return result;
     }
+    bool renegotiated = false;
     AM_MEDIA_TYPE *changed = nullptr;
     if (sample->GetMediaType(&changed) == S_OK) {
         FrameFormat requested{};
         if (parse_media_type(*changed, requested)) {
             requested.interval = format.interval;
             format = requested;
+            renegotiated = true;
         }
         delete_media_type(changed);
     }
@@ -719,6 +773,10 @@ HRESULT CameraPin::deliver(RingReader &reader, FrameFormat &format, bool &discon
     result = sample->GetPointer(&bytes);
     if (SUCCEEDED(result) && static_cast<size_t>(sample->GetSize()) < format.bytes()) {
         result = VFW_E_BUFFER_OVERFLOW;
+    }
+    if (SUCCEEDED(result) && renegotiated) {
+        SectionLock lock(filter_.section());
+        connected_ = format;
     }
     ReadOutcome outcome = ReadOutcome::Torn;
     if (SUCCEEDED(result)) {
@@ -794,7 +852,8 @@ HRESULT CameraPin::agree_on_allocator(const FrameFormat &format) {
     }
     wanted.cBuffers = wanted.cBuffers > SAMPLE_BUFFERS ? wanted.cBuffers : SAMPLE_BUFFERS;
     wanted.cbAlign = wanted.cbAlign > 0 ? wanted.cbAlign : 1;
-    wanted.cbBuffer = static_cast<long>(format.bytes());
+    auto frame_bytes = static_cast<long>(format.bytes());
+    wanted.cbBuffer = wanted.cbBuffer > frame_bytes ? wanted.cbBuffer : frame_bytes;
     for (bool from_peer : {true, false}) {
         HRESULT result = from_peer ? input_->GetAllocator(&allocator_)
                                    : CoCreateInstance(CLSID_MemoryAllocator, nullptr, CLSCTX_INPROC_SERVER, IID_IMemAllocator,
@@ -803,7 +862,7 @@ HRESULT CameraPin::agree_on_allocator(const FrameFormat &format) {
         if (SUCCEEDED(result)) {
             result = allocator_->SetProperties(&wanted, &actual);
         }
-        if (SUCCEEDED(result) && actual.cbBuffer >= wanted.cbBuffer && SUCCEEDED(input_->NotifyAllocator(allocator_, FALSE))) {
+        if (SUCCEEDED(result) && actual.cbBuffer >= frame_bytes && SUCCEEDED(input_->NotifyAllocator(allocator_, FALSE))) {
             return S_OK;
         }
         release(allocator_);
@@ -959,11 +1018,15 @@ STDMETHODIMP CameraPin::SetFormat(AM_MEDIA_TYPE *type) {
         return VFW_E_INVALIDMEDIATYPE;
     }
     IFilterGraph *graph = nullptr;
+    FrameFormat previous{};
+    bool had_selection = false;
     {
         SectionLock lock(filter_.section());
         if (!filter_.stopped()) {
             return VFW_E_NOT_STOPPED;
         }
+        previous = selected_;
+        had_selection = has_selection_;
         selected_ = format;
         has_selection_ = type != nullptr;
         if (has_selection_ && peer_ != nullptr && filter_.graph() != nullptr) {
@@ -973,6 +1036,11 @@ STDMETHODIMP CameraPin::SetFormat(AM_MEDIA_TYPE *type) {
     }
     HRESULT result = graph != nullptr ? graph->Reconnect(this) : S_OK;
     release(graph);
+    if (FAILED(result)) {
+        SectionLock lock(filter_.section());
+        selected_ = previous;
+        has_selection_ = had_selection;
+    }
     return result;
 }
 
@@ -1127,14 +1195,19 @@ STDMETHODIMP CameraFilter::GetClassID(CLSID *out) {
 }
 
 STDMETHODIMP CameraFilter::Stop() {
-    SectionLock lock(section_);
-    pin_.set_running(false);
+    SectionLock transition(transition_);
+    {
+        SectionLock lock(section_);
+        pin_.set_running(false);
+    }
     pin_.stop();
+    SectionLock lock(section_);
     state_ = State_Stopped;
     return S_OK;
 }
 
 STDMETHODIMP CameraFilter::Pause() {
+    SectionLock transition(transition_);
     SectionLock lock(section_);
     pin_.set_running(false);
     HRESULT result = pin_.start();
@@ -1145,6 +1218,7 @@ STDMETHODIMP CameraFilter::Pause() {
 }
 
 STDMETHODIMP CameraFilter::Run(REFERENCE_TIME start) {
+    SectionLock transition(transition_);
     SectionLock lock(section_);
     AcquireSRWLockExclusive(&clock_lock_);
     started_at_ = start;
@@ -1167,14 +1241,14 @@ STDMETHODIMP CameraFilter::GetState(DWORD, FILTER_STATE *out) {
 }
 
 STDMETHODIMP CameraFilter::SetSyncSource(IReferenceClock *clock) {
-    if (clock != nullptr) {
+    if (clock != nullptr && clock != static_cast<IReferenceClock *>(this)) {
         clock->AddRef();
     }
     AcquireSRWLockExclusive(&clock_lock_);
     IReferenceClock *replaced = clock_;
     clock_ = clock;
     ReleaseSRWLockExclusive(&clock_lock_);
-    release(replaced);
+    release_clock(replaced);
     return S_OK;
 }
 
@@ -1282,7 +1356,7 @@ class ClassesRoot {
 public:
     explicit ClassesRoot(RegistrationScope scope) : redirected_(scope == RegistrationScope::CurrentUser) {
         HKEY hive = redirected_ ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE;
-        status_ = RegCreateKeyExW(hive, L"Software\\Classes", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &key_, nullptr);
+        status_ = RegCreateKeyExW(hive, L"Software\\Classes", 0, nullptr, 0, KEY_WRITE, nullptr, &key_, nullptr);
     }
     ~ClassesRoot() {
         if (key_ != nullptr) {
@@ -1382,7 +1456,8 @@ HRESULT list_camera(IFilterMapper2 *mapper) {
 
 HRESULT unlist_camera(IFilterMapper2 *mapper) {
     HRESULT result = mapper->UnregisterFilter(&CLSID_VideoInputDeviceCategory, nullptr, CLSID_BloodyVirtualCamera);
-    return result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ? S_OK : result;
+    bool already_absent = result == S_FALSE || result == VFW_E_NOT_FOUND || result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    return already_absent ? S_OK : result;
 }
 
 HRESULT uninstall(RegistrationScope scope) {
@@ -1429,9 +1504,8 @@ HRESULT install(RegistrationScope scope) {
     }
     if (FAILED(result)) {
         uninstall(scope);
-        return SELFREG_E_CLASS;
     }
-    return S_OK;
+    return result;
 }
 
 }

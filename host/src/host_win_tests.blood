@@ -864,10 +864,7 @@ priv fn win_ready_texel(source: u64, canvas: u64) -> Option<WinTexel> needs { bo
     if !ready {
         return .None
     }
-    match win_texel_of(source, canvas, PAGE_WIDTH / 2u32, PAGE_HEIGHT / 2u32) {
-        .Some(texel) => .Some(texel)
-        .None => .Some(win_backdrop())
-    }
+    win_texel_of(source, canvas, PAGE_WIDTH / 2u32, PAGE_HEIGHT / 2u32)
 }
 
 priv fn win_open_page(markup: str) -> bobs.port.Handle needs { bobs.port.Web } fails { bobs.port.HostError } {
@@ -943,6 +940,8 @@ priv const TEXT_WIDTH: u32 = 400u32
 priv const TEXT_HEIGHT: u32 = 200u32
 priv const TARGET_WIDTH: u32 = 320u32
 priv const TARGET_HEIGHT: u32 = 240u32
+priv const SCRATCH_GIF_EDGE: u16 = 11_000u16
+priv const GIF_RESTORE_PREVIOUS: u8 = 3u8
 priv const VCAM_WIDTH: u32 = 320u32
 priv const VCAM_HEIGHT: u32 = 180u32
 priv const VCAM_MAGIC: u64 = 1396854594u64
@@ -1381,6 +1380,23 @@ priv fn win_animation_composites(clock: bobs.port.ClockId, path: str, canvas: u6
     }
 }
 
+priv fn win_memory_cap_holds(clock: bobs.port.ClockId, folder: str, canvas: u64, mut failures: Vec<str>) needs { bobs.port.Sources, bobs.port.Clock, bobs.port.Gfx, bobs.port.Events } {
+    match try bobs.port.Sources.open(win_source_desc(bobs.hostabi.SRC_IMAGE, 0u64), win_bytes("path=${folder}\\blink.gif")) {
+        .Ok(source) => {
+            for name in ["oversized", "scratch"] {
+                let refused = win_bytes("path=${folder}\\$name.gif")
+                let opened = try bobs.port.Sources.open(win_source_desc(bobs.hostabi.SRC_IMAGE, 0u64), refused)
+                win_expect(mut failures, opened.is_err(), "$name GIF is refused on open")
+                win_expect(mut failures, !bobs.port.Sources.update(source, refused), "$name GIF is refused on update")
+            }
+            win_expect(mut failures, win_becomes(clock, source.raw, canvas, 0u32, 0u32, win_pure_blue(), TEXEL_TOLERANCE), "refused GIF keeps the playing animation")
+            win_expect(mut failures, win_becomes(clock, source.raw, canvas, 0u32, 0u32, win_pure_red(), TEXEL_TOLERANCE), "refused GIF keeps the animation looping")
+            bobs.port.Sources.close(source)
+        }
+        .Err(_) => win_expect(mut failures, false, "animated GIF opens before the memory cap checks")
+    }
+}
+
 priv fn win_image_scenario(folder: str, mut failures: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, bobs.port.Sources, bobs.port.Clock, bobs.port.Gfx, bobs.port.Events } fails { bobs.port.HostError, std.sys.IoError } {
     let cut = "-f lavfi -i color=c=black:s=64x64,format=rgba,geq=r=200:g=40:b=60:a='if(lt(X,32),255,0)' -frames:v 1"
     let jade = "-f lavfi -i color=c=0x0AC81E:s=64x64 -frames:v 1"
@@ -1410,6 +1426,9 @@ priv fn win_image_scenario(folder: str, mut failures: Vec<str>) needs { std.sys.
     win_image_shows(clock, "${folder}\\red.gif", canvas.raw, win_pure_red(), "GIF pixels", mut failures)
     std.sys.Fs.write_atomic("${folder}\\blink.gif", two_frame_gif())?
     std.sys.Fs.write_atomic("${folder}\\layers.gif", disposal_gif())?
+    std.sys.Fs.write_atomic("${folder}\\oversized.gif", sparse_gif(OVERSIZED_GIF_EDGE, .Some(1u8)))?
+    std.sys.Fs.write_atomic("${folder}\\scratch.gif", sparse_gif(SCRATCH_GIF_EDGE, .Some(GIF_RESTORE_PREVIOUS)))?
+    win_memory_cap_holds(clock, folder, canvas.raw, mut failures)
     win_animation_plays(clock, "${folder}\\blink.gif", canvas.raw, mut failures)
     win_animation_composites(clock, "${folder}\\layers.gif", canvas.raw, mut failures)
     bobs.port.Clock.close(clock)
@@ -1712,6 +1731,15 @@ priv fn win_vcam_scenario(folder: str, mut failures: Vec<str>) needs { std.sys.E
         win_expect(mut failures, release_outcome.is_some(), "lingering ring reader notified")
         let closed_magic = win_child_line(mut holder, CHILD_TIMEOUT_NS)
         win_expect(mut failures, closed_magic == "0", "closed virtual camera ring is unmarked for a lingering reader: ${closed_magic}")
+        let renewed = try bobs.port.VirtualCam.open(desc)
+        win_expect(mut failures, renewed.is_ok(), "virtual camera reopens beside a lingering reader")
+        let reopen_outcome: Option<()> = try std.sys.IoChild.write_all(mut holder, win_bytes("\n"))
+        win_expect(mut failures, reopen_outcome.is_some(), "lingering ring reader notified of the reopen")
+        let publication = win_child_line(mut holder, CHILD_TIMEOUT_NS)
+        win_expect(mut failures, publication == "newer", "same process reopen advances the ring generation: ${publication}")
+        if renewed is .Ok(camera) {
+            bobs.port.VirtualCam.close(camera)
+        }
         let _ = std.sys.IoChild.close_exit(move holder)?
     } else {
         bobs.port.VirtualCam.close(vcam)
@@ -1923,17 +1951,22 @@ static int bh_helper_ring_hold(DWORD pid) {
         fflush(stdout);
         return 1;
     }
-    const uint32_t *magic = (const uint32_t *)MapViewOfFile(mapping, FILE_MAP_READ, 0u, 0u, 4u);
+    const uint32_t *magic = (const uint32_t *)MapViewOfFile(mapping, FILE_MAP_READ, 0u, 0u, 64u);
     if (magic == NULL) {
         CloseHandle(mapping);
         printf("absent\n");
         fflush(stdout);
         return 1;
     }
+    const uint64_t *generation = (const uint64_t *)(const void *)(magic + 14);
+    uint64_t first_generation = __atomic_load_n(generation, __ATOMIC_ACQUIRE);
     printf("%lu\n", (unsigned long)__atomic_load_n(magic, __ATOMIC_ACQUIRE));
     fflush(stdout);
     bh_helper_wait_stdin();
     printf("%lu\n", (unsigned long)__atomic_load_n(magic, __ATOMIC_ACQUIRE));
+    fflush(stdout);
+    bh_helper_wait_stdin();
+    printf("%s\n", first_generation != 0u && __atomic_load_n(generation, __ATOMIC_ACQUIRE) > first_generation ? "newer" : "stale");
     fflush(stdout);
     UnmapViewOfFile(magic);
     CloseHandle(mapping);

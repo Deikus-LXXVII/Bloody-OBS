@@ -13,6 +13,7 @@
 #define BH_MAC_ANIMATION_MAX_BYTES 536870912ull
 #define BH_MAC_ANIMATION_MIN_DELAY_NS 20000000ull
 #define BH_MAC_ANIMATION_DEFAULT_DELAY_NS 100000000ull
+#define BH_MAC_ANIMATION_MAX_DELAY_NS 655350000000ull
 #define BH_MAC_TEXT_MAX_FILE_BYTES 1048576
 #define BH_MAC_TEXT_CHAT_TAIL_BYTES 65536
 #define BH_MAC_TEXT_DEFAULT_SIZE 48.0
@@ -432,14 +433,22 @@ static uint64_t bh_mac_animation_delay_ns(CGImageSourceRef file, size_t index) {
     NSNumber *delay = gif[(__bridge NSString *)kCGImagePropertyGIFUnclampedDelayTime]
         ?: gif[(__bridge NSString *)kCGImagePropertyGIFDelayTime];
     double nanoseconds = round(delay.doubleValue * 1000.0) * 1e6;
-    return nanoseconds >= (double)BH_MAC_ANIMATION_MIN_DELAY_NS ? (uint64_t)nanoseconds : BH_MAC_ANIMATION_DEFAULT_DELAY_NS;
+    bool usable = isfinite(nanoseconds) && nanoseconds >= (double)BH_MAC_ANIMATION_MIN_DELAY_NS
+        && nanoseconds <= (double)BH_MAC_ANIMATION_MAX_DELAY_NS;
+    return usable ? (uint64_t)nanoseconds : BH_MAC_ANIMATION_DEFAULT_DELAY_NS;
 }
 
-static size_t bh_mac_animation_frames(CGImageSourceRef file, NSDictionary *properties, NSUInteger width, NSUInteger height) {
-    if (properties[(__bridge NSString *)kCGImagePropertyGIFDictionary] == nil) {
+static size_t bh_mac_animation_frames(CGImageSourceRef file, NSUInteger width, NSUInteger height) {
+    CFStringRef type = CGImageSourceGetType(file);
+    if (type == NULL || !CFEqual(type, CFSTR("com.compuserve.gif"))) {
         return 1u;
     }
-    size_t affordable = (size_t)MAX(BH_MAC_ANIMATION_MAX_BYTES / ((uint64_t)width * height * 4u), 1ull);
+    NSDictionary *container = (__bridge_transfer NSDictionary *)CGImageSourceCopyProperties(file, NULL);
+    NSDictionary *gif = container[(__bridge NSString *)kCGImagePropertyGIFDictionary];
+    uint64_t canvasWidth = [gif[(__bridge NSString *)kCGImagePropertyGIFCanvasPixelWidth] unsignedShortValue];
+    uint64_t canvasHeight = [gif[(__bridge NSString *)kCGImagePropertyGIFCanvasPixelHeight] unsignedShortValue];
+    uint64_t frameBytes = MAX(canvasWidth, (uint64_t)width) * MAX(canvasHeight, (uint64_t)height) * 4u;
+    size_t affordable = (size_t)(BH_MAC_ANIMATION_MAX_BYTES / frameBytes);
     return MIN(MIN(CGImageSourceGetCount(file), affordable), (size_t)BH_MAC_ANIMATION_MAX_FRAMES);
 }
 
@@ -483,7 +492,7 @@ static NSArray<BhMacImageFrame *> *bh_mac_decode_image(NSString *path) {
     NSUInteger orientation = [properties[(__bridge NSString *)kCGImagePropertyOrientation] unsignedIntegerValue];
     NSMutableArray<BhMacImageFrame *> *frames = [NSMutableArray array];
     if (width > 0u && height > 0u && width <= BH_MAC_STILL_MAX_EDGE && height <= BH_MAC_STILL_MAX_EDGE) {
-        size_t count = bh_mac_animation_frames(file, properties, width, height);
+        size_t count = bh_mac_animation_frames(file, width, height);
         for (size_t index = 0; index < count; ++index) {
             @autoreleasepool {
                 CGImageRef image = bh_mac_decode_frame(file, index, orientation, MAX(width, height));
