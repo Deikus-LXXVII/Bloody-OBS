@@ -200,7 +200,7 @@ uint32_t bh_packets_wait(uint32_t queue, uint64_t deadline_ns) {
 
 - (void)encodePixelBuffer:(CVPixelBufferRef)buffer ptsNs:(uint64_t)ptsNs keyframe:(BOOL)keyframe {
     @synchronized(self) {
-        if (_closed || _session == NULL) {
+        if (_session == NULL) {
             return;
         }
         if (ptsNs <= _lastPtsNs && _lastPtsNs != 0u) {

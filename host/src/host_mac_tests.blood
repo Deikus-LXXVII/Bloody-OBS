@@ -9,6 +9,7 @@ const NS_PER_SECOND: u64 = 1_000_000_000u64
 const LOAD_CLEAR: u32 = 1u32
 const PERMISSION_SCREEN: u32 = 1u32
 const PERMISSION_MICROPHONE: u32 = 2u32
+const PERMISSION_CAMERA: u32 = 3u32
 const ENUM_AUDIO_INPUT: u32 = 257u32
 const VENC_FLUSH: u32 = 3u32
 const PACKET_KEYFRAME: u32 = 1u32
@@ -276,7 +277,107 @@ test "mac clock jumps over missed ticks instead of bursting" {
     }
 }
 
-test "mac metal composites 60 frames into videotoolbox h264 with zero readback" {
+fn gfx_stats_now() -> bobs.hostabi.BhGfxStats needs { Sys } {
+    let stats = bobs.hostabi.BhGfxStats { frames: 0u64, skipped: 0u64, late: 0u64, gpu_ns_p50: 0u64, gpu_ns_p99: 0u64, readback_bytes: 0u64, texture_bytes: 0u64 }
+    assert Sys.gfx_stats(mut stats) == 1u32
+    stats
+}
+
+fn empty_tick() -> bobs.hostabi.BhTick {
+    bobs.hostabi.BhTick { index: 0u64, target_ns: 0u64, woke_ns: 0u64, missed: 0u32, flags: 0u32 }
+}
+
+fn assert_close_delivers_every_frame() needs { Sys } {
+    let image = gradient_image()
+    let encoder = video_encoder(bobs.hostabi.CODEC_H264, 1280u32, 720u32, 5u32)
+    assert encoder != 0u64
+    let target = Sys.venc_target(encoder)
+    let clock = Sys.clock_open(60u32, 1u32)
+    for frame in 0u64..30u64 {
+        let tick = empty_tick()
+        Sys.clock_wait(clock, mut tick)
+        let items: Vec<bobs.hostabi.BhDrawItem> = []
+        items.push(draw_item(image, 20.0, 11.25, (frame * 8u64).to_f64().to_f32(), 0.0))
+        let passes: Vec<bobs.hostabi.BhTargetPass> = []
+        passes.push(target_pass(target, tick.target_ns, 0u32, 1u32, bobs.hostabi.CONVERT_NV12, bobs.hostabi.PASS_ENCODE))
+        assert submit_plan(passes, items, frame) != 0u64
+    }
+    Sys.enc_close(encoder)
+    assert gfx_stats_now().skipped == 0u64
+    let heads = packet_heads(64u64)
+    let bytes = zero_bytes(4_000_000u64)
+    assert Sys.packets_read(5u32, mut heads, mut bytes) == 30u64
+    Sys.clock_close(clock)
+}
+
+fn solid_snapshot(width: u32, height: u32, canvas: u64, encoder_target: u64) -> bobs.compose.SceneSnapshot {
+    let scene = bobs.base.SceneId { raw: 1u32 }
+    let snap = bobs.compose.SceneSnapshot.with_capacity(bobs.compose.SnapshotCapacity {})
+    snap.rev = 1u64
+    snap.canvas_w = width
+    snap.canvas_h = height
+    snap.program_scene = scene
+    snap.program_switch = bobs.doc.ProgramSwitch { serial: 1u64, from: scene, kind: bobs.doc.TransitionKind.Cut, dur_ns: 0u64 }
+    snap.scenes.push(bobs.compose.SceneRange { scene, first_item: 0u32, item_count: 1u32 })
+    snap.uniforms.push(32u8)
+    snap.uniforms.push(160u8)
+    snap.uniforms.push(96u8)
+    snap.uniforms.push(255u8)
+    snap.items.push(bobs.compose.SnapItem {
+        item: bobs.base.ItemId { raw: 1u32 }
+        source: bobs.base.SourceId { raw: 1u32 }
+        xform: bobs.base.Affine.identity()
+        crop_uv: [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+        blend: bobs.base.BlendMode.Normal
+        scale: bobs.base.ScaleFilter.Bilinear
+        opacity: 1.0f32
+        filter_first: 0u32
+        filter_count: 0u32
+        uniform_off: 0u32
+        uniform_len: 4u32
+        solid: true
+        visible: true
+    })
+    snap.targets.canvas = canvas
+    snap.targets.encoders.push(bobs.compose.EncodeTarget { target: encoder_target, w: width, h: height })
+    snap
+}
+
+fn assert_composed_passthrough() needs { Sys } {
+    let canvas = canvas_target(1280u32, 720u32)
+    let encoder = video_encoder(bobs.hostabi.CODEC_H264, 1280u32, 720u32, 6u32)
+    assert encoder != 0u64
+    let snap = solid_snapshot(1280u32, 720u32, canvas, Sys.venc_target(encoder))
+    let state = bobs.compose.PlannerState.with_capacity(bobs.compose.PlanCapacity {})
+    let plan = bobs.compose.FramePlan.with_capacity(bobs.compose.PlanCapacity {})
+    let frames = source_frames(0u64)
+    let clock = Sys.clock_open(60u32, 1u32)
+    let resting = gfx_stats_now().texture_bytes
+    for _ in 0u64..30u64 {
+        let tick = empty_tick()
+        Sys.clock_wait(clock, mut tick)
+        assert bobs.compose.plan_frame(snap, frames, tick, mut state, mut plan) == bobs.compose.PlanOutcome.Render
+        assert Sys.gfx_submit(plan.head, plan.passes, plan.items, plan.uniforms) != 0u64
+    }
+    assert plan.items.len() == 2u64
+    assert plan.items[1u64].scissor[2] == 1280u32 && plan.items[1u64].scissor[3] == 720u32
+    assert Sys.venc_control(encoder, VENC_FLUSH, 0u64) == 1u32
+    let heads = packet_heads(64u64)
+    let bytes = zero_bytes(4_000_000u64)
+    assert Sys.packets_read(6u32, mut heads, mut bytes) == 30u64
+    let direct = gfx_stats_now()
+    assert direct.texture_bytes == resting
+    assert direct.skipped == 0u64
+    assert direct.readback_bytes == 0u64
+    plan.items[1u64].scissor = [0u32, 0u32, 640u32, 360u32]
+    assert Sys.gfx_submit(plan.head, plan.passes, plan.items, plan.uniforms) != 0u64
+    assert gfx_stats_now().texture_bytes == resting + 1280u64 * 720u64 * 4u64
+    let _ = dbg("composed passthrough gpu_ns_p50=${direct.gpu_ns_p50} gpu_ns_p99=${direct.gpu_ns_p99}")
+    Sys.clock_close(clock)
+    Sys.enc_close(encoder)
+}
+
+test "mac metal composites into videotoolbox with zero readback, drains on close and passes a composed canvas through" {
     provide { Sys } {
         if start_mac_host() {
             let image = gradient_image()
@@ -330,6 +431,8 @@ test "mac metal composites 60 frames into videotoolbox h264 with zero readback" 
             let _ = dbg("h264 1280x720 packets=$count bytes=$total first=$first_size gpu_ns_p50=${stats.gpu_ns_p50} gpu_ns_p99=${stats.gpu_ns_p99} readback=${stats.readback_bytes}")
             Sys.clock_close(clock)
             Sys.enc_close(encoder)
+            assert_close_delivers_every_frame()
+            assert_composed_passthrough()
             Sys.shutdown()
         }
     }
@@ -630,13 +733,47 @@ test "mac loads the servo bridge and streams frames audio and canonical web even
     }
 }
 
-test "mac screencapturekit display source feeds the encoder or fails cleanly" {
+fn assert_application_capture(applications: [bobs.hostabi.BhDevice], count: u64) needs { Sys } {
+    let config: Vec<u8> = []
+    assert count > 0u64
+    assert applications[0u64].kind == bobs.hostabi.SRC_APP
+    let source = Sys.source_open(source_desc(bobs.hostabi.SRC_APP, applications[0u64].id), config)
+    assert source != 0u64
+    Sys.source_close(source)
+    let _ = dbg("application capture listed=$count opened pid=${applications[0u64].id}")
+}
+
+fn assert_system_audio_capture() needs { Sys } {
+    let uid: Vec<u8> = []
+    let port = Sys.audio_open(audio_desc(bobs.hostabi.AUDIO_LOOPBACK, 0u64), uid)
+    assert port != 0u64
+    let pcm = silence(9_600u64)
+    let stamp = bobs.hostabi.BhAudioStamp { pts_ns: 0u64, frames_total: 0u64, rate: 0u32, dropped: 0u32 }
+    let deadline = Sys.now_ns() + 3u64 * NS_PER_SECOND
+    let captured = loop (total: u64 = 0u64) {
+        if total >= 9_600u64 || Sys.now_ns() > deadline {
+            break total
+        }
+        let _ = Sys.audio_wait(Sys.now_ns() + 10_000_000u64)
+        continue(total + Sys.audio_read(port, mut pcm, mut stamp))
+    }
+    assert captured >= 9_600u64
+    assert stamp.rate == 48_000u32
+    let now = Sys.now_ns()
+    assert stamp.pts_ns > now - 5u64 * NS_PER_SECOND && stamp.pts_ns <= now
+    Sys.audio_close(port)
+    let _ = dbg("system audio captured_samples=$captured dropped=${stamp.dropped}")
+}
+
+test "mac screencapturekit display, application and system audio capture or fail cleanly" {
     provide { Sys, MacHost } {
         if start_mac_host() {
             let displays: Vec<bobs.hostabi.BhDevice> = []
             assert MacHost.enumerate(bobs.hostabi.SRC_DISPLAY, mut displays) >= 1u64
             let desc = bobs.hostabi.BhSourceDesc { kind: bobs.hostabi.SRC_DISPLAY, flags: 0u32, w: 1280u32, h: 720u32, fps_num: 60u32, fps_den: 1u32, device: 0u64 }
             let config: Vec<u8> = []
+            assert Sys.source_open(source_desc(bobs.hostabi.SRC_APP, 0u64), config) == 0u64
+            assert Sys.audio_open(audio_desc(bobs.hostabi.AUDIO_APP_TAP, 0u64), config) == 0u64
             let source = Sys.source_open(desc, config)
             if MacHost.permission(PERMISSION_SCREEN, 0u32) == 1u32 {
                 assert source != 0u64
@@ -655,6 +792,10 @@ test "mac screencapturekit display source feeds the encoder or fails cleanly" {
                 let heads = packet_heads(4u64)
                 let bytes = zero_bytes(2_000_000u64)
                 assert Sys.packets_read(4u32, mut heads, mut bytes) == 1u64
+                let applications = device_buffer(64u64)
+                let listed = MacHost.enumerate(bobs.hostabi.SRC_APP, mut applications)
+                assert_application_capture(applications, listed)
+                assert_system_audio_capture()
                 assert Sys.source_active(source, 0u32) == 1u32
                 assert Sys.source_active(source, 1u32) == 1u32
                 let stats = bobs.hostabi.BhGfxStats { frames: 0u64, skipped: 0u64, late: 0u64, gpu_ns_p50: 0u64, gpu_ns_p99: 0u64, readback_bytes: 0u64, texture_bytes: 0u64 }
@@ -666,6 +807,7 @@ test "mac screencapturekit display source feeds the encoder or fails cleanly" {
                 Sys.clock_close(clock)
             } else {
                 assert source == 0u64
+                assert Sys.audio_open(audio_desc(bobs.hostabi.AUDIO_LOOPBACK, 0u64), config) == 0u64
                 let _ = dbg("screencapturekit skipped: screen recording permission not granted")
             }
             Sys.shutdown()
@@ -737,6 +879,309 @@ test "mac metal preview underlay presents on a standalone layer" {
             assert stats.gpu_ns_p50 > 0u64
             let _ = dbg("preview 640x360 gpu_ns_p50=${stats.gpu_ns_p50} gpu_ns_p99=${stats.gpu_ns_p99}")
             Sys.preview_close(preview)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+        }
+    }
+}
+
+extern service MacProbe {
+    fn texel(object: u64, x: u32, y: u32) -> u32 = "bh_mac_probe_texel";
+    fn effect(desc: bobs.hostabi.BhEffectDesc, code: [u8]) -> u64 = "bh_gfx_effect";
+}
+
+fn solid_image(red: u8, green: u8, blue: u8, alpha: u8, flags: u32) -> u64 needs { Sys } {
+    let pixels: Vec<u8> = Vec.with_capacity(16_384u64)
+    for _ in 0u64..4_096u64 {
+        pixels.push(red)
+        pixels.push(green)
+        pixels.push(blue)
+        pixels.push(alpha)
+    }
+    Sys.gfx_image(bobs.hostabi.BhImageDesc { w: 64u32, h: 64u32, format: 0u32, flags: flags }, pixels)
+}
+
+fn draw_to_canvas(canvas: u64, item: bobs.hostabi.BhDrawItem, uniforms: [u8]) -> u32 needs { Sys, MacProbe } {
+    let items: Vec<bobs.hostabi.BhDrawItem> = []
+    items.push(item)
+    let passes: Vec<bobs.hostabi.BhTargetPass> = []
+    passes.push(target_pass(canvas, 0u64, 0u32, 1u32, bobs.hostabi.CONVERT_NONE, 0u32))
+    let head = bobs.hostabi.BhFramePlanHead { abi: bobs.hostabi.ABI_VERSION, pass_count: 1u32, item_count: 1u32, uniform_bytes: uniforms.len().to_u32(), tick_index: 0u64, deadline_ns: 0u64 }
+    assert Sys.gfx_submit(head, passes, items, uniforms) != 0u64
+    if std.os.target() is .MacOs {
+        return MacProbe.texel(canvas, 32u32, 32u32)
+    }
+    0u32
+}
+
+fn channel_near(texel: u32, shift: u32, expected: u8) -> bool {
+    let actual = ((texel >> shift) % 256u32).to_i64()
+    let distance = actual - expected.to_i64()
+    distance >= -2i64 && distance <= 2i64
+}
+
+fn texel_near(texel: u32, red: u8, green: u8, blue: u8) -> bool {
+    channel_near(texel, 16u32, red) && channel_near(texel, 8u32, green) && channel_near(texel, 0u32, blue)
+}
+
+test "mac metal runs an emitted color correction effect and matches the cpu reference" {
+    provide { Sys, MacProbe } {
+        if start_mac_host() {
+            let compiled = bobs.fx.compile_effect(bobs.fx.EffectKind.ColorCorrection)?
+            let values = bobs.fx.EffectKind.ColorCorrection.defaults()
+            let identity = bobs.fx.EffectKind.ColorCorrection.pack_uniforms(values)?
+            values[0u64] = [0.1f32, 0.0f32, 0.0f32, 0.0f32]
+            values[2u64] = [-0.5f32, 0.0f32, 0.0f32, 0.0f32]
+            let graded = bobs.fx.EffectKind.ColorCorrection.pack_uniforms(values)?
+            let inputs: Vec<[f32; 4]> = []
+            inputs.push([200.0f32 / 255.0f32, 80.0f32 / 255.0f32, 40.0f32 / 255.0f32, 1.0f32])
+            let expected = compiled.pixel(values, inputs)?
+            let code = std.bytes.of_str(compiled.msl()?)
+            let desc = bobs.hostabi.BhEffectDesc { format: 0u32, uniform_bytes: identity.len().to_u32(), textures: 1u32, flags: 0u32, source_hash: 1u64 }
+            let effect = MacProbe.effect(desc, code)
+            assert effect != 0u64
+            assert MacProbe.effect(desc, std.bytes.of_str("not a metal shader")) == 0u64
+
+            let canvas = canvas_target(64u32, 64u32)
+            let straight = solid_image(200u8, 80u8, 40u8, 255u8, 0u32)
+            let premultiplied = solid_image(200u8, 80u8, 40u8, 255u8, 1u32)
+            for image in [straight, premultiplied] {
+                let item = draw_item(image, 1.0, 1.0, 0.0, 0.0)
+                let none: Vec<u8> = []
+                assert texel_near(draw_to_canvas(canvas, item, none), 200u8, 80u8, 40u8)
+                item.effect = effect.to_u32()
+                item.uniform_len = graded.len().to_u32()
+                assert texel_near(draw_to_canvas(canvas, item, graded), expected[0], expected[1], expected[2])
+            }
+            assert !texel_near(draw_to_canvas(canvas, draw_item(straight, 1.0, 1.0, 0.0, 0.0), identity), expected[0], expected[1], expected[2])
+
+            let translucent = solid_image(100u8, 40u8, 20u8, 128u8, 1u32)
+            let plain = draw_item(translucent, 1.0, 1.0, 0.0, 0.0)
+            let unfiltered = draw_to_canvas(canvas, plain, identity)
+            plain.effect = effect.to_u32()
+            plain.uniform_len = identity.len().to_u32()
+            let filtered = draw_to_canvas(canvas, plain, identity)
+            assert texel_near(filtered, ((unfiltered >> 16u32) % 256u32).to_u8(), ((unfiltered >> 8u32) % 256u32).to_u8(), (unfiltered % 256u32).to_u8())
+
+            plain.uniform_len = 4u32
+            assert texel_near(draw_to_canvas(canvas, plain, identity), 13u8, 10u8, 10u8)
+            Sys.gfx_release(effect)
+            Sys.gfx_release(canvas)
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac clock parks without demand and ticks normally once demand returns" {
+    provide { Sys } {
+        if start_mac_host() {
+            let clock = Sys.clock_open(60u32, 1u32)
+            let tick = empty_tick()
+            Sys.clock_wait(clock, mut tick)
+            assert Sys.clock_demand(clock, 0u32) == 1u32
+            let parked_at = Sys.now_ns()
+            Sys.clock_wait(clock, mut tick)
+            assert Sys.now_ns() - parked_at >= 190_000_000u64
+            assert tick.missed == 0u32
+            assert Sys.clock_demand(clock, 1u32) == 1u32
+            let resumed = Sys.now_ns()
+            Sys.clock_wait(clock, mut tick)
+            Sys.clock_wait(clock, mut tick)
+            assert Sys.now_ns() - resumed < 60_000_000u64
+            assert tick.missed == 0u32
+            Sys.clock_close(clock)
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac thread promotion reports success only for a time constraint thread" {
+    provide { Sys } {
+        if start_mac_host() {
+            assert Sys.thread_promote(bobs.hostabi.ROLE_MUX) == 0u32
+            assert Sys.thread_promote(bobs.hostabi.ROLE_RENDER) == 1u32
+            Sys.shutdown()
+        }
+    }
+}
+
+fn device_buffer(count: u64) -> Vec<bobs.hostabi.BhDevice> {
+    let devices: Vec<bobs.hostabi.BhDevice> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        devices.push(bobs.hostabi.BhDevice { id: 0u64, kind: 0u32, flags: 0u32, w: 0u32, h: 0u32, name: [0u8; 112], uid: [0u8; 128] })
+    }
+    devices
+}
+
+fn source_desc(kind: u32, device: u64) -> bobs.hostabi.BhSourceDesc {
+    bobs.hostabi.BhSourceDesc { kind, flags: 0u32, w: 1280u32, h: 720u32, fps_num: 30u32, fps_den: 1u32, device }
+}
+
+test "mac camera capture lists devices and streams or fails cleanly" {
+    provide { Sys, MacHost } {
+        if start_mac_host() {
+            let cameras = device_buffer(16u64)
+            let count = MacHost.enumerate(bobs.hostabi.SRC_CAMERA, mut cameras)
+            let config: Vec<u8> = []
+            assert Sys.source_open(source_desc(bobs.hostabi.SRC_CAMERA, 1u64), config) == 0u64
+            assert Sys.source_open(source_desc(bobs.hostabi.SRC_CAMERA, 0u64), std.bytes.of_str("no-such-camera")) == 0u64
+            if count > 0u64 && MacHost.permission(PERMISSION_CAMERA, 0u32) == 1u32 {
+                let source = Sys.source_open(source_desc(bobs.hostabi.SRC_CAMERA, cameras[0u64].id), config)
+                assert source != 0u64
+                let clock = Sys.clock_open(60u32, 1u32)
+                let frame = empty_frame()
+                assert wait_for_frame(clock, source, 0u64, mut frame)
+                assert frame.width == 1280u32 && frame.height == 720u32
+                Sys.source_close(source)
+                Sys.clock_close(clock)
+                let _ = dbg("camera capture devices=$count streamed seq=${frame.seq}")
+            } else {
+                let _ = dbg("camera streaming skipped: devices=$count permission missing or no device")
+            }
+            Sys.shutdown()
+        }
+    }
+}
+
+fn audio_desc(kind: u32, app: u64) -> bobs.hostabi.BhAudioDesc {
+    bobs.hostabi.BhAudioDesc { kind, rate: 48_000u32, channels: 2u32, quantum: 480u32, app }
+}
+
+fn silence(samples: u64) -> Vec<f32> {
+    let pcm: Vec<f32> = Vec.with_capacity(samples)
+    for _ in 0u64..samples {
+        pcm.push(0.0)
+    }
+    pcm
+}
+
+test "mac coreaudio render port drains monitor audio or fails cleanly" {
+    provide { Sys } {
+        if start_mac_host() {
+            let uid: Vec<u8> = []
+            let port = Sys.audio_open(audio_desc(bobs.hostabi.AUDIO_RENDER, 0u64), uid)
+            let pcm = silence(96_000u64)
+            if port != 0u64 {
+                let first = Sys.audio_write(port, pcm, 0u64)
+                assert first > 0u64 && first < 96_000u64 && first % 2u64 == 0u64
+                let clock = Sys.clock_open(100u32, 1u32)
+                pause(clock, 30u64)
+                let refilled = Sys.audio_write(port, pcm, 0u64)
+                assert refilled >= 9_600u64
+                let stamp = bobs.hostabi.BhAudioStamp { pts_ns: 0u64, frames_total: 0u64, rate: 0u32, dropped: 0u32 }
+                assert Sys.audio_read(port, mut pcm, mut stamp) == 0u64
+                Sys.audio_close(port)
+                assert Sys.audio_write(port, pcm, 0u64) == 0u64
+                Sys.clock_close(clock)
+                let _ = dbg("coreaudio render accepted=$first refilled=$refilled")
+            } else {
+                let _ = dbg("coreaudio render skipped: no output device")
+            }
+            Sys.shutdown()
+        }
+    }
+}
+
+fn collect_web(clock: u64, mut codes: Vec<u32>, mut lengths: Vec<u64>) needs { Sys } {
+    let events = event_buffer(64u64)
+    pause(clock, 1u64)
+    let count = Sys.events_poll(mut events)
+    for index in 0u64..count {
+        if events[index].kind == bobs.hostabi.EV_WEB_STATE {
+            codes.push(events[index].code)
+            lengths.push(events[index].a)
+        }
+    }
+}
+
+fn saw_messages(codes: [u32], lengths: [u64], expected: [u64]) -> bool {
+    for wanted in expected {
+        let found = loop (index: u64 = 0u64) {
+            if index == codes.len() {
+                break false
+            }
+            if codes[index] == bobs.hostabi.WEB_STATE_MESSAGE && lengths[index] == wanted {
+                break true
+            }
+            continue(index + 1u64)
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+fn wait_for_messages(clock: u64, expected: [u64]) -> bool needs { Sys } {
+    let codes: Vec<u32> = []
+    let lengths: Vec<u64> = []
+    let deadline = Sys.now_ns() + 5u64 * NS_PER_SECOND
+    loop (seen: bool = false) {
+        if seen || Sys.now_ns() > deadline {
+            break seen
+        }
+        collect_web(clock, mut codes, mut lengths)
+        continue(saw_messages(codes, lengths, expected))
+    }
+}
+
+fn web_input_at(kind: u32, x: f32, y: f32, key: u32, mods: u32, text: u32) -> bobs.hostabi.BhInput {
+    bobs.hostabi.BhInput { kind, mods, x, y, dx: 0.0, dy: 40.0, key, text_utf32: text }
+}
+
+test "mac webkit reports loading, exposes obsstudio and forwards input from a promoted thread" {
+    provide { Sys } {
+        if start_mac_host() {
+            assert Sys.thread_promote(bobs.hostabi.ROLE_RENDER) == 1u32
+            let page = "data:text/html,<html><body style='margin:0'><button id=b style='position:absolute;left:0;top:0;width:160px;height:90px'>b</button><input id=i style='position:absolute;left:0;top:100px;width:160px;height:40px'><script>const send=(c,n)=>window.webkit.messageHandlers.bloody.postMessage(c.repeat(n));b.onclick=e=>{if(e.clientX===20)send('c',11)};addEventListener('mousemove',()=>send('m',12),{once:true});addEventListener('wheel',e=>{if(e.deltaY===40)send('w',13)});addEventListener('keydown',e=>{if(e.key==='ArrowDown'&&e.shiftKey)send('k',14)});i.oninput=()=>send('i',20+i.value.length);const studio=window.obsstudio;studio.getControlLevel(level=>send('l',40+level));studio.onVisibilityChange=v=>send('v',v?51:50);studio.onActiveChange=a=>send('a',a?61:60);addEventListener('obsSourceVisibleChanged',e=>send('e',e.detail.visible?71:70));send('p',studio.pluginVersion.length)</script></body></html>"
+            let desc = bobs.hostabi.BhWebDesc { engine: bobs.hostabi.ENGINE_WEBKIT, w: 320u32, h: 180u32, fps: 30u32, flags: 0u32, reserved: 0u32 }
+            let source = Sys.web_open(desc, std.bytes.of_str(page))
+            assert source != 0u64
+            let clock = Sys.clock_open(60u32, 1u32)
+            let codes: Vec<u32> = []
+            let lengths: Vec<u64> = []
+            let deadline = Sys.now_ns() + 5u64 * NS_PER_SECOND
+            let ready_at = loop (index: u64 = 0u64) {
+                if index < codes.len() {
+                    if codes[index] == bobs.hostabi.WEB_STATE_READY {
+                        break index
+                    }
+                    continue(index + 1u64)
+                }
+                assert Sys.now_ns() < deadline
+                collect_web(clock, mut codes, mut lengths)
+                continue(index)
+            }
+            assert ready_at > 0u64
+            assert codes[0u64] == bobs.hostabi.WEB_STATE_LOADING
+            let startup: Vec<u64> = [40u64, 6u64]
+            assert saw_messages(codes, lengths, startup) || wait_for_messages(clock, startup)
+
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_MOVE, 20.0, 20.0, 0u32, 0u32, 0u32)) == 1u32
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_DOWN, 20.0, 20.0, 0u32, 0u32, 0u32)) == 1u32
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_UP, 20.0, 20.0, 0u32, 0u32, 0u32)) == 1u32
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_WHEEL, 20.0, 20.0, 0u32, 0u32, 0u32)) == 1u32
+            let clicked: Vec<u64> = [12u64, 11u64, 13u64]
+            assert wait_for_messages(clock, clicked)
+
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_DOWN, 20.0, 120.0, 0u32, 0u32, 0u32)) == 1u32
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_UP, 20.0, 120.0, 0u32, 0u32, 0u32)) == 1u32
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_CHAR, 0.0, 0.0, 0u32, 0u32, 97u32)) == 1u32
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_CHAR, 0.0, 0.0, 0u32, 0u32, 1103u32)) == 1u32
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_KEY_DOWN, 0.0, 0.0, 40u32, 1u32, 0u32)) == 1u32
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_KEY_UP, 0.0, 0.0, 40u32, 1u32, 0u32)) == 1u32
+            let typed: Vec<u64> = [21u64, 22u64, 14u64]
+            assert wait_for_messages(clock, typed)
+            assert Sys.web_input(source, web_input_at(0u32, 0.0, 0.0, 0u32, 0u32, 0u32)) == 0u32
+
+            assert Sys.source_active(source, 0u32) == 1u32
+            let hidden: Vec<u64> = [50u64, 60u64, 70u64]
+            assert wait_for_messages(clock, hidden)
+            assert Sys.source_active(source, 1u32) == 1u32
+            let shown: Vec<u64> = [51u64, 61u64, 71u64]
+            assert wait_for_messages(clock, shown)
+            Sys.source_close(source)
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_MOVE, 0.0, 0.0, 0u32, 0u32, 0u32)) == 0u32
             Sys.clock_close(clock)
             Sys.shutdown()
         }

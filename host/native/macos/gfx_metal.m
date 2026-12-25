@@ -9,6 +9,7 @@
 #define BH_MAC_SAMPLER_POINT 0u
 #define BH_MAC_LOAD_CLEAR 1u
 #define BH_MAC_SOLID_UNIFORM_BYTES 4u
+#define BH_MAC_INLINE_UNIFORM_LIMIT 4096u
 
 typedef struct BhMacItemUniforms {
     float linear[4];
@@ -22,6 +23,15 @@ typedef struct BhMacItemUniforms {
     uint32_t reserved[3];
     float color[4];
 } BhMacItemUniforms;
+
+typedef struct BhMacEffectFrame {
+    float resolution[2];
+    float time;
+    float dpr;
+    float pointer[2];
+    float seed;
+    float padding;
+} BhMacEffectFrame;
 
 typedef struct BhMacConvertUniforms {
     uint32_t full_range;
@@ -63,6 +73,15 @@ static NSString *const BH_MAC_SHADERS = @""
     "fragment float4 bh_solid(Fragment in [[stage_in]], constant Item &item [[buffer(0)]]) {\n"
     "    return float4(item.color.rgb * item.color.a, item.color.a) * item.opacity;\n"
     "}\n"
+    "fragment float4 bh_straight(Fragment in [[stage_in]], constant Item &item [[buffer(0)]], texture2d<float> source [[texture(0)]], sampler filtering [[sampler(0)]]) {\n"
+    "    float4 color = source.sample(filtering, in.uv);\n"
+    "    if (item.premultiplied != 0 && color.a > 0.0) { color.rgb = saturate(color.rgb / color.a); }\n"
+    "    return color;\n"
+    "}\n"
+    "vertex float4 bh_fullscreen(uint vertexId [[vertex_id]]) {\n"
+    "    float2 corner = float2((vertexId << 1) & 2, vertexId & 2);\n"
+    "    return float4(corner * 2.0 - 1.0, 0.0, 1.0);\n"
+    "}\n"
     "kernel void bh_rgba_to_nv12(texture2d<float> source [[texture(0)]], texture2d<float, access::write> luma [[texture(1)]], texture2d<float, access::write> chroma [[texture(2)]], constant Convert &convert [[buffer(0)]], uint2 cell [[thread_position_in_grid]]) {\n"
     "    constexpr sampler filtering(filter::linear, address::clamp_to_edge);\n"
     "    float2 lumaSize = float2(luma.get_width(), luma.get_height());\n"
@@ -90,6 +109,11 @@ static id<MTLRenderPipelineState> g_rgba_pipelines[BH_MAC_BLEND_MODES];
 static id<MTLRenderPipelineState> g_nv12_pipelines[BH_MAC_BLEND_MODES];
 static id<MTLRenderPipelineState> g_solid_pipelines[BH_MAC_BLEND_MODES];
 static id<MTLComputePipelineState> g_convert_pipeline;
+static id<MTLRenderPipelineState> g_straight_rgba_pipeline;
+static id<MTLRenderPipelineState> g_straight_nv12_pipeline;
+static id<MTLFunction> g_fullscreen_vertex;
+static NSMutableArray<BhMacTexture *> *g_scratch;
+static NSUInteger g_scratch_used;
 static id<MTLSamplerState> g_point_sampler;
 static id<MTLSamplerState> g_linear_sampler;
 static dispatch_semaphore_t g_in_flight;
@@ -109,6 +133,18 @@ static _Atomic uint64_t g_texture_bytes;
 @end
 
 @implementation BhMacPlanes
+@end
+
+@interface BhMacEffect : NSObject {
+@public
+    id<MTLRenderPipelineState> pipeline;
+    uint32_t uniformBytes;
+    BOOL needsAux;
+    MTLTextureType auxType;
+}
+@end
+
+@implementation BhMacEffect
 @end
 
 @interface BhMacEncodeJob : NSObject {
@@ -181,6 +217,15 @@ static bool bh_mac_build_pipelines(NSError **error) {
         if (g_rgba_pipelines[mode] == nil || g_nv12_pipelines[mode] == nil || g_solid_pipelines[mode] == nil) {
             return false;
         }
+    }
+    g_fullscreen_vertex = [library newFunctionWithName:@"bh_fullscreen"];
+    descriptor.colorAttachments[0].blendingEnabled = NO;
+    descriptor.fragmentFunction = [library newFunctionWithName:@"bh_straight"];
+    g_straight_rgba_pipeline = [g_device newRenderPipelineStateWithDescriptor:descriptor error:error];
+    descriptor.fragmentFunction = [library newFunctionWithName:@"bh_sample_nv12"];
+    g_straight_nv12_pipeline = [g_device newRenderPipelineStateWithDescriptor:descriptor error:error];
+    if (g_straight_rgba_pipeline == nil || g_straight_nv12_pipeline == nil) {
+        return false;
     }
     g_convert_pipeline = [g_device newComputePipelineStateWithFunction:[library newFunctionWithName:@"bh_rgba_to_nv12"]
                                                                  error:error];
@@ -264,10 +309,9 @@ static id<MTLTexture> bh_mac_new_color_texture(uint32_t width, uint32_t height, 
     return [g_device newTextureWithDescriptor:descriptor];
 }
 
-static uint64_t bh_mac_register_owned(id<MTLTexture> primary, uint32_t width, uint32_t height, BOOL premultiplied) {
+static BhMacTexture *bh_mac_owned_texture(id<MTLTexture> primary, uint32_t width, uint32_t height, BOOL premultiplied) {
     if (primary == nil) {
-        bh_common_set_error("Metal texture allocation failed");
-        return 0u;
+        return nil;
     }
     BhMacTexture *texture = [[BhMacTexture alloc] init];
     texture->primary = primary;
@@ -276,15 +320,74 @@ static uint64_t bh_mac_register_owned(id<MTLTexture> primary, uint32_t width, ui
     texture->premultiplied = premultiplied;
     texture->ownedBytes = (uint64_t)width * height * 4u;
     atomic_fetch_add_explicit(&g_texture_bytes, texture->ownedBytes, memory_order_relaxed);
+    return texture;
+}
+
+static uint64_t bh_mac_register_owned(id<MTLTexture> primary, uint32_t width, uint32_t height, BOOL premultiplied) {
+    BhMacTexture *texture = bh_mac_owned_texture(primary, width, height, premultiplied);
+    if (texture == nil) {
+        bh_common_set_error("Metal texture allocation failed");
+        return 0u;
+    }
     return bh_mac_register(texture);
 }
 
+static id<MTLLibrary> bh_mac_effect_library(NSString *source, NSError **error) {
+    MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
+    if (@available(macOS 15.0, *)) {
+        options.mathMode = MTLMathModeSafe;
+    } else {
+        options.fastMathEnabled = NO;
+    }
+    return [g_device newLibraryWithSource:source options:options error:error];
+}
+
+static void bh_mac_reflect_effect(BhMacEffect *effect, MTLRenderPipelineReflection *reflection) {
+    for (id<MTLBinding> binding in reflection.fragmentBindings) {
+        if (binding.type == MTLBindingTypeBuffer && binding.index == 1u) {
+            effect->uniformBytes = MAX(effect->uniformBytes, (uint32_t)((id<MTLBufferBinding>)binding).bufferDataSize);
+        }
+        if (binding.type == MTLBindingTypeTexture && binding.index == 1u) {
+            effect->needsAux = YES;
+            effect->auxType = ((id<MTLTextureBinding>)binding).textureType;
+        }
+    }
+}
+
 uint64_t bh_gfx_effect(const BhEffectDesc *desc, const uint8_t *code, size_t code_len) {
-    (void)desc;
-    (void)code;
-    (void)code_len;
-    bh_common_set_error("custom effects are not implemented on the macOS host");
-    return 0u;
+    @autoreleasepool {
+        if (desc == NULL || code == NULL || code_len == 0u || !bh_mac_gfx_start()) {
+            bh_common_set_error("custom effect needs a descriptor and Metal source");
+            return 0u;
+        }
+        NSString *source = [[NSString alloc] initWithBytes:code length:code_len encoding:NSUTF8StringEncoding];
+        NSError *error = nil;
+        id<MTLLibrary> library = source != nil ? bh_mac_effect_library(source, &error) : nil;
+        id<MTLFunction> fragment = [library newFunctionWithName:@"effect_fs"] ?: [library newFunctionWithName:@"shader_fs"];
+        if (fragment == nil) {
+            NSString *reason = error.localizedDescription ?: @"no effect_fs or shader_fs entry point";
+            bh_common_set_error([NSString stringWithFormat:@"Metal effect rejected: %@", reason].UTF8String);
+            return 0u;
+        }
+        MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
+        descriptor.vertexFunction = [library newFunctionWithName:@"shader_vs"] ?: g_fullscreen_vertex;
+        descriptor.fragmentFunction = fragment;
+        descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        BhMacEffect *effect = [[BhMacEffect alloc] init];
+        MTLRenderPipelineReflection *reflection = nil;
+        effect->pipeline = [g_device newRenderPipelineStateWithDescriptor:descriptor
+                                                                  options:MTLPipelineOptionBindingInfo
+                                                               reflection:&reflection
+                                                                    error:&error];
+        if (effect->pipeline == nil) {
+            bh_common_set_error([NSString stringWithFormat:@"Metal effect pipeline failed: %@",
+                                                           error.localizedDescription].UTF8String);
+            return 0u;
+        }
+        effect->uniformBytes = desc->uniform_bytes;
+        bh_mac_reflect_effect(effect, reflection);
+        return bh_mac_register(effect);
+    }
 }
 
 uint64_t bh_gfx_image(const BhImageDesc *desc, const uint8_t *pixels, size_t len) {
@@ -329,7 +432,7 @@ uint64_t bh_gfx_target(const BhTargetDesc *desc) {
 
 void bh_gfx_release(uint64_t object) {
     @autoreleasepool {
-        if (bh_mac_lookup(object, BhMacTexture.class) != nil) {
+        if (bh_mac_lookup(object, BhMacTexture.class) != nil || bh_mac_lookup(object, BhMacEffect.class) != nil) {
             bh_mac_unregister(object);
         }
     }
@@ -362,16 +465,130 @@ static bool bh_mac_apply_scissor(id<MTLRenderCommandEncoder> render, const uint3
     return true;
 }
 
+static BhMacTexture *bh_mac_scratch_texture(uint32_t width, uint32_t height) {
+    if (g_scratch == nil) {
+        g_scratch = [NSMutableArray array];
+    }
+    NSUInteger slot = g_scratch_used++;
+    if (slot < g_scratch.count && g_scratch[slot]->width == width && g_scratch[slot]->height == height) {
+        return g_scratch[slot];
+    }
+    id<MTLTexture> primary = bh_mac_new_color_texture(width, height, MTLPixelFormatBGRA8Unorm,
+                                                      MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    BhMacTexture *texture = bh_mac_owned_texture(primary, width, height, NO);
+    if (texture != nil) {
+        if (slot < g_scratch.count) {
+            g_scratch[slot] = texture;
+        } else {
+            [g_scratch addObject:texture];
+        }
+    }
+    return texture;
+}
+
+static void bh_mac_trim_scratch(NSUInteger keep) {
+    if (g_scratch.count > keep) {
+        [g_scratch removeObjectsInRange:NSMakeRange(keep, g_scratch.count - keep)];
+    }
+}
+
+void bh_mac_gfx_release_scratch(void) {
+    bh_mac_trim_scratch(0u);
+}
+
+static id<MTLRenderCommandEncoder> bh_mac_overwrite_encoder(id<MTLCommandBuffer> commands, id<MTLTexture> target) {
+    MTLRenderPassDescriptor *descriptor = [MTLRenderPassDescriptor renderPassDescriptor];
+    descriptor.colorAttachments[0].texture = target;
+    descriptor.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    descriptor.colorAttachments[0].storeAction = MTLStoreActionStore;
+    return [commands renderCommandEncoderWithDescriptor:descriptor];
+}
+
+static BhMacTexture *bh_mac_straighten(id<MTLCommandBuffer> commands, BhMacTexture *source) {
+    BhMacTexture *output = bh_mac_scratch_texture(source->width, source->height);
+    if (output == nil) {
+        return nil;
+    }
+    BhMacItemUniforms uniforms = {
+        .linear = {1.0f, 0.0f, 0.0f, 1.0f},
+        .source_size = {(float)source->width, (float)source->height},
+        .uv = {0.0f, 0.0f, 1.0f, 1.0f},
+        .target_size = {(float)source->width, (float)source->height},
+        .opacity = 1.0f,
+        .premultiplied = source->premultiplied ? 1u : 0u,
+        .flipped = source->flippedVertically ? 1u : 0u
+    };
+    id<MTLRenderCommandEncoder> render = bh_mac_overwrite_encoder(commands, output->primary);
+    [render setRenderPipelineState:source->chroma != nil ? g_straight_nv12_pipeline : g_straight_rgba_pipeline];
+    [render setFragmentTexture:source->primary atIndex:0];
+    if (source->chroma != nil) {
+        [render setFragmentTexture:source->chroma atIndex:1];
+    }
+    [render setFragmentSamplerState:source->chroma != nil ? g_linear_sampler : g_point_sampler atIndex:0];
+    [render setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:0];
+    [render setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:0];
+    [render drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [render endEncoding];
+    return output;
+}
+
+static id bh_mac_run_effect(
+    id<MTLCommandBuffer> commands,
+    const BhDrawItem *item,
+    const BhMacUniformBytes uniform_bytes,
+    NSMutableArray *held
+) {
+    if (item->effect <= BH_EFFECT_SOLID) {
+        return nil;
+    }
+    BhMacEffect *effect = bh_mac_lookup(item->effect, BhMacEffect.class);
+    if (effect == nil) {
+        return nil;
+    }
+    BhMacTexture *source = bh_mac_item_texture(item, held);
+    BhMacTexture *aux = bh_mac_lookup(item->aux_texture, BhMacTexture.class);
+    bool uniforms_fit = item->uniform_len >= effect->uniformBytes && item->uniform_len <= BH_MAC_INLINE_UNIFORM_LIMIT
+        && (uint64_t)item->uniform_off + item->uniform_len <= uniform_bytes.length;
+    bool aux_fits = !effect->needsAux || (aux != nil && aux->primary.textureType == effect->auxType);
+    if (source == nil || !uniforms_fit || !aux_fits) {
+        return NSNull.null;
+    }
+    if (source->chroma != nil || source->premultiplied || source->flippedVertically) {
+        source = bh_mac_straighten(commands, source);
+    }
+    BhMacTexture *output = source != nil ? bh_mac_scratch_texture(source->width, source->height) : nil;
+    if (output == nil) {
+        return NSNull.null;
+    }
+    BhMacEffectFrame frame = {.resolution = {(float)source->width, (float)source->height}, .dpr = 1.0f};
+    id<MTLRenderCommandEncoder> render = bh_mac_overwrite_encoder(commands, output->primary);
+    [render setRenderPipelineState:effect->pipeline];
+    [render setFragmentBytes:&frame length:sizeof(frame) atIndex:0];
+    if (item->uniform_len > 0u) {
+        [render setFragmentBytes:uniform_bytes.bytes + item->uniform_off length:item->uniform_len atIndex:1];
+    }
+    [render setFragmentTexture:source->primary atIndex:0];
+    if (effect->needsAux) {
+        [render setFragmentTexture:aux->primary atIndex:1];
+        [held addObject:aux];
+    }
+    [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [render endEncoding];
+    [held addObject:output];
+    return output;
+}
+
 static void bh_mac_draw_item(
     id<MTLRenderCommandEncoder> render,
     id<MTLTexture> target,
     const BhDrawItem *item,
     const BhMacUniformBytes uniform_bytes,
+    BhMacTexture *filtered,
     NSMutableArray *held
 ) {
     bool solid = item->effect == BH_EFFECT_SOLID
         && (uint64_t)item->uniform_off + BH_MAC_SOLID_UNIFORM_BYTES <= uniform_bytes.length;
-    BhMacTexture *texture = solid ? nil : bh_mac_item_texture(item, held);
+    BhMacTexture *texture = solid ? nil : (filtered ?: bh_mac_item_texture(item, held));
     if ((!solid && texture == nil) || !bh_mac_apply_scissor(render, item->scissor, target.width, target.height)) {
         return;
     }
@@ -414,6 +631,14 @@ static void bh_mac_render_pass(
     const BhMacUniformBytes uniform_bytes,
     NSMutableArray *held
 ) {
+    NSMutableDictionary<NSNumber *, id> *filtered = nil;
+    for (uint32_t offset = 0; offset < pass->item_count; ++offset) {
+        id result = bh_mac_run_effect(commands, &items[pass->first_item + offset], uniform_bytes, held);
+        if (result != nil) {
+            filtered = filtered ?: [NSMutableDictionary dictionary];
+            filtered[@(offset)] = result;
+        }
+    }
     MTLRenderPassDescriptor *descriptor = [MTLRenderPassDescriptor renderPassDescriptor];
     descriptor.colorAttachments[0].texture = target;
     descriptor.colorAttachments[0].loadAction = pass->load == BH_MAC_LOAD_CLEAR ? MTLLoadActionClear : MTLLoadActionLoad;
@@ -422,7 +647,10 @@ static void bh_mac_render_pass(
         MTLClearColorMake(pass->clear[0], pass->clear[1], pass->clear[2], pass->clear[3]);
     id<MTLRenderCommandEncoder> render = [commands renderCommandEncoderWithDescriptor:descriptor];
     for (uint32_t offset = 0; offset < pass->item_count; ++offset) {
-        bh_mac_draw_item(render, target, &items[pass->first_item + offset], uniform_bytes, held);
+        id result = filtered[@(offset)];
+        if (result != NSNull.null) {
+            bh_mac_draw_item(render, target, &items[pass->first_item + offset], uniform_bytes, result, held);
+        }
     }
     [render endEncoding];
 }
@@ -444,7 +672,10 @@ static BhMacTexture *bh_mac_passthrough_source(
     if (texture == nil || texture->chroma != nil || !texture->premultiplied) {
         return nil;
     }
-    bool covers = item->blend == 0u && item->opacity == 1.0f && item->scissor[2] == 0u && item->scissor[3] == 0u
+    bool unclipped = (item->scissor[2] == 0u && item->scissor[3] == 0u)
+        || (item->scissor[0] == 0u && item->scissor[1] == 0u
+            && item->scissor[2] >= encoder->width && item->scissor[3] >= encoder->height);
+    bool covers = item->blend == 0u && item->opacity == 1.0f && unclipped
         && item->uv[0] == 0.0f && item->uv[1] == 0.0f && item->uv[2] == 1.0f && item->uv[3] == 1.0f
         && item->xform[1] == 0.0f && item->xform[2] == 0.0f && item->xform[4] == 0.0f && item->xform[5] == 0.0f
         && fabsf(item->xform[0] * (float)texture->width - (float)encoder->width) < 0.5f
@@ -516,10 +747,11 @@ static BhMacEncodeJob *bh_mac_encode_pass(
     id<MTLTexture> source = direct != nil ? direct->primary : nil;
     if (source == nil) {
         if (encoder->composite == nil) {
-            encoder->composite = bh_mac_new_color_texture(encoder->width, encoder->height, MTLPixelFormatBGRA8Unorm,
-                                                          MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+            id<MTLTexture> primary = bh_mac_new_color_texture(encoder->width, encoder->height, MTLPixelFormatBGRA8Unorm,
+                                                              MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+            encoder->composite = bh_mac_owned_texture(primary, encoder->width, encoder->height, YES);
         }
-        source = encoder->composite;
+        source = encoder->composite->primary;
         bh_mac_render_pass(commands, source, pass, items, uniform_bytes, held);
     }
 
@@ -582,6 +814,7 @@ uint64_t bh_gfx_submit(
         NSMutableArray *held = [NSMutableArray array];
         NSMutableArray<BhMacEncodeJob *> *jobs = [NSMutableArray array];
         BhMacUniformBytes uniform_bytes = {.bytes = uniforms, .length = uniforms != NULL ? n_uniforms : 0u};
+        g_scratch_used = 0u;
         for (size_t index = 0; index < n_passes; ++index) {
             const BhTargetPass *pass = &passes[index];
             BhMacVideoEncoder *encoder = bh_mac_lookup(pass->target, BhMacVideoEncoder.class);
@@ -614,6 +847,7 @@ uint64_t bh_gfx_submit(
                 bh_mac_render_pass(commands, target->primary, pass, items, uniform_bytes, held);
             }
         }
+        bh_mac_trim_scratch(g_scratch_used);
         dispatch_semaphore_t in_flight = g_in_flight;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
             double seconds = completed.GPUEndTime - completed.GPUStartTime;
@@ -637,6 +871,34 @@ uint64_t bh_gfx_submit(
         }
     }
     return atomic_fetch_add_explicit(&g_frames, 1u, memory_order_relaxed) + 1u;
+}
+
+uint32_t bh_mac_probe_texel(uint64_t object, uint32_t x, uint32_t y) {
+    @autoreleasepool {
+        BhMacTexture *texture = bh_mac_lookup(object, BhMacTexture.class);
+        if (texture == nil || x >= texture->width || y >= texture->height) {
+            return 0u;
+        }
+        uint32_t texel = 0u;
+        id<MTLBuffer> staging = [g_device newBufferWithLength:sizeof(texel) options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> commands = [g_queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+        [blit copyFromTexture:texture->primary
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(x, y, 0)
+                   sourceSize:MTLSizeMake(1, 1, 1)
+                     toBuffer:staging
+            destinationOffset:0
+       destinationBytesPerRow:sizeof(texel)
+     destinationBytesPerImage:sizeof(texel)];
+        [blit endEncoding];
+        [commands commit];
+        [commands waitUntilCompleted];
+        memcpy(&texel, staging.contents, sizeof(texel));
+        bh_mac_count_readback(sizeof(texel));
+        return texel;
+    }
 }
 
 static int bh_mac_compare_samples(const void *left, const void *right) {
