@@ -12,8 +12,6 @@
 #define BH_SHADER_OPAQUE 1u
 #define BH_SHADER_PREMULTIPLIED 2u
 #define BH_SHADER_SOLID 4u
-#define BH_EFFECT_TEXTURE 1u
-#define BH_EFFECT_SOLID 2u
 
 typedef struct BhOutputView {
     ID3D11Texture2D *texture;
@@ -200,14 +198,16 @@ static bool bh_gfx_create_pipeline(void) {
         D3D11_BLEND source;
         D3D11_BLEND destination;
         D3D11_BLEND_OP operation;
+        D3D11_BLEND source_alpha;
+        D3D11_BLEND destination_alpha;
     } modes[BH_BLEND_MODES] = {
-        {D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD},
-        {D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD},
-        {D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_REV_SUBTRACT},
-        {D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_COLOR, D3D11_BLEND_OP_ADD},
-        {D3D11_BLEND_DEST_COLOR, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD},
-        {D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_MAX},
-        {D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_MIN},
+        {D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA},
+        {D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE, D3D11_BLEND_ONE},
+        {D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_REV_SUBTRACT, D3D11_BLEND_ZERO, D3D11_BLEND_ONE},
+        {D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_COLOR, D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA},
+        {D3D11_BLEND_DEST_COLOR, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA},
+        {D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_MAX, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA},
+        {D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_MIN, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA},
     };
     for (uint32_t i = 0; i < BH_BLEND_MODES && ok; ++i) {
         D3D11_BLEND_DESC blend = {0};
@@ -215,8 +215,8 @@ static bool bh_gfx_create_pipeline(void) {
         blend.RenderTarget[0].SrcBlend = modes[i].source;
         blend.RenderTarget[0].DestBlend = modes[i].destination;
         blend.RenderTarget[0].BlendOp = modes[i].operation;
-        blend.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-        blend.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        blend.RenderTarget[0].SrcBlendAlpha = modes[i].source_alpha;
+        blend.RenderTarget[0].DestBlendAlpha = modes[i].destination_alpha;
         blend.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
         blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
         ok = SUCCEEDED(ID3D11Device_CreateBlendState(g_gfx.device, &blend, &g_gfx.blend_states[i]));
@@ -863,7 +863,7 @@ static bool bh_gfx_pass_locked(const BhTargetPass *pass, const BhDrawItem *items
         const BhDrawItem *item = &items[pass->first_item + i];
         if (item->effect == BH_EFFECT_SOLID) {
             ok = bh_gfx_draw_item_locked(item, NULL, width, height, uniforms, n_uniforms);
-        } else if (item->effect == 0u || item->effect == BH_EFFECT_TEXTURE) {
+        } else if (item->effect == BH_EFFECT_DEFAULT || item->effect == BH_EFFECT_TEXTURE) {
             const BhGfxObject *source = (const BhGfxObject *)bh_handle_get(item->texture, BH_HANDLE_GFX);
             if (source != NULL && source != target && source->shader_view != NULL) {
                 ok = bh_gfx_draw_item_locked(item, source, width, height, uniforms, n_uniforms);

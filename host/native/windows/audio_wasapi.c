@@ -44,7 +44,6 @@ typedef struct BhAudioPort {
     SRWLOCK clock_lock;
     uint64_t anchor_position;
     uint64_t anchor_pts_ns;
-    _Atomic uint64_t frames_total;
     uint64_t handle;
 } BhAudioPort;
 
@@ -202,7 +201,6 @@ static void bh_audio_store(BhAudioPort *port, const float *pcm, size_t frames, u
     if (wanted > count) {
         atomic_fetch_add_explicit(&port->ring.dropped_samples, (uint64_t)(wanted - count), memory_order_relaxed);
     }
-    atomic_fetch_add_explicit(&port->frames_total, (uint64_t)frames, memory_order_relaxed);
 }
 
 static HRESULT bh_audio_drain(BhAudioPort *port, BhAudioStream *stream) {
@@ -381,7 +379,7 @@ uint64_t bh_audio_read(uint64_t port_handle, float *pcm, size_t cap_samples, BhA
             uint64_t anchor = port->anchor_pts_ns;
             ReleaseSRWLockShared(&port->clock_lock);
             stamp->pts_ns = (uint64_t)((int64_t)anchor + offset_frames * 1000000000ll / (int64_t)port->rate);
-            stamp->frames_total = atomic_load_explicit(&port->frames_total, memory_order_relaxed);
+            stamp->frames_total = (read_position + taken) / port->channels;
             stamp->rate = port->rate;
             stamp->dropped = (uint32_t)(atomic_load_explicit(&port->ring.dropped_samples, memory_order_relaxed) / port->channels);
         }

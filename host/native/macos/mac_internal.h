@@ -29,22 +29,6 @@ enum {
 };
 
 enum {
-    BH_MAC_WEB_LOAD_URL = 1,
-    BH_MAC_WEB_RELOAD = 2,
-    BH_MAC_WEB_SET_CSS = 3,
-    BH_MAC_WEB_EVAL_JS = 4,
-    BH_MAC_WEB_PROBE_ALPHA = 5
-};
-
-enum {
-    BH_MAC_WEB_EVENT_LOADED = 1,
-    BH_MAC_WEB_EVENT_FAILED = 2,
-    BH_MAC_WEB_EVENT_CRASHED = 3,
-    BH_MAC_WEB_EVENT_MESSAGE = 4,
-    BH_MAC_WEB_EVENT_ALPHA = 5
-};
-
-enum {
     BH_MAC_PERMISSION_SCREEN = 1,
     BH_MAC_PERMISSION_MICROPHONE = 2,
     BH_MAC_PERMISSION_CAMERA = 3
@@ -152,6 +136,9 @@ uint64_t bh_mac_enum_audio(uint32_t kind, BhDevice *out, size_t cap);
 bool bh_mac_capture_attach(BhMacSource *source, const BhSourceDesc *desc);
 void bh_mac_encoders_close_all(void);
 void bh_mac_audio_close_all(void);
+uint64_t bh_mac_audio_open_passive(uint32_t rate, uint32_t channels);
+void bh_mac_audio_feed_passive(uint64_t port, const float *pcm, size_t frames, uint32_t channels, uint64_t pts_ns);
+uint64_t bh_mac_web_engines_mask(void);
 void bh_mac_web_close_all(void);
 void bh_mac_preview_close_all(void);
 

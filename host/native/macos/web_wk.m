@@ -1,4 +1,5 @@
 #import <WebKit/WebKit.h>
+#include <dlfcn.h>
 #include <string.h>
 #import "mac_internal.h"
 
@@ -86,24 +87,24 @@ static NSString *bh_mac_css_script(NSString *css) {
 }
 
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
-    bh_mac_web_emit(self, BH_MAC_WEB_EVENT_MESSAGE, [message.body description]);
+    bh_mac_web_emit(self, BH_WEB_STATE_MESSAGE, [message.body description]);
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     [self attachRendererAfterPaint];
-    bh_mac_web_emit(self, BH_MAC_WEB_EVENT_LOADED, @"");
+    bh_mac_web_emit(self, BH_WEB_STATE_READY, @"");
 }
 
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    bh_mac_web_emit(self, BH_MAC_WEB_EVENT_FAILED, error.localizedDescription);
+    bh_mac_web_emit(self, BH_WEB_STATE_FAILED, error.localizedDescription);
 }
 
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    bh_mac_web_emit(self, BH_MAC_WEB_EVENT_FAILED, error.localizedDescription);
+    bh_mac_web_emit(self, BH_WEB_STATE_FAILED, error.localizedDescription);
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
-    bh_mac_web_emit(self, BH_MAC_WEB_EVENT_CRASHED, @"");
+    bh_mac_web_emit(self, BH_WEB_STATE_CRASHED, @"");
 }
 
 - (int32_t)freeSurface {
@@ -327,7 +328,7 @@ static void bh_mac_web_probe_alpha(BhMacWebView *view) {
     bh_mac_count_readback((uint64_t)view->width * view->height * 4u);
     uint64_t counts[2] = {transparent, translucent};
     if (view->host.event != NULL) {
-        view->host.event(view->host.ctx, view->view, BH_EV_WEB_STATE, BH_MAC_WEB_EVENT_ALPHA,
+        view->host.event(view->host.ctx, view->view, BH_EV_WEB_STATE, BH_WEB_STATE_ALPHA,
                          (const uint8_t *)counts, sizeof(counts));
     }
 }
@@ -343,21 +344,21 @@ static uint32_t bh_mac_engine_command(uint64_t view_id, uint32_t op, const uint8
             NSString *text = len > 0 ? [[NSString alloc] initWithBytes:arg length:len encoding:NSUTF8StringEncoding] : @"";
             accepted = 1u;
             switch (op) {
-                case BH_MAC_WEB_LOAD_URL:
+                case BH_WEB_CMD_NAVIGATE:
                     accepted = bh_mac_web_load(view, arg, len) ? 1u : 0u;
                     break;
-                case BH_MAC_WEB_RELOAD:
+                case BH_WEB_CMD_RELOAD:
                     [view->web reload];
                     break;
-                case BH_MAC_WEB_SET_CSS:
+                case BH_WEB_CMD_SET_CSS:
                     view->css = text;
                     [view installScripts];
                     [view->web evaluateJavaScript:bh_mac_css_script(text ?: @"") completionHandler:nil];
                     break;
-                case BH_MAC_WEB_EVAL_JS:
+                case BH_WEB_CMD_EVAL_JS:
                     [view->web evaluateJavaScript:text ?: @"" completionHandler:nil];
                     break;
-                case BH_MAC_WEB_PROBE_ALPHA:
+                case BH_WEB_CMD_PROBE_ALPHA:
                     bh_mac_web_probe_alpha(view);
                     break;
                 default:
@@ -424,18 +425,66 @@ uint32_t bh_web_engine_entry(const BhWebHost *host, BhWebEngine *out) {
     return 1u;
 }
 
-static BhWebEngine g_engine;
-static NSMutableDictionary<NSNumber *, NSNumber *> *g_source_views;
-static NSMutableDictionary<NSNumber *, NSNumber *> *g_view_sources;
+#define BH_MAC_WEB_ENGINE_SLOTS 4u
+#define BH_MAC_SERVO_LIBRARY @"libbloody_servo_bridge.dylib"
+
+typedef uint32_t (*BhMacWebEngineEntry)(const BhWebHost *host, BhWebEngine *out);
+
+@interface BhMacWebBinding : NSObject {
+@public
+    uint32_t engine;
+    uint64_t view;
+    uint64_t source;
+    uint64_t audioPort;
+    BOOL closing;
+}
+@end
+
+@implementation BhMacWebBinding
+@end
+
+static BhWebEngine g_engines[BH_MAC_WEB_ENGINE_SLOTS];
+static BhWebHost g_hosts[BH_MAC_WEB_ENGINE_SLOTS];
+static NSMutableDictionary<NSNumber *, BhMacWebBinding *> *g_bindings;
+
+static NSMutableDictionary<NSNumber *, BhMacWebBinding *> *bh_mac_web_bindings(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_bindings = [NSMutableDictionary dictionary];
+    });
+    return g_bindings;
+}
+
+static BhMacWebBinding *bh_mac_web_binding_for_view_locked(uint32_t engine, uint64_t view) {
+    BhMacWebBinding *opening = nil;
+    for (BhMacWebBinding *binding in g_bindings.objectEnumerator) {
+        if (binding->engine != engine) {
+            continue;
+        }
+        if (binding->view == view) {
+            return binding->closing ? nil : binding;
+        }
+        if (binding->view == 0u && !binding->closing) {
+            opening = binding;
+        }
+    }
+    return opening;
+}
+
+static uint64_t bh_mac_web_source_for_view(uint32_t engine, uint64_t view) {
+    @synchronized(bh_mac_web_bindings()) {
+        BhMacWebBinding *binding = bh_mac_web_binding_for_view_locked(engine, view);
+        return binding != nil ? binding->source : 0u;
+    }
+}
 
 static void bh_mac_web_frame(void *context, uint64_t view, const BhSurface *surface, uint64_t pts_ns) {
-    (void)context;
+    if (surface == NULL || surface->kind != BH_SURFACE_IOSURFACE) {
+        return;
+    }
     @autoreleasepool {
-        NSNumber *source_handle = nil;
-        @synchronized(g_view_sources) {
-            source_handle = g_view_sources[@(view)];
-        }
-        BhMacSource *source = source_handle != nil ? bh_mac_source_find(source_handle.unsignedLongLongValue) : nil;
+        uint64_t handle = bh_mac_web_source_for_view((uint32_t)(uintptr_t)context, view);
+        BhMacSource *source = handle != 0u ? bh_mac_source_find(handle) : nil;
         IOSurfaceRef shared = source != nil ? IOSurfaceLookup((IOSurfaceID)surface->handle) : NULL;
         if (shared == NULL) {
             return;
@@ -449,140 +498,238 @@ static void bh_mac_web_frame(void *context, uint64_t view, const BhSurface *surf
     }
 }
 
-static void bh_mac_web_event(void *context, uint64_t view, uint32_t kind, uint32_t code, const uint8_t *text, size_t len) {
-    (void)context;
-    NSNumber *source_handle = nil;
-    @synchronized(g_view_sources) {
-        source_handle = g_view_sources[@(view)];
+static void bh_mac_web_audio(void *context, uint64_t view, const float *pcm, size_t frames, uint32_t channels, uint32_t rate,
+                             uint64_t pts_ns) {
+    @autoreleasepool {
+        @synchronized(bh_mac_web_bindings()) {
+            BhMacWebBinding *binding = bh_mac_web_binding_for_view_locked((uint32_t)(uintptr_t)context, view);
+            if (binding == nil) {
+                return;
+            }
+            if (binding->audioPort == 0u) {
+                binding->audioPort = bh_mac_audio_open_passive(rate, channels);
+                if (binding->audioPort != 0u) {
+                    bh_mac_push_event(BH_EV_WEB_AUDIO_PORT, 0u, binding->source, binding->audioPort, 0u);
+                }
+            }
+            bh_mac_audio_feed_passive(binding->audioPort, pcm, frames, channels, pts_ns);
+        }
     }
-    uint64_t counts[2] = {len, 0u};
-    if (code == BH_MAC_WEB_EVENT_ALPHA && len == sizeof(counts)) {
-        memcpy(counts, text, sizeof(counts));
-    }
-    bh_mac_push_event(kind, code, source_handle.unsignedLongLongValue, counts[0], counts[1]);
 }
 
-static const BhWebHost *bh_mac_engine_host(void) {
-    static BhWebHost host;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        host = (BhWebHost){
-            .abi = BH_ABI_VERSION,
-            .frame = bh_mac_web_frame,
-            .event = bh_mac_web_event,
-            .now_ns = bh_now_ns
-        };
-    });
-    return &host;
+static void bh_mac_web_event(void *context, uint64_t view, uint32_t kind, uint32_t code, const uint8_t *text, size_t len) {
+    @autoreleasepool {
+        uint64_t source = bh_mac_web_source_for_view((uint32_t)(uintptr_t)context, view);
+        if (source == 0u) {
+            return;
+        }
+        uint64_t payload[2] = {len, 0u};
+        if (code == BH_WEB_STATE_ALPHA && text != NULL && len == sizeof(payload)) {
+            memcpy(payload, text, sizeof(payload));
+        }
+        bh_mac_push_event(kind, code, source, payload[0], payload[1]);
+    }
+}
+
+static const BhWebHost *bh_mac_web_host(uint32_t engine) {
+    BhWebHost *host = &g_hosts[engine];
+    *host = (BhWebHost){
+        .abi = BH_ABI_VERSION,
+        .ctx = (void *)(uintptr_t)engine,
+        .frame = bh_mac_web_frame,
+        .audio = bh_mac_web_audio,
+        .event = bh_mac_web_event,
+        .now_ns = bh_now_ns
+    };
+    return host;
 }
 
 static bool bh_mac_web_engine_ready(void) {
     static dispatch_once_t once;
     static bool ready = false;
     dispatch_once(&once, ^{
-        g_source_views = [NSMutableDictionary dictionary];
-        g_view_sources = [NSMutableDictionary dictionary];
-        ready = bh_web_engine_entry(bh_mac_engine_host(), &g_engine) != 0u;
+        ready = bh_web_engine_entry(bh_mac_web_host(BH_ENGINE_WEBKIT), &g_engines[BH_ENGINE_WEBKIT]) != 0u;
     });
     return ready;
 }
 
-uint32_t bh_web_engine_load(uint32_t engine, const uint8_t *library_path, size_t len) {
-    (void)library_path;
-    (void)len;
-    if (engine != BH_ENGINE_WEBKIT) {
-        bh_common_set_error("only the built-in WebKit engine is available on the macOS host");
-        return 0u;
+static NSString *bh_mac_web_library_path(const uint8_t *path, size_t len) {
+    NSString *requested = path != NULL && len > 0u
+        ? [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding]
+        : BH_MAC_SERVO_LIBRARY;
+    if (requested == nil || [requested containsString:@"/"]) {
+        return requested;
     }
-    return bh_mac_web_engine_ready() ? 1u : 0u;
+    return [NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent stringByAppendingPathComponent:requested];
 }
 
-static dispatch_source_t bh_mac_web_refresh_timer(uint64_t view, uint32_t fps) {
+static uint32_t bh_mac_web_load_servo(const uint8_t *path, size_t len) {
+    if (g_engines[BH_ENGINE_SERVO].open != NULL) {
+        return 1u;
+    }
+    NSString *resolved = bh_mac_web_library_path(path, len);
+    void *library = resolved != nil ? dlopen(resolved.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL) : NULL;
+    if (library == NULL) {
+        bh_common_set_error("cannot load the servo_bridge library");
+        return 0u;
+    }
+    BhMacWebEngineEntry entry = (BhMacWebEngineEntry)dlsym(library, "bh_web_engine_entry");
+    BhWebEngine engine = {0};
+    if (entry == NULL || entry(bh_mac_web_host(BH_ENGINE_SERVO), &engine) == 0u || engine.abi != BH_ABI_VERSION
+        || engine.engine != BH_ENGINE_SERVO || engine.open == NULL || engine.tick == NULL || engine.close == NULL) {
+        dlclose(library);
+        bh_common_set_error("servo_bridge does not implement the web engine ABI");
+        return 0u;
+    }
+    g_engines[BH_ENGINE_SERVO] = engine;
+    return 1u;
+}
+
+uint32_t bh_web_engine_load(uint32_t engine, const uint8_t *library_path, size_t len) {
+    @autoreleasepool {
+        if (engine == BH_ENGINE_WEBKIT) {
+            return bh_mac_web_engine_ready() ? 1u : 0u;
+        }
+        if (engine == BH_ENGINE_SERVO) {
+            return bh_mac_web_load_servo(library_path, len);
+        }
+        bh_common_set_error("web engine is not available on the macOS host");
+        return 0u;
+    }
+}
+
+uint64_t bh_mac_web_engines_mask(void) {
+    uint64_t mask = 1ull << BH_ENGINE_WEBKIT;
+    if (g_engines[BH_ENGINE_SERVO].open != NULL) {
+        mask |= 1ull << BH_ENGINE_SERVO;
+    }
+    return mask;
+}
+
+static dispatch_source_t bh_mac_web_refresh_timer(uint32_t engine, uint64_t view, uint32_t fps) {
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, dispatch_get_main_queue());
     uint64_t interval = BH_MAC_NS_PER_SECOND / fps;
     dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval), interval, NSEC_PER_MSEC / 2u);
     dispatch_source_set_event_handler(timer, ^{
-        g_engine.tick(view, bh_now_ns());
+        g_engines[engine].tick(view, bh_now_ns());
     });
     return timer;
 }
 
-uint64_t bh_web_open(const BhWebDesc *desc, const uint8_t *url, size_t url_len) {
-    @autoreleasepool {
-        if (desc == NULL || url == NULL || (desc->engine != 0u && desc->engine != BH_ENGINE_WEBKIT)
-            || !bh_mac_web_engine_ready()) {
-            bh_common_set_error("web source needs a URL and the WebKit engine");
-            return 0u;
+static void bh_mac_web_release_binding(BhMacWebBinding *binding) {
+    @synchronized(bh_mac_web_bindings()) {
+        binding->closing = YES;
+    }
+    if (binding->view != 0u) {
+        g_engines[binding->engine].close(binding->view);
+    }
+    @synchronized(bh_mac_web_bindings()) {
+        [g_bindings removeObjectForKey:@(binding->source)];
+    }
+    if (binding->audioPort != 0u) {
+        bh_audio_close(binding->audioPort);
+    }
+}
+
+static uint64_t bh_mac_web_open_on_main(const BhWebDesc *desc, uint32_t engine, const uint8_t *url, size_t url_len) {
+    BhMacSource *source = bh_mac_source_create(BH_SRC_WEB);
+    if (source == nil) {
+        return 0u;
+    }
+    uint64_t handle = source->handle;
+    BhMacWebBinding *binding = [[BhMacWebBinding alloc] init];
+    binding->engine = engine;
+    binding->source = handle;
+    @synchronized(bh_mac_web_bindings()) {
+        g_bindings[@(handle)] = binding;
+    }
+    uint64_t view = g_engines[engine].open(desc, url, url_len);
+    if (view == 0u) {
+        bh_mac_web_release_binding(binding);
+        bh_source_close(handle);
+        bh_common_set_error("the web engine could not open the web source");
+        return 0u;
+    }
+    @synchronized(bh_mac_web_bindings()) {
+        binding->view = view;
+    }
+    dispatch_source_t timer = bh_mac_web_refresh_timer(engine, view, desc->fps != 0u ? desc->fps : 60u);
+    __block BOOL running = YES;
+    source->activeHandler = ^(BOOL active) {
+        if (active == running) {
+            return;
         }
-        uint64_t view = g_engine.open(desc, url, url_len);
-        if (view == 0u) {
-            bh_common_set_error("WebKit could not open the web source");
-            return 0u;
+        running = active;
+        if (active) {
+            dispatch_resume(timer);
+        } else {
+            dispatch_suspend(timer);
         }
-        BhMacSource *source = bh_mac_source_create(BH_SRC_WEB);
-        if (source == nil) {
-            g_engine.close(view);
-            return 0u;
-        }
-        uint64_t handle = source->handle;
-        @synchronized(g_view_sources) {
-            g_view_sources[@(view)] = @(handle);
-            g_source_views[@(handle)] = @(view);
-        }
-        dispatch_source_t timer = bh_mac_web_refresh_timer(view, desc->fps != 0u ? desc->fps : 60u);
-        __block BOOL running = YES;
-        source->activeHandler = ^(BOOL active) {
-            if (active == running) {
-                return;
-            }
-            running = active;
-            if (active) {
-                dispatch_resume(timer);
-            } else {
-                dispatch_suspend(timer);
-            }
-        };
-        source->closeHandler = ^{
+    };
+    source->closeHandler = ^{
+        bh_mac_on_main(^{
             if (!running) {
                 dispatch_resume(timer);
             }
             dispatch_source_cancel(timer);
-            g_engine.close(view);
-            @synchronized(g_view_sources) {
-                [g_view_sources removeObjectForKey:@(view)];
-                [g_source_views removeObjectForKey:@(handle)];
-            }
+            bh_mac_web_release_binding(binding);
             bh_mac_activity_release();
-        };
-        bh_mac_activity_retain();
-        dispatch_resume(timer);
+        });
+    };
+    bh_mac_activity_retain();
+    dispatch_resume(timer);
+    return handle;
+}
+
+uint64_t bh_web_open(const BhWebDesc *desc, const uint8_t *url, size_t url_len) {
+    @autoreleasepool {
+        uint32_t engine = desc != NULL && desc->engine != 0u ? desc->engine : BH_ENGINE_WEBKIT;
+        if (desc == NULL || url == NULL || engine >= BH_MAC_WEB_ENGINE_SLOTS || !bh_mac_web_engine_ready()
+            || g_engines[engine].open == NULL) {
+            bh_common_set_error("web source needs a URL and a loaded web engine");
+            return 0u;
+        }
+        __block uint64_t handle = 0u;
+        bh_mac_on_main(^{
+            @autoreleasepool {
+                handle = bh_mac_web_open_on_main(desc, engine, url, url_len);
+            }
+        });
         return handle;
     }
 }
 
-static uint64_t bh_mac_view_for_source(uint64_t source) {
-    @synchronized(g_view_sources) {
-        return g_source_views[@(source)].unsignedLongLongValue;
+static bool bh_mac_web_view_for_source(uint64_t source, uint32_t *engine_out, uint64_t *view_out) {
+    @synchronized(bh_mac_web_bindings()) {
+        BhMacWebBinding *binding = g_bindings[@(source)];
+        if (binding == nil || binding->closing || binding->view == 0u) {
+            return false;
+        }
+        *engine_out = binding->engine;
+        *view_out = binding->view;
+        return true;
     }
 }
 
 uint32_t bh_web_command(uint64_t source, uint32_t op, const uint8_t *arg, size_t len) {
     @autoreleasepool {
-        if (!bh_mac_web_engine_ready()) {
+        uint32_t engine = 0u;
+        uint64_t view = 0u;
+        if (!bh_mac_web_view_for_source(source, &engine, &view) || g_engines[engine].command == NULL) {
             return 0u;
         }
-        uint64_t view = bh_mac_view_for_source(source);
-        return view != 0u ? g_engine.command(view, op, arg, len) : 0u;
+        return g_engines[engine].command(view, op, arg, len);
     }
 }
 
 uint32_t bh_web_input(uint64_t source, const BhInput *event) {
     @autoreleasepool {
-        if (!bh_mac_web_engine_ready() || event == NULL) {
+        uint32_t engine = 0u;
+        uint64_t view = 0u;
+        if (event == NULL || !bh_mac_web_view_for_source(source, &engine, &view) || g_engines[engine].input == NULL) {
             return 0u;
         }
-        uint64_t view = bh_mac_view_for_source(source);
-        return view != 0u ? g_engine.input(view, event) : 0u;
+        return g_engines[engine].input(view, event);
     }
 }
 
@@ -592,4 +739,13 @@ void bh_mac_web_close_all(void) {
             bh_source_close(source->handle);
         }
     }
+    if (g_engines[BH_ENGINE_SERVO].open == NULL) {
+        return;
+    }
+    bh_mac_on_main(^{
+        if (g_engines[BH_ENGINE_SERVO].shutdown != NULL) {
+            g_engines[BH_ENGINE_SERVO].shutdown();
+        }
+        memset(&g_engines[BH_ENGINE_SERVO], 0, sizeof(g_engines[BH_ENGINE_SERVO]));
+    });
 }

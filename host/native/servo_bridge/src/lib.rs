@@ -15,23 +15,27 @@ pub mod abi {
 
     pub const WEB_STATE_LOADING: u32 = 1;
     pub const WEB_STATE_READY: u32 = 2;
-    pub const WEB_STATE_CRASHED: u32 = 3;
-    pub const WEB_STATE_SUSPENDED: u32 = 4;
+    pub const WEB_STATE_FAILED: u32 = 3;
+    pub const WEB_STATE_CRASHED: u32 = 4;
+    pub const WEB_STATE_SUSPENDED: u32 = 5;
+    pub const WEB_STATE_MESSAGE: u32 = 6;
+    pub const WEB_STATE_ALPHA: u32 = 7;
 
-    pub const WEB_COMMAND_RELOAD: u32 = 1;
-    pub const WEB_COMMAND_NAVIGATE: u32 = 2;
-    pub const WEB_COMMAND_SET_CSS: u32 = 3;
-    pub const WEB_COMMAND_EVALUATE_SCRIPT: u32 = 4;
-    pub const WEB_COMMAND_SET_MUTED: u32 = 5;
-    pub const WEB_COMMAND_SET_SUSPENDED: u32 = 6;
+    pub const WEB_CMD_RELOAD: u32 = 1;
+    pub const WEB_CMD_NAVIGATE: u32 = 2;
+    pub const WEB_CMD_SET_CSS: u32 = 3;
+    pub const WEB_CMD_EVAL_JS: u32 = 4;
+    pub const WEB_CMD_SET_MUTED: u32 = 5;
+    pub const WEB_CMD_SET_SUSPENDED: u32 = 6;
+    pub const WEB_CMD_PROBE_ALPHA: u32 = 7;
 
-    pub const INPUT_POINTER_MOVE: u32 = 1;
-    pub const INPUT_POINTER_DOWN: u32 = 2;
-    pub const INPUT_POINTER_UP: u32 = 3;
-    pub const INPUT_WHEEL: u32 = 4;
-    pub const INPUT_KEY_DOWN: u32 = 5;
-    pub const INPUT_KEY_UP: u32 = 6;
-    pub const INPUT_TEXT: u32 = 7;
+    pub const WEB_INPUT_MOVE: u32 = 1;
+    pub const WEB_INPUT_DOWN: u32 = 2;
+    pub const WEB_INPUT_UP: u32 = 3;
+    pub const WEB_INPUT_WHEEL: u32 = 4;
+    pub const WEB_INPUT_KEY_DOWN: u32 = 5;
+    pub const WEB_INPUT_KEY_UP: u32 = 6;
+    pub const WEB_INPUT_CHAR: u32 = 7;
 
     pub const SURFACE_FORMAT_BGRA8: u32 = u32::from_be_bytes(*b"BGRA");
     pub const SURFACE_FLAG_PREMULTIPLIED_ALPHA: u32 = 1;
@@ -342,14 +346,12 @@ mod backend {
                 _ => None,
             };
             match op {
-                abi::WEB_COMMAND_RELOAD => Some(Self::Reload),
-                abi::WEB_COMMAND_NAVIGATE => {
-                    text().filter(|url| !url.is_empty()).map(Self::Navigate)
-                }
-                abi::WEB_COMMAND_SET_CSS => text().map(Self::SetCss),
-                abi::WEB_COMMAND_EVALUATE_SCRIPT => text().map(Self::EvaluateScript),
-                abi::WEB_COMMAND_SET_MUTED => switch().map(Self::SetMuted),
-                abi::WEB_COMMAND_SET_SUSPENDED => switch().map(Self::SetSuspended),
+                abi::WEB_CMD_RELOAD => Some(Self::Reload),
+                abi::WEB_CMD_NAVIGATE => text().filter(|url| !url.is_empty()).map(Self::Navigate),
+                abi::WEB_CMD_SET_CSS => text().map(Self::SetCss),
+                abi::WEB_CMD_EVAL_JS => text().map(Self::EvaluateScript),
+                abi::WEB_CMD_SET_MUTED => switch().map(Self::SetMuted),
+                abi::WEB_CMD_SET_SUSPENDED => switch().map(Self::SetSuspended),
                 _ => None,
             }
         }
@@ -369,13 +371,13 @@ mod backend {
     impl InputKind {
         pub fn parse(event: &BhInput) -> Option<Self> {
             match event.kind {
-                abi::INPUT_POINTER_MOVE => Some(Self::PointerMove),
-                abi::INPUT_POINTER_DOWN => Some(Self::PointerDown),
-                abi::INPUT_POINTER_UP => Some(Self::PointerUp),
-                abi::INPUT_WHEEL => Some(Self::Wheel),
-                abi::INPUT_KEY_DOWN => Some(Self::KeyDown),
-                abi::INPUT_KEY_UP => Some(Self::KeyUp),
-                abi::INPUT_TEXT => Some(Self::Text),
+                abi::WEB_INPUT_MOVE => Some(Self::PointerMove),
+                abi::WEB_INPUT_DOWN => Some(Self::PointerDown),
+                abi::WEB_INPUT_UP => Some(Self::PointerUp),
+                abi::WEB_INPUT_WHEEL => Some(Self::Wheel),
+                abi::WEB_INPUT_KEY_DOWN => Some(Self::KeyDown),
+                abi::WEB_INPUT_KEY_UP => Some(Self::KeyUp),
+                abi::WEB_INPUT_CHAR => Some(Self::Text),
                 _ => None,
             }
         }
@@ -997,6 +999,27 @@ mod layout_tests {
                 format!("BH_ENGINE_SERVO == {BH_ENGINE_SERVO}"),
                 format!("BH_SURFACE_IOSURFACE == {BH_SURFACE_IOSURFACE}"),
                 format!("BH_EV_WEB_STATE == {BH_EV_WEB_STATE}"),
+                format!("BH_WEB_STATE_LOADING == {WEB_STATE_LOADING}"),
+                format!("BH_WEB_STATE_READY == {WEB_STATE_READY}"),
+                format!("BH_WEB_STATE_FAILED == {WEB_STATE_FAILED}"),
+                format!("BH_WEB_STATE_CRASHED == {WEB_STATE_CRASHED}"),
+                format!("BH_WEB_STATE_SUSPENDED == {WEB_STATE_SUSPENDED}"),
+                format!("BH_WEB_STATE_MESSAGE == {WEB_STATE_MESSAGE}"),
+                format!("BH_WEB_STATE_ALPHA == {WEB_STATE_ALPHA}"),
+                format!("BH_WEB_CMD_RELOAD == {WEB_CMD_RELOAD}"),
+                format!("BH_WEB_CMD_NAVIGATE == {WEB_CMD_NAVIGATE}"),
+                format!("BH_WEB_CMD_SET_CSS == {WEB_CMD_SET_CSS}"),
+                format!("BH_WEB_CMD_EVAL_JS == {WEB_CMD_EVAL_JS}"),
+                format!("BH_WEB_CMD_SET_MUTED == {WEB_CMD_SET_MUTED}"),
+                format!("BH_WEB_CMD_SET_SUSPENDED == {WEB_CMD_SET_SUSPENDED}"),
+                format!("BH_WEB_CMD_PROBE_ALPHA == {WEB_CMD_PROBE_ALPHA}"),
+                format!("BH_WEB_INPUT_MOVE == {WEB_INPUT_MOVE}"),
+                format!("BH_WEB_INPUT_DOWN == {WEB_INPUT_DOWN}"),
+                format!("BH_WEB_INPUT_UP == {WEB_INPUT_UP}"),
+                format!("BH_WEB_INPUT_WHEEL == {WEB_INPUT_WHEEL}"),
+                format!("BH_WEB_INPUT_KEY_DOWN == {WEB_INPUT_KEY_DOWN}"),
+                format!("BH_WEB_INPUT_KEY_UP == {WEB_INPUT_KEY_UP}"),
+                format!("BH_WEB_INPUT_CHAR == {WEB_INPUT_CHAR}"),
             ],
         ]
         .concat();
@@ -1413,13 +1436,16 @@ mod engine_tests {
         let view = harness.open("https://one.test/", 60);
         harness.tick(view);
         assert_eq!(
-            harness.command(view, WEB_COMMAND_NAVIGATE, b"https://two.test/"),
+            harness.command(view, WEB_CMD_NAVIGATE, b"https://two.test/"),
             1
         );
         harness.tick(view);
-        assert_eq!(harness.command(view, WEB_COMMAND_RELOAD, b""), 1);
+        assert_eq!(harness.command(view, WEB_CMD_RELOAD, b""), 1);
         harness.tick(view);
-        assert_eq!(harness.state_codes(), [1, 2, 1, 2, 1, 2]);
+        assert_eq!(
+            harness.state_codes(),
+            [WEB_STATE_LOADING, WEB_STATE_READY].repeat(3)
+        );
         assert_eq!(harness.log().states[5].2, "https://two.test/");
     }
 
@@ -1428,16 +1454,16 @@ mod engine_tests {
         let harness = Harness::start();
         let view = harness.open("https://example.test/", 60);
         assert_eq!(harness.command(view, 99, b""), 0);
-        assert_eq!(harness.command(view, WEB_COMMAND_NAVIGATE, b""), 0);
-        assert_eq!(harness.command(view, WEB_COMMAND_SET_CSS, &[0xff]), 0);
-        assert_eq!(harness.command(view, WEB_COMMAND_SET_MUTED, b"yes"), 0);
-        assert_eq!(harness.command(view, WEB_COMMAND_SET_MUTED, &[2]), 0);
-        assert_eq!(harness.command(view + 1, WEB_COMMAND_RELOAD, b""), 0);
+        assert_eq!(harness.command(view, WEB_CMD_NAVIGATE, b""), 0);
+        assert_eq!(harness.command(view, WEB_CMD_SET_CSS, &[0xff]), 0);
+        assert_eq!(harness.command(view, WEB_CMD_SET_MUTED, b"yes"), 0);
+        assert_eq!(harness.command(view, WEB_CMD_SET_MUTED, &[2]), 0);
+        assert_eq!(harness.command(view + 1, WEB_CMD_RELOAD, b""), 0);
         assert_eq!(harness.input(view, 0, 0.0, 0.0), 0);
-        assert_eq!(harness.input(view + 1, INPUT_POINTER_MOVE, 0.0, 0.0), 0);
+        assert_eq!(harness.input(view + 1, WEB_INPUT_MOVE, 0.0, 0.0), 0);
         let input = harness.engine.input.expect("input");
         assert_eq!(unsafe { input(view, std::ptr::null()) }, 0);
-        for kind in INPUT_POINTER_MOVE..=INPUT_TEXT {
+        for kind in WEB_INPUT_MOVE..=WEB_INPUT_CHAR {
             assert_eq!(harness.input(view, kind, f32::NAN, -5.0), 1);
         }
     }
@@ -1449,18 +1475,15 @@ mod engine_tests {
         let view = harness.open("https://example.test/", 60);
         harness.tick(view);
         assert_eq!(
-            harness.command(view, WEB_COMMAND_SET_CSS, b"body { color: red }"),
+            harness.command(view, WEB_CMD_SET_CSS, b"body { color: red }"),
             1
         );
         harness.tick(view);
-        assert_eq!(
-            harness.command(view, WEB_COMMAND_EVALUATE_SCRIPT, b"document.title"),
-            1
-        );
+        assert_eq!(harness.command(view, WEB_CMD_EVAL_JS, b"document.title"), 1);
         harness.tick(view);
-        assert_eq!(harness.input(view, INPUT_POINTER_DOWN, 100.0, 40.0), 1);
+        assert_eq!(harness.input(view, WEB_INPUT_DOWN, 100.0, 40.0), 1);
         harness.tick(view);
-        assert_eq!(harness.input(view, INPUT_POINTER_UP, 100.0, 40.0), 1);
+        assert_eq!(harness.input(view, WEB_INPUT_UP, 100.0, 40.0), 1);
         harness.tick(view);
         let log = harness.log();
         let band_colour = |index: usize| pixel(&log.frames[index], index as u32, 0);
@@ -1477,7 +1500,7 @@ mod engine_tests {
         let mut harness = Harness::start();
         let view = harness.open(crate::deterministic::TONE_URL, 60);
         harness.tick(view);
-        assert_eq!(harness.command(view, WEB_COMMAND_SET_SUSPENDED, &[1]), 1);
+        assert_eq!(harness.command(view, WEB_CMD_SET_SUSPENDED, &[1]), 1);
         let frames_before = harness.log().frames.len();
         let audio_before = harness.log().audio.len();
         for _ in 0..3 {
@@ -1485,7 +1508,7 @@ mod engine_tests {
         }
         assert_eq!(harness.log().frames.len(), frames_before);
         assert_eq!(harness.log().audio.len(), audio_before);
-        assert_eq!(harness.command(view, WEB_COMMAND_SET_SUSPENDED, &[0]), 1);
+        assert_eq!(harness.command(view, WEB_CMD_SET_SUSPENDED, &[0]), 1);
         harness.tick(view);
         assert_eq!(harness.log().audio.len(), audio_before + 1);
         assert_eq!(
@@ -1510,10 +1533,10 @@ mod engine_tests {
             assert_eq!((source, frames, channels, rate), (view, 800, 2, 48_000));
             assert!(peak > 0.05 && peak <= 0.1);
         }
-        assert_eq!(harness.command(view, WEB_COMMAND_SET_MUTED, &[1]), 1);
+        assert_eq!(harness.command(view, WEB_CMD_SET_MUTED, &[1]), 1);
         harness.tick(view);
         assert_eq!(harness.log().audio.len(), 1);
-        assert_eq!(harness.command(view, WEB_COMMAND_SET_MUTED, &[0]), 1);
+        assert_eq!(harness.command(view, WEB_CMD_SET_MUTED, &[0]), 1);
         harness.tick(view);
         assert_eq!(harness.log().audio.len(), 2);
     }
@@ -1534,10 +1557,10 @@ mod engine_tests {
                 .count()
         };
         assert_eq!(crashes(&harness), 1);
-        assert_eq!(harness.command(view, WEB_COMMAND_SET_CSS, b""), 0);
-        assert_eq!(harness.input(view, INPUT_POINTER_MOVE, 1.0, 1.0), 0);
+        assert_eq!(harness.command(view, WEB_CMD_SET_CSS, b""), 0);
+        assert_eq!(harness.input(view, WEB_INPUT_MOVE, 1.0, 1.0), 0);
         assert_eq!(harness.tick(healthy), 1);
-        assert_eq!(harness.command(view, WEB_COMMAND_RELOAD, b""), 1);
+        assert_eq!(harness.command(view, WEB_CMD_RELOAD, b""), 1);
         assert_eq!(harness.tick(view), 1);
         assert_eq!(harness.state_codes().last(), Some(&WEB_STATE_READY));
     }
@@ -1555,7 +1578,7 @@ mod engine_tests {
         assert_eq!(harness.tick(second), 1);
         unsafe { harness.engine.shutdown.expect("shutdown")() }
         assert_eq!(harness.tick(second), 0);
-        assert_eq!(harness.command(second, WEB_COMMAND_RELOAD, b""), 0);
+        assert_eq!(harness.command(second, WEB_CMD_RELOAD, b""), 0);
         assert_eq!(
             harness.open_described(&description(60), b"https://one.test/"),
             0

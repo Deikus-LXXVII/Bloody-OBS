@@ -431,14 +431,12 @@ uint32_t bh_init(const BhInit *init) {
         bh_common_set_error("invalid BhInit or ABI mismatch");
         return 0u;
     }
-    g_rt_promoted = false;
     bh_common_reset();
     return bh_mac_gfx_start() ? 1u : 0u;
 }
 
 void bh_shutdown(void) {
     @autoreleasepool {
-        g_rt_promoted = false;
         bh_mac_web_close_all();
         bh_mac_source_close_all();
         bh_mac_audio_close_all();
@@ -463,7 +461,7 @@ uint32_t bh_caps(BhCaps *out) {
     out->os = 1u;
     out->gfx_api = 1u;
     out->encoders = (1ull << BH_BACKEND_VIDEOTOOLBOX);
-    out->engines = (1ull << BH_ENGINE_WEBKIT);
+    out->engines = bh_mac_web_engines_mask();
     out->max_texture = 16384u;
     return 1u;
 }

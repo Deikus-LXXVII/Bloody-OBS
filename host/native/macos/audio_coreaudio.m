@@ -46,22 +46,11 @@ static dispatch_semaphore_t bh_mac_audio_signal(void) {
 }
 @end
 
-static void bh_mac_audio_captured(
-    void *context,
-    AudioQueueRef queue,
-    AudioQueueBufferRef buffer,
-    const AudioTimeStamp *start,
-    UInt32 packet_count,
-    const AudioStreamPacketDescription *packets
-) {
-    (void)packets;
-    BhMacAudioPort *port = (__bridge BhMacAudioPort *)context;
-    size_t samples = buffer->mAudioDataByteSize / sizeof(float);
-    uint64_t frames = samples / port->channels;
+static void bh_mac_audio_store(BhMacAudioPort *port, const float *pcm, uint64_t frames, bool timed, uint64_t pts_ns) {
+    size_t samples = (size_t)frames * port->channels;
     uint64_t before = atomic_load_explicit(&port->capturedFrames, memory_order_relaxed);
-    if ((start->mFlags & kAudioTimeStampHostTimeValid) != 0 && packet_count > 0u) {
-        int64_t first = (int64_t)bh_mac_host_time_to_ns(start->mHostTime)
-            - (int64_t)(before * BH_MAC_NS_PER_SECOND / port->rate);
+    if (timed) {
+        int64_t first = (int64_t)pts_ns - (int64_t)(before * BH_MAC_NS_PER_SECOND / port->rate);
         atomic_store_explicit(&port->firstSampleNs, first, memory_order_release);
     }
     size_t capacity = port->ring.capacity_mask + 1u;
@@ -73,13 +62,29 @@ static void bh_mac_audio_captured(
     if (to_write < samples) {
         atomic_fetch_add_explicit(&port->ring.dropped_samples, (uint64_t)(samples - to_write), memory_order_relaxed);
     }
-    size_t written = bh_pcm_ring_write(&port->ring, (const float *)buffer->mAudioData, to_write);
+    size_t written = bh_pcm_ring_write(&port->ring, pcm, to_write);
     atomic_store_explicit(&port->capturedFrames, before + written / port->channels, memory_order_relaxed);
     if (written / port->channels < frames) {
         bh_mac_push_event(BH_EV_XRUN, 0u, port->handle, frames - written / port->channels, 0u);
     }
-    AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
     dispatch_semaphore_signal(bh_mac_audio_signal());
+}
+
+static void bh_mac_audio_captured(
+    void *context,
+    AudioQueueRef queue,
+    AudioQueueBufferRef buffer,
+    const AudioTimeStamp *start,
+    UInt32 packet_count,
+    const AudioStreamPacketDescription *packets
+) {
+    (void)packets;
+    BhMacAudioPort *port = (__bridge BhMacAudioPort *)context;
+    uint64_t frames = buffer->mAudioDataByteSize / sizeof(float) / port->channels;
+    bool timed = (start->mFlags & kAudioTimeStampHostTimeValid) != 0 && packet_count > 0u;
+    bh_mac_audio_store(port, (const float *)buffer->mAudioData, frames, timed,
+                       timed ? bh_mac_host_time_to_ns(start->mHostTime) : 0u);
+    AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
 }
 
 static size_t bh_mac_ring_capacity(uint32_t samples) {
@@ -88,6 +93,29 @@ static size_t bh_mac_ring_capacity(uint32_t samples) {
         capacity <<= 1;
     }
     return capacity;
+}
+
+uint64_t bh_mac_audio_open_passive(uint32_t rate, uint32_t channels) {
+    if (rate == 0u || rate > 384000u || channels == 0u || channels > 8u) {
+        return 0u;
+    }
+    BhMacAudioPort *port = [[BhMacAudioPort alloc] init];
+    port->rate = rate;
+    port->channels = channels;
+    if (!bh_pcm_ring_init(&port->ring, bh_mac_ring_capacity(rate * channels))) {
+        bh_common_set_error("cannot allocate the PCM ring");
+        return 0u;
+    }
+    port->handle = bh_mac_register(port);
+    return port->handle;
+}
+
+void bh_mac_audio_feed_passive(uint64_t port_handle, const float *pcm, size_t frames, uint32_t channels, uint64_t pts_ns) {
+    BhMacAudioPort *port = bh_mac_lookup(port_handle, BhMacAudioPort.class);
+    if (port == nil || port->queue != NULL || port->channels != channels || pcm == NULL || frames == 0u) {
+        return;
+    }
+    bh_mac_audio_store(port, pcm, frames, true, pts_ns);
 }
 
 uint64_t bh_audio_open(const BhAudioDesc *desc, const uint8_t *device_uid, size_t uid_len) {
@@ -169,7 +197,7 @@ uint64_t bh_audio_read(uint64_t port, float *pcm, size_t cap_samples, BhAudioSta
                 + (int64_t)(frames_before * BH_MAC_NS_PER_SECOND / capture->rate));
             stamp->frames_total = frames_before + read / capture->channels;
             stamp->rate = capture->rate;
-            stamp->dropped = (uint32_t)atomic_load_explicit(&capture->ring.dropped_samples, memory_order_relaxed);
+            stamp->dropped = (uint32_t)(atomic_load_explicit(&capture->ring.dropped_samples, memory_order_relaxed) / capture->channels);
         }
         capture->readSamples += read;
         return read;

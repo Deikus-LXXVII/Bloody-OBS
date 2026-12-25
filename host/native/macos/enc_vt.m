@@ -9,6 +9,7 @@
 #define BH_MAC_PACKET_SLOTS 1024u
 #define BH_MAC_AAC_FRAMES 1024u
 #define BH_MAC_AAC_NEEDS_INPUT 0x6d6f7265
+#define BH_MAC_CLOSE_GPU_WAIT_SECONDS 5
 
 typedef struct BhMacPacketSlot {
     BhPacket head;
@@ -217,23 +218,41 @@ uint32_t bh_packets_wait(uint32_t queue, uint64_t deadline_ns) {
     }
 }
 
-- (void)close {
+- (VTCompressionSessionRef)copyOpenSession CF_RETURNS_RETAINED {
+    @synchronized(self) {
+        return _closed || _session == NULL ? NULL : (VTCompressionSessionRef)CFRetain(_session);
+    }
+}
+
+- (void)releaseSession {
     VTCompressionSessionRef session = NULL;
     @synchronized(self) {
-        if (_closed || _session == NULL) {
-            return;
-        }
-        _closed = YES;
         session = _session;
-    }
-    dispatch_group_wait(gpuWork, DISPATCH_TIME_FOREVER);
-    @synchronized(self) {
         _session = NULL;
+    }
+    if (session == NULL) {
+        return;
     }
     VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
     VTCompressionSessionInvalidate(session);
     CFRelease(session);
     atomic_store_explicit(&_ring->closed, 1u, memory_order_release);
+}
+
+- (void)close {
+    @synchronized(self) {
+        if (_closed || _session == NULL) {
+            return;
+        }
+        _closed = YES;
+    }
+    if (dispatch_group_wait(gpuWork, dispatch_time(DISPATCH_TIME_NOW, BH_MAC_CLOSE_GPU_WAIT_SECONDS * NSEC_PER_SEC)) == 0) {
+        [self releaseSession];
+        return;
+    }
+    dispatch_group_notify(gpuWork, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [self releaseSession];
+    });
 }
 
 - (void)dealloc {
@@ -418,28 +437,35 @@ uint64_t bh_venc_target(uint64_t encoder) {
     return bh_mac_lookup(encoder, BhMacVideoEncoder.class) != nil ? encoder : 0u;
 }
 
+static uint32_t bh_mac_control_session(BhMacVideoEncoder *video, VTCompressionSessionRef session, uint32_t op, uint64_t value) {
+    switch (op) {
+        case BH_MAC_VENC_FORCE_KEYFRAME:
+            atomic_store_explicit(&video->_keyframeRequested, 1u, memory_order_release);
+            return 1u;
+        case BH_MAC_VENC_BITRATE_KBPS:
+            return bh_mac_set_number(session, kVTCompressionPropertyKey_AverageBitRate, (int64_t)value * 1000) == noErr
+                ? 1u : 0u;
+        case BH_MAC_VENC_FLUSH:
+            if (dispatch_group_wait(video->gpuWork, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0) {
+                return 0u;
+            }
+            return VTCompressionSessionCompleteFrames(session, kCMTimeInvalid) == noErr ? 1u : 0u;
+        default:
+            bh_common_set_error("unknown video encoder control");
+            return 0u;
+    }
+}
+
 uint32_t bh_venc_control(uint64_t encoder, uint32_t op, uint64_t value) {
     @autoreleasepool {
         BhMacVideoEncoder *video = bh_mac_lookup(encoder, BhMacVideoEncoder.class);
-        if (video == nil || video->_session == NULL) {
+        VTCompressionSessionRef session = [video copyOpenSession];
+        if (session == NULL) {
             return 0u;
         }
-        switch (op) {
-            case BH_MAC_VENC_FORCE_KEYFRAME:
-                atomic_store_explicit(&video->_keyframeRequested, 1u, memory_order_release);
-                return 1u;
-            case BH_MAC_VENC_BITRATE_KBPS:
-                return bh_mac_set_number(video->_session, kVTCompressionPropertyKey_AverageBitRate, (int64_t)value * 1000) == noErr
-                    ? 1u : 0u;
-            case BH_MAC_VENC_FLUSH:
-                if (dispatch_group_wait(video->gpuWork, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0) {
-                    return 0u;
-                }
-                return VTCompressionSessionCompleteFrames(video->_session, kCMTimeInvalid) == noErr ? 1u : 0u;
-            default:
-                bh_common_set_error("unknown video encoder control");
-                return 0u;
-        }
+        uint32_t accepted = bh_mac_control_session(video, session, op, value);
+        CFRelease(session);
+        return accepted;
     }
 }
 
