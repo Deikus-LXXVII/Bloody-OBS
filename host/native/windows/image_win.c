@@ -147,8 +147,8 @@ static void bh_gif_canvas_close(BhGifCanvas *canvas) {
 }
 
 static bool bh_gif_affords(const BhGifCanvas *canvas, const BhGifPlacement *placement, uint32_t frames) {
-    bool needs_scratch = canvas->before_frame != NULL || placement->disposal == BH_GIF_DISPOSE_PREVIOUS;
-    return ((uint64_t)frames + (needs_scratch ? 1u : 0u)) * canvas->bytes <= BH_ANIMATION_MAX_BYTES;
+    uint64_t overhead = 2u + (canvas->before_frame != NULL || placement->disposal == BH_GIF_DISPOSE_PREVIOUS ? 1u : 0u);
+    return ((uint64_t)frames + overhead) * canvas->bytes <= BH_ANIMATION_MAX_BYTES;
 }
 
 static HRESULT bh_gif_remember(BhGifCanvas *canvas) {

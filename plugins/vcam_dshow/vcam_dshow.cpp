@@ -208,8 +208,10 @@ bool read_active_camera(ActiveCamera &out) {
         return false;
     }
     bool live = active->magic.load(std::memory_order_acquire) == BH_VCAM_MAGIC && active->version == BH_VCAM_VERSION;
-    out = ActiveCamera{active->process.load(std::memory_order_acquire), active->width, active->height,
-                       active->generation.load(std::memory_order_acquire)};
+    uint32_t process = active->process.load(std::memory_order_acquire);
+    uint64_t generation = active->generation.load(std::memory_order_acquire);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    out = ActiveCamera{process, active->width, active->height, generation};
     std::atomic_thread_fence(std::memory_order_acquire);
     live = live && out.process != 0u && active->magic.load(std::memory_order_acquire) == BH_VCAM_MAGIC &&
            active->process.load(std::memory_order_acquire) == out.process &&
@@ -307,8 +309,9 @@ private:
         buffer_bytes_ = ring_->buffer_bytes;
         bool sound = published && ring_->format == FRAME_FORMAT_BGRA8 && width_ > 0u && height_ > 0u &&
                      width_ <= BH_VCAM_MAX_WIDTH && height_ <= BH_VCAM_MAX_HEIGHT && ring_->stride == width_ * 4u &&
-                     buffer_bytes_ == width_ * height_ * 4u && bytes >= sizeof(BhVcamRing) + 2ull * buffer_bytes_ &&
-                     still_attached();
+                     buffer_bytes_ == width_ * height_ * 4u && bytes >= sizeof(BhVcamRing) + 2ull * buffer_bytes_;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        sound = sound && still_attached();
         if (!sound) {
             detach();
         }
