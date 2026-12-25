@@ -5,6 +5,7 @@ priv const MAX_PROCESS_ID: u64 = 2_147_483_647u64
 priv const MAC_DISPLAY_ID_PREFIX: str = "display:"
 priv const MAC_WINDOW_ID_PREFIX: str = "window:"
 priv const MAC_WINDOW_NAME_SEPARATOR: str = " - "
+priv const AUDIO_ENDPOINT_BASE: u32 = 0x100u32
 priv const MAC_HIDE_CURSOR: u32 = 1u32
 priv const WINDOWS_SHOW_CURSOR: u32 = 1u32
 
@@ -80,14 +81,186 @@ priv fn obs_window_part(part: str) -> str {
     part.replace("#3A", ":").replace("#22", "#")
 }
 
+priv fn escaped_obs_part(part: str) -> str {
+    part.replace("#", "#22").replace(":", "#3A")
+}
+
+priv struct ObsWindow {
+    title: str
+    class: str
+    executable: str
+}
+
+priv fn obs_window(text: str) -> Option<ObsWindow> {
+    let parts = text.split(":")
+    if parts.len() != 3u64 {
+        return .None
+    }
+    .Some(ObsWindow { title: obs_window_part(parts[0u64]), class: obs_window_part(parts[1u64]), executable: obs_window_part(parts[2u64]) })
+}
+
+priv struct WindowOwner {
+    class: str
+    executable: str
+}
+
+priv fn window_owner(device: bobs.hostabi.BhDevice) -> WindowOwner {
+    let uid = fixed_text(device.uid)
+    match std.bytes.rfind_byte(std.bytes.of_str(uid), ':') {
+        .Some(colon) => WindowOwner { class: uid[0u64..colon].clone(), executable: uid[colon + 1u64..uid.len()].clone() }
+        .None => WindowOwner { class: uid, executable: "" }
+    }
+}
+
+priv fn same_name(left: str, right: str) -> bool {
+    !left.is_empty() && std.text.eq_ignore_ascii_case(left, right)
+}
+
+priv fn first_device(devices: Vec<bobs.hostabi.BhDevice>) -> u64 {
+    if devices.is_empty() { 0u64 } else { devices[0u64].id }
+}
+
+priv fn first_match(candidates: [u64]) -> u64 {
+    for candidate in candidates {
+        if candidate != 0u64 {
+            return candidate
+        }
+    }
+    0u64
+}
+
+priv fn largest_visible(devices: Vec<bobs.hostabi.BhDevice>) -> u64 {
+    let largest: u64 = 0u64
+    let largest_area: u64 = 0u64
+    for device in devices {
+        let area = device.w.to_u64() * device.h.to_u64()
+        if device.flags != 0u32 && area > largest_area {
+            largest = device.id
+            largest_area = area
+        }
+    }
+    largest
+}
+
+priv fn window_app(apps: Vec<bobs.hostabi.BhDevice>, window: bobs.hostabi.BhDevice) -> u64 {
+    device_with_uid(apps, window_owner(window).executable)
+}
+
+priv fn fullscreen_app(os: bobs.base.Os, apps: Vec<bobs.hostabi.BhDevice>) -> u64 needs { bobs.port.Devices } {
+    if os == bobs.base.Os.Windows {
+        return largest_visible(apps)
+    }
+    let own_process = std.os.current_pid().to_u64()
+    let windows = listed_devices(bobs.hostabi.SRC_WINDOW).filter({ window =>
+        let app = window_app(apps, window)
+        app != 0u64 && app != own_process
+    })
+    if device_with_id(windows, largest_visible(windows)) is .Some(window) { window_app(apps, window) } else { 0u64 }
+}
+
+priv fn app_among(os: bobs.base.Os, apps: Vec<bobs.hostabi.BhDevice>, app: str) -> u64 needs { bobs.port.Devices } {
+    if app == bobs.doc.ANY_FULLSCREEN_APP {
+        return fullscreen_app(os, apps)
+    }
+    let direct = first_match([device_with_uid(apps, app), device_with_name(apps, app)])
+    if direct != 0u64 {
+        return direct
+    }
+    let .Some(wanted) = obs_window(app) else {
+        return 0u64
+    }
+    let same_executable = apps.filter({ device => same_name(wanted.executable, fixed_text(device.uid)) })
+    first_match([device_with_name(same_executable, wanted.title), first_device(same_executable), device_with_name(apps, wanted.title)])
+}
+
 fn app_device(os: bobs.base.Os, app: str) -> u64 needs { bobs.port.Devices } {
     let given = process_id(app)
-    if given != 0u64 || os != bobs.base.Os.Windows {
-        return given
+    if given != 0u64 || app.is_empty() { given } else { app_among(os, listed_devices(bobs.hostabi.SRC_APP), app) }
+}
+
+priv struct AppTarget {
+    device: u64
+    config: Vec<u8>
+}
+
+fn app_target(os: bobs.base.Os, app: str) -> Option<AppTarget> needs { bobs.port.Devices } {
+    let given = process_id(app)
+    if given != 0u64 {
+        return .Some(AppTarget { device: given, config: [] })
     }
-    let devices = listed_devices(bobs.hostabi.SRC_APP)
-    let by_executable = device_with_uid(devices, app)
-    if by_executable != 0u64 { by_executable } else { device_with_name(devices, app) }
+    if os == bobs.base.Os.Windows || app == bobs.doc.ANY_FULLSCREEN_APP {
+        let found = app_device(os, app)
+        return if found == 0u64 { .None } else { .Some(AppTarget { device: found, config: [] }) }
+    }
+    let apps = listed_devices(bobs.hostabi.SRC_APP)
+    let found = app_among(os, apps, app)
+    let bundle = if device_with_id(apps, found) is .Some(device) { fixed_text(device.uid) } else { app.clone() }
+    .Some(AppTarget { device: if bundle.is_empty() { found } else { 0u64 }, config: std.bytes.of_str(bundle) })
+}
+
+pub struct ResolvedApp {
+    pub source: bobs.base.SourceId
+    pub app: str
+    pub process: u64
+}
+
+priv fn tapped_apps(doc: bobs.doc.Document) -> Vec<ResolvedApp> {
+    let tapped: Vec<ResolvedApp> = []
+    for source in doc.sources {
+        if source.kind is .AppAudio { app } {
+            tapped.push(ResolvedApp { source: source.id, app: app.clone(), process: process_id(app) })
+        }
+    }
+    tapped
+}
+
+priv fn same_tap_targets(left: Vec<ResolvedApp>, right: Vec<ResolvedApp>) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for index in 0u64..left.len() {
+        if left[index].source != right[index].source || left[index].app != right[index].app {
+            return false
+        }
+    }
+    true
+}
+
+fn follows_audio_apps(doc: bobs.doc.Document) -> bool {
+    for tapped in tapped_apps(doc) {
+        if tapped.process == 0u64 && !tapped.app.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+fn refresh_audio_apps(mut desktop: Desktop, os: bobs.base.Os, recheck: bool) -> bool needs { bobs.port.Devices } {
+    let tapped = tapped_apps(desktop.shell.doc)
+    let retargeted = !same_tap_targets(tapped, desktop.audio_apps)
+    if !retargeted && !recheck {
+        return false
+    }
+    let apps: Vec<bobs.hostabi.BhDevice> = []
+    let listed = false
+    let changed = retargeted
+    for index in 0u64..tapped.len() {
+        if tapped[index].process == 0u64 && !tapped[index].app.is_empty() {
+            if !listed {
+                apps = listed_devices(bobs.hostabi.SRC_APP)
+                listed = true
+            }
+            tapped[index].process = app_among(os, apps, tapped[index].app)
+        }
+        if !retargeted && tapped[index].process != desktop.audio_apps[index].process {
+            changed = true
+        }
+    }
+    if changed {
+        desktop.audio_apps = move tapped
+        desktop.edits += 1u64
+    }
+    changed
 }
 
 priv fn device_with_id(devices: Vec<bobs.hostabi.BhDevice>, wanted: u64) -> Option<bobs.hostabi.BhDevice> {
@@ -181,11 +354,77 @@ fn window_device(os: bobs.base.Os, window: str) -> u64 needs { bobs.port.Devices
     if by_title != 0u64 {
         return by_title
     }
-    let parts = window.split(":")
     let is_mac_id = os == bobs.base.Os.MacOs && window.len() >= MAC_WINDOW_ID_PREFIX.len() && std.text.eq_ignore_ascii_case(window[0u64..MAC_WINDOW_ID_PREFIX.len()], MAC_WINDOW_ID_PREFIX)
-    if parts.len() == 3u64 && !is_mac_id {
-        let by_obs_title = window_titled(os, devices, obs_window_part(parts[0u64]))
-        return if by_obs_title != 0u64 { by_obs_title } else { device_with_uid(devices, obs_window_part(parts[1u64])) }
+    if !is_mac_id && obs_window(window) is .Some(wanted) {
+        return obs_window_device(os, devices, wanted)
     }
     decimal_id(window, if os == bobs.base.Os.MacOs { std.u32.MAX.to_u64() } else { std.u64.MAX })
+}
+
+priv fn obs_window_device(os: bobs.base.Os, devices: Vec<bobs.hostabi.BhDevice>, wanted: ObsWindow) -> u64 {
+    let same_executable = devices.filter({ device => same_name(wanted.executable, window_owner(device).executable) })
+    let same_program_class = same_executable.filter({ device => same_name(wanted.class, window_owner(device).class) })
+    let unidentified_class = devices.filter({ device =>
+        let owner = window_owner(device)
+        same_name(wanted.class, owner.class) && (wanted.executable.is_empty() || owner.executable.is_empty())
+    })
+    first_match([
+        window_titled(os, same_executable, wanted.title),
+        window_titled(os, devices, wanted.title),
+        first_device(same_program_class),
+        first_device(same_executable),
+        first_device(unidentified_class)
+    ])
+}
+
+priv fn first_named(first: str, second: str) -> str {
+    if first.is_empty() { second.clone() } else { first.clone() }
+}
+
+priv fn display_choice(device: bobs.hostabi.BhDevice) -> bobs.shell.DeviceChoice {
+    let name = fixed_text(device.name)
+    let label = if device.w > 0u32 && device.h > 0u32 { "$name (${device.w}x${device.h})" } else { name.clone() }
+    bobs.shell.DeviceChoice { label, value: first_named(fixed_text(device.uid), first_named(name, "$MAC_DISPLAY_ID_PREFIX${device.id}")) }
+}
+
+priv fn window_choice(os: bobs.base.Os, device: bobs.hostabi.BhDevice) -> bobs.shell.DeviceChoice {
+    let name = fixed_text(device.name)
+    if os == bobs.base.Os.MacOs {
+        return bobs.shell.DeviceChoice { label: name, value: first_named(fixed_text(device.uid), name) }
+    }
+    let owner = window_owner(device)
+    let label = if owner.executable.is_empty() { name.clone() } else { "[${owner.executable}] $name" }
+    let value = if owner.class.is_empty() || owner.executable.is_empty() { name.clone() } else { "${escaped_obs_part(name)}:${escaped_obs_part(owner.class)}:${escaped_obs_part(owner.executable)}" }
+    bobs.shell.DeviceChoice { label, value }
+}
+
+priv fn app_choice(device: bobs.hostabi.BhDevice) -> bobs.shell.DeviceChoice {
+    let name = fixed_text(device.name)
+    let uid = fixed_text(device.uid)
+    let label = if uid.is_empty() { name.clone() } else { "$name ($uid)" }
+    bobs.shell.DeviceChoice { label, value: first_named(uid, name) }
+}
+
+priv fn endpoint_choice(device: bobs.hostabi.BhDevice) -> bobs.shell.DeviceChoice {
+    let name = fixed_text(device.name)
+    bobs.shell.DeviceChoice { label: name, value: first_named(fixed_text(device.uid), name) }
+}
+
+priv fn device_choices(kind: u32, choice_of: (bobs.hostabi.BhDevice) -> bobs.shell.DeviceChoice) -> Vec<bobs.shell.DeviceChoice> needs { bobs.port.Devices } {
+    let choices: Vec<bobs.shell.DeviceChoice> = []
+    for device in listed_devices(kind) {
+        choices.push(choice_of(device))
+    }
+    choices
+}
+
+fn refresh_available_devices(mut shell: bobs.shell.ShellState, os: bobs.base.Os) needs { bobs.port.Devices } {
+    shell.available_devices = bobs.shell.AvailableDevices {
+        displays: device_choices(bobs.hostabi.SRC_DISPLAY, { device => display_choice(device) })
+        windows: device_choices(bobs.hostabi.SRC_WINDOW, { device => window_choice(os, device) })
+        apps: device_choices(bobs.hostabi.SRC_APP, { device => app_choice(device) })
+        cameras: device_choices(bobs.hostabi.SRC_CAMERA, { device => endpoint_choice(device) })
+        audio_inputs: device_choices(AUDIO_ENDPOINT_BASE + bobs.hostabi.AUDIO_CAPTURE, { device => endpoint_choice(device) })
+        audio_outputs: device_choices(AUDIO_ENDPOINT_BASE + bobs.hostabi.AUDIO_RENDER, { device => endpoint_choice(device) })
+    }
 }

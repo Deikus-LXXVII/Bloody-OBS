@@ -2,15 +2,20 @@ namespace bobs.app;
 
 priv const CAPTURE_WAIT_NS: u64 = 1_000_000_000u64
 priv const NO_SIZE: u64 = 0u64
+priv const FIRST_SIZE_WAIT_MS: u64 = 250u64
+priv const RESIZE_WAIT_MS: u64 = 2_000u64
+const MAX_MEASURED_SOURCES: u64 = 128u64
 
 pub struct CaptureDesk {
     target: Atomic<u64>
     watched_source: Atomic<u64>
     watched_size: Atomic<u64>
+    measured_handles: Vec<Atomic<u64>>
+    measured_sizes: Vec<Atomic<u64>>
 }
 
 pub fn CaptureDesk.open() -> Shared<CaptureDesk> {
-    Shared.new(CaptureDesk { target: Atomic.new(0u64), watched_source: Atomic.new(0u64), watched_size: Atomic.new(NO_SIZE) })
+    Shared.new(CaptureDesk { target: Atomic.new(0u64), watched_source: Atomic.new(0u64), watched_size: Atomic.new(NO_SIZE), measured_handles: std.Vec.zeroed_atomic_u64(MAX_MEASURED_SOURCES), measured_sizes: std.Vec.zeroed_atomic_u64(MAX_MEASURED_SOURCES) })
 }
 
 priv fn aim(desk: Shared<CaptureDesk>, target: u64) {
@@ -40,6 +45,102 @@ priv fn watched_size(desk: Shared<CaptureDesk>) -> u64 {
     desk.with() { state => state.watched_size.load(.Acquire) }
 }
 
+priv fn packed_size(frame: bobs.hostabi.BhSourceFrame) -> u64 {
+    if frame.width == 0u32 || frame.height == 0u32 { NO_SIZE } else { (frame.width.to_u64() << 32u64) | frame.height.to_u64() }
+}
+
+priv fn unpacked_size(packed: u64) -> ShotSize {
+    ShotSize { width: (packed >> 32u64).to_u32(), height: (packed & 0xffff_ffffu64).to_u32() }
+}
+
+priv fn table_entry(slot: Atomic<u64>) -> u64 {
+    slot.load(.SeqCst)
+}
+
+priv fn set_table_entry(slot: Atomic<u64>, value: u64) {
+    slot.store(value, .SeqCst)
+}
+
+priv fn note_frame_sizes(desk: Shared<CaptureDesk>, frames: [bobs.hostabi.BhSourceFrame]) {
+    desk.with() { state =>
+        for index in 0u64..std.num.min(frames.len(), MAX_MEASURED_SOURCES) {
+            let size = packed_size(frames[index])
+            if table_entry(state.measured_handles[index]) == frames[index].source && table_entry(state.measured_sizes[index]) == size {
+                continue
+            }
+            set_table_entry(state.measured_handles[index], 0u64)
+            set_table_entry(state.measured_sizes[index], size)
+            set_table_entry(state.measured_handles[index], frames[index].source)
+        }
+    }
+}
+
+fn live_size(desk: Shared<CaptureDesk>, handle: u64) -> Option<ShotSize> {
+    let packed = desk.with() { state =>
+        let found = NO_SIZE
+        for index in 0u64..MAX_MEASURED_SOURCES {
+            if table_entry(state.measured_handles[index]) != handle {
+                continue
+            }
+            let size = table_entry(state.measured_sizes[index])
+            if table_entry(state.measured_handles[index]) == handle {
+                found = size
+                break
+            }
+        }
+        found
+    }
+    if handle == 0u64 || packed == NO_SIZE { .None } else { .Some(unpacked_size(packed)) }
+}
+
+priv fn measure_item(mut doc: bobs.doc.Document, index: u64, size: ShotSize) -> bool {
+    let width = size.width.to_f32()
+    let height = size.height.to_f32()
+    if doc.items[index].source_w == width && doc.items[index].source_h == height {
+        return false
+    }
+    if !(doc.items[index].source_w > 0.0f32) {
+        doc.items[index].transform = doc.items[index].transform.with_fractional_crop(doc.items[index].crop, width, height)
+    }
+    doc.items[index].source_w = width
+    doc.items[index].source_h = height
+    if doc.items[index].follows_source_size() {
+        let transform = doc.items[index].transform
+        doc.items[index].crop = transform.to_crop(width, height)
+        doc.items[index].xform = bobs.compose.affine_compose(doc.parent_frame(doc.items[index].parent_group), transform.to_affine(width, height))
+    }
+    true
+}
+
+fn size_watch_ms(set: SourceSet, desk: Shared<CaptureDesk>) -> Option<u64> {
+    let watched = Option<u64>.None
+    for live in set.open {
+        if live.handle.raw == 0u64 || !live.active {
+            continue
+        }
+        if live_size(desk, live.handle.raw).is_none() {
+            return .Some(FIRST_SIZE_WAIT_MS)
+        }
+        watched = .Some(RESIZE_WAIT_MS)
+    }
+    watched
+}
+
+fn sync_live_sizes(set: SourceSet, desk: Shared<CaptureDesk>, mut doc: bobs.doc.Document) -> bool {
+    let changed = false
+    for live in set.open {
+        let .Some(size) = live_size(desk, live.handle.raw) else {
+            continue
+        }
+        for index in 0u64..doc.items.len() {
+            if doc.items[index].source == live.source && measure_item(mut doc, index, size) {
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
 pub layer bobs.port.Gfx.TransparentCapture(move desk: Shared<CaptureDesk>): bobs.port.Gfx needs { bobs.port.Gfx } {
     fn submit(head: bobs.hostabi.BhFramePlanHead, passes: [bobs.hostabi.BhTargetPass], items: [bobs.hostabi.BhDrawItem], uniforms: [u8]) -> bobs.port.Fence fails { bobs.port.HostError } {
         let target = aimed_target(desk)
@@ -62,11 +163,12 @@ pub layer bobs.port.Gfx.TransparentCapture(move desk: Shared<CaptureDesk>): bobs
 pub layer bobs.port.Sources.MeasuredCapture(move desk: Shared<CaptureDesk>): bobs.port.Sources needs { bobs.port.Sources } {
     fn latch(mut frames: [bobs.hostabi.BhSourceFrame]) -> u64 {
         let latched = std.num.min(bobs.port.Sources.latch(mut frames), frames.len())
+        note_frame_sizes(desk, frames[0u64..latched])
         let watched = watched_source(desk)
         if watched != 0u64 {
             for index in 0u64..latched {
-                if frames[index].source == watched && frames[index].width > 0u32 && frames[index].height > 0u32 {
-                    note_size(desk, (frames[index].width.to_u64() << 32u64) | frames[index].height.to_u64())
+                if frames[index].source == watched && packed_size(frames[index]) != NO_SIZE {
+                    note_size(desk, packed_size(frames[index]))
                 }
             }
         }
@@ -295,7 +397,7 @@ pub fn wait_for_source(desk: Shared<CaptureDesk>, control_loop: bobs.engine.Loop
         std.sys.Clock.sleep(std.time.millis(1i64))
     }
     watch(desk, 0u64)
-    if size == NO_SIZE { .None } else { .Some(ShotSize { width: (size >> 32u64).to_u32(), height: (size & 0xffff_ffffu64).to_u32() }) }
+    if size == NO_SIZE { .None } else { .Some(unpacked_size(size)) }
 }
 
 priv fn shown_scene(doc: bobs.doc.Document, source: bobs.base.SourceId) -> Option<bobs.base.SceneId> {
