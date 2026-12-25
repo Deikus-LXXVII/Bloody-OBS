@@ -24,6 +24,10 @@ priv fn streaming_profile() -> Profile {
     p.record = RecordSettings { format: .Mkv, path: "/tmp/rec \"x\"", bitrate_kbps: 40000u32, encoder: .HevcHw, rate_control: .Cqp, tracks: 5u8 }
     p.stream = StreamSettings { service: "twitch", server: "rtmp://live.example/app", key_ref: "keychain:bobs/twitch", bitrate_kbps: 8000u32, encoder: .X264, rate_control: .Vbr, auto_reconnect: false }
     p.replay_seconds = 120u32
+    p.record.hls = true
+    p.stream_delay_enabled = true
+    p.stream_delay_seconds = 45u32
+    p.audio_channels = 6u32
     p.hotkeys.push(HotkeyEntry { action: "record.toggle", key: "cmd+shift+r" })
     p.devices.mic_1 = .Some("uid-mic")
     p
@@ -36,12 +40,14 @@ test "a profile round-trips through JSON byte for byte" {
     assert loaded.to_json() == text
     assert loaded.rate() == bobs.base.Rational { num: 60000u32, den: 1001u32 }
     assert loaded.record.encoder == EncoderChoice.HevcHw && loaded.hotkeys[0].key == "cmd+shift+r"
+    assert loaded.record.hls && loaded.stream_delay_enabled && loaded.stream_delay_seconds == 45u32 && loaded.audio_channels == 6u32
 }
 
 test "missing profile fields take their defaults" {
     let p = Profile.from_json("{\"version\":1,\"profile\":{\"name\":\"Bare\"}}")?
     assert p.base_w == 1920u32 && p.sample_rate == SAMPLE_RATE_48K && p.replay_seconds == DEFAULT_REPLAY_SECONDS
     assert p.record.format == RecordFormat.HybridMp4 && p.stream.auto_reconnect && p.hotkeys.is_empty()
+    assert !p.record.hls && !p.stream_delay_enabled && p.stream_delay_seconds == 20u32 && p.audio_channels == 2u32
 }
 
 test "damaged profiles are refused" {
@@ -51,6 +57,7 @@ test "damaged profiles are refused" {
     assert profile_fails(text.replace("\"name\":\"Streaming\"", "\"name\":\"\""))
     assert profile_fails(text.replace("\"sample_rate\":44100", "\"sample_rate\":96000"))
     assert profile_fails(text.replace("\"output_w\":1280", "\"output_w\":0"))
+    assert profile_fails(text.replace("\"audio_channels\":6", "\"audio_channels\":3"))
 }
 
 test "global audio devices persist with the scene collection" {
@@ -61,6 +68,65 @@ test "global audio devices persist with the scene collection" {
     assert loaded.devices.desktop_1 is .Some(desktop) && desktop == "default"
     assert loaded.devices.mic_4 is .Some(mic) && mic == "uid-4"
     assert loaded.devices.mic_1 is .None
+}
+
+test "text, media and strip options round trip through JSON" {
+    let d = fresh()
+    let title = add_source(mut d, "Title", SourceKind.Text { text: "Live", font: "Inter", size_pt: 30.0f32, rgba: 1u32, outline: true, outline_px: 4.5f32, outline_rgba: 0x9b2c3fffu32, shadow: true, from_file: true, file_path: "/tmp/title.txt", chat_log: true, chat_lines: 12u32 })?
+    let clip = add_source(mut d, "Clip", SourceKind.Media { path: "/a.mp4", looping: false, speed_pct: 150u32, restart_on_activate: false, close_when_inactive: true })?
+    let _ = d.apply(Cmd.SetAudioPushToTalk { source: clip, enabled: true })?
+    let _ = d.apply(Cmd.SetAudioPushToMute { source: clip, enabled: true })?
+    let _ = d.apply(Cmd.SetAudioPttDelay { source: clip, delay_ms: 250u32 })?
+    let _ = d.apply(Cmd.SetAudioLoudness { source: clip, enabled: true })?
+    let loaded = Document.from_json(d.to_json())?
+    assert loaded.to_json() == d.to_json()
+    assert loaded.sources[loaded.source_index(title) ?? 9u64].kind is .Text { outline: true, outline_px, outline_rgba, shadow: true, from_file: true, file_path, chat_log: true, chat_lines, .. } && outline_px == 4.5f32 && outline_rgba == 0x9b2c3fffu32 && file_path == "/tmp/title.txt" && chat_lines == 12u32
+    assert loaded.sources[loaded.source_index(clip) ?? 9u64].kind is .Media { speed_pct, restart_on_activate: false, close_when_inactive: true, .. } && speed_pct == 150u32
+    let strip = loaded.audio_strips[0u64]
+    assert strip.push_to_talk && strip.push_to_mute && strip.ptt_delay_ms == 250u32 && strip.loudness_enabled
+}
+
+test "collections written without text, media and strip options take the defaults" {
+    let text = "{\"version\":1,\"canvas_w\":1920,\"canvas_h\":1080,\"rate_num\":60,\"rate_den\":1,\"next_id\":5,\"program_scene\":1,\"preview_scene\":null,\"transition\":\"Cut\",\"transition_ns\":0,\"scenes\":[{\"id\":1,\"name\":\"Scene\"}],\"sources\":[{\"id\":2,\"name\":\"T\",\"kind\":{\"Text\":{\"text\":\"a\",\"font\":\"f\",\"size_pt\":10.0,\"rgba\":1}}},{\"id\":3,\"name\":\"M\",\"kind\":{\"Media\":{\"path\":\"/m\",\"looping\":true}}}],\"items\":[],\"filters\":[],\"audio_strips\":[{\"source\":3,\"gain_db\":0.0,\"muted\":false,\"tracks\":1,\"sync_ns\":0}],\"outputs\":[]}"
+    let loaded = Document.from_json(text)?
+    assert loaded.sources[0u64].kind is .Text { outline: false, outline_px, outline_rgba, shadow: false, from_file: false, file_path, chat_log: false, chat_lines, .. } && outline_px == 2.0f32 && outline_rgba == 0x000000ffu32 && file_path == "" && chat_lines == 6u32
+    assert loaded.sources[1u64].kind is .Media { speed_pct, restart_on_activate: true, close_when_inactive: false, .. } && speed_pct == 100u32
+    let strip = loaded.audio_strips[0u64]
+    assert !strip.push_to_talk && !strip.push_to_mute && strip.ptt_delay_ms == 0u32 && !strip.loudness_enabled
+}
+
+test "push to talk and loudness commands undo, redo and need an audio strip" {
+    let d = fresh()
+    let mic = add_source(mut d, "Mic", SourceKind.AudioInput { device: "default" })?
+    let paint = add_source(mut d, "Paint", SourceKind.Color { rgba: 1u32 })?
+    let _ = d.apply(Cmd.SetAudioPushToTalk { source: mic, enabled: true })?
+    let _ = d.apply(Cmd.SetAudioPushToMute { source: mic, enabled: true })?
+    let _ = d.apply(Cmd.SetAudioPttDelay { source: mic, delay_ms: 500u32 })?
+    let _ = d.apply(Cmd.SetAudioLoudness { source: mic, enabled: true })?
+    let _ = d.apply(Cmd.Undo)?
+    assert !d.audio_strips[0u64].loudness_enabled && d.audio_strips[0u64].ptt_delay_ms == 500u32
+    let _ = d.apply(Cmd.Undo)?
+    let _ = d.apply(Cmd.Undo)?
+    let _ = d.apply(Cmd.Undo)?
+    assert !d.audio_strips[0u64].push_to_talk && !d.audio_strips[0u64].push_to_mute && d.audio_strips[0u64].ptt_delay_ms == 0u32
+    for _ in 0u64..4u64 {
+        let _ = d.apply(Cmd.Redo)?
+    }
+    let strip = d.audio_strips[0u64]
+    assert strip.push_to_talk && strip.push_to_mute && strip.ptt_delay_ms == 500u32 && strip.loudness_enabled
+    assert rejects(mut d, Cmd.SetAudioPushToTalk { source: paint, enabled: true })
+    assert rejects(mut d, Cmd.SetAudioPushToMute { source: paint, enabled: true })
+    assert rejects(mut d, Cmd.SetAudioPttDelay { source: paint, delay_ms: 1u32 })
+    assert rejects(mut d, Cmd.SetAudioLoudness { source: paint, enabled: true })
+}
+
+test "out of range text and media options are refused" {
+    let d = fresh()
+    assert rejects(mut d, Cmd.AddSource { name: "A", kind: SourceKind.Text { text: "", font: "", size_pt: 1.0f32, rgba: 0u32, outline_px: -1.0f32 } })
+    assert rejects(mut d, Cmd.AddSource { name: "B", kind: SourceKind.Text { text: "", font: "", size_pt: 1.0f32, rgba: 0u32, chat_lines: 0u32 } })
+    assert rejects(mut d, Cmd.AddSource { name: "C", kind: SourceKind.Text { text: "", font: "", size_pt: 1.0f32, rgba: 0u32, chat_lines: MAX_CHAT_LINES + 1u32 } })
+    assert rejects(mut d, Cmd.AddSource { name: "D", kind: SourceKind.Media { path: "", looping: false, speed_pct: 0u32 } })
+    assert rejects(mut d, Cmd.AddSource { name: "E", kind: SourceKind.Media { path: "", looping: false, speed_pct: MAX_MEDIA_SPEED_PCT + 1u32 } })
 }
 
 test "a collection written before transforms and groups still loads" {
