@@ -133,7 +133,78 @@ priv fn remux_notice(input: str, output: str) -> str needs { std.sys.Fs } {
     }
 }
 
-fn drain_intents(mut desktop: Desktop, mut store: SettingsStore, rules: HostRules, stamp: i64, pages: Vec<LivePage>, run_output: (mut Desktop, OutputRequest) -> Result<OutputDone, OutputError>, take_shot: (mut Desktop, ShotRequest) -> Result<Vec<u8>, ShotError>) -> bool needs { bobs.port.Devices, bobs.port.Web, std.sys.Fs } {
+priv const REMUX_QUEUE: u64 = 16u64
+
+struct RemuxJob {
+    input: str
+    output: str
+}
+
+struct RemuxLink {
+    jobs: std.sync.Channel<RemuxJob>
+    notices: std.sync.Channel<str>
+    unfinished: Atomic<u64>
+}
+
+fn RemuxLink.new() -> RemuxLink {
+    RemuxLink { jobs: std.sync.Channel.new(REMUX_QUEUE), notices: std.sync.Channel.new(REMUX_QUEUE), unfinished: Atomic.new(0u64) }
+}
+
+fn RemuxLink.is_busy(link: RemuxLink) -> bool {
+    link.unfinished.load(.Acquire) > 0u64
+}
+
+fn RemuxLink.start(link: RemuxLink, input: str, output: str) -> str {
+    if link.unfinished.load(.Acquire) >= REMUX_QUEUE {
+        return "Too many files are waiting to be remuxed"
+    }
+    let sent = link.jobs.try_send(RemuxJob { input: input.clone(), output: output.clone() })
+    if sent is .Err(_) {
+        return "The remux could not be started"
+    }
+    let _ = link.unfinished.fetch_add(1u64, .AcqRel)
+    "Remuxing $input"
+}
+
+fn RemuxLink.take_notice(link: RemuxLink) -> Option<str> {
+    match link.notices.try_recv() {
+        .Ok(notice) => {
+            let _ = link.unfinished.fetch_sub(1u64, .AcqRel)
+            .Some(notice)
+        }
+        .Err(_) => .None
+    }
+}
+
+fn RemuxLink.stop_accepting(link: RemuxLink) {
+    std.sync.Channel.close(link.jobs)
+}
+
+fn RemuxLink.close(move link: RemuxLink) {
+    let RemuxLink { jobs, notices, .. } = link
+    jobs.release()
+    notices.release()
+}
+
+fn remux_worker(link: RemuxLink) needs { std.sys.Fs } {
+    loop {
+        let job = link.jobs.recv() catch {
+            std.sync.ChannelClosed { .. } => return
+        }
+        let _ = link.notices.try_send(remux_notice(job.input, job.output))
+    }
+}
+
+fn show_finished_remux(link: RemuxLink, mut shell: bobs.shell.ShellState) -> bool {
+    let shown = false
+    while link.take_notice() is .Some(notice) {
+        shell.status_notice = notice
+        shown = true
+    }
+    shown
+}
+
+fn drain_intents(mut desktop: Desktop, mut store: SettingsStore, rules: HostRules, stamp: i64, pages: Vec<LivePage>, run_output: (mut Desktop, OutputRequest) -> Result<OutputDone, OutputError>, take_shot: (mut Desktop, ShotRequest) -> Result<Vec<u8>, ShotError>, start_remux: (str, str) -> str) -> bool needs { bobs.port.Devices, bobs.port.Web, std.sys.Fs } {
     let intents = desktop.shell.take_intents()
     for intent in intents {
         let notice = if output_intent(intent) is .Some(request) {
@@ -154,7 +225,7 @@ fn drain_intents(mut desktop: Desktop, mut store: SettingsStore, rules: HostRule
         } else if intent is .ReloadSource { source } {
             reload_page(pages, source)
         } else if intent is .RemuxFile { input, output } {
-            remux_notice(input, output)
+            start_remux(input, output)
         } else {
             match try change_shelf(mut desktop.shell, mut store, intent) {
                 .Ok(said) => said
