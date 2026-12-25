@@ -853,7 +853,7 @@ test "a zero sized canvas is never planned and a zero sized view draws no solid"
     for width in widths {
         let view = Viewport { place: bobs.base.Affine.identity(), target_w: width, target_h: 540u32 - 540u32 * (width / 960u32), scissor: [0u32, 0u32, width, 540u32] }
         let pass = open_pass(plan, 30u64, 0u64, bobs.hostabi.CONVERT_NONE, bobs.hostabi.PASS_PRESENT, CANVAS_CLEAR)
-        append_item_draw(snap, frames, solid, view, mut pass, mut plan)
+        append_item_draw(snap, frames, solid, .None, view, mut pass, mut plan)
     }
     assert plan.items.is_empty()
 }
@@ -1109,4 +1109,230 @@ test "packing every filter and resolving bound handles allocates nothing once wa
     let rendered = replan(snap, mut frames, 1u64, 100u64, mut state, mut plan)
     assert std.perf.heap_allocs() - before == 0u64
     assert rendered == 100u64
+}
+
+priv struct Animated {
+    stage: Stage
+    snap: SceneSnapshot
+    state: PlannerState
+    plan: FramePlan
+    frames: Vec<bobs.hostabi.BhSourceFrame>
+}
+
+priv fn spec(kind: bobs.doc.TransitionKind, dur_ns: u64) -> Option<bobs.doc.TransitionSpec> {
+    .Some(bobs.doc.TransitionSpec { kind, dur_ns })
+}
+
+priv fn animated(show: Option<bobs.doc.TransitionSpec>, hide: Option<bobs.doc.TransitionSpec>) -> Animated fails { bobs.doc.Rejected } {
+    let stage = stage()?
+    let _ = apply(mut stage.doc, bobs.doc.Cmd.SetItemTransitions { item: stage.screen_item, show, hide })?
+    let snap = snapshot_of(stage)
+    Animated { stage, snap, state: planner(), plan: empty_plan(), frames: screen_frames() }
+}
+
+priv fn planned_at(mut scene: Animated, index: u64, now_ns: u64) -> PlanOutcome {
+    plan_frame(scene.snap, scene.frames, tick_at(index, now_ns), mut scene.state, mut scene.plan)
+}
+
+priv fn set_screen_visible(mut scene: Animated, visible: bool) fails { bobs.doc.Rejected } {
+    let _ = apply(mut scene.stage.doc, bobs.doc.Cmd.SetItemVisible { item: scene.stage.screen_item, visible })?
+    refresh(mut scene.snap, scene.stage)
+}
+
+priv fn canvas_items(scene: Animated) -> u32 {
+    scene.plan.passes[0u64].item_count
+}
+
+priv fn drawn(scene: Animated) -> bobs.hostabi.BhDrawItem {
+    item_in_pass(scene.plan, 0u64, 0u64)
+}
+
+test "a hide transition keeps drawing the item, fades it out and then settles" {
+    let scene = animated(.None, spec(bobs.doc.TransitionKind.Fade, 1000u64))?
+    assert planned_at(mut scene, 0u64, 0u64) == PlanOutcome.Render
+    assert canvas_items(scene) == 1u32 && drawn(scene).opacity == 1.0f32
+    assert planned_at(mut scene, 1u64, 16u64) == PlanOutcome.SkipUnchanged
+    set_screen_visible(mut scene, false)?
+    assert planned_at(mut scene, 2u64, 5000u64) == PlanOutcome.Render
+    assert canvas_items(scene) == 1u32 && drawn(scene).opacity == 1.0f32
+    assert planned_at(mut scene, 3u64, 5750u64) == PlanOutcome.Render
+    assert canvas_items(scene) == 1u32 && drawn(scene).opacity == 0.25f32 && drawn(scene).texture == 1100u64
+    assert planned_at(mut scene, 4u64, 6000u64) == PlanOutcome.Render
+    assert canvas_items(scene) == 0u32
+    assert planned_at(mut scene, 5u64, 6016u64) == PlanOutcome.SkipUnchanged
+}
+
+test "a show transition fades the item in from nothing" {
+    let scene = animated(spec(bobs.doc.TransitionKind.Fade, 1000u64), .None)?
+    set_screen_visible(mut scene, false)?
+    let _ = planned_at(mut scene, 0u64, 0u64)
+    assert canvas_items(scene) == 0u32
+    set_screen_visible(mut scene, true)?
+    let _ = planned_at(mut scene, 1u64, 1000u64)
+    assert canvas_items(scene) == 1u32 && drawn(scene).opacity == 0.0f32
+    let _ = planned_at(mut scene, 2u64, 1250u64)
+    assert drawn(scene).opacity == 0.25f32
+    assert planned_at(mut scene, 3u64, 2000u64) == PlanOutcome.Render
+    assert drawn(scene).opacity == 1.0f32
+    assert planned_at(mut scene, 4u64, 2016u64) == PlanOutcome.SkipUnchanged
+}
+
+priv fn quarter_way(kind: bobs.doc.TransitionKind, entering: bool) -> bobs.hostabi.BhDrawItem fails { bobs.doc.Rejected } {
+    let scene = animated(spec(kind, 1000u64), spec(kind, 1000u64))?
+    if entering {
+        set_screen_visible(mut scene, false)?
+    }
+    let _ = planned_at(mut scene, 0u64, 0u64)
+    set_screen_visible(mut scene, entering)?
+    let _ = planned_at(mut scene, 1u64, 1000u64)
+    let _ = planned_at(mut scene, 2u64, 1250u64)
+    drawn(scene)
+}
+
+test "swipe reveals and slide offsets an item inside its own rectangle" {
+    let swipe_in = quarter_way(bobs.doc.TransitionKind.Swipe, true)?
+    assert near_uv(swipe_in.uv, 0.75f32, 0.0f32, 1.0f32, 1.0f32) && swipe_in.xform[4] == 1440.0f32
+    let swipe_out = quarter_way(bobs.doc.TransitionKind.Swipe, false)?
+    assert near_uv(swipe_out.uv, 0.0f32, 0.0f32, 0.75f32, 1.0f32) && swipe_out.xform[4] == 0.0f32
+    let slide_in = quarter_way(bobs.doc.TransitionKind.Slide, true)?
+    assert near_uv(slide_in.uv, 0.0f32, 0.0f32, 0.25f32, 1.0f32) && slide_in.xform[4] == 1440.0f32
+    let slide_out = quarter_way(bobs.doc.TransitionKind.Slide, false)?
+    assert near_uv(slide_out.uv, 0.25f32, 0.0f32, 1.0f32, 1.0f32) && slide_out.xform[4] == 0.0f32
+    assert swipe_in.opacity == 1.0f32 && slide_out.opacity == 1.0f32
+}
+
+test "stinger, fade to color and luma wipe item transitions fall back to opacity" {
+    let kinds: [bobs.doc.TransitionKind; 3] = [bobs.doc.TransitionKind.Stinger, bobs.doc.TransitionKind.FadeToColor, bobs.doc.TransitionKind.LumaWipe]
+    for kind in kinds {
+        let draw = quarter_way(kind, true)?
+        assert draw.opacity == 0.25f32 && near_uv(draw.uv, 0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    }
+}
+
+test "cut, zero length and missing transitions switch at once" {
+    let cases: Vec<Option<bobs.doc.TransitionSpec>> = [spec(bobs.doc.TransitionKind.Cut, 1000u64), spec(bobs.doc.TransitionKind.Fade, 0u64), .None]
+    for hide in cases {
+        let scene = animated(spec(bobs.doc.TransitionKind.Fade, 1000u64), hide)?
+        let _ = planned_at(mut scene, 0u64, 0u64)
+        set_screen_visible(mut scene, false)?
+        assert planned_at(mut scene, 1u64, 1000u64) == PlanOutcome.Render
+        assert canvas_items(scene) == 0u32
+        assert planned_at(mut scene, 2u64, 1016u64) == PlanOutcome.SkipUnchanged
+    }
+}
+
+test "clearing the transitions or removing the item ends its animation" {
+    let scene = animated(.None, spec(bobs.doc.TransitionKind.Fade, 1000u64))?
+    let _ = planned_at(mut scene, 0u64, 0u64)
+    set_screen_visible(mut scene, false)?
+    let _ = planned_at(mut scene, 1u64, 1000u64)
+    let _ = apply(mut scene.stage.doc, bobs.doc.Cmd.SetItemTransitions { item: scene.stage.screen_item, show: .None, hide: .None })?
+    refresh(mut scene.snap, scene.stage)
+    assert planned_at(mut scene, 2u64, 1250u64) == PlanOutcome.Render
+    assert canvas_items(scene) == 0u32 && scene.state.item_transitions.motions.is_empty()
+}
+
+test "an item past the tracked transition capacity switches at once" {
+    let stage = stage()?
+    let paint = add_source(mut stage.doc, "Paint", bobs.doc.SourceKind.Color { rgba: 0x445566ffu32 })?
+    let top = add_item(mut stage.doc, stage.main, paint)?
+    let fade = spec(bobs.doc.TransitionKind.Fade, 1000u64)
+    let _ = apply(mut stage.doc, bobs.doc.Cmd.SetItemTransitions { item: stage.screen_item, show: .None, hide: fade })?
+    let _ = apply(mut stage.doc, bobs.doc.Cmd.SetItemTransitions { item: top, show: .None, hide: fade })?
+    let snap = snapshot_of(stage)
+    let state = PlannerState.with_capacity(PlanCapacity { item_transitions: 1u64 })
+    let plan = empty_plan()
+    let frames = screen_frames()
+    let _ = plan_frame(snap, frames, tick_at(0u64, 0u64), mut state, mut plan)
+    let _ = apply(mut stage.doc, bobs.doc.Cmd.SetItemVisible { item: stage.screen_item, visible: false })?
+    let _ = apply(mut stage.doc, bobs.doc.Cmd.SetItemVisible { item: top, visible: false })?
+    refresh(mut snap, stage)
+    let _ = plan_frame(snap, frames, tick_at(1u64, 1000u64), mut state, mut plan)
+    assert plan.passes[0u64].item_count == 1u32 && item_in_pass(plan, 0u64, 0u64).effect == bobs.hostabi.EFFECT_TEXTURE
+}
+
+test "nested copies of an item animate together and a source projector ignores item transitions" {
+    let scene = animated(.None, spec(bobs.doc.TransitionKind.Fade, 1000u64))?
+    let nest = add_source(mut scene.stage.doc, "Nest", bobs.doc.SourceKind.Nested { scene: scene.stage.main })?
+    let _ = add_item(mut scene.stage.doc, scene.stage.other, nest)?
+    refresh(mut scene.snap, scene.stage)
+    scene.snap.targets.projectors.push(EncodeTarget { target: 32u64, w: 960u32, h: 540u32, view: ProjectorView.Scene { scene: scene.stage.other } })
+    scene.snap.targets.projectors.push(EncodeTarget { target: 33u64, w: 960u32, h: 540u32, view: ProjectorView.Source { source: scene.stage.screen } })
+    let _ = planned_at(mut scene, 0u64, 0u64)
+    let _ = apply(mut scene.stage.doc, bobs.doc.Cmd.SetItemVisible { item: scene.stage.screen_item, visible: false })?
+    refresh(mut scene.snap, scene.stage)
+    scene.snap.targets.projectors.push(EncodeTarget { target: 32u64, w: 960u32, h: 540u32, view: ProjectorView.Scene { scene: scene.stage.other } })
+    scene.snap.targets.projectors.push(EncodeTarget { target: 33u64, w: 960u32, h: 540u32, view: ProjectorView.Source { source: scene.stage.screen } })
+    let _ = planned_at(mut scene, 1u64, 1000u64)
+    let _ = planned_at(mut scene, 2u64, 1500u64)
+    let nested = passes_for(scene.plan, 32u64)
+    let single = passes_for(scene.plan, 33u64)
+    let copy = scene.plan.items[(nested[0u64].first_item + nested[0u64].item_count - 1u32).to_u64()]
+    assert copy.texture == 1100u64 && copy.opacity == 0.5f32
+    assert scene.plan.items[single[0u64].first_item.to_u64()].opacity == 1.0f32
+}
+
+test "an animating filtered item composites with its moved rectangle" {
+    let stage = stage()?
+    let _ = add_filter(mut stage, "chroma_key")?
+    let _ = add_filter(mut stage, "sharpen")?
+    let _ = apply(mut stage.doc, bobs.doc.Cmd.SetItemTransitions { item: stage.screen_item, show: .None, hide: spec(bobs.doc.TransitionKind.Swipe, 1000u64) })?
+    let snap = snapshot_of(stage)
+    scratch_targets(mut snap)
+    let state = planner()
+    let plan = empty_plan()
+    let frames = screen_frames()
+    let _ = plan_frame(snap, frames, tick_at(0u64, 0u64), mut state, mut plan)
+    let _ = apply(mut stage.doc, bobs.doc.Cmd.SetItemVisible { item: stage.screen_item, visible: false })?
+    refresh(mut snap, stage)
+    scratch_targets(mut snap)
+    let _ = plan_frame(snap, frames, tick_at(1u64, 1000u64), mut state, mut plan)
+    let _ = plan_frame(snap, frames, tick_at(2u64, 1250u64), mut state, mut plan)
+    let canvas = passes_for(plan, 1u64)
+    let composite = plan.items[canvas[0u64].first_item.to_u64()]
+    assert composite.effect == effect_code("sharpen") && near_uv(composite.uv, 0.0f32, 0.0f32, 0.75f32, 1.0f32)
+}
+
+test "item transitions allocate nothing while they run, finish and reverse" {
+    let stage = stage()?
+    for name in filter_names() {
+        let _ = add_filter(mut stage, name)?
+    }
+    let slide = spec(bobs.doc.TransitionKind.Slide, 1600u64)
+    let _ = apply(mut stage.doc, bobs.doc.Cmd.SetItemTransitions { item: stage.screen_item, show: slide, hide: spec(bobs.doc.TransitionKind.Swipe, 1600u64) })?
+    let snap = snapshot_of(stage)
+    scratch_targets(mut snap)
+    bind_all_effects(mut snap)
+    let hidden = snapshot_of(stage)
+    let _ = apply(mut stage.doc, bobs.doc.Cmd.SetItemVisible { item: stage.screen_item, visible: false })?
+    refresh(mut hidden, stage)
+    scratch_targets(mut hidden)
+    bind_all_effects(mut hidden)
+    let state = planner()
+    let plan = empty_plan()
+    let frames = camera_frames(640u32, 480u32)
+    let _ = plan_frame(snap, frames, tick_at(0u64, 0u64), mut state, mut plan)
+    let _ = plan_frame(hidden, frames, tick_at(1u64, 16u64), mut state, mut plan)
+    let _ = plan_frame(snap, frames, tick_at(2u64, 32u64), mut state, mut plan)
+    let before = std.perf.heap_allocs()
+    let first = replan(hidden, mut frames, 3u64, 200u64, mut state, mut plan)
+    let second = replan(snap, mut frames, 203u64, 200u64, mut state, mut plan)
+    assert std.perf.heap_allocs() - before == 0u64
+    assert first == 101u64 && second == 200u64
+}
+
+test "a scene transition override drives the planned program transition" {
+    let stage = stage()?
+    let snap = snapshot_of(stage)
+    let state = planner()
+    let plan = empty_plan()
+    let frames = screen_frames()
+    let _ = plan_frame(snap, frames, tick_at(0u64, 0u64), mut state, mut plan)
+    let _ = apply(mut stage.doc, bobs.doc.Cmd.SetSceneTransitionOverride { scene: stage.other, spec: spec(bobs.doc.TransitionKind.Slide, 2000u64) })?
+    let _ = apply(mut stage.doc, bobs.doc.Cmd.SetProgram { scene: stage.other, kind: bobs.doc.TransitionKind.Fade, dur_ns: 1000u64 })?
+    refresh(mut snap, stage)
+    let _ = plan_frame(snap, frames, tick_at(1u64, 1000u64), mut state, mut plan)
+    let _ = plan_frame(snap, frames, tick_at(2u64, 2000u64), mut state, mut plan)
+    let first = plan.passes[2].first_item.to_u64()
+    assert plan.items[first].xform[4] == -960.0f32 && plan.items[first + 1u64].xform[4] == 960.0f32
 }
