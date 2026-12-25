@@ -451,3 +451,150 @@ end)
         ScriptCommand.SetSourceMuted { source: "Mic", muted: false },
     ]
 }
+
+priv const SIDE_EFFECTS_THEN_FAILURE: str = r#"
+obs = obslua
+function attempt()
+    obs.obs_frontend_recording_start()
+    obs.obs_frontend_set_current_scene("Gameplay")
+    obs.timer_add(function() obs.script_log(obs.LOG_INFO, "leaked timer") end, 1)
+    obs.obs_hotkey_register_frontend("leaked", "Leaked", function() end)
+end
+obs.obs_hotkey_register_frontend("spin", "Spin", function() attempt() while true do end end)
+obs.obs_hotkey_register_frontend("boom", "Boom", function() attempt() error("boom") end)
+"#
+
+priv const SCENE_PROBE: str = "obs = obslua assert(obs.obs_source_get_name(obs.obs_frontend_get_current_scene()) == 'Intro')"
+
+priv fn expect_no_side_effects(hotkey: str) fails { ScriptError } {
+    let manager = manager_with_studio()?
+    let _ = manager.load_script("eager", SIDE_EFFECTS_THEN_FAILURE)?
+    assert manager.trigger_hotkey(hotkey) == 1
+    assert manager.drain_commands().is_empty()
+    assert manager.hotkey_descriptions() == ["spin: Spin", "boom: Boom"]
+    let _ = manager.drain_logs()
+    manager.tick(1000)
+    assert !logged(manager.drain_logs(), "leaked timer")
+    let _ = manager.load_script("probe", SCENE_PROBE)?
+}
+
+test "a failed or limited call commits no command, state, timer or hotkey" {
+    expect_no_side_effects("spin")?
+    expect_no_side_effects("boom")?
+
+    let manager = manager_with_studio()?
+    let loaded: Result<u64, ScriptError> = try manager.load_script("loader", r#"
+obs = obslua
+function script_load()
+    obs.obs_frontend_recording_start()
+    obs.obs_frontend_set_current_scene("Gameplay")
+    while true do end
+end
+"#)
+    assert loaded.is_err()
+    assert manager.drain_commands().is_empty()
+    let _ = manager.load_script("probe", SCENE_PROBE)?
+}
+
+test "a one shot timer that fails after removing itself frees its slot" {
+    let manager = manager_with_studio()?
+    let _ = manager.load_script("once", r#"
+obs = obslua
+obs.timer_add(function() obs.remove_current_callback() error("late failure") end, 10)
+obs.obs_hotkey_register_frontend("fill", "Fill", function(pressed)
+    if not pressed then return end
+    for i = 1, 16 do obs.timer_add(function() end, 100000) end
+    obs.script_log(obs.LOG_INFO, "filled")
+end)
+"#)?
+    manager.tick(10)
+    manager.tick(10)
+    assert manager.trigger_hotkey("fill") == 1
+    assert logged(manager.drain_logs(), "info: filled")
+}
+
+test "refused timer callbacks and hotkey ids take no slot" {
+    let manager = manager_with_studio()?
+    let _ = manager.load_script("refused", r#"
+for i = 1, 20 do
+    assert(not pcall(timer_add, nil, 10))
+    assert(not pcall(timer_add, "", 10))
+    assert(not pcall(timer_add, 5, 10))
+end
+for i = 1, 16 do timer_add(function() end, 10) end
+"#)?
+    assert load_failure("obslua.obs_hotkey_register_frontend('', 'Empty', function() end)")? == .Host
+}
+
+priv const SUSPENDABLE: str = r#"
+obs = obslua
+function script_update(settings)
+    obs.script_log(obs.LOG_INFO, "target " .. obs.obs_data_get_string(settings, "target"))
+end
+function __bobs_values()
+    obs.obs_frontend_recording_start()
+    return {}
+end
+obs.obs_hotkey_register_frontend("spin", "Spin", function() while true do end end)
+"#
+
+test "reloading a suspended script runs none of its code and keeps applied settings" {
+    let manager = manager_with_studio()?
+    let id = manager.load_script("stuck", SUSPENDABLE)?
+    manager.apply_settings(id, [Setting { name: "target", value: .Text("Intro") }])?
+    let _ = manager.trigger_hotkey("spin")
+    assert manager.is_suspended(id)?
+    let _ = manager.drain_logs()
+    manager.reload_script(id, SUSPENDABLE)?
+    assert manager.drain_commands().is_empty()
+    assert logged(manager.drain_logs(), "target Intro")
+}
+
+test "script declarations volume and timers are bounded" {
+    let manager = manager_with_studio()?
+    let id = manager.load_script("greedy", r#"
+obs = obslua
+function script_description() return string.rep("d", 5000) end
+function script_properties()
+    local props = obs.obs_properties_create()
+    obs.obs_properties_add_bool(props, string.rep("n", 1025), "Dropped")
+    local list = obs.obs_properties_add_list(props, "list", string.rep("l", 5000))
+    obs.obs_property_list_add_string(list, "dropped", string.rep("v", 1025))
+    for i = 1, 300 do obs.obs_property_list_add_int(list, string.rep("o", 2000), i) end
+    obs.obs_properties_add_path(props, "path", "Path", obs.OBS_PATH_FILE, string.rep("f", 5000), nil)
+    for i = 1, 200 do obs.obs_properties_add_bool(props, "flag" .. i, "Flag") end
+    return props
+end
+obs.obs_source_set_volume("Mic", 1e9)
+obs.timer_add(function() obs.script_log(obs.LOG_INFO, "due") end, 1000)
+"#)?
+    assert manager.description(id)?.len() == MAX_DESCRIPTION_BYTES
+    let properties = manager.properties(id)?
+    assert properties.len() == MAX_PROPERTIES
+    assert properties[0].name == "list"
+    assert properties[0].label.len() == MAX_NAME_BYTES
+    match properties[0].kind {
+        .List { options } => {
+            assert options.len() == MAX_LIST_OPTIONS
+            assert options[0].label.len() == MAX_NAME_BYTES
+            assert options[0].value == .Number(1.0)
+        },
+        _ => assert false,
+    }
+    match properties[1].kind {
+        .Path { filter } => assert filter.len() == MAX_NAME_BYTES,
+        _ => assert false,
+    }
+    assert manager.drain_commands() == [ScriptCommand.SetSourceVolume { source: "Mic", volume: MAX_VOLUME_MULTIPLIER }]
+    manager.tick(999)
+    manager.tick(std.u64.MAX)
+    assert logged(manager.drain_logs(), "info: due")
+}
+
+test "a manager keyed by the host runs scripts" {
+    let key = std.crypto.SipKey.from_bytes([7u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+    let manager = ScriptManager.with_hash_key(key)?
+    let id = manager.load_script("keyed", "local t = {} t.alpha = 1 assert(t.alpha == 1) obslua.obs_frontend_recording_start()")?
+    manager.reload_script(id, "obslua.obs_frontend_streaming_start()")?
+    assert manager.drain_commands() == [ScriptCommand.StartRecording, ScriptCommand.StartStreaming]
+}

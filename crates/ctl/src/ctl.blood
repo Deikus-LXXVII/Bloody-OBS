@@ -1,5 +1,9 @@
 namespace bobs.ctl;
 
+pub const MAX_BATCH_REQUESTS: u64 = 256u64
+pub const MAX_BATCH_SLEEPS: u64 = 16u64
+pub const MAX_SUSPENDED_BATCHES: u64 = 16u64
+
 pub struct Credentials {
     pub password: str
     pub salt: str
@@ -38,6 +42,7 @@ priv struct SuspendedBatch {
     results: Vec<str>
     halt_on_failure: bool
     mode: ExecutionMode
+    sleeps: u64
 }
 
 @derive(Copy, Eq, Show)
@@ -189,7 +194,7 @@ priv fn send_identified(mut session: Session, mut reply: Reply) {
 }
 
 priv fn subscribe(mut session: Session, data: std.json.Value) fails { CloseCode } {
-    if !has_field(data, "eventSubscriptions") {
+    if !has_key(data, "eventSubscriptions") {
         return
     }
     let mask: Option<u64> = .None
@@ -231,7 +236,7 @@ priv fn identify(mut session: Session, data: std.json.Value, mut reply: Reply) f
 }
 
 priv fn request_identifier(data: std.json.Value) -> str fails { CloseCode } {
-    if !has_field(data, "requestId") {
+    if !has_key(data, "requestId") {
         fail .MissingDataField
     }
     let found: Option<str> = .None
@@ -256,20 +261,23 @@ priv fn text_field(data: std.json.Value, key: str) -> Option<str> {
     }
 }
 
-priv fn evaluate(traffic: Traffic, state: State, mode: ExecutionMode, request_type: str, request_data: std.json.Value) -> Outcome fails { Rejection } {
+priv fn evaluate(traffic: Traffic, state: State, mode: ExecutionMode, may_sleep: bool, request_type: str, request_data: std.json.Value) -> Outcome fails { Rejection } {
     if request_type == "Sleep" && (mode == .SerialRealtime || mode == .SerialFrame) {
+        if !may_sleep {
+            fail rejection(.NotEnoughResources, "Too many sleeps in this batch or too many sleeping batches.")
+        }
         return sleep_outcome(mode, request_data)?
     }
     let command = parse_command(request_type, request_data)?
     execute(state, traffic, command)?
 }
 
-priv fn perform(traffic: Traffic, mut state: State, mut actions: Vec<Action>, mode: ExecutionMode, request_type: str, request: std.json.Value) -> Outcome fails { Rejection } {
+priv fn perform(traffic: Traffic, mut state: State, mut actions: Vec<Action>, mode: ExecutionMode, may_sleep: bool, request_type: str, request: std.json.Value) -> Outcome fails { Rejection } {
     let absent = std.json.Value.Null
     let outcome = if request.get_view("requestData") is .Some(value) {
-        evaluate(traffic, state, mode, request_type, value)?
+        evaluate(traffic, state, mode, may_sleep, request_type, value)?
     } else {
-        evaluate(traffic, state, mode, request_type, absent)?
+        evaluate(traffic, state, mode, may_sleep, request_type, absent)?
     }
     for action in move outcome.actions {
         state.apply(action)
@@ -278,7 +286,7 @@ priv fn perform(traffic: Traffic, mut state: State, mut actions: Vec<Action>, mo
     Outcome { data: outcome.data.clone(), actions: [], wait: outcome.wait }
 }
 
-priv fn answer_one(traffic: Traffic, mut state: State, mut actions: Vec<Action>, mode: ExecutionMode, request: std.json.Value, request_id: Option<str>) -> Answer {
+priv fn answer_one(traffic: Traffic, mut state: State, mut actions: Vec<Action>, mode: ExecutionMode, may_sleep: bool, request: std.json.Value, request_id: Option<str>) -> Answer {
     let request_type = text_field(request, "requestType") ?? ""
     let result = JsonObject.new()
     result.text("requestType", request_type)
@@ -290,7 +298,7 @@ priv fn answer_one(traffic: Traffic, mut state: State, mut actions: Vec<Action>,
     let wait: Option<Wait> = .None
     let succeeded = false
     try {
-        let outcome = perform(traffic, mut state, mut actions, mode, request_type, request)?
+        let outcome = perform(traffic, mut state, mut actions, mode, may_sleep, request_type, request)?
         response = outcome.data.clone()
         wait = outcome.wait
         succeeded = true
@@ -320,7 +328,7 @@ priv fn answer_request(mut session: Session, mut state: State, data: std.json.Va
     if text_field(data, "requestType").is_none() {
         fail .InvalidDataFieldType
     }
-    let answer = answer_one(session.traffic, mut state, mut reply.actions, .Single, data, .Some(id.clone()))
+    let answer = answer_one(session.traffic, mut state, mut reply.actions, .Single, false, data, .Some(id.clone()))
     send(mut session, mut reply, .RequestResponse, answer.json)
 }
 
@@ -356,7 +364,7 @@ priv fn batch_halts(data: std.json.Value) -> bool fails { CloseCode } {
 priv fn answer_batch(mut session: Session, mut state: State, data: std.json.Value, mut reply: Reply) fails { CloseCode } {
     let id = request_identifier(data)?
     let mode = batch_mode(data)?
-    if mode == .Parallel && has_field(data, "variables") {
+    if has_key(data, "variables") {
         fail .UnsupportedFeature
     }
     let halt_on_failure = batch_halts(data)? && mode != .Parallel
@@ -364,21 +372,26 @@ priv fn answer_batch(mut session: Session, mut state: State, data: std.json.Valu
     if !requests.is_array() {
         fail .InvalidDataFieldType
     }
+    if requests.len() > MAX_BATCH_REQUESTS {
+        fail .InvalidDataFieldValue
+    }
     session.issued_tokens += 1u64
-    let batch = SuspendedBatch { token: session.issued_tokens, id, requests: requests.to_owned(), next: 0u64, results: [], halt_on_failure, mode }
+    let batch = SuspendedBatch { token: session.issued_tokens, id, requests: requests.to_owned(), next: 0u64, results: [], halt_on_failure, mode, sleeps: 0u64 }
     run_batch(mut session, mut state, move batch, mut reply)
 }
 
 priv fn run_batch(mut session: Session, mut state: State, move batch: SuspendedBatch, mut reply: Reply) {
     while batch.next < batch.requests.len() {
         let .Some(request) = batch.requests.at_view(batch.next) else { break }
-        let answer = answer_one(session.traffic, mut state, mut reply.actions, batch.mode, request, text_field(request, "requestId"))
+        let may_sleep = batch.sleeps < MAX_BATCH_SLEEPS && session.suspended.len() < MAX_SUSPENDED_BATCHES
+        let answer = answer_one(session.traffic, mut state, mut reply.actions, batch.mode, may_sleep, request, text_field(request, "requestId"))
         batch.next += 1u64
         batch.results.push(answer.json.clone())
         if batch.halt_on_failure && !answer.succeeded {
             break
         }
         if answer.wait is .Some(wait) {
+            batch.sleeps += 1u64
             reply.pause = .Some(Pause { token: batch.token, wait })
             session.suspended.push(move batch)
             return
