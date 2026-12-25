@@ -11,6 +11,9 @@
 #define BH_MAX_PRESENTS 8u
 #define BH_SHADER_OPAQUE 1u
 #define BH_SHADER_PREMULTIPLIED 2u
+#define BH_SHADER_SOLID 4u
+#define BH_EFFECT_TEXTURE 1u
+#define BH_EFFECT_SOLID 2u
 
 typedef struct BhOutputView {
     ID3D11Texture2D *texture;
@@ -34,6 +37,7 @@ typedef struct BhItemConstants {
     float opacity;
     uint32_t mode;
     float uv[4];
+    float solid_color[4];
 } BhItemConstants;
 
 typedef struct BhTimingQuery {
@@ -80,7 +84,7 @@ static CRITICAL_SECTION g_gfx_critical;
 static INIT_ONCE g_gfx_critical_once = INIT_ONCE_STATIC_INIT;
 
 static const char g_shader_source[] =
-    "cbuffer Item : register(b0) { float4 row_x; float4 row_y; float2 target_size; float opacity; uint mode; float4 uv_rect; };\n"
+    "cbuffer Item : register(b0) { float4 row_x; float4 row_y; float2 target_size; float opacity; uint mode; float4 uv_rect; float4 solid_color; };\n"
     "Texture2D source : register(t0);\n"
     "SamplerState source_sampler : register(s0);\n"
     "struct Varying { float4 position : SV_Position; float2 uv : TEXCOORD0; };\n"
@@ -93,7 +97,7 @@ static const char g_shader_source[] =
     "    return result;\n"
     "}\n"
     "float4 pixel_main(Varying input) : SV_Target {\n"
-    "    float4 color = source.Sample(source_sampler, input.uv);\n"
+    "    float4 color = (mode & 4) ? solid_color : source.Sample(source_sampler, input.uv);\n"
     "    if (mode & 1) { color.a = 1.0; }\n"
     "    if ((mode & 2) == 0) { color.rgb *= color.a; }\n"
     "    return color * opacity;\n"
@@ -738,30 +742,47 @@ static bool bh_gfx_encode_locked(BhGfxObject *object, const BhTargetPass *pass) 
     return true;
 }
 
-static bool bh_gfx_draw_item_locked(const BhDrawItem *item, const BhGfxObject *source, uint32_t width, uint32_t height) {
+static bool bh_gfx_draw_item_locked(const BhDrawItem *item, const BhGfxObject *source, uint32_t width, uint32_t height,
+                                    const uint8_t *uniforms, size_t n_uniforms) {
+    bool is_solid = item->effect == BH_EFFECT_SOLID;
+    float src_w = is_solid ? (float)width : (float)source->width;
+    float src_h = is_solid ? (float)height : (float)source->height;
     D3D11_MAPPED_SUBRESOURCE mapped;
     if (FAILED(ID3D11DeviceContext_Map(g_gfx.context, (ID3D11Resource *)g_gfx.constants, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
         return false;
     }
     BhItemConstants *constants = (BhItemConstants *)mapped.pData;
     memset(constants, 0, sizeof(*constants));
-    constants->row_x[0] = item->xform[0];
-    constants->row_x[1] = item->xform[2];
+    constants->row_x[0] = item->xform[0] * src_w;
+    constants->row_x[1] = item->xform[2] * src_h;
     constants->row_x[2] = item->xform[4];
-    constants->row_y[0] = item->xform[1];
-    constants->row_y[1] = item->xform[3];
+    constants->row_y[0] = item->xform[1] * src_w;
+    constants->row_y[1] = item->xform[3] * src_h;
     constants->row_y[2] = item->xform[5];
     constants->target_width = (float)width;
     constants->target_height = (float)height;
     constants->opacity = item->opacity;
-    constants->mode = ((source->flags & BH_TEXTURE_OPAQUE) != 0u ? BH_SHADER_OPAQUE : 0u) |
-                      ((source->flags & (BH_TEXTURE_PREMULTIPLIED | BH_TEXTURE_OPAQUE)) != 0u ? BH_SHADER_PREMULTIPLIED : 0u);
+    if (is_solid) {
+        constants->mode = BH_SHADER_SOLID;
+        if (uniforms != NULL && item->uniform_len >= 4u && (uint64_t)item->uniform_off + 4u <= n_uniforms) {
+            const uint8_t *rgba = uniforms + item->uniform_off;
+            constants->solid_color[0] = (float)rgba[0] / 255.0f;
+            constants->solid_color[1] = (float)rgba[1] / 255.0f;
+            constants->solid_color[2] = (float)rgba[2] / 255.0f;
+            constants->solid_color[3] = (float)rgba[3] / 255.0f;
+        } else {
+            constants->solid_color[3] = 1.0f;
+        }
+    } else {
+        constants->mode = ((source->flags & BH_TEXTURE_OPAQUE) != 0u ? BH_SHADER_OPAQUE : 0u) |
+                          ((source->flags & (BH_TEXTURE_PREMULTIPLIED | BH_TEXTURE_OPAQUE)) != 0u ? BH_SHADER_PREMULTIPLIED : 0u);
+    }
     bool full_uv = item->uv[0] == 0.0f && item->uv[1] == 0.0f && item->uv[2] == 0.0f && item->uv[3] == 0.0f;
     float left = full_uv ? 0.0f : item->uv[0];
     float top = full_uv ? 0.0f : item->uv[1];
     float right = full_uv ? 1.0f : item->uv[2];
     float bottom = full_uv ? 1.0f : item->uv[3];
-    bool flip = (source->flags & BH_TEXTURE_FLIP_Y) != 0u;
+    bool flip = !is_solid && (source->flags & BH_TEXTURE_FLIP_Y) != 0u;
     constants->uv[0] = left;
     constants->uv[1] = flip ? 1.0f - top : top;
     constants->uv[2] = right;
@@ -780,7 +801,7 @@ static bool bh_gfx_draw_item_locked(const BhDrawItem *item, const BhGfxObject *s
     ID3D11DeviceContext_OMSetBlendState(g_gfx.context, g_gfx.blend_states[blend], NULL, 0xffffffffu);
     ID3D11SamplerState *sampler = item->sampler == 0u ? g_gfx.point_sampler : g_gfx.linear_sampler;
     ID3D11DeviceContext_PSSetSamplers(g_gfx.context, 0, 1, &sampler);
-    ID3D11ShaderResourceView *view = source->shader_view;
+    ID3D11ShaderResourceView *view = is_solid ? NULL : source->shader_view;
     ID3D11DeviceContext_PSSetShaderResources(g_gfx.context, 0, 1, &view);
     ID3D11DeviceContext_Draw(g_gfx.context, 4, 0);
     return true;
@@ -808,6 +829,7 @@ static bool bh_gfx_reject(const char *message) {
 }
 
 static bool bh_gfx_pass_locked(const BhTargetPass *pass, const BhDrawItem *items, size_t n_items,
+                               const uint8_t *uniforms, size_t n_uniforms,
                                BhPreview **presents, uint32_t *present_count) {
     BhGfxObject *target = (BhGfxObject *)bh_handle_get(pass->target, BH_HANDLE_GFX);
     if (target == NULL || target->kind == BH_GFX_TEXTURE) {
@@ -829,17 +851,21 @@ static bool bh_gfx_pass_locked(const BhTargetPass *pass, const BhDrawItem *items
     D3D11_VIEWPORT viewport = {0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f};
     ID3D11DeviceContext_OMSetRenderTargets(g_gfx.context, 1, &view, NULL);
     ID3D11DeviceContext_RSSetViewports(g_gfx.context, 1, &viewport);
-    if (pass->load == 0u) {
+    if (pass->load == 1u) {
         ID3D11DeviceContext_ClearRenderTargetView(g_gfx.context, view, pass->clear);
     }
     bool ok = true;
     for (uint32_t i = 0; i < pass->item_count && ok; ++i) {
         const BhDrawItem *item = &items[pass->first_item + i];
-        const BhGfxObject *source = (const BhGfxObject *)bh_handle_get(item->texture, BH_HANDLE_GFX);
-        if (item->effect != 0u) {
+        if (item->effect == BH_EFFECT_SOLID) {
+            ok = bh_gfx_draw_item_locked(item, NULL, width, height, uniforms, n_uniforms);
+        } else if (item->effect == 0u || item->effect == BH_EFFECT_TEXTURE) {
+            const BhGfxObject *source = (const BhGfxObject *)bh_handle_get(item->texture, BH_HANDLE_GFX);
+            if (source != NULL && source != target && source->shader_view != NULL) {
+                ok = bh_gfx_draw_item_locked(item, source, width, height, uniforms, n_uniforms);
+            }
+        } else {
             ok = bh_gfx_reject("custom effects are not implemented on windows yet");
-        } else if (source != NULL && source != target && source->shader_view != NULL) {
-            ok = bh_gfx_draw_item_locked(item, source, width, height);
         }
     }
     bh_gfx_unbind_locked();
@@ -919,7 +945,7 @@ uint64_t bh_gfx_submit(
     uint32_t present_count = 0u;
     bool ok = true;
     for (size_t i = 0; i < n_passes && ok; ++i) {
-        ok = bh_gfx_pass_locked(&passes[i], items, n_items, presents, &present_count);
+        ok = bh_gfx_pass_locked(&passes[i], items, n_items, uniforms, n_uniforms, presents, &present_count);
     }
     if (timed) {
         ID3D11DeviceContext_End(g_gfx.context, (ID3D11Asynchronous *)query->end);
