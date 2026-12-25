@@ -6,6 +6,8 @@
 
 #define BH_MAC_WEB_SURFACES 4u
 #define BH_MAC_OFFSCREEN_ORIGIN (-20000.0)
+#define BH_MAC_WEB_MAX_POINTER_BUTTON 4u
+#define BH_MAC_WEB_MAX_FPS 240u
 
 static NSString *const BH_MAC_OBS_SHIM = @""
     "(()=>{if(window.obsstudio)return;"
@@ -30,7 +32,7 @@ static NSString *const BH_MAC_INPUT_SCRIPT = @""
     "shiftKey:(mods&1)!==0,ctrlKey:(mods&2)!==0,altKey:(mods&4)!==0,metaKey:(mods&8)!==0};"
     "if(kind<=3){"
     "const button=kind===1?0:key;"
-    "const held=[1,4,2,8,16][key]||1;"
+    "const held=[1,4,2,8,16][key]||0;"
     "const targets=globalThis.pressedTargets=globalThis.pressedTargets||{};"
     "if(kind===2){globalThis.pressedButtons=(globalThis.pressedButtons||0)|held;targets[key]=target;}"
     "if(kind===3){globalThis.pressedButtons=(globalThis.pressedButtons||0)&~held;}"
@@ -440,6 +442,9 @@ static uint32_t bh_mac_engine_input(uint64_t view_id, const BhInput *event) {
         return 0u;
     }
     BhInput input = *event;
+    if ((input.kind == BH_WEB_INPUT_DOWN || input.kind == BH_WEB_INPUT_UP) && input.key > BH_MAC_WEB_MAX_POINTER_BUTTON) {
+        return 0u;
+    }
     if (input.kind >= BH_WEB_INPUT_KEY_DOWN && input.key == 0u && input.text_utf32 == 0u) {
         return 0u;
     }
@@ -693,9 +698,15 @@ static bool bh_mac_web_engine_ready(void) {
 }
 
 static NSString *bh_mac_web_library_path(const BhMacWebBridge *bridge, const uint8_t *path, size_t len) {
-    NSString *requested = path != NULL && len > 0u
-        ? [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding]
-        : @(bridge->library);
+    bool supplied = path != NULL && len > 0u;
+    if (supplied && memchr(path, '\0', len) != NULL) {
+        return nil;
+    }
+    NSString *requested = supplied ? [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding]
+                                   : @(bridge->library);
+    if (bh_mac_holds_nul(requested)) {
+        return nil;
+    }
     if (requested == nil || [requested containsString:@"/"]) {
         return requested;
     }
@@ -753,7 +764,7 @@ uint64_t bh_mac_web_engines_mask(void) {
 
 static dispatch_source_t bh_mac_web_refresh_timer(BhWebEngine api, uint64_t view, uint32_t fps) {
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, dispatch_get_main_queue());
-    uint64_t interval = BH_MAC_NS_PER_SECOND / fps;
+    uint64_t interval = BH_MAC_NS_PER_SECOND / MIN(MAX(fps, 1u), BH_MAC_WEB_MAX_FPS);
     dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval), interval, NSEC_PER_MSEC / 2u);
     dispatch_source_set_event_handler(timer, ^{
         api.tick(view, bh_now_ns());
@@ -931,6 +942,17 @@ void bh_mac_web_close_all(void) {
             }
             @synchronized(bh_mac_web_bindings()) {
                 g_retired_views[engine] = nil;
+            }
+        });
+    }
+    bool retired = false;
+    @synchronized(bh_mac_web_bindings()) {
+        retired = g_retired_views[BH_ENGINE_WEBKIT] != nil;
+    }
+    if (retired) {
+        bh_mac_on_main(^{
+            @synchronized(bh_mac_web_bindings()) {
+                g_retired_views[BH_ENGINE_WEBKIT] = nil;
             }
         });
     }

@@ -262,15 +262,18 @@ static void bh_mac_finish_session(VTCompressionSessionRef session, BhMacPacketRi
     dispatch_time_t limit = dispatch_time(DISPATCH_TIME_NOW, BH_MAC_CLOSE_GPU_WAIT_SECONDS * NSEC_PER_SEC);
     bool drained = dispatch_group_wait(pending, limit) == 0;
     VTCompressionSessionRef session = [self takeSession];
-    if (drained) {
+    BOOL holdsActivity = _holdsActivity;
+    _holdsActivity = NO;
+    dispatch_block_t finish = ^{
         bh_mac_finish_session(session, ring);
+        if (holdsActivity) {
+            bh_mac_activity_release();
+        }
+    };
+    if (drained) {
+        finish();
     } else {
-        dispatch_group_notify(pending, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            bh_mac_finish_session(session, ring);
-        });
-    }
-    if (_holdsActivity) {
-        bh_mac_activity_release();
+        dispatch_group_notify(pending, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), finish);
     }
 }
 
@@ -329,7 +332,10 @@ static void bh_mac_append_annex_b(CMBlockBufferRef block, int length_size, NSMut
 }
 
 static void bh_mac_append_raw(CMBlockBufferRef block, NSMutableData *out) {
-    size_t total = CMBlockBufferGetDataLength(block);
+    size_t total = block != NULL ? CMBlockBufferGetDataLength(block) : 0u;
+    if (total == 0u || total > UINT32_MAX) {
+        return;
+    }
     [out setLength:total];
     if (CMBlockBufferCopyDataBytes(block, 0, total, out.mutableBytes) != noErr) {
         [out setLength:0];
@@ -437,17 +443,9 @@ static VTCompressionSessionRef bh_mac_create_session(
 }
 
 static VTCompressionSessionRef bh_mac_open_session(const BhVideoEncDesc *desc, BhMacVideoEncoder *encoder) {
-    static const CMVideoCodecType prores[] = {
-        kCMVideoCodecType_AppleProRes422,
-        kCMVideoCodecType_AppleProRes422Proxy,
-        kCMVideoCodecType_AppleProRes422LT
-    };
     VTCompressionSessionRef session = NULL;
     if (desc->codec == BH_MAC_CODEC_PRORES) {
-        for (size_t index = 0; session == NULL && index < sizeof(prores) / sizeof(prores[0]); ++index) {
-            session = bh_mac_create_session(desc, encoder, prores[index], false);
-        }
-        return session;
+        return bh_mac_create_session(desc, encoder, kCMVideoCodecType_AppleProRes422, false);
     }
     CMVideoCodecType codec = desc->codec == BH_CODEC_HEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
     if (desc->bframes == 0u) {

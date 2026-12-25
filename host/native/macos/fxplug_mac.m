@@ -1,5 +1,6 @@
 #import <AudioToolbox/AudioToolbox.h>
 #include <dlfcn.h>
+#include <stdlib.h>
 #include <string.h>
 #import "mac_internal.h"
 #include "bloody_plugin.h"
@@ -8,12 +9,19 @@
 #define BH_MAC_FX_MAX_CHANNELS 2u
 #define BH_MAC_FX_INSTANTIATE_SECONDS 5.0
 
+typedef enum BhMacPluginState {
+    BH_MAC_PLUGIN_LOADING,
+    BH_MAC_PLUGIN_READY,
+    BH_MAC_PLUGIN_UNLOADING
+} BhMacPluginState;
+
 @interface BhMacPluginLibrary : NSObject {
 @public
     NSString *path;
     void *image;
     BobsPluginExport exported;
     uint32_t users;
+    BhMacPluginState state;
 }
 @end
 
@@ -43,6 +51,15 @@ static NSMutableDictionary<NSString *, BhMacPluginLibrary *> *bh_mac_plugin_libr
     return libraries;
 }
 
+static NSCondition *bh_mac_plugin_changed(void) {
+    static NSCondition *changed;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        changed = [[NSCondition alloc] init];
+    });
+    return changed;
+}
+
 static void bh_mac_plugin_log(void *context, uint32_t level, const char *message) {
     (void)context;
     if (level >= BOBS_LOG_WARNING && message != NULL) {
@@ -50,17 +67,15 @@ static void bh_mac_plugin_log(void *context, uint32_t level, const char *message
     }
 }
 
-static BhMacPluginLibrary *bh_mac_plugin_load_locked(NSString *path) {
+static bool bh_mac_plugin_load(BhMacPluginLibrary *library) {
     static const BobsPluginHost host = {
         .struct_size = sizeof(BobsPluginHost),
         .abi_version = BOBS_PLUGIN_ABI_VERSION,
         .log = bh_mac_plugin_log,
         .now_ns = bh_now_ns
     };
-    void *image = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+    void *image = dlopen(library->path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
     BobsPluginEntryFn entry = image != NULL ? (BobsPluginEntryFn)dlsym(image, BOBS_PLUGIN_ENTRY_SYMBOL) : NULL;
-    BhMacPluginLibrary *library = [[BhMacPluginLibrary alloc] init];
-    library->path = path;
     library->image = image;
     library->exported.struct_size = sizeof(library->exported);
     bool entered = entry != NULL && entry(&host, &library->exported) != 0u;
@@ -74,35 +89,74 @@ static BhMacPluginLibrary *bh_mac_plugin_load_locked(NSString *path) {
             dlclose(image);
         }
         bh_common_set_error("not a loadable Bloody-OBS audio filter plugin");
-        return nil;
+        return false;
     }
-    return library;
+    return true;
+}
+
+static NSString *bh_mac_plugin_canonical_path(NSString *path) {
+    char *resolved = realpath(path.fileSystemRepresentation, NULL);
+    if (resolved == NULL) {
+        return path;
+    }
+    NSString *canonical = [NSFileManager.defaultManager stringWithFileSystemRepresentation:resolved
+                                                                                    length:strlen(resolved)];
+    free(resolved);
+    return canonical;
 }
 
 static BhMacPluginLibrary *bh_mac_plugin_retain(NSString *path) {
     NSMutableDictionary<NSString *, BhMacPluginLibrary *> *libraries = bh_mac_plugin_libraries();
-    @synchronized(libraries) {
-        BhMacPluginLibrary *library = libraries[path] ?: bh_mac_plugin_load_locked(path);
-        if (library != nil) {
-            libraries[path] = library;
-            library->users += 1u;
-        }
+    NSCondition *changed = bh_mac_plugin_changed();
+    NSString *key = bh_mac_plugin_canonical_path(path);
+    [changed lock];
+    BhMacPluginLibrary *library = libraries[key];
+    while (library != nil && library->state != BH_MAC_PLUGIN_READY) {
+        [changed wait];
+        library = libraries[key];
+    }
+    if (library != nil) {
+        library->users += 1u;
+        [changed unlock];
         return library;
     }
+    library = [[BhMacPluginLibrary alloc] init];
+    library->path = key;
+    library->state = BH_MAC_PLUGIN_LOADING;
+    libraries[key] = library;
+    [changed unlock];
+    bool loaded = bh_mac_plugin_load(library);
+    [changed lock];
+    if (loaded) {
+        library->state = BH_MAC_PLUGIN_READY;
+        library->users = 1u;
+    } else {
+        [libraries removeObjectForKey:key];
+    }
+    [changed broadcast];
+    [changed unlock];
+    return loaded ? library : nil;
 }
 
 static void bh_mac_plugin_release(BhMacPluginLibrary *library) {
-    NSMutableDictionary<NSString *, BhMacPluginLibrary *> *libraries = bh_mac_plugin_libraries();
-    @synchronized(libraries) {
-        if (--library->users > 0u) {
-            return;
-        }
-        if (library->exported.shutdown != NULL) {
-            library->exported.shutdown();
-        }
-        dlclose(library->image);
-        [libraries removeObjectForKey:library->path];
+    NSCondition *changed = bh_mac_plugin_changed();
+    [changed lock];
+    bool last = --library->users == 0u;
+    if (last) {
+        library->state = BH_MAC_PLUGIN_UNLOADING;
     }
+    [changed unlock];
+    if (!last) {
+        return;
+    }
+    if (library->exported.shutdown != NULL) {
+        library->exported.shutdown();
+    }
+    dlclose(library->image);
+    [changed lock];
+    [bh_mac_plugin_libraries() removeObjectForKey:library->path];
+    [changed broadcast];
+    [changed unlock];
 }
 
 @implementation BhMacEffectUnit
@@ -145,10 +199,18 @@ static OSStatus bh_mac_fx_supply(
     (void)time;
     (void)bus;
     BhMacEffectUnit *effect = (__bridge BhMacEffectUnit *)context;
+    if (buffers == NULL) {
+        return kAudio_ParamError;
+    }
     for (UInt32 channel = 0; channel < buffers->mNumberBuffers; ++channel) {
         float *destination = buffers->mBuffers[channel].mData;
+        if (destination == NULL || buffers->mBuffers[channel].mDataByteSize < (size_t)frames * sizeof(float)) {
+            return kAudio_ParamError;
+        }
         for (UInt32 frame = 0; frame < frames; ++frame) {
-            destination[frame] = frame < effect->inputFrames ? effect->input[frame * effect->channels + channel] : 0.0f;
+            destination[frame] = channel < effect->channels && frame < effect->inputFrames
+                ? effect->input[frame * effect->channels + channel]
+                : 0.0f;
         }
     }
     return noErr;
@@ -236,11 +298,11 @@ uint64_t bh_mac_fx_open_unit(uint32_t type, uint32_t subtype, uint32_t manufactu
 
 uint64_t bh_mac_fx_open_plugin(const uint8_t *path, size_t length, uint32_t rate, uint32_t channels) {
     @autoreleasepool {
-        NSString *location = path != NULL && length > 0u
+        NSString *location = path != NULL && length > 0u && memchr(path, '\0', length) == NULL
             ? [[NSString alloc] initWithBytes:path length:length encoding:NSUTF8StringEncoding]
             : nil;
-        if (location == nil) {
-            bh_common_set_error("plugin path is missing or not UTF-8");
+        if (location == nil || bh_mac_holds_nul(location)) {
+            bh_common_set_error("plugin path is missing, holds a NUL byte or is not UTF-8");
             return 0u;
         }
         BhMacEffectUnit *effect = bh_mac_fx_new(rate, channels);
@@ -388,7 +450,7 @@ uint64_t bh_mac_fx_save_state(uint64_t handle, uint8_t *out, size_t cap) {
                                                                          format:NSPropertyListBinaryFormat_v1_0
                                                                         options:0
                                                                           error:NULL];
-            if (out != NULL && cap >= encoded.length) {
+            if (out != NULL && encoded != nil && encoded.length > 0u && cap >= encoded.length) {
                 memcpy(out, encoded.bytes, encoded.length);
             }
             return encoded.length;
@@ -430,5 +492,40 @@ void bh_mac_fx_close(uint64_t handle) {
 void bh_mac_fx_close_all(void) {
     for (BhMacEffectUnit *effect in bh_mac_objects(BhMacEffectUnit.class)) {
         bh_mac_fx_close(effect->handle);
+    }
+}
+
+int32_t bh_mac_probe_fx_supply(uint64_t handle, uint32_t buffers, uint32_t frames, uint32_t capacity, float *out,
+                               size_t length) {
+    @autoreleasepool {
+        BhMacEffectUnit *effect = bh_mac_lookup(handle, BhMacEffectUnit.class);
+        if (effect == nil || out == NULL || length < (size_t)buffers * frames) {
+            return kAudio_ParamError;
+        }
+        NSMutableData *storage = [NSMutableData dataWithLength:offsetof(AudioBufferList, mBuffers)
+                                                              + (size_t)buffers * sizeof(AudioBuffer)];
+        AudioBufferList *list = storage.mutableBytes;
+        list->mNumberBuffers = buffers;
+        for (uint32_t channel = 0; channel < buffers; ++channel) {
+            list->mBuffers[channel] = (AudioBuffer){
+                .mNumberChannels = 1,
+                .mDataByteSize = capacity * (UInt32)sizeof(float),
+                .mData = capacity > 0u ? out + (size_t)channel * frames : NULL
+            };
+        }
+        NSMutableData *input = [NSMutableData dataWithLength:(size_t)frames * effect->channels * sizeof(float)];
+        float *samples = input.mutableBytes;
+        for (size_t index = 0; index < (size_t)frames * effect->channels; ++index) {
+            samples[index] = (float)(index + 1u);
+        }
+        effect->input = samples;
+        effect->inputFrames = frames;
+        AudioUnitRenderActionFlags flags = 0;
+        AudioTimeStamp time = {0};
+        OSStatus status = bh_mac_fx_supply((__bridge void *)effect, &flags, &time, 0u, frames,
+                                           buffers > 0u ? list : NULL);
+        effect->input = NULL;
+        effect->inputFrames = 0u;
+        return status;
     }
 }

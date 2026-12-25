@@ -168,6 +168,11 @@ uint64_t bh_mac_probe_preview(uint64_t preview);
 void bh_mac_probe_race(uint32_t action, uint64_t object, uint32_t rounds, uint64_t delay_ns);
 uint64_t bh_mac_probe_race_pending(void);
 uint64_t bh_mac_probe_race_stamp(void);
+uint32_t bh_mac_probe_hotkey_identifier(uint64_t handle);
+uint32_t bh_mac_probe_hotkey_post(uint32_t identifier, uint32_t pressed);
+uint32_t bh_mac_probe_hotkey_deliver(uint32_t identifier, uint32_t pressed);
+int32_t bh_mac_probe_fx_supply(uint64_t handle, uint32_t buffers, uint32_t frames, uint32_t capacity, float *out,
+                               size_t length);
 
 typedef void (^BhMacPcmSink)(const float *pcm, size_t frames, uint64_t pts_ns);
 typedef void (^BhMacStop)(void);
@@ -189,6 +194,7 @@ void bh_mac_web_close_all(void);
 void bh_mac_preview_close_all(void);
 
 NSDictionary<NSString *, NSString *> *bh_mac_parse_settings(const uint8_t *config, size_t length);
+bool bh_mac_holds_nul(NSString *text);
 double bh_mac_setting_number(NSDictionary<NSString *, NSString *> *settings, NSString *key, double fallback);
 bool bh_mac_setting_flag(NSDictionary<NSString *, NSString *> *settings, NSString *key, bool fallback);
 NSString *bh_mac_setting_path(NSDictionary<NSString *, NSString *> *settings, NSString *key);

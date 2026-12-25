@@ -10,6 +10,7 @@
 #define BH_MAC_MEDIA_MIN_SPEED 0.1
 #define BH_MAC_MEDIA_MAX_SPEED 8.0
 #define BH_MAC_MEDIA_HD_HEIGHT 720
+#define BH_MAC_MEDIA_MAX_SEEK_MS ((double)(INT64_MAX / 1000000ll))
 #define BH_MAC_MEDIA_ENDED 1u
 
 @interface BhMacMediaFile : NSObject {
@@ -53,8 +54,11 @@ static void bh_mac_media_inspect_format(BhMacMediaFile *file) {
     FourCharCode codec = CMFormatDescriptionGetMediaSubType(format);
     CFTypeRef depth = CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_Depth);
     bool deep_prores = codec == kCMVideoCodecType_AppleProRes4444 || codec == kCMVideoCodecType_AppleProRes4444XQ;
-    file->hasAlpha = (alpha != NULL && CFBooleanGetValue((CFBooleanRef)alpha))
-        || (deep_prores && depth != NULL && [(__bridge NSNumber *)depth intValue] == 32);
+    bool declares_alpha = alpha != NULL && CFGetTypeID(alpha) == CFBooleanGetTypeID()
+        && CFBooleanGetValue((CFBooleanRef)alpha);
+    bool full_depth = depth != NULL && CFGetTypeID(depth) == CFNumberGetTypeID()
+        && [(__bridge NSNumber *)depth intValue] == 32;
+    file->hasAlpha = declares_alpha || (deep_prores && full_depth);
     if (file->hasAlpha) {
         return;
     }
@@ -483,18 +487,22 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
     pthread_mutex_unlock(&lock);
 }
 
-- (void)openAudioPortLocked:(BhMacMediaFile *)file {
+- (BOOL)openAudioPortLocked:(BhMacMediaFile *)file {
     if (audioPort != 0u || file->audio.count == 0u) {
-        return;
+        return NO;
     }
     audioPort = bh_mac_audio_open_passive(BH_MAC_MEDIA_AUDIO_RATE, BH_MAC_MEDIA_AUDIO_CHANNELS);
+    return audioPort != 0u;
+}
+
+- (void)announceAudioPortLocked {
     if (audioPort != 0u) {
         bh_mac_push_event(BH_EV_WEB_AUDIO_PORT, 0u, sourceHandle, audioPort, 0u);
     }
 }
 
 - (void)seekLockedTo:(double)milliseconds {
-    requestedSeekNs = (uint64_t)(MAX(milliseconds, 0.0) * 1e6);
+    requestedSeekNs = (uint64_t)(MIN(MAX(milliseconds, 0.0), BH_MAC_MEDIA_MAX_SEEK_MS) * 1e6);
     seekRequested = YES;
     ended = NO;
 }
@@ -519,7 +527,9 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
     looping = bh_mac_setting_flag(settings, @"loop", looping);
     if (replacement != nil) {
         requestedFile = replacement;
-        [self openAudioPortLocked:replacement];
+        if ([self openAudioPortLocked:replacement]) {
+            [self announceAudioPortLocked];
+        }
         [self seekLockedTo:0.0];
     }
     if (settings[@"seek_ms"] != nil) {
@@ -557,24 +567,29 @@ bool bh_mac_media_attach(BhMacSource *source, NSDictionary<NSString *, NSString 
     NSMutableDictionary<NSString *, NSString *> *initial = [settings mutableCopy];
     [initial removeObjectForKey:@"path"];
     pthread_mutex_lock(&player->lock);
-    [player openAudioPortLocked:file];
     [player seekLockedTo:bh_mac_setting_number(settings, @"seek_ms", 0.0)];
     pthread_mutex_unlock(&player->lock);
     [initial removeObjectForKey:@"seek_ms"];
     if (![player applySettings:initial]) {
-        if (player->audioPort != 0u) {
-            bh_audio_close(player->audioPort);
-        }
         return false;
     }
+    pthread_mutex_lock(&player->lock);
+    [player openAudioPortLocked:file];
+    pthread_mutex_unlock(&player->lock);
     bh_mac_activity_retain();
     NSThread *thread = [[NSThread alloc] initWithTarget:player selector:@selector(run) object:nil];
     [thread start];
-    return bh_mac_source_install(source, ^(BOOL active) {
+    bool installed = bh_mac_source_install(source, ^(BOOL active) {
         [player setActive:active];
     }, ^{
         [player close];
     }, ^BOOL(NSDictionary<NSString *, NSString *> *update) {
         return [player applySettings:update];
     });
+    if (installed) {
+        pthread_mutex_lock(&player->lock);
+        [player announceAudioPortLocked];
+        pthread_mutex_unlock(&player->lock);
+    }
+    return installed;
 }

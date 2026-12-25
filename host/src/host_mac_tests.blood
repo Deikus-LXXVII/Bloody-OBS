@@ -1177,6 +1177,10 @@ test "mac webkit reports loading, exposes obsstudio and forwards input from a pr
             let typed: Vec<u64> = [21u64, 22u64, 14u64]
             assert wait_for_messages(clock, typed)
             assert Sys.web_input(source, web_input_at(0u32, 0.0, 0.0, 0u32, 0u32, 0u32)) == 0u32
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_DOWN, 20.0, 20.0, 5u32, 0u32, 0u32)) == 0u32
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_UP, 20.0, 20.0, 5u32, 0u32, 0u32)) == 0u32
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_DOWN, 20.0, 20.0, 4u32, 0u32, 0u32)) == 1u32
+            assert Sys.web_input(source, web_input_at(bobs.hostabi.WEB_INPUT_UP, 20.0, 20.0, 4u32, 0u32, 0u32)) == 1u32
 
             assert Sys.source_active(source, 0u32) == 1u32
             let hidden: Vec<u64> = [50u64, 60u64, 70u64]
@@ -1556,15 +1560,18 @@ const GAIN_DB_PARAM: u32 = 1u32
 const KEY_F18: u32 = 79u32
 const KEY_MODIFIERS: u32 = 6400u32
 
-extern service MacFixture {
-    fn workspace(mut out: [u8]) -> u64 = "bh_mac_probe_workspace";
-    fn discard(path: [u8]) -> u32 = "bh_mac_probe_discard";
-    fn write_file(path: [u8], bytes: [u8]) -> u32 = "bh_mac_probe_write_file";
-    fn write_image(path: [u8], width: u32, height: u32, left_rgba: u32, right_rgba: u32) -> u32 = "bh_mac_probe_write_image";
-    fn write_media(path: [u8], codec: u32, frames: u32, with_audio: u32) -> u32 = "bh_mac_probe_write_media";
-    fn compile(source: [u8], include: [u8], output: [u8], shared: u32) -> u32 = "bh_mac_probe_compile";
-    fn vcam_read(consumer: [u8], x: u32, y: u32, mut out: [u64]) -> u32 = "bh_mac_probe_vcam_read";
-    fn hotkey_press(handle: u64, pressed: u32) -> u32 = "bh_mac_probe_hotkey_press";
+extern service MacHotkeyProbe {
+    fn identifier(hotkey: u64) -> u32 = "bh_mac_probe_hotkey_identifier";
+    fn post(identifier: u32, pressed: u32) -> u32 = "bh_mac_probe_hotkey_post";
+    fn deliver(identifier: u32, pressed: u32) -> u32 = "bh_mac_probe_hotkey_deliver";
+}
+
+extern service MacFxProbe {
+    fn supply(effect: u64, buffers: u32, frames: u32, capacity: u32, mut out: [f32]) -> i32 = "bh_mac_probe_fx_supply";
+}
+
+extern service MacRawSource {
+    fn open(desc: bobs.hostabi.BhSourceDesc, @ptr config: Option<[u8]>, length: std.ffi.CSize) -> u64 = "bh_source_open";
 }
 
 extern service MacFx {
@@ -1583,42 +1590,103 @@ extern service MacHotkeys {
     fn unregister(hotkey: u64) -> u32 = "bh_mac_hotkey_unregister";
 }
 
-fn mac_workspace() -> str needs { MacFixture } {
-    if std.os.target() is .MacOs {
-        let buffer = zero_bytes(1_024u64)
-        let size = MacFixture.workspace(mut buffer)
-        assert size > 0u64
-        let path: Vec<u8> = Vec.with_capacity(size)
-        for index in 0u64..size {
-            path.push(buffer[index])
+const TOOL_TIMEOUT_NS: u64 = 60_000_000_000u64
+const CLIP_FPS: u32 = 30u32
+
+fn mac_workspace() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.new_in("/tmp", "bobs-mac-")?
+}
+
+fn discard_workspace(move workspace: std.r#test.TempDir) needs { std.sys.Fs } fails { std.sys.IoError } {
+    workspace.close()?
+}
+
+fn run_tool(program: str, arguments: [str]) -> std.sys.Output needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    for argument in arguments {
+        std.sys.arg(mut command, argument)
+    }
+    command.timeout_ns = TOOL_TIMEOUT_NS
+    let finished = try std.sys.Process.run_status(command)
+    finished.unwrap_or(std.sys.Output { status: std.sys.Exit.Code { code: 255u8 }, stdout: "", stderr: "the tool did not start or timed out" })
+}
+
+fn exit_code(output: std.sys.Output) -> u32 {
+    match output.status {
+        std.sys.Exit.Code { code } => code.to_u32(),
+        _ => 255u32
+    }
+}
+
+fn run_clean(program: str, arguments: [str]) needs { std.sys.Process } {
+    let output = run_tool(program, arguments)
+    if exit_code(output) != 0u32 {
+        let _ = dbg("$program failed: ${output.stderr}")
+    }
+    assert exit_code(output) == 0u32
+}
+
+fn write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } {
+    let written = try std.sys.Fs.write_atomic(path, bytes)
+    assert written.is_ok()
+}
+
+fn make_file(path: str, content: str) needs { std.sys.Fs } {
+    write_bytes(path, std.bytes.of_str(content))
+}
+
+fn push_rgba(mut pixels: Vec<u8>, rgba: u32) {
+    pixels.push(((rgba >> 24u32) % 256u32).to_u8())
+    pixels.push(((rgba >> 16u32) % 256u32).to_u8())
+    pixels.push(((rgba >> 8u32) % 256u32).to_u8())
+    pixels.push((rgba % 256u32).to_u8())
+}
+
+fn make_image(path: str, width: u32, height: u32, left_rgba: u32, right_rgba: u32) needs { std.sys.Fs, std.sys.Process } {
+    let pixels: Vec<u8> = Vec.with_capacity((width * height * 4u32).to_u64())
+    for _ in 0u32..height {
+        for x in 0u32..width {
+            push_rgba(mut pixels, if x < width / 2u32 { left_rgba } else { right_rgba })
         }
-        return std.text.from_utf8(path) ?? ""
     }
-    ""
+    let raw = "$path.rgba"
+    write_bytes(raw, pixels)
+    let arguments: Vec<str> = ["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-video_size", "${width}x$height", "-i", raw, "-frames:v", "1", "-update", "1", "-q:v", "2", path.clone()]
+    run_clean("ffmpeg", arguments)
 }
 
-fn discard_workspace(directory: str) needs { MacFixture } {
-    if std.os.target() is .MacOs {
-        assert MacFixture.discard(std.bytes.of_str(directory)) == 1u32
-    }
+fn clip_half(color: str, alpha: str, frames: u32) -> str {
+    "color=c=$color$alpha:s=320x240:r=$CLIP_FPS,format=rgba,trim=end_frame=$frames"
 }
 
-fn make_media(path: str, codec: u32, frames: u32, with_audio: u32) needs { MacFixture } {
-    if std.os.target() is .MacOs {
-        assert MacFixture.write_media(std.bytes.of_str(path), codec, frames, with_audio) == 1u32
-    }
-}
-
-fn make_image(path: str, width: u32, height: u32, left_rgba: u32, right_rgba: u32) needs { MacFixture } {
-    if std.os.target() is .MacOs {
-        assert MacFixture.write_image(std.bytes.of_str(path), width, height, left_rgba, right_rgba) == 1u32
+fn push_all(mut arguments: Vec<str>, extra: [str]) {
+    for argument in extra {
+        arguments.push(argument.clone())
     }
 }
 
-fn make_file(path: str, content: str) needs { MacFixture } {
-    if std.os.target() is .MacOs {
-        assert MacFixture.write_file(std.bytes.of_str(path), std.bytes.of_str(content)) == 1u32
+fn make_media(path: str, codec: u32, frames: u32, with_audio: u32) needs { std.sys.Process } {
+    let alpha = if codec == 2u32 { "@0x80" } else { "" }
+    let pixel_format = if codec == 2u32 { "yuva444p10le" } else { "yuv420p" }
+    let arguments: Vec<str> = ["-v", "error", "-y", "-f", "lavfi", "-i", clip_half("0xDC1E1E", alpha, frames / 2u32), "-f", "lavfi", "-i", clip_half("0x1E1EDC", alpha, frames - frames / 2u32)]
+    if with_audio != 0u32 {
+        let milliseconds = frames * 1_000u32 / CLIP_FPS
+        push_all(mut arguments, ["-f", "lavfi", "-i", "aevalsrc=0.25*sin(2*PI*440*t)|0.25*sin(2*PI*440*t):s=48000:d=${milliseconds}ms"])
     }
+    push_all(mut arguments, ["-filter_complex", "[0:v][1:v]concat=n=2:v=1,scale=out_color_matrix=bt709:out_range=tv,format=$pixel_format[v]", "-map", "[v]"])
+    if with_audio != 0u32 {
+        push_all(mut arguments, ["-map", "2:a", "-c:a", "aac", "-b:a", "128k"])
+    }
+    push_all(mut arguments, ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"])
+    if codec == 0u32 {
+        push_all(mut arguments, ["-c:v", "libx264", "-preset", "veryfast", "-bf", "0"])
+    } else if codec == 1u32 {
+        push_all(mut arguments, ["-c:v", "libx265", "-preset", "veryfast", "-tag:v", "hvc1", "-x265-params", "log-level=none"])
+    } else {
+        push_all(mut arguments, ["-c:v", "prores_ks", "-profile:v", "4444"])
+    }
+    arguments.push(path.clone())
+    run_clean("ffmpeg", arguments)
 }
 
 fn texel_at(object: u64, x: u32, y: u32) -> u32 needs { MacProbe } {
@@ -1730,9 +1798,10 @@ fn assert_media_audio(clock: u64, port: u64) needs { Sys } {
 }
 
 test "mac media source decodes h264 with zero readback and obeys play, pause, seek, speed, loop and restart" {
-    provide { Sys, MacProbe, MacFixture } {
+    provide { Sys, MacProbe, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
-            let directory = mac_workspace()
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
             let clip = "$directory/clip.mp4"
             make_media(clip, 0u32, 60u32, 1u32)
             let resting = gfx_stats_now().readback_bytes
@@ -1799,15 +1868,16 @@ test "mac media source decodes h264 with zero readback and obeys play, pause, se
             Sys.gfx_release(canvas)
             Sys.clock_close(clock)
             Sys.shutdown()
-            discard_workspace(directory)
+            discard_workspace(workspace)?
         }
     }
 }
 
 test "mac media source decodes a video only hevc file once and reports the end" {
-    provide { Sys, MacProbe, MacFixture } {
+    provide { Sys, MacProbe, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
-            let directory = mac_workspace()
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
             let clip = "$directory/silent.mov"
             make_media(clip, 1u32, 15u32, 0u32)
             let source = open_content(bobs.hostabi.SRC_MEDIA, 0u32, 0u32, "{\"path\":\"$clip\",\"loop\":false}")
@@ -1828,15 +1898,16 @@ test "mac media source decodes a video only hevc file once and reports the end" 
             Sys.gfx_release(canvas)
             Sys.clock_close(clock)
             Sys.shutdown()
-            discard_workspace(directory)
+            discard_workspace(workspace)?
         }
     }
 }
 
 test "mac media source keeps straight alpha from a prores 4444 overlay" {
-    provide { Sys, MacProbe, MacFixture } {
+    provide { Sys, MacProbe, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
-            let directory = mac_workspace()
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
             let clip = "$directory/overlay.mov"
             make_media(clip, 2u32, 10u32, 0u32)
             let source = open_content(bobs.hostabi.SRC_MEDIA, 0u32, 0u32, "path=$clip\nloop=1")
@@ -1852,7 +1923,7 @@ test "mac media source keeps straight alpha from a prores 4444 overlay" {
             Sys.gfx_release(canvas)
             Sys.clock_close(clock)
             Sys.shutdown()
-            discard_workspace(directory)
+            discard_workspace(workspace)?
         }
     }
 }
@@ -1874,7 +1945,7 @@ fn wait_for_newer(clock: u64, source: u64, after_seq: u64, mut frame: bobs.hosta
 }
 
 test "mac text source draws styled coretext glyphs on transparency and updates live" {
-    provide { Sys, MacProbe, MacFixture } {
+    provide { Sys, MacProbe, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
             let resting = gfx_stats_now().readback_bytes
             let source = open_content(bobs.hostabi.SRC_TEXT, 0u32, 0u32, "text=██\nsize=64\ncolor=#FF0000FF")
@@ -1929,9 +2000,10 @@ test "mac text source draws styled coretext glyphs on transparency and updates l
 }
 
 test "mac text source reloads a changed file and tails a chat log" {
-    provide { Sys, MacProbe, MacFixture } {
+    provide { Sys, MacProbe, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
-            let directory = mac_workspace()
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
             let note = "$directory/note.txt"
             make_file(note, "█")
             let source = open_content(bobs.hostabi.SRC_TEXT, 0u32, 0u32, "file=$note\nsize=48")
@@ -1961,15 +2033,16 @@ test "mac text source reloads a changed file and tails a chat log" {
             Sys.source_close(source)
             Sys.clock_close(clock)
             Sys.shutdown()
-            discard_workspace(directory)
+            discard_workspace(workspace)?
         }
     }
 }
 
 test "mac image source decodes png alpha and jpeg through imageio and reloads on update" {
-    provide { Sys, MacProbe, MacFixture } {
+    provide { Sys, MacProbe, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
-            let directory = mac_workspace()
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
             let picture = "$directory/picture.png"
             make_image(picture, 64u32, 32u32, 0x0AC83CFFu32, 0xC8643280u32)
             let resting = gfx_stats_now().readback_bytes
@@ -2007,7 +2080,7 @@ test "mac image source decodes png alpha and jpeg through imageio and reloads on
             assert last_error_is("source config lines must be key=value")
             Sys.clock_close(clock)
             Sys.shutdown()
-            discard_workspace(directory)
+            discard_workspace(workspace)?
         }
     }
 }
@@ -2019,7 +2092,11 @@ fn big_endian_u32(bytes: [u8], at: u64) -> u64 {
 test "mac videotoolbox prores encodes intra frames with zero readback" {
     provide { Sys } {
         if start_mac_host() {
-            assert capability_bit(mac_caps().features, CODEC_PRORES)
+            if !capability_bit(mac_caps().features, CODEC_PRORES) {
+                let _ = dbg("prores encode skipped: no hardware ProRes on this machine")
+                Sys.shutdown()
+                return
+            }
             let image = gradient_image()
             let encoder = video_encoder(CODEC_PRORES, 1280u32, 720u32, 6u32)
             assert encoder != 0u64
@@ -2060,14 +2137,25 @@ test "mac videotoolbox prores encodes intra frames with zero readback" {
     }
 }
 
-fn vcam_read(consumer: str, x: u32, y: u32, mut out: [u64]) -> u32 needs { MacFixture } {
-    if std.os.target() is .MacOs {
-        return MacFixture.vcam_read(std.bytes.of_str(consumer), x, y, mut out)
-    }
-    0u32
+fn vcam_name() -> str {
+    "/bobs_vcam_${std.os.current_euid() ?? 0u32}_${std.os.current_pid()}"
 }
 
-fn wait_for_vcam_seq(clock: u64, consumer: str, seq: u64, mut out: [u64]) -> bool needs { Sys, MacFixture } {
+fn vcam_read(consumer: str, x: u32, y: u32, mut out: [u64]) -> u32 needs { std.sys.Process } {
+    let arguments: Vec<str> = [vcam_name(), "$x", "$y"]
+    let output = run_tool(consumer, arguments)
+    if exit_code(output) != 0u32 {
+        return 100u32 + exit_code(output)
+    }
+    let fields = output.stdout.trim().split(" ")
+    for index in 0u64..out.len() {
+        let parsed: Option<u64> = try std.text.parse_u64(fields[index])
+        out[index] = parsed ?? 0u64
+    }
+    1u32
+}
+
+fn wait_for_vcam_seq(clock: u64, consumer: str, seq: u64, mut out: [u64]) -> bool needs { Sys, std.sys.Process } {
     let deadline = Sys.now_ns() + 5u64 * NS_PER_SECOND
     loop (seen: bool = false) {
         if seen || Sys.now_ns() > deadline {
@@ -2090,16 +2178,21 @@ fn submit_to_vcam(vcam: u64, image: u64, pts_ns: u64) needs { Sys } {
     assert submit_plan(passes, items, 0u64) != 0u64
 }
 
-fn compile_fixture(source: str, include: str, output: str, shared: u32) needs { MacFixture } {
-    if std.os.target() is .MacOs {
-        assert MacFixture.compile(std.bytes.of_str(source), std.bytes.of_str(include), std.bytes.of_str(output), shared) == 1u32
+fn compile_fixture(source: str, include: str, output: str, shared: u32) needs { std.sys.Process } {
+    let arguments: Vec<str> = ["-Wall", "-Wextra", "-Werror", "-I", include.clone(), source.clone(), "-o", output.clone()]
+    if shared != 0u32 {
+        push_all(mut arguments, ["-dynamiclib"])
+    } else {
+        push_all(mut arguments, ["-framework", "IOSurface", "-framework", "CoreFoundation"])
     }
+    run_clean("clang", arguments)
 }
 
 test "mac virtual camera shares a global iosurface with another process without readback" {
-    provide { Sys, MacFixture } {
+    provide { Sys, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
-            let directory = mac_workspace()
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
             let consumer = "$directory/vcam_consumer"
             compile_fixture("host/native/macos/vcam_consumer_probe.c", "host/native/macos", consumer, 0u32)
             let vcam = Sys.vcam_open(vcam_desc(640u32, 360u32))
@@ -2147,7 +2240,7 @@ test "mac virtual camera shares a global iosurface with another process without 
             Sys.clock_close(clock)
             Sys.shutdown()
             assert vcam_read(consumer, 320u32, 180u32, mut shared) == 103u32
-            discard_workspace(directory)
+            discard_workspace(workspace)?
         }
     }
 }
@@ -2286,9 +2379,10 @@ fn near(value: f32, expected: f32) -> bool {
 }
 
 test "mac loads a bloody plugin dylib, processes audio and restores its state" {
-    provide { Sys, MacFx, MacFixture } {
+    provide { Sys, MacFx, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
-            let directory = mac_workspace()
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
             let library = "$directory/gain.dylib"
             compile_fixture("plugins/example_gain/gain_plugin.c", "host/include", library, 1u32)
             let half = open_plugin(library)
@@ -2315,7 +2409,7 @@ test "mac loads a bloody plugin dylib, processes audio and restores its state" {
             let again = open_plugin(library)
             assert again != 0u64
             Sys.shutdown()
-            discard_workspace(directory)
+            discard_workspace(workspace)?
         }
     }
 }
@@ -2334,14 +2428,28 @@ fn unregister_hotkey(hotkey: u64) -> u32 needs { MacHotkeys } {
     0u32
 }
 
-fn press_hotkey(hotkey: u64, pressed: u32) needs { MacFixture } {
+fn hotkey_identifier(hotkey: u64) -> u32 needs { MacHotkeyProbe } {
     if std.os.target() is .MacOs {
-        assert MacFixture.hotkey_press(hotkey, pressed) == 1u32
+        return MacHotkeyProbe.identifier(hotkey)
+    }
+    0u32
+}
+
+fn press_hotkey(hotkey: u64, pressed: u32) needs { MacHotkeyProbe } {
+    if std.os.target() is .MacOs {
+        assert MacHotkeyProbe.post(MacHotkeyProbe.identifier(hotkey), pressed) == 1u32
     }
 }
 
+fn deliver_hotkey(identifier: u32) -> u32 needs { MacHotkeyProbe } {
+    if std.os.target() is .MacOs {
+        return MacHotkeyProbe.deliver(identifier, 1u32)
+    }
+    0u32
+}
+
 test "mac hotkeys register system wide and arrive as polled events" {
-    provide { Sys, MacHotkeys, MacFixture } {
+    provide { Sys, MacHotkeys, MacHotkeyProbe } {
         if start_mac_host() {
             let hotkey = register_hotkey()
             assert hotkey != 0u64
@@ -2367,9 +2475,10 @@ test "mac hotkeys register system wide and arrive as polled events" {
 }
 
 test "mac media and text sources survive activity toggles racing a close" {
-    provide { Sys, MacProbe, MacFixture } {
+    provide { Sys, MacProbe, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
-            let directory = mac_workspace()
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
             let clip = "$directory/race.mp4"
             make_media(clip, 0u32, 15u32, 1u32)
             let clock = Sys.clock_open(240u32, 1u32)
@@ -2394,7 +2503,394 @@ test "mac media and text sources survive activity toggles racing a close" {
             }
             Sys.clock_close(clock)
             Sys.shutdown()
-            discard_workspace(directory)
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+fn with_nul_bytes(marked: str) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for byte in std.bytes.of_str(marked) {
+        bytes.push(if byte == 126u8 { 0u8 } else { byte })
+    }
+    bytes
+}
+
+fn open_bytes(kind: u32, config: [u8]) -> u64 needs { Sys } {
+    Sys.source_open(source_desc(kind, 0u64), config)
+}
+
+fn open_plugin_bytes(path: [u8]) -> u64 needs { MacFx } {
+    if std.os.target() is .MacOs {
+        return MacFx.open_plugin(path, 48_000u32, 2u32)
+    }
+    0u64
+}
+
+test "mac rejects embedded nul bytes in source configs, plugin paths and bridge paths" {
+    provide { Sys, MacFx } {
+        if start_mac_host() {
+            assert open_bytes(bobs.hostabi.SRC_TEXT, with_nul_bytes("text=a~b")) == 0u64
+            assert open_bytes(bobs.hostabi.SRC_TEXT, with_nul_bytes("file=/tmp/a~b")) == 0u64
+            assert open_content(bobs.hostabi.SRC_TEXT, 0u32, 0u32, "{\"file\":\"/tmp/a\\u0000b\"}") == 0u64
+            assert open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=file:///tmp/a%00.png") == 0u64
+            assert open_content(bobs.hostabi.SRC_MEDIA, 0u32, 0u32, "path=file:///tmp/a%00.mp4") == 0u64
+            assert open_plugin_bytes(with_nul_bytes("/tmp/a~b.dylib")) == 0u64
+            assert Sys.web_engine_load(bobs.hostabi.ENGINE_CHROME, with_nul_bytes("/tmp/a~b.dylib")) == 0u32
+            Sys.shutdown()
+        }
+    }
+}
+
+fn open_without_config_pointer(length: u64) -> u64 needs { MacRawSource } {
+    if std.os.target() is .MacOs {
+        return MacRawSource.open(source_desc(bobs.hostabi.SRC_TEXT, 0u64), Option<[u8]>.None, std.ffi.CSize.from_u64(length))
+    }
+    0u64
+}
+
+test "mac source settings reject a missing config pointer, blank keys and remote file urls" {
+    provide { Sys, MacRawSource, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            assert open_without_config_pointer(8u64) == 0u64
+            assert open_content(bobs.hostabi.SRC_TEXT, 0u32, 0u32, "   =value") == 0u64
+            assert last_error_is("source config lines must be key=value")
+
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
+            let picture = "$directory/picture.png"
+            make_image(picture, 8u32, 8u32, 0xFF0000FFu32, 0xFF0000FFu32)
+            assert open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=file://fileserver.invalid$picture") == 0u64
+            let local = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=file://localhost$picture")
+            assert local != 0u64
+            Sys.source_close(local)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+fn saw_event(clock: u64, kind: u32, ticks: u64) -> bool needs { Sys } {
+    let events = event_buffer(64u64)
+    let seen = false
+    for _ in 0u64..ticks {
+        pause(clock, 1u64)
+        let count = Sys.events_poll(mut events)
+        for index in 0u64..count {
+            if events[index].kind == kind {
+                seen = true
+            }
+        }
+    }
+    seen
+}
+
+test "mac media validates settings before announcing audio, clamps huge seeks and keeps flags on unknown values" {
+    provide { Sys, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
+            let clip = "$directory/clip.mp4"
+            make_media(clip, 0u32, 15u32, 1u32)
+            let clock = Sys.clock_open(60u32, 1u32)
+            let _ = saw_event(clock, bobs.hostabi.EV_WEB_AUDIO_PORT, 1u64)
+            assert open_content(bobs.hostabi.SRC_MEDIA, 0u32, 0u32, "path=$clip\naction=invalid") == 0u64
+            assert !saw_event(clock, bobs.hostabi.EV_WEB_AUDIO_PORT, 10u64)
+
+            let looping = open_content(bobs.hostabi.SRC_MEDIA, 0u32, 0u32, "path=$clip\nloop=1")
+            assert looping != 0u64
+            assert source_update_with(looping, "loop=maybe") == 1u32
+            assert !saw_event(clock, bobs.hostabi.EV_SOURCE_STATE, 90u64)
+            let before = latest_seq(clock, looping)
+            pause(clock, 30u64)
+            assert latest_seq(clock, looping) > before
+
+            assert source_update_with(looping, "loop=0") == 1u32
+            assert source_update_with(looping, "seek_ms=1e300") == 1u32
+            let ended = event_buffer(1u64)[0u64]
+            assert wait_for_host_event(clock, bobs.hostabi.EV_SOURCE_STATE, looping, mut ended)
+            assert ended.a == 1u64
+            Sys.source_close(looping)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+fn repeated(piece: str, count: u64) -> Vec<u8> {
+    let unit = std.bytes.of_str(piece)
+    let bytes: Vec<u8> = Vec.with_capacity(unit.len() * count)
+    for _ in 0u64..count {
+        for byte in unit {
+            bytes.push(byte)
+        }
+    }
+    bytes
+}
+
+fn straddling_the_read_limit(glyph: str) -> Vec<u8> {
+    let bytes = repeated(glyph, 1u64)
+    let filler = 1_048_575u64 - bytes.len()
+    for _ in 0u64..filler {
+        bytes.push(32u8)
+    }
+    for byte in std.bytes.of_str(glyph) {
+        bytes.push(byte)
+    }
+    bytes
+}
+
+fn text_texel(clock: u64, config: str) -> u32 needs { Sys, MacProbe } {
+    let source = open_content(bobs.hostabi.SRC_TEXT, 0u32, 0u32, config)
+    assert source != 0u64
+    let frame = empty_frame()
+    wait_for_newer(clock, source, 0u64, mut frame)
+    let texel = texel_at(frame.texture, frame.width / 2u32, frame.height / 2u32)
+    Sys.source_close(source)
+    texel
+}
+
+test "mac text colors take only bare hex digits" {
+    provide { Sys, MacProbe } {
+        if start_mac_host() {
+            let clock = Sys.clock_open(60u32, 1u32)
+            assert color_close(text_texel(clock, "text=██\nsize=64\ncolor=#FF0000"), 255u8, 0u8, 0u8)
+            assert color_close(text_texel(clock, "text=██\nsize=64\ncolor=0xFF0000"), 255u8, 255u8, 255u8)
+            assert color_close(text_texel(clock, "text=██\nsize=64\ncolor= FF00"), 255u8, 255u8, 255u8)
+            assert color_close(text_texel(clock, "text=██\nsize=64\ncolor=#FF000 "), 255u8, 255u8, 255u8)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac text files never block on a fifo and keep whole characters when clipped" {
+    provide { Sys, MacProbe, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
+            let clock = Sys.clock_open(60u32, 1u32)
+            let pipe = "$directory/pipe.txt"
+            let pipe_arguments: Vec<str> = [pipe.clone()]
+            run_clean("mkfifo", pipe_arguments)
+            let blocked = open_content(bobs.hostabi.SRC_TEXT, 0u32, 0u32, "file=$pipe")
+            assert blocked != 0u64
+            Sys.source_close(blocked)
+
+            let tail = "$directory/tail.txt"
+            write_bytes(tail, repeated("█", 22_000u64))
+            let chat = open_content(bobs.hostabi.SRC_TEXT, 0u32, 0u32, "file=$tail\nchat_log=1\nsize=8")
+            assert chat != 0u64
+            let tailed = empty_frame()
+            wait_for_newer(clock, chat, 0u64, mut tailed)
+            assert tailed.width > 1_000u32
+            Sys.source_close(chat)
+
+            let head = "$directory/head.txt"
+            write_bytes(head, straddling_the_read_limit("█"))
+            let clipped = open_content(bobs.hostabi.SRC_TEXT, 200u32, 100u32, "file=$head\nsize=32")
+            assert clipped != 0u64
+            let boxed = empty_frame()
+            wait_for_newer(clock, clipped, 0u64, mut boxed)
+            assert first_visible_from_left(boxed.texture, 200u32, 30u32) < 200u32
+            Sys.source_close(clipped)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+const COUNTING_PLUGIN_SOURCE: str = "#include <stdio.h>\n#include \"bloody_plugin.h\"\nstatic void note(const char *mark) { FILE *log = fopen(LIFECYCLE_LOG, \"a\"); if (log) { fputs(mark, log); fclose(log); } }\nstatic void *create(uint32_t rate, uint32_t channels) { static int filter; (void)rate; (void)channels; return &filter; }\nstatic void process(void *filter, float *samples, size_t frames) { (void)filter; (void)samples; (void)frames; }\nstatic void destroy(void *filter) { (void)filter; }\nstatic void finish(void) { note(\"S\"); }\nstatic const BobsAudioFilterVtable table = { .create = create, .process_interleaved_f32 = process, .destroy = destroy };\nBOBS_PLUGIN_EXPORT uint32_t bobs_plugin_entry(const BobsPluginHost *host, BobsPluginExport *out) { (void)host; out->manifest.abi_version = BOBS_PLUGIN_ABI_VERSION; out->audio_filter = &table; out->shutdown = finish; note(\"E\"); return 1; }\n"
+
+fn lifecycle_is(path: str, expected: str) -> bool needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read(path)
+    let found = read.unwrap_or([])
+    let wanted = std.bytes.of_str(expected)
+    if found.len() != wanted.len() {
+        return false
+    }
+    for index in 0u64..wanted.len() {
+        if found[index] != wanted[index] {
+            return false
+        }
+    }
+    true
+}
+
+test "mac plugin cache shares one library across symlinked, dotted and real paths" {
+    provide { Sys, MacFx, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
+            let source = "$directory/counting.c"
+            let library = "$directory/counting.dylib"
+            let link = "$directory/linked.dylib"
+            let log = "$directory/lifecycle.log"
+            make_file(source, COUNTING_PLUGIN_SOURCE)
+            let build: Vec<str> = ["-Wall", "-Wextra", "-Werror", "-I", "host/include", "-DLIFECYCLE_LOG=\"$log\"", "-dynamiclib", source.clone(), "-o", library.clone()]
+            run_clean("clang", build)
+            let linking: Vec<str> = ["-s", library.clone(), link.clone()]
+            run_clean("ln", linking)
+            let real = open_plugin(library)
+            let linked = open_plugin(link)
+            let dotted = open_plugin("$directory/./counting.dylib")
+            assert real != 0u64 && linked != 0u64 && dotted != 0u64
+            assert lifecycle_is(log, "E")
+            close_effect(real)
+            close_effect(linked)
+            assert lifecycle_is(log, "E")
+            close_effect(dotted)
+            assert lifecycle_is(log, "ES")
+            let again = open_plugin(link)
+            assert again != 0u64
+            close_effect(again)
+            assert lifecycle_is(log, "ESES")
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+const PARAMETER_ERROR: i32 = -50i32
+
+fn supply_render(effect: u64, buffers: u32, frames: u32, capacity: u32, mut out: [f32]) -> i32 needs { MacFxProbe } {
+    if std.os.target() is .MacOs {
+        return MacFxProbe.supply(effect, buffers, frames, capacity, mut out)
+    }
+    0i32
+}
+
+test "mac audio unit render callback checks every buffer and silences extra channels" {
+    provide { Sys, MacFx, MacFxProbe } {
+        if start_mac_host() {
+            let effect = open_unit(AU_LOW_PASS)
+            assert effect != 0u64
+            let out: Vec<f32> = [9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0]
+            assert supply_render(effect, 3u32, 4u32, 4u32, mut out) == 0i32
+            assert out[0u64] == 1.0 && out[1u64] == 3.0 && out[4u64] == 2.0 && out[5u64] == 4.0
+            for index in 8u64..12u64 {
+                assert out[index] == 0.0
+            }
+            assert supply_render(effect, 2u32, 4u32, 3u32, mut out) == PARAMETER_ERROR
+            assert supply_render(effect, 2u32, 4u32, 0u32, mut out) == PARAMETER_ERROR
+            assert supply_render(effect, 0u32, 4u32, 4u32, mut out) == PARAMETER_ERROR
+            close_effect(effect)
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac metal ignores unused bindings and refuses a non 2d auxiliary texture" {
+    provide { Sys, MacProbe } {
+        if start_mac_host() {
+            let canvas = canvas_target(64u32, 64u32)
+            let none: Vec<u8> = []
+            let image = solid_image(200u8, 80u8, 40u8, 255u8, 1u32)
+            let idle_aux = MacProbe.effect(effect_desc(0u32), metal_effect("", ", texture2d<float> aux [[texture(1)]]", "source.read(cell)"))
+            let idle_uniforms = MacProbe.effect(effect_desc(0u32), metal_effect("", ", constant float4 &tint [[buffer(1)]]", "source.read(cell)"))
+            let idle_slot = MacProbe.effect(effect_desc(0u32), metal_effect("", ", texture2d<float> spare [[texture(5)]]", "source.read(cell)"))
+            for effect in [idle_aux, idle_uniforms, idle_slot] {
+                assert effect != 0u64
+                let item = draw_item(image, 1.0, 1.0, 0.0, 0.0)
+                item.effect = effect.to_u32()
+                assert texel_near(draw_to_canvas(canvas, item, none), 200u8, 80u8, 40u8)
+                Sys.gfx_release(effect)
+            }
+            let cube = metal_effect("", ", texturecube<float> aux [[texture(1)]]", "float4(aux.sample(sampler(filter::nearest), float3(1.0f)).rgb, 1.0f)")
+            assert MacProbe.effect(effect_desc(0u32), cube) == 0u64
+            assert last_error_is("custom effect binds resources the host does not provide")
+            Sys.gfx_release(canvas)
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac shutdown wakes a parked clock and forgets it" {
+    provide { Sys, MacProbe } {
+        if start_mac_host() {
+            let clock = Sys.clock_open(100u32, 1u32)
+            let tick = empty_tick()
+            Sys.clock_wait(clock, mut tick)
+            assert Sys.clock_demand(clock, 0u32) == 1u32
+            start_race(RACE_WAIT_CLOCK, clock, 1u32, 0u64)
+            spin_until(Sys.now_ns() + 40_000_000u64)
+            let requested = Sys.now_ns()
+            Sys.shutdown()
+            assert races_finish()
+            assert race_stamp() - requested < 100_000_000u64
+            assert Sys.clock_demand(clock, 1u32) == 0u32
+        }
+    }
+}
+
+test "mac hotkey handler declines unknown ids and reinstalls after shutdown" {
+    provide { Sys, MacHotkeys, MacHotkeyProbe } {
+        if start_mac_host() {
+            let first = register_hotkey()
+            assert first != 0u64
+            let stale = hotkey_identifier(first)
+            assert deliver_hotkey(stale) == 1u32
+            assert unregister_hotkey(first) == 1u32
+            assert deliver_hotkey(stale) == 0u32
+            Sys.shutdown()
+            assert start_mac_host()
+            let second = register_hotkey()
+            assert second != 0u64
+            assert hotkey_identifier(second) != stale
+            assert deliver_hotkey(hotkey_identifier(second)) == 1u32
+            let clock = Sys.clock_open(60u32, 1u32)
+            let pressed = event_buffer(1u64)[0u64]
+            assert wait_for_host_event(clock, EV_HOTKEY, second, mut pressed)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            assert deliver_hotkey(hotkey_identifier(second)) == 0u32
+        }
+    }
+}
+
+const ORPHAN_HOLDER_SOURCE: str = "#include <fcntl.h>\n#include <sys/mman.h>\n#include <unistd.h>\nint main(int argc, char **argv) { if (argc != 3) { return 2; } if (argv[2][0] == 'r') { return shm_unlink(argv[1]) == 0 ? 0 : 1; } int descriptor = shm_open(argv[1], O_CREAT | O_RDWR, 0600); if (descriptor < 0) { return 1; } close(descriptor); return 0; }\n"
+
+test "mac virtual camera keeps a private header, renders overlapping frames and survives an unsized header" {
+    provide { Sys, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
+            let consumer = "$directory/vcam_consumer"
+            compile_fixture("host/native/macos/vcam_consumer_probe.c", "host/native/macos", consumer, 0u32)
+            let vcam = Sys.vcam_open(vcam_desc(640u32, 360u32))
+            assert vcam != 0u64
+            let red = solid_image(220u8, 30u8, 30u8, 255u8, 1u32)
+            let green = solid_image(30u8, 220u8, 30u8, 255u8, 1u32)
+            let clock = Sys.clock_open(60u32, 1u32)
+            let shared: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+            let resting = gfx_stats_now()
+            submit_to_vcam(vcam, red, 1_000u64)
+            submit_to_vcam(vcam, green, 2_000u64)
+            assert wait_for_vcam_seq(clock, consumer, 2u64, mut shared)
+            assert shared[3u64] == 2_000u64
+            assert texel_near(shared[5u64].to_u32(), 30u8, 220u8, 30u8)
+            assert shared[6u64] == 384u64
+            assert gfx_stats_now().skipped == resting.skipped
+            Sys.vcam_close(vcam)
+
+            let source = "$directory/holder.c"
+            let holder = "$directory/holder"
+            make_file(source, ORPHAN_HOLDER_SOURCE)
+            let build: Vec<str> = ["-Wall", "-Wextra", "-Werror", source.clone(), "-o", holder.clone()]
+            run_clean("clang", build)
+            let name = "/bobs_orphan_${std.os.current_pid()}"
+            let hold: Vec<str> = [name.clone(), "hold"]
+            run_clean(holder, hold)
+            let probe: Vec<str> = [name.clone(), "0", "0"]
+            let orphan = run_tool(consumer, probe)
+            let remove: Vec<str> = [name.clone(), "remove"]
+            run_clean(holder, remove)
+            assert exit_code(orphan) == 4u32
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
         }
     }
 }

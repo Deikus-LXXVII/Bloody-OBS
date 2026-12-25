@@ -41,6 +41,8 @@ static uint32_t g_activity_users;
 static _Atomic uint64_t g_race_pending;
 static _Atomic uint64_t g_race_stamp;
 
+static void bh_mac_clock_set_demand(BhMacClock *clock, uint32_t consumers);
+
 uint64_t bh_mac_register(id object) {
     uint64_t handle = atomic_fetch_add_explicit(&g_next_handle, 1u, memory_order_relaxed);
     os_unfair_lock_lock(&g_registry_lock);
@@ -548,7 +550,12 @@ void bh_shutdown(void) {
         os_unfair_lock_lock(&g_registry_lock);
         NSMutableDictionary<NSNumber *, id> *remaining = g_registry;
         g_registry = nil;
+        NSMutableDictionary<NSNumber *, BhMacClock *> *clocks = g_clocks;
+        g_clocks = nil;
         os_unfair_lock_unlock(&g_registry_lock);
+        for (BhMacClock *clock in clocks.allValues) {
+            bh_mac_clock_set_demand(clock, 1u);
+        }
         [remaining removeAllObjects];
         bh_common_reset();
     }
