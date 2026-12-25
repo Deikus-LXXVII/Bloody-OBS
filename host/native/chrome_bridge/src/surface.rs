@@ -54,12 +54,27 @@ mod platform {
         fn IOSurfaceGetBytesPerRow(surface: IoSurfaceRef) -> usize;
     }
 
-    struct LockedSurface(IoSurfaceRef);
+    struct LockedSurface(Option<IoSurfaceRef>);
+
+    impl LockedSurface {
+        fn unlock(mut self) -> bool {
+            let Some(surface) = self.0.take() else {
+                return true;
+            };
+            let unlocked = unsafe { IOSurfaceUnlock(surface, 0, ptr::null_mut()) } == 0;
+            if !unlocked {
+                eprintln!("bloody_chrome_bridge: could not unlock a surface");
+            }
+            unlocked
+        }
+    }
 
     impl Drop for LockedSurface {
         fn drop(&mut self) {
-            if unsafe { IOSurfaceUnlock(self.0, 0, ptr::null_mut()) } != 0 {
-                eprintln!("bloody_chrome_bridge: could not unlock a surface");
+            if let Some(surface) = self.0.take() {
+                if unsafe { IOSurfaceUnlock(surface, 0, ptr::null_mut()) } != 0 {
+                    eprintln!("bloody_chrome_bridge: could not unlock a surface");
+                }
             }
         }
     }
@@ -141,10 +156,12 @@ mod platform {
                 if IOSurfaceLock(self.raw, 0, ptr::null_mut()) != 0 {
                     return false;
                 }
-                let _locked = LockedSurface(self.raw);
+                let locked = LockedSurface(Some(self.raw));
                 let stride = IOSurfaceGetBytesPerRow(self.raw);
                 let base = IOSurfaceGetBaseAddress(self.raw).cast::<u8>();
-                copy_rows(bgra, row_bytes, base, stride)
+                let copied = copy_rows(bgra, row_bytes, base, stride);
+                let unlocked = locked.unlock();
+                copied && unlocked
             }
         }
 

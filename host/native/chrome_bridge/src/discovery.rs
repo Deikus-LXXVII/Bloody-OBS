@@ -62,9 +62,22 @@ pub fn candidates(environment: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf
 
 #[cfg(unix)]
 fn is_launchable(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    path.metadata()
-        .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
+    use std::ffi::{c_char, c_int, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    const X_OK: c_int = 1;
+
+    extern "C" {
+        fn access(path: *const c_char, mode: c_int) -> c_int;
+    }
+
+    if !path.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { access(c_path.as_ptr(), X_OK) == 0 }
 }
 
 #[cfg(not(unix))]
