@@ -1,0 +1,410 @@
+namespace bobs.engine;
+
+layer bobs.port.Sources.Ticking: bobs.port.Sources needs { bobs.port.Sources } {
+    let sequence: Atomic<u64> = Atomic.new(0u64)
+
+    fn latch(mut frames: [bobs.hostabi.BhSourceFrame]) -> u64 {
+        let seq = sequence.fetch_add(1u64, .Relaxed) + 1u64
+        frames[0] = bobs.hostabi.BhSourceFrame { source: 100u64, texture: 1100u64, pts_ns: seq, seq, width: 1920u32, height: 1080u32, format: 0u32, color: 0u32, flags: 0u32, rotation: 0u32 }
+        1u64
+    }
+    ..
+}
+
+layer bobs.port.Gfx.FailFirst: bobs.port.Gfx needs { bobs.port.Gfx } {
+    let attempts: Atomic<u64> = Atomic.new(0u64)
+
+    fn submit(head: bobs.hostabi.BhFramePlanHead, passes: [bobs.hostabi.BhTargetPass], items: [bobs.hostabi.BhDrawItem], uniforms: [u8]) -> bobs.port.Fence fails { bobs.port.HostError } {
+        if attempts.fetch_add(1u64, .Relaxed) == 0u64 {
+            fail bobs.port.HostError { code: 7u32 }
+        }
+        bobs.port.Gfx.submit(head, passes, items, uniforms)?
+    }
+    ..
+}
+
+priv struct Show {
+    doc: bobs.doc.Document
+    main: bobs.base.SceneId
+    other: bobs.base.SceneId
+    bindings: Vec<bobs.compose.SourceBinding>
+    targets: bobs.compose.RenderTargets
+}
+
+priv fn show() -> Show fails { bobs.doc.Rejected } {
+    let doc = bobs.doc.Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+    let main = doc.scenes[0].id
+    let _ = doc.apply(bobs.doc.Cmd.AddScene { name: "Other" })?
+    let other = bobs.base.SceneId { raw: doc.last_created }
+    let _ = doc.apply(bobs.doc.Cmd.AddSource { name: "Screen", kind: bobs.doc.SourceKind.Display { display: "main", cursor: true } })?
+    let screen = bobs.base.SourceId { raw: doc.last_created }
+    let _ = doc.apply(bobs.doc.Cmd.AddSource { name: "Backdrop", kind: bobs.doc.SourceKind.Color { rgba: 0x0b0a09ffu32 } })?
+    let backdrop = bobs.base.SourceId { raw: doc.last_created }
+    let _ = doc.apply(bobs.doc.Cmd.AddItem { scene: main, source: screen })?
+    let _ = doc.apply(bobs.doc.Cmd.AddItem { scene: other, source: backdrop })?
+    let bindings: Vec<bobs.compose.SourceBinding> = []
+    bindings.push(bobs.compose.SourceBinding { source: screen, handle: 100u64, animated: false })
+    let targets = bobs.compose.RenderTargets { canvas: 1u64, studio_canvas: 2u64, transition_from: 3u64, transition_to: 4u64, preview: 5u64, preview_w: 960u32, preview_h: 540u32, encoders: [] }
+    Show { doc, main, other, bindings, targets }
+}
+
+priv fn publish(link: SnapshotLink, show: Show) -> bool {
+    link.publish(show.doc, show.bindings, show.targets)
+}
+
+priv fn rename_main(mut show: Show, name: str) fails { bobs.doc.Rejected } {
+    let _ = show.doc.apply(bobs.doc.Cmd.RenameScene { scene: show.main, name: name.clone() })?
+}
+
+priv fn tick_at(index: u64) -> bobs.hostabi.BhTick {
+    bobs.hostabi.BhTick { index, target_ns: index * 16666667u64, woke_ns: index * 16666667u64, missed: 0u32, flags: 0u32 }
+}
+
+test "output reconnects with a delay, counts attempts and gives up" {
+    let policy = RetryPolicy { max_attempts: 2u32, base_delay_ns: 100u64 }
+    let state = OutputState.Idle.step(.Start, 0u64, policy)
+    assert state == OutputState.Starting { since_ns: 0u64 }
+    state = state.step(.Connected, 1u64, policy)
+    state = state.step(.Lost { code: 5u32 }, 1000u64, policy)
+    assert state == OutputState.Reconnecting { attempt: 1u32, retry_at_ns: 1100u64, connecting: false }
+    assert state.step(.RetryDue, 1099u64, policy) == state
+    assert state.step(.Connected, 1099u64, policy) == state
+    state = state.step(.RetryDue, 1100u64, policy)
+    assert state == OutputState.Reconnecting { attempt: 1u32, retry_at_ns: 1100u64, connecting: true }
+    state = state.step(.Lost { code: 5u32 }, 1200u64, policy)
+    assert state == OutputState.Reconnecting { attempt: 2u32, retry_at_ns: 1300u64, connecting: false }
+    assert state.step(.Lost { code: 6u32 }, 1201u64, policy) == state
+    state = state.step(.RetryDue, 1300u64, policy)
+    state = state.step(.Lost { code: 9u32 }, 1400u64, policy)
+    assert state == OutputState.Failed { code: 9u32 }
+    assert state.step(.Start, 1500u64, policy) == OutputState.Starting { since_ns: 1500u64 }
+}
+
+test "output fails fast before the first connection and stops cleanly" {
+    let policy = RetryPolicy {}
+    let starting = OutputState.Starting { since_ns: 0u64 }
+    assert starting.step(.Lost { code: 3u32 }, 1u64, policy) == OutputState.Failed { code: 3u32 }
+    let live = starting.step(.Connected, 1u64, policy)
+    let stopping = live.step(.Stop, 2u64, policy)
+    assert stopping == OutputState.Stopping { since_ns: 2u64 }
+    assert stopping.step(.Connected, 3u64, policy) == stopping
+    assert stopping.step(.Flushed, 3u64, policy) == OutputState.Idle
+    let reconnecting = live.step(.Lost { code: 1u32 }, 4u64, policy)
+    assert reconnecting.step(.Stop, 5u64, policy) == OutputState.Idle
+}
+
+test "source stalls, recovers and retries after an error" {
+    let policy = SourcePolicy { stall_after_ns: 100u64, retry_delay_ns: 50u64 }
+    let state = SourceState.Closed.step(.Open, 0u64, policy)
+    state = state.step(.Frame { seq: 1u64, pts_ns: 10u64 }, 10u64, policy)
+    assert state == SourceState.Active { seq: 1u64, last_pts_ns: 10u64 }
+    assert state.step(.Clock, 110u64, policy) == state
+    state = state.step(.Clock, 111u64, policy)
+    assert state == SourceState.Stalled { since_ns: 111u64 }
+    state = state.step(.Frame { seq: 2u64, pts_ns: 120u64 }, 120u64, policy)
+    state = state.step(.Error { code: 4u32 }, 130u64, policy)
+    assert state == SourceState.Failed { code: 4u32, retry_at_ns: 180u64 }
+    assert state.step(.Clock, 179u64, policy) == state
+    assert state.step(.Clock, 180u64, policy) == SourceState.Opening { since_ns: 180u64 }
+    assert state.step(.Close, 181u64, policy) == SourceState.Closed
+}
+
+priv fn engine_stays(state: WebState, now_ns: u64, policy: WebPolicy, engine: bobs.base.Engine) -> bool {
+    let events: Vec<WebEvent> = []
+    events.push(.Load { engine: bobs.base.Engine.Chrome })
+    events.push(.Loaded)
+    events.push(.Crash)
+    events.push(.RetryDue)
+    events.push(.Hide)
+    events.push(.Show)
+    events.push(.Reload)
+    let walked = state
+    for round in 0u64..3u64 {
+        for event in events {
+            walked = walked.step(event, now_ns + round * policy.max_delay_ns, policy)
+            if walked.engine() is .Some(current) {
+                if current != engine {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+test "web watchdog backs off, gives up and never changes engine by itself" {
+    let policy = WebPolicy { max_restarts: 3u32, base_delay_ns: 100u64, max_delay_ns: 300u64, stable_after_ns: 10000u64 }
+    let webkit = bobs.base.Engine.WebKit
+    let state = WebState.Unloaded.step(.Load { engine: webkit }, 0u64, policy)
+    state = state.step(.Loaded, 1u64, policy)
+    state = state.step(.Crash, 1000u64, policy)
+    assert state == WebState.Crashed { engine: webkit, restarts: 1u32, retry_at_ns: 1100u64 }
+    assert state.step(.RetryDue, 1099u64, policy) == state
+    state = state.step(.RetryDue, 1100u64, policy)
+    state = state.step(.Crash, 1200u64, policy)
+    assert state == WebState.Crashed { engine: webkit, restarts: 2u32, retry_at_ns: 1400u64 }
+    state = state.step(.RetryDue, 1400u64, policy)
+    state = state.step(.Crash, 1500u64, policy)
+    assert state == WebState.Crashed { engine: webkit, restarts: 3u32, retry_at_ns: 1800u64 }
+    state = state.step(.RetryDue, 1800u64, policy)
+    state = state.step(.Crash, 1900u64, policy)
+    assert state == WebState.GaveUp { engine: webkit }
+    assert state.step(.RetryDue, 999999u64, policy) == state
+    assert engine_stays(state, 2000u64, policy, webkit)
+    assert engine_stays(WebState.Loading { engine: webkit, restarts: 0u32 }, 0u64, policy, webkit)
+    let crashed_while_visible = WebState.Crashed { engine: webkit, restarts: 1u32, retry_at_ns: 100u64 }
+    assert crashed_while_visible.step(.Hide, 50u64, policy) == WebState.Suspended { engine: webkit }
+    let switched = state.step(.UserSelectedEngine { engine: bobs.base.Engine.Chrome }, 2000u64, policy)
+    assert switched == WebState.Loading { engine: bobs.base.Engine.Chrome, restarts: 0u32 }
+}
+
+test "a stable web source earns its restart budget back" {
+    let policy = WebPolicy { max_restarts: 3u32, base_delay_ns: 100u64, max_delay_ns: 300u64, stable_after_ns: 10000u64 }
+    let servo = bobs.base.Engine.Servo
+    let ready = WebState.Ready { engine: servo, restarts: 3u32, since_ns: 0u64 }
+    assert ready.step(.Crash, 10000u64, policy) == WebState.Crashed { engine: servo, restarts: 1u32, retry_at_ns: 10100u64 }
+    assert ready.step(.Crash, 9999u64, policy) == WebState.GaveUp { engine: servo }
+    assert ready.step(.Hide, 1u64, policy) == WebState.Suspended { engine: servo }
+}
+
+test "the reader gets the newest snapshot and a full link refuses without losing buffers" {
+    let show = show()?
+    let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+    defer SnapshotLink.close(move link)
+    let current = link.reader_buffer()
+    assert !latest_snapshot(link, mut current)
+    for round in 0u64..5u64 {
+        rename_main(mut show, "first ${round}")?
+        assert publish(link, show)
+        rename_main(mut show, "second ${round}")?
+        assert publish(link, show)
+        let newest = show.doc.rev
+        rename_main(mut show, "third ${round}")?
+        assert !publish(link, show)
+        assert latest_snapshot(link, mut current)
+        assert current.rev == newest
+        assert publish(link, show)
+        assert latest_snapshot(link, mut current)
+        assert current.rev == show.doc.rev
+    }
+    assert current.bindings.len() == 1u64 && current.targets.canvas == 1u64
+}
+
+test "G3 warm snapshot publish and receive allocate nothing and stay under 50 us" {
+    let show = show()?
+    let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+    defer SnapshotLink.close(move link)
+    let current = link.reader_buffer()
+    for _ in 0u64..8u64 {
+        assert publish(link, show)
+        assert latest_snapshot(link, mut current)
+    }
+    let rounds: u64 = 20000u64
+    let receive_ns = Vec.with_capacity<u64>(rounds)
+    let publish_ns = Vec.with_capacity<u64>(rounds)
+    let before = std.perf.heap_allocs()
+    for _ in 0u64..rounds {
+        let publish_start = std.perf.now_ns()
+        assert publish(link, show)
+        let receive_start = std.perf.now_ns()
+        assert latest_snapshot(link, mut current)
+        let done = std.perf.now_ns()
+        publish_ns.push(receive_start - publish_start)
+        receive_ns.push(done - receive_start)
+    }
+    let allocations = std.perf.heap_allocs() - before
+    receive_ns.sort()
+    publish_ns.sort()
+    let _ = dbg("g3 receive_ns p50=${receive_ns[rounds / 2u64]} p99=${receive_ns[rounds * 99u64 / 100u64]} publish_ns p50=${publish_ns[rounds / 2u64]} p99=${publish_ns[rounds * 99u64 / 100u64]} allocs=$allocations")
+    assert allocations == 0u64
+    assert receive_ns[rounds * 99u64 / 100u64] <= 50000u64
+}
+
+@derive(Copy)
+priv struct ReceiveStats {
+    newest_rev: u64 = 0u64
+    received: u64 = 0u64
+    allocations: u64 = 0u64
+    went_backwards: bool = false
+}
+
+const FIRST_CONTENTION_ALLOCS: u64 = 1u64
+
+priv fn drain_while_publishing(link: SnapshotLink, mut current: bobs.compose.SceneSnapshot, rounds: u64, mut latencies: Vec<u64>) -> ReceiveStats {
+    let stats = ReceiveStats {}
+    for _ in 0u64..rounds {
+        let before = std.perf.heap_allocs()
+        let start = std.perf.now_ns()
+        let changed = latest_snapshot(link, mut current)
+        let elapsed = std.perf.now_ns() - start
+        stats.allocations += std.perf.heap_allocs() - before
+        latencies.push(elapsed)
+        if changed {
+            stats.received += 1u64
+        }
+        if current.rev < stats.newest_rev {
+            stats.went_backwards = true
+        }
+        stats.newest_rev = current.rev
+    }
+    stats
+}
+
+priv fn publish_revisions(link: SnapshotLink, held_rev: u64, count: u64) -> u64 {
+    let doc = bobs.doc.Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+    let bindings: Vec<bobs.compose.SourceBinding> = []
+    let targets = bobs.compose.RenderTargets.none()
+    doc.rev = held_rev
+    for _ in 0u64..count {
+        doc.rev += 1u64
+        let _ = link.publish(doc, bindings, targets)
+    }
+    doc.rev
+}
+
+test "G3 receive under a concurrent publisher allocates at most once, not per receive" {
+    provide { std.tasks.PoolTasks } {
+        let show = show()?
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        for _ in 0u64..8u64 {
+            assert publish(link, show)
+            assert latest_snapshot(link, mut current)
+        }
+        let rounds: u64 = 200000u64
+        let latencies = Vec.with_capacity<u64>(rounds)
+        let stats = ReceiveStats {}
+        let held_rev = current.rev
+        let written_rev = scope {
+            let writer = fork { publish_revisions(link, held_rev, 20000u64) }
+            stats = drain_while_publishing(link, mut current, rounds, mut latencies)
+            writer.join_ok()
+        }
+        latencies.sort()
+        let _ = dbg("g3 threaded receive_ns p50=${latencies[rounds / 2u64]} p99=${latencies[rounds * 99u64 / 100u64]} received=${stats.received} allocs=${stats.allocations}")
+        assert stats.allocations <= FIRST_CONTENTION_ALLOCS
+        assert stats.received > FIRST_CONTENTION_ALLOCS
+        assert !stats.went_backwards
+        assert latencies[rounds * 99u64 / 100u64] <= 50000u64
+        let _ = latest_snapshot(link, mut current)
+        assert current.rev <= written_rev
+        show.doc.rev = written_rev + 1u64
+        assert publish(link, show)
+        assert latest_snapshot(link, mut current)
+        assert current.rev == written_rev + 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_ticks(snap: bobs.compose.SceneSnapshot, mut renderer: Renderer, first: u64, count: u64) -> u64 needs { bobs.port.Sources, bobs.port.Gfx } fails { bobs.port.HostError } {
+    let rendered: u64 = 0u64
+    for index in first..first + count {
+        if render_tick(snap, mut renderer, tick_at(index))? == bobs.compose.PlanOutcome.Render {
+            rendered += 1u64
+        }
+    }
+    rendered
+}
+
+test "a warm render tick allocates nothing through transition, studio and encode passes" {
+    provide { bobs.port.Sources.Sim, bobs.port.Sources.Ticking, bobs.port.Gfx.Sim } {
+        let show = show()?
+        show.targets.encoders.push(bobs.compose.EncodeTarget { target: 9u64, w: 1280u32, h: 720u32 })
+        let _ = show.doc.apply(bobs.doc.Cmd.SetPreview { scene: .Some(show.other) })?
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let renderer = Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        assert publish(link, show)
+        assert latest_snapshot(link, mut current)
+        assert warm_ticks(current, mut renderer, 0u64, 2u64)? == 2u64
+        let _ = show.doc.apply(bobs.doc.Cmd.SetProgram { scene: show.other, kind: bobs.doc.TransitionKind.Fade, dur_ns: 1000000000u64 })?
+        assert publish(link, show)
+        assert latest_snapshot(link, mut current)
+        let submits = bobs.port.GfxTape.submits()
+        let before = std.perf.heap_allocs()
+        let rendered = warm_ticks(current, mut renderer, 2u64, 30u64)?
+        assert renderer.plan.head.pass_count == 6u32
+        rendered += warm_ticks(current, mut renderer, 32u64, 300u64)?
+        assert std.perf.heap_allocs() - before == 0u64
+        assert rendered == 330u64
+        assert bobs.port.GfxTape.submits() - submits == 330u64
+        assert renderer.plan.head.pass_count == 4u32
+    }
+}
+
+test "a failed submit is redrawn on the next tick" {
+    provide { bobs.port.Sources.Sim, bobs.port.Gfx.Sim, bobs.port.Gfx.FailFirst } {
+        let show = show()?
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let renderer = Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        assert publish(link, show)
+        assert latest_snapshot(link, mut current)
+        let failed = try {
+            let _ = render_tick(current, mut renderer, tick_at(0u64))?
+            false
+        } catch {
+            bobs.port.HostError { .. } => true
+        }
+        assert failed
+        assert render_tick(current, mut renderer, tick_at(1u64))? == bobs.compose.PlanOutcome.Render
+        assert render_tick(current, mut renderer, tick_at(2u64))? == bobs.compose.PlanOutcome.SkipUnchanged
+        assert bobs.port.GfxTape.submits() == 1u64
+    }
+}
+
+priv fn edit_and_publish(link: SnapshotLink, mut show: Show, name: str) -> bool {
+    try {
+        rename_main(mut show, name)?
+        publish(link, show)
+    } catch {
+        bobs.doc.Rejected { .. } => false
+    }
+}
+
+priv fn wait_for_revision(control: LoopControl, rev: u64) {
+    while control.seen_rev.load(.Acquire) != rev {}
+}
+
+priv fn loop_finished_cleanly(link: SnapshotLink, control: LoopControl) -> bool needs { bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx } {
+    try {
+        render_loop(link, control, bobs.compose.PlanCapacity {})?
+        true
+    } catch {
+        bobs.port.HostError { .. } => false
+    }
+}
+
+test "the render loop on its own thread picks up edits, skips idle ticks and stops" {
+    provide { std.tasks.PoolTasks, bobs.port.Clock.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+        let show = show()?
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let control = LoopControl.new()
+        assert publish(link, show)
+        let published: u64 = 0u64
+        let finished = scope {
+            let task = fork { loop_finished_cleanly(link, control) }
+            wait_for_revision(control, show.doc.rev)
+            if edit_and_publish(link, mut show, "Renamed") {
+                published += 1u64
+            }
+            wait_for_revision(control, show.doc.rev)
+            if edit_and_publish(link, mut show, "Last") {
+                published += 1u64
+            }
+            control.stop.store(true, .Release)
+            task.join_ok()
+        }
+        assert published == 2u64
+        assert finished
+        assert control.seen_rev.load(.Acquire) == show.doc.rev
+        assert control.failed.load(.Relaxed) == 0u64
+        assert control.rendered.load(.Relaxed) == 3u64
+        assert bobs.port.GfxTape.submits() == 3u64
+        assert control.ticks.load(.Relaxed) == control.rendered.load(.Relaxed) + control.skipped.load(.Relaxed)
+    }
+}
