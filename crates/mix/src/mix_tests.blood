@@ -1,0 +1,362 @@
+namespace bobs.mix;
+
+priv const FRAME_STAMP: f32 = 0.000001
+
+priv fn silent_pcm(frames: u64) -> Vec<f32> {
+    let pcm: Vec<f32> = Vec.with_capacity(frames * CHANNEL_COUNT)
+    for _ in 0u64..frames * CHANNEL_COUNT {
+        pcm.push(0.0f32)
+    }
+    pcm
+}
+
+priv fn constant_pcm(frames: u64, left: f32, right: f32) -> Vec<f32> {
+    let pcm: Vec<f32> = Vec.with_capacity(frames * CHANNEL_COUNT)
+    for _ in 0u64..frames {
+        pcm.push(left)
+        pcm.push(right)
+    }
+    pcm
+}
+
+priv fn fill_stamped(mut pcm: [f32], first_frame: u64) {
+    for frame in 0u64..pcm.len() / CHANNEL_COUNT {
+        let value = (first_frame + frame + 1u64).to_f32() * FRAME_STAMP
+        pcm[frame * CHANNEL_COUNT] = value
+        pcm[frame * CHANNEL_COUNT + 1u64] = value
+    }
+}
+
+priv fn stamped_frame(sample: f32) -> u64 {
+    std.f32.round(sample / FRAME_STAMP).to_u64() - 1u64
+}
+
+priv fn close_to(actual: f32, expected: f32, tolerance: f32) -> bool {
+    std.f32.abs(actual - expected) <= tolerance
+}
+
+priv fn default_mixer(strips: u64) -> Mixer fails { MixError } {
+    Mixer.new(strips, 48_000u64, JitterPolicy {})?
+}
+
+priv fn run_constant(mut mixer: Mixer, meters: MeterBank, strip: u64, pcm: [f32], quanta: u64) fails { MixError } {
+    for _ in 0u64..quanta {
+        mixer.push(strip, pcm)?
+        mixer.mix_quantum(meters)
+    }
+}
+
+priv fn check_stall_recovery(dump_backlog: bool) fails { MixError } {
+    let mixer = default_mixer(2u64)?
+    let meters = MeterBank.new(2u64)
+    mixer.set_controls(1u64, StripControls { track_mask: 2u8 })?
+    let flaky = silent_pcm(QUANTUM_FRAMES)
+    let healthy = silent_pcm(QUANTUM_FRAMES)
+    let backlog = silent_pcm(51u64 * QUANTUM_FRAMES)
+    let stall_start: u64 = 100u64
+    let stall_end: u64 = 150u64
+    for quantum in 0u64..700u64 {
+        let stalled = quantum >= stall_start && quantum < stall_end
+        if dump_backlog && quantum == stall_end {
+            fill_stamped(mut backlog.items.slice_mut(0u64, backlog.len()), stall_start * QUANTUM_FRAMES)
+            mixer.push(0u64, backlog.view_of())?
+        } else if !stalled {
+            fill_stamped(mut flaky.items.slice_mut(0u64, flaky.len()), quantum * QUANTUM_FRAMES)
+            mixer.push(0u64, flaky.view_of())?
+        }
+        fill_stamped(mut healthy.items.slice_mut(0u64, healthy.len()), quantum * QUANTUM_FRAMES)
+        mixer.push(1u64, healthy.view_of())?
+        mixer.mix_quantum(meters)
+
+        if quantum >= 2u64 {
+            let steady = mixer.track_output(1u64)
+            for frame in 0u64..QUANTUM_FRAMES {
+                let expected_frame = (quantum - 1u64) * QUANTUM_FRAMES + frame
+                assert steady[frame * CHANNEL_COUNT] == (expected_frame + 1u64).to_f32() * FRAME_STAMP
+            }
+            assert mixer.latency_frames(1u64)? <= 1_440u64
+        }
+        if quantum >= stall_start + 3u64 && quantum < stall_end {
+            assert meters.track(0u64).peak_db == SILENCE_DB
+        }
+        if quantum >= stall_end + 3u64 {
+            let recovered = mixer.track_output(0u64)
+            let last = QUANTUM_FRAMES - 1u64
+            let played = stamped_frame(recovered[last * CHANNEL_COUNT])
+            let now = quantum * QUANTUM_FRAMES + last
+            assert now - played <= 1_440u64
+            assert mixer.latency_frames(0u64)? <= 1_440u64
+        }
+    }
+    assert mixer.jitter_stats(0u64)?.underruns == 1u64
+    assert mixer.jitter_stats(1u64)?.underruns == 0u64
+    assert mixer.jitter_stats(1u64)?.resyncs == 0u64
+    if dump_backlog {
+        assert mixer.jitter_stats(0u64)?.resyncs == 1u64
+        assert mixer.jitter_stats(0u64)?.dropped_frames >= 22_000u64
+    }
+}
+
+test "a 500 ms stall that dumps its backlog recovers to 30 ms without delaying other sources" {
+    check_stall_recovery(true)?
+}
+
+test "a 500 ms stall that loses its audio recovers to 30 ms without delaying other sources" {
+    check_stall_recovery(false)?
+}
+
+priv fn check_clock_drift(frames_per_thousand_quanta: u64) fails { MixError } {
+    let mixer = default_mixer(1u64)?
+    let meters = MeterBank.new(1u64)
+    let chunk = silent_pcm(QUANTUM_FRAMES + 8u64)
+    let produced: u64 = 0u64
+    let previous_output: f32 = 0.0
+    let largest_step: f32 = 0.0
+    for quantum in 0u64..6_000u64 {
+        let due = (quantum + 1u64) * frames_per_thousand_quanta / 1_000u64
+        let count = due - produced
+        for frame in 0u64..count {
+            let phase = ((produced + frame) % 48u64).to_f32() / 48.0
+            let value = 0.5 * std.f32.sin(phase * std.f32.TAU)
+            chunk[frame * CHANNEL_COUNT] = value
+            chunk[frame * CHANNEL_COUNT + 1u64] = value
+        }
+        produced = due
+        mixer.push(0u64, chunk.view_of()[0u64..count * CHANNEL_COUNT])?
+        assert mixer.latency_frames(0u64)? <= 1_440u64
+        mixer.mix_quantum(meters)
+        let output = mixer.track_output(0u64)
+        for frame in 0u64..QUANTUM_FRAMES {
+            let sample = output[frame * CHANNEL_COUNT]
+            if quantum > 3u64 {
+                largest_step = std.f32.max(largest_step, std.f32.abs(sample - previous_output))
+            }
+            previous_output = sample
+        }
+    }
+    assert mixer.jitter_stats(0u64)?.resyncs == 0u64
+    assert mixer.jitter_stats(0u64)?.underruns == 0u64
+    assert largest_step < 0.08
+}
+
+test "a source clock 1000 ppm fast is absorbed by resampling for a minute without clicks" {
+    check_clock_drift(480_480u64)?
+}
+
+test "a source clock 1000 ppm slow is absorbed by resampling for a minute without clicks" {
+    check_clock_drift(479_520u64)?
+}
+
+test "warm mix quanta with every filter, sidechain, sync, drift and a stall allocate nothing" {
+    let mixer = default_mixer(4u64)?
+    let meters = MeterBank.new(4u64)
+    mixer.set_controls(0u64, StripControls { gain_db: -3.0, track_mask: 63u8 })?
+    mixer.set_controls(1u64, StripControls { sync_offset_frames: 2_400u64, track_mask: 3u8 })?
+    mixer.set_controls(2u64, StripControls { mono_downmix: true, balance: -0.5, track_mask: 5u8 })?
+    mixer.add_filter(0u64, FilterKind.Compressor { params: CompressorParams { sidechain: Option<u64>.Some(1u64) } })?
+    mixer.add_filter(1u64, FilterKind.NoiseGate { params: GateParams {} })?
+    mixer.add_filter(2u64, FilterKind.Gain { db: 4.0 })?
+    mixer.add_filter(2u64, FilterKind.InvertPolarity)?
+    mixer.add_filter(3u64, FilterKind.Limiter { params: LimiterParams {} })?
+    mixer.add_filter(3u64, FilterKind.Compressor { params: CompressorParams {} })?
+    let pcm = constant_pcm(QUANTUM_FRAMES + 8u64, 0.4, -0.3)
+    let regular = pcm.view_of()[0u64..QUANTUM_SAMPLES]
+    let fast = pcm.view_of()[0u64..QUANTUM_SAMPLES + CHANNEL_COUNT]
+    for _ in 0u64..10u64 {
+        for strip in 0u64..4u64 {
+            mixer.push(strip, regular)?
+        }
+        mixer.mix_quantum(meters)
+    }
+
+    let before = std.perf.heap_allocs()
+    for quantum in 0u64..600u64 {
+        mixer.push(0u64, regular)?
+        mixer.push(1u64, regular)?
+        mixer.push(2u64, fast)?
+        if quantum < 100u64 || quantum >= 150u64 {
+            mixer.push(3u64, regular)?
+        }
+        if quantum == 150u64 {
+            for _ in 0u64..50u64 {
+                mixer.push(3u64, regular)?
+            }
+        }
+        mixer.mix_quantum(meters)
+    }
+    let after = std.perf.heap_allocs()
+
+    assert after - before == 0u64
+    assert mixer.jitter_stats(3u64)?.underruns == 1u64
+    assert mixer.jitter_stats(3u64)?.resyncs >= 1u64
+    assert meters.track(0u64).peak_db > -40.0
+
+    let counter_probe: Vec<u64> = Vec.with_capacity(64u64)
+    counter_probe.push(1u64)
+    assert std.perf.heap_allocs() > after
+}
+
+test "a steady source passes through sample exact and follows its track mask" {
+    let mixer = default_mixer(1u64)?
+    let meters = MeterBank.new(1u64)
+    mixer.set_controls(0u64, StripControls { track_mask: 0b100001u8 })?
+    let chunk = silent_pcm(QUANTUM_FRAMES)
+    for quantum in 0u64..5u64 {
+        fill_stamped(mut chunk.items.slice_mut(0u64, chunk.len()), quantum * QUANTUM_FRAMES)
+        mixer.push(0u64, chunk.view_of())?
+        mixer.mix_quantum(meters)
+    }
+    assert stamped_frame(mixer.track_output(0u64)[0u64]) == 3u64 * QUANTUM_FRAMES
+    assert stamped_frame(mixer.track_output(5u64)[0u64]) == 3u64 * QUANTUM_FRAMES
+    for track in 1u64..5u64 {
+        assert mixer.track_output(track)[0u64] == 0.0
+        assert meters.track(track).peak_db == SILENCE_DB
+    }
+}
+
+test "tracks sum their strips and report peak and rms in decibels" {
+    let mixer = default_mixer(2u64)?
+    let meters = MeterBank.new(2u64)
+    let pcm = constant_pcm(QUANTUM_FRAMES, 0.25, 0.25)
+    for _ in 0u64..5u64 {
+        mixer.push(0u64, pcm.view_of())?
+        mixer.push(1u64, pcm.view_of())?
+        mixer.mix_quantum(meters)
+    }
+    assert mixer.track_output(0u64)[0u64] == 0.5
+    assert close_to(meters.track(0u64).peak_db, -6.0206, 0.002)
+    assert close_to(meters.track(0u64).rms_db, -6.0206, 0.002)
+    assert close_to(meters.strip(1u64).peak_db, -12.0412, 0.002)
+}
+
+test "gain, polarity, mute, mono and balance shape the strip" {
+    let mixer = default_mixer(1u64)?
+    let meters = MeterBank.new(1u64)
+    let pcm = constant_pcm(QUANTUM_FRAMES, 0.4, 0.0)
+
+    mixer.set_controls(0u64, StripControls { mono_downmix: true })?
+    run_constant(mut mixer, meters, 0u64, pcm.view_of(), 4u64)?
+    assert close_to(mixer.track_output(0u64)[0u64], 0.2, 0.000001)
+    assert close_to(mixer.track_output(0u64)[1u64], 0.2, 0.000001)
+
+    mixer.set_controls(0u64, StripControls { mono_downmix: true, balance: 1.0 })?
+    run_constant(mut mixer, meters, 0u64, pcm.view_of(), 2u64)?
+    assert mixer.track_output(0u64)[0u64] == 0.0
+    assert close_to(mixer.track_output(0u64)[1u64], 0.2, 0.000001)
+
+    mixer.set_controls(0u64, StripControls { gain_db: -6.0206 })?
+    mixer.add_filter(0u64, FilterKind.InvertPolarity)?
+    mixer.add_filter(0u64, FilterKind.Gain { db: 6.0206 })?
+    run_constant(mut mixer, meters, 0u64, pcm.view_of(), 2u64)?
+    assert close_to(mixer.track_output(0u64)[0u64], -0.4, 0.00001)
+
+    mixer.set_controls(0u64, StripControls { muted: true })?
+    run_constant(mut mixer, meters, 0u64, pcm.view_of(), 2u64)?
+    assert mixer.track_output(0u64)[0u64] == 0.0
+    assert meters.strip(0u64).peak_db == SILENCE_DB
+}
+
+test "a sync offset delays the strip by exactly that many frames" {
+    let mixer = default_mixer(1u64)?
+    let meters = MeterBank.new(1u64)
+    mixer.set_controls(0u64, StripControls { sync_offset_frames: 1_000u64 })?
+    let chunk = silent_pcm(QUANTUM_FRAMES)
+    for quantum in 0u64..8u64 {
+        fill_stamped(mut chunk.items.slice_mut(0u64, chunk.len()), quantum * QUANTUM_FRAMES)
+        mixer.push(0u64, chunk.view_of())?
+        mixer.mix_quantum(meters)
+    }
+    assert stamped_frame(mixer.track_output(0u64)[0u64]) == 6u64 * QUANTUM_FRAMES - 1_000u64
+    assert mixer.latency_frames(0u64)? == QUANTUM_FRAMES + 1_000u64
+}
+
+test "the noise gate removes a floor below threshold and opens for speech" {
+    let mixer = default_mixer(1u64)?
+    let meters = MeterBank.new(1u64)
+    mixer.add_filter(0u64, FilterKind.NoiseGate { params: GateParams {} })?
+    let floor = constant_pcm(QUANTUM_FRAMES, 0.001, 0.001)
+    let speech = constant_pcm(QUANTUM_FRAMES, 0.5, 0.5)
+    run_constant(mut mixer, meters, 0u64, floor.view_of(), 10u64)?
+    assert mixer.track_output(0u64)[0u64] == 0.0
+    run_constant(mut mixer, meters, 0u64, speech.view_of(), 10u64)?
+    assert mixer.track_output(0u64)[0u64] == 0.5
+    run_constant(mut mixer, meters, 0u64, floor.view_of(), 60u64)?
+    assert mixer.track_output(0u64)[0u64] == 0.0
+}
+
+test "the limiter never lets a sample above its ceiling" {
+    let mixer = default_mixer(1u64)?
+    let meters = MeterBank.new(1u64)
+    mixer.add_filter(0u64, FilterKind.Limiter { params: LimiterParams {} })?
+    let ceiling = db_to_linear(-6.0)
+    let chunk = silent_pcm(QUANTUM_FRAMES)
+    for quantum in 0u64..20u64 {
+        for frame in 0u64..QUANTUM_FRAMES {
+            let spike: f32 = if (quantum * QUANTUM_FRAMES + frame) % 700u64 == 0u64 { 1.5 } else { 0.2 }
+            chunk[frame * CHANNEL_COUNT] = spike
+            chunk[frame * CHANNEL_COUNT + 1u64] = -spike
+        }
+        mixer.push(0u64, chunk.view_of())?
+        mixer.mix_quantum(meters)
+        let output = mixer.track_output(0u64)
+        for index in 0u64..QUANTUM_SAMPLES {
+            assert std.f32.abs(output[index]) <= ceiling + 0.000001
+        }
+    }
+}
+
+test "a sidechain compressor ducks music while the voice strip is loud" {
+    let mixer = default_mixer(2u64)?
+    let meters = MeterBank.new(2u64)
+    mixer.set_controls(1u64, StripControls { track_mask: 2u8 })?
+    mixer.add_filter(0u64, FilterKind.Compressor { params: CompressorParams { threshold_db: -30.0, sidechain: Option<u64>.Some(1u64) } })?
+    let music = constant_pcm(QUANTUM_FRAMES, 0.25, 0.25)
+    let voice = constant_pcm(QUANTUM_FRAMES, 0.5, 0.5)
+    let quiet = silent_pcm(QUANTUM_FRAMES)
+    let run = 0u64
+    while run < 20u64 {
+        mixer.push(0u64, music.view_of())?
+        mixer.push(1u64, quiet.view_of())?
+        mixer.mix_quantum(meters)
+        run += 1u64
+    }
+    assert mixer.track_output(0u64)[0u64] == 0.25
+    while run < 40u64 {
+        mixer.push(0u64, music.view_of())?
+        mixer.push(1u64, voice.view_of())?
+        mixer.mix_quantum(meters)
+        run += 1u64
+    }
+    assert mixer.track_output(0u64)[0u64] < 0.03
+    while run < 140u64 {
+        mixer.push(0u64, music.view_of())?
+        mixer.push(1u64, quiet.view_of())?
+        mixer.mix_quantum(meters)
+        run += 1u64
+    }
+    assert close_to(mixer.track_output(0u64)[0u64], 0.25, 0.001)
+}
+
+test "configuration mistakes are refused" {
+    let mixer = default_mixer(2u64)?
+    let unknown = try mixer.set_controls(2u64, StripControls {})
+    assert unknown.is_err()
+    let too_late = try mixer.set_controls(0u64, StripControls { sync_offset_frames: 48_001u64 })
+    assert too_late.is_err()
+    let self_key = try mixer.add_filter(0u64, FilterKind.Compressor { params: CompressorParams { sidechain: Option<u64>.Some(0u64) } })
+    assert self_key.is_err()
+    for _ in 0u64..MAX_FILTERS_PER_STRIP {
+        mixer.add_filter(1u64, FilterKind.InvertPolarity)?
+    }
+    let overfull = try mixer.add_filter(1u64, FilterKind.InvertPolarity)
+    assert overfull.is_err()
+    let impossible = try Mixer.new(1u64, 0u64, JitterPolicy { min_target_frames: 100u64 })
+    assert impossible.is_err()
+}
+
+test "meter slots round trip decibels in millibel steps" {
+    assert encode_meter_db(SILENCE_DB) == 0u32
+    assert decode_meter_db(0u32) == SILENCE_DB
+    assert close_to(decode_meter_db(encode_meter_db(-18.5)), -18.5, 0.001)
+    assert close_to(decode_meter_db(encode_meter_db(3.25)), 3.25, 0.001)
+}
