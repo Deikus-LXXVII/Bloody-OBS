@@ -229,8 +229,6 @@ static uint32_t bh_web_load_servo(const uint8_t *path, size_t len) {
 #define BH_WV2_COMMAND_MESSAGE (WM_APP + 1u)
 #define BH_WV2_WINDOW_CLASS L"BloodyObsWebView"
 #define BH_WV2_CLIENT_KEY L"Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
-#define BH_WV2_CAPTURE_BUFFERS 2
-#define BH_WV2_PIXEL_FORMAT_BGRA8 87
 
 #define BH_SLOT_ENVIRONMENT3_CREATE_COMPOSITION_CONTROLLER 9u
 #define BH_SLOT_COMPOSITION_PUT_ROOT_VISUAL_TARGET 4u
@@ -257,14 +255,7 @@ static uint32_t bh_web_load_servo(const uint8_t *path, size_t len) {
 #define BH_SLOT_VISUAL_PUT_IS_VISIBLE 19u
 #define BH_SLOT_VISUAL_PUT_SIZE 36u
 #define BH_SLOT_CAPTURE_STATICS_CREATE_FROM_VISUAL 6u
-#define BH_SLOT_FRAME_POOL_STATICS_CREATE_FREE_THREADED 6u
-#define BH_SLOT_FRAME_POOL_TRY_GET_NEXT_FRAME 7u
-#define BH_SLOT_FRAME_POOL_CREATE_CAPTURE_SESSION 10u
-#define BH_SLOT_FRAME_GET_SURFACE 6u
-#define BH_SLOT_SESSION_START_CAPTURE 6u
-#define BH_SLOT_SESSION3_PUT_BORDER_REQUIRED 7u
 #define BH_SLOT_CLOSABLE_CLOSE 6u
-#define BH_SLOT_DXGI_ACCESS_GET_INTERFACE 3u
 #define BH_SLOT_QUEUE_CONTROLLER_SHUTDOWN 7u
 #define BH_SLOT_ASYNC_INFO_GET_STATUS 7u
 
@@ -280,22 +271,13 @@ static const GUID bh_iid_webview8 = {0xe9632730, 0x6e1e, 0x43ab, {0xb7, 0xb8, 0x
 static const GUID bh_iid_compositor = {0xb403ca50, 0x7f8c, 0x4e83, {0x98, 0x5f, 0xcc, 0x45, 0x06, 0x00, 0x36, 0xd8}};
 static const GUID bh_iid_visual = {0x117e202d, 0xa859, 0x4c89, {0x87, 0x3b, 0xc2, 0xaa, 0x56, 0x67, 0x88, 0xe3}};
 static const GUID bh_iid_capture_item_statics = {0xa87ebea5, 0x457c, 0x5788, {0xab, 0x47, 0x0c, 0xf1, 0xd3, 0x63, 0x7e, 0x74}};
-static const GUID bh_iid_frame_pool_statics2 = {0x589b103f, 0x6bbc, 0x5df5, {0xa9, 0x91, 0x02, 0xe2, 0x8b, 0x3b, 0x66, 0xd5}};
-static const GUID bh_iid_session3 = {0xf2cdd966, 0x22ae, 0x5ea1, {0x95, 0x96, 0x3a, 0x28, 0x93, 0x44, 0xc3, 0xbe}};
 static const GUID bh_iid_async_info = {0x00000036, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 static const GUID bh_iid_closable = {0x30d5a829, 0x7fa4, 0x4026, {0x83, 0xbb, 0xd7, 0x5b, 0xae, 0x4e, 0xa9, 0x9e}};
-static const GUID bh_iid_winrt_device = {0xa37624ab, 0x8d5f, 0x4650, {0x9d, 0x3e, 0x9e, 0xae, 0x3d, 0x9b, 0xc6, 0x70}};
-static const GUID bh_iid_dxgi_access = {0xa9b3d012, 0x3df2, 0x4ee3, {0xb8, 0xd1, 0x86, 0x95, 0xf4, 0x57, 0xd3, 0xc1}};
 
 typedef struct BhVector2 {
     float x;
     float y;
 } BhVector2;
-
-typedef struct BhSizeInt32 {
-    INT32 width;
-    INT32 height;
-} BhSizeInt32;
 
 typedef struct BhColor {
     BYTE alpha;
@@ -319,11 +301,9 @@ typedef HRESULT(STDMETHODCALLTYPE *BhCreateInternal)(bool running_instance, int 
 typedef HRESULT(WINAPI *BhRoInitialize)(int type);
 typedef void(WINAPI *BhRoUninitialize)(void);
 typedef HRESULT(WINAPI *BhRoActivateInstance)(void *class_id, void **instance);
-typedef HRESULT(WINAPI *BhRoGetActivationFactory)(void *class_id, REFIID iid, void **factory);
 typedef HRESULT(WINAPI *BhWindowsCreateString)(PCWSTR source, UINT32 length, void **string);
 typedef HRESULT(WINAPI *BhWindowsDeleteString)(void *string);
 typedef HRESULT(WINAPI *BhCreateDispatcherQueue)(BhDispatcherQueueOptions options, void **controller);
-typedef HRESULT(WINAPI *BhCreateWinrtDevice)(IDXGIDevice *device, void **graphics_device);
 
 typedef HRESULT(STDMETHODCALLTYPE *BhMethod)(void *self);
 typedef HRESULT(STDMETHODCALLTYPE *BhMethodBool)(void *self, BOOL value);
@@ -344,20 +324,15 @@ typedef HRESULT(STDMETHODCALLTYPE *BhMethodRect)(void *self, RECT bounds);
 typedef HRESULT(STDMETHODCALLTYPE *BhMethodColor)(void *self, BhColor color);
 typedef HRESULT(STDMETHODCALLTYPE *BhMethodVector)(void *self, BhVector2 size);
 typedef HRESULT(STDMETHODCALLTYPE *BhMethodMouse)(void *self, int kind, int keys, UINT32 data, POINT point);
-typedef HRESULT(STDMETHODCALLTYPE *BhMethodCreatePool)(void *self, void *device, int format, INT32 buffers, BhSizeInt32 size,
-                                                        void **pool);
 typedef HRESULT(STDMETHODCALLTYPE *BhMethodCreateSession)(void *self, void *item, void **session);
-typedef HRESULT(STDMETHODCALLTYPE *BhMethodInterface)(void *self, REFIID iid, void **out);
 
 typedef struct BhWinrt {
     BhRoInitialize initialize;
     BhRoUninitialize uninitialize;
     BhRoActivateInstance activate;
-    BhRoGetActivationFactory factory;
     BhWindowsCreateString create_string;
     BhWindowsDeleteString delete_string;
     BhCreateDispatcherQueue create_queue;
-    BhCreateWinrtDevice create_device;
 } BhWinrt;
 
 typedef struct BhWv2View {
@@ -390,10 +365,7 @@ typedef struct BhWv2View {
     void *composition;
     void *controller;
     void *webview;
-    void *winrt_device;
-    void *frame_pool;
-    void *session;
-    void *capture_item;
+    BhWgc capture;
 } BhWv2View;
 
 typedef struct BhWv2Handler {
@@ -592,16 +564,6 @@ static HRESULT bh_wv2_class(const wchar_t *name, void **class_id) {
     return g_winrt.create_string(name, (UINT32)wcslen(name), class_id);
 }
 
-static HRESULT bh_wv2_factory(const wchar_t *name, const GUID *iid, void **factory) {
-    void *class_id = NULL;
-    HRESULT result = bh_wv2_class(name, &class_id);
-    if (SUCCEEDED(result)) {
-        result = g_winrt.factory(class_id, iid, factory);
-        g_winrt.delete_string(class_id);
-    }
-    return result;
-}
-
 static bool bh_wv2_create_visual(BhWv2View *view) {
     BhDispatcherQueueOptions options = {sizeof(options), 2, 0};
     if (!bh_wv2_step(view, "dispatcher queue", g_winrt.create_queue(options, &view->queue_controller))) {
@@ -764,58 +726,23 @@ static bool bh_wv2_start_capture(BhWv2View *view) {
         return bh_wv2_step(view, "web texture", E_OUTOFMEMORY);
     }
     void *statics = NULL;
-    HRESULT result = bh_wv2_factory(L"Windows.Graphics.Capture.GraphicsCaptureItem", &bh_iid_capture_item_statics, &statics);
+    HRESULT result = bh_winrt_factory(L"Windows.Graphics.Capture.GraphicsCaptureItem", &bh_iid_capture_item_statics, &statics);
     if (SUCCEEDED(result)) {
         result = ((BhMethodCreateSession)bh_com_method(statics, BH_SLOT_CAPTURE_STATICS_CREATE_FROM_VISUAL))(
-            statics, view->visual, &view->capture_item);
+            statics, view->visual, &view->capture.item);
     }
     bh_com_release(&statics);
-    IDXGIDevice *dxgi = NULL;
-    void *inspectable = NULL;
     if (SUCCEEDED(result)) {
-        result = ID3D11Device_QueryInterface(view->device, &IID_IDXGIDevice, (void **)&dxgi);
-    }
-    if (SUCCEEDED(result)) {
-        result = g_winrt.create_device(dxgi, &inspectable);
-    }
-    BH_RELEASE(dxgi);
-    if (SUCCEEDED(result)) {
-        result = bh_com_query(inspectable, &bh_iid_winrt_device, &view->winrt_device);
-    }
-    bh_com_release(&inspectable);
-    void *pools = NULL;
-    if (SUCCEEDED(result)) {
-        result = bh_wv2_factory(L"Windows.Graphics.Capture.Direct3D11CaptureFramePool", &bh_iid_frame_pool_statics2, &pools);
-    }
-    if (SUCCEEDED(result)) {
-        BhSizeInt32 size = {(INT32)view->width, (INT32)view->height};
-        result = ((BhMethodCreatePool)bh_com_method(pools, BH_SLOT_FRAME_POOL_STATICS_CREATE_FREE_THREADED))(
-            pools, view->winrt_device, BH_WV2_PIXEL_FORMAT_BGRA8, BH_WV2_CAPTURE_BUFFERS, size, &view->frame_pool);
-    }
-    bh_com_release(&pools);
-    if (SUCCEEDED(result)) {
-        result = ((BhMethodCreateSession)bh_com_method(view->frame_pool, BH_SLOT_FRAME_POOL_CREATE_CAPTURE_SESSION))(
-            view->frame_pool, view->capture_item, &view->session);
-    }
-    void *borderless = NULL;
-    if (SUCCEEDED(result) && SUCCEEDED(bh_com_query(view->session, &bh_iid_session3, &borderless))) {
-        ((BhMethodByte)bh_com_method(borderless, BH_SLOT_SESSION3_PUT_BORDER_REQUIRED))(borderless, 0u);
-        bh_com_release(&borderless);
-    }
-    if (SUCCEEDED(result)) {
-        result = ((BhMethod)bh_com_method(view->session, BH_SLOT_SESSION_START_CAPTURE))(view->session);
+        view->capture.size = (BhSizeInt32){(INT32)view->width, (INT32)view->height};
+        result = bh_wgc_start(&view->capture, view->device);
     }
     return bh_wv2_step(view, "graphics capture", result);
 }
 
 static void bh_wv2_copy_frame(BhWv2View *view, void *frame) {
-    void *surface = NULL;
-    void *access = NULL;
     ID3D11Texture2D *source = NULL;
-    if (SUCCEEDED(((BhMethodGet)bh_com_method(frame, BH_SLOT_FRAME_GET_SURFACE))(frame, &surface)) &&
-        SUCCEEDED(bh_com_query(surface, &bh_iid_dxgi_access, &access)) &&
-        SUCCEEDED(((BhMethodInterface)bh_com_method(access, BH_SLOT_DXGI_ACCESS_GET_INTERFACE))(access, &IID_ID3D11Texture2D,
-                                                                                               (void **)&source))) {
+    BhSizeInt32 content = {0, 0};
+    if (SUCCEEDED(bh_wgc_frame_texture(frame, &source, &content))) {
         D3D11_TEXTURE2D_DESC desc;
         ID3D11Texture2D_GetDesc(source, &desc);
         D3D11_BOX box = {0, 0, 0, desc.Width < view->width ? desc.Width : view->width,
@@ -833,24 +760,14 @@ static void bh_wv2_copy_frame(BhWv2View *view, void *frame) {
         }
     }
     BH_RELEASE(source);
-    bh_com_release(&access);
-    bh_com_release(&surface);
 }
 
 static void bh_wv2_poll_frames(BhWv2View *view) {
-    void *latest = NULL;
-    void *next = NULL;
-    while (SUCCEEDED(((BhMethodGet)bh_com_method(view->frame_pool, BH_SLOT_FRAME_POOL_TRY_GET_NEXT_FRAME))(view->frame_pool,
-                                                                                                        &next)) &&
-           next != NULL) {
-        bh_com_close(&latest);
-        latest = next;
-        next = NULL;
-    }
+    void *latest = bh_wgc_latest_frame(&view->capture);
     if (latest != NULL && !view->suspended) {
         bh_wv2_copy_frame(view, latest);
     }
-    bh_com_close(&latest);
+    bh_wgc_close_frame(&latest);
 }
 
 static wchar_t *bh_wv2_wide(const uint8_t *text, size_t len) {
@@ -1104,10 +1021,7 @@ static void bh_wv2_teardown(BhWv2View *view) {
     ReleaseSRWLockExclusive(&g_wv2_lock);
     bh_wv2_unsubscribe(view, BH_SLOT_WEBVIEW_REMOVE_NAVIGATION_COMPLETED, &view->navigation_token);
     bh_wv2_unsubscribe(view, BH_SLOT_WEBVIEW_REMOVE_PROCESS_FAILED, &view->process_token);
-    bh_com_close(&view->session);
-    bh_com_close(&view->frame_pool);
-    bh_com_release(&view->capture_item);
-    bh_com_release(&view->winrt_device);
+    bh_wgc_stop(&view->capture);
     if (view->controller != NULL) {
         ((BhMethod)bh_com_method(view->controller, BH_SLOT_CONTROLLER_CLOSE))(view->controller);
     }
@@ -1371,16 +1285,12 @@ static bool bh_wv2_load_winrt(void) {
     g_winrt.initialize = (BhRoInitialize)(void *)bh_wv2_symbol(L"combase.dll", "RoInitialize");
     g_winrt.uninitialize = (BhRoUninitialize)(void *)bh_wv2_symbol(L"combase.dll", "RoUninitialize");
     g_winrt.activate = (BhRoActivateInstance)(void *)bh_wv2_symbol(L"combase.dll", "RoActivateInstance");
-    g_winrt.factory = (BhRoGetActivationFactory)(void *)bh_wv2_symbol(L"combase.dll", "RoGetActivationFactory");
     g_winrt.create_string = (BhWindowsCreateString)(void *)bh_wv2_symbol(L"combase.dll", "WindowsCreateString");
     g_winrt.delete_string = (BhWindowsDeleteString)(void *)bh_wv2_symbol(L"combase.dll", "WindowsDeleteString");
     g_winrt.create_queue =
         (BhCreateDispatcherQueue)(void *)bh_wv2_symbol(L"CoreMessaging.dll", "CreateDispatcherQueueController");
-    g_winrt.create_device =
-        (BhCreateWinrtDevice)(void *)bh_wv2_symbol(L"d3d11.dll", "CreateDirect3D11DeviceFromDXGIDevice");
-    return g_winrt.initialize != NULL && g_winrt.uninitialize != NULL && g_winrt.activate != NULL && g_winrt.factory != NULL &&
-           g_winrt.create_string != NULL && g_winrt.delete_string != NULL && g_winrt.create_queue != NULL &&
-           g_winrt.create_device != NULL;
+    return g_winrt.initialize != NULL && g_winrt.uninitialize != NULL && g_winrt.activate != NULL &&
+           g_winrt.create_string != NULL && g_winrt.delete_string != NULL && g_winrt.create_queue != NULL;
 }
 
 static bool bh_wv2_adopt_module(HMODULE module) {

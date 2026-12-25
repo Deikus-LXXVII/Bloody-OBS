@@ -7,6 +7,7 @@
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mftransform.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include "bloody_host.h"
@@ -23,6 +24,7 @@
 #define BH_TEXTURE_PREMULTIPLIED 1u
 #define BH_TEXTURE_OPAQUE 2u
 #define BH_TEXTURE_FLIP_Y 4u
+#define BH_DECODE_HARDWARE 1u
 #define BH_PASS_PROBE_TEXEL 0x80000000u
 #define BH_EV_TEXEL_PROBE 0x100u
 #define BH_IMAGE_FORMAT_RGBA8 0u
@@ -49,12 +51,14 @@ typedef enum BhGfxKind {
     BH_GFX_TEXTURE = 1,
     BH_GFX_TARGET = 2,
     BH_GFX_ENCODER_TARGET = 3,
-    BH_GFX_PREVIEW = 4
+    BH_GFX_PREVIEW = 4,
+    BH_GFX_VCAM = 5
 } BhGfxKind;
 
 typedef struct BhVideoEncoder BhVideoEncoder;
 typedef struct BhPreview BhPreview;
 typedef struct BhConverter BhConverter;
+typedef struct BhVcam BhVcam;
 
 typedef struct BhGfxObject {
     BhGfxKind kind;
@@ -68,7 +72,73 @@ typedef struct BhGfxObject {
     BhVideoEncoder *encoder;
     BhConverter *converter;
     BhPreview *preview;
+    BhVcam *vcam;
 } BhGfxObject;
+
+typedef struct BhWorker {
+    HANDLE thread;
+    HANDLE stop;
+    HANDLE wake;
+    HANDLE timer;
+    _Atomic long owners;
+    void (*run)(void *owner);
+    void (*dispose)(void *owner);
+    void *owner;
+} BhWorker;
+
+typedef struct BhPublisher {
+    SRWLOCK lock;
+    bool retired;
+    uint32_t slot;
+    uint64_t handle;
+    uint64_t texture;
+    uint32_t width;
+    uint32_t height;
+    uint32_t flags;
+    uint64_t sequence;
+    uint32_t reported_state;
+} BhPublisher;
+
+typedef struct BhSourceProvider {
+    void *(*open)(const BhSourceDesc *desc, const uint8_t *config, size_t config_len, uint32_t slot, uint64_t handle);
+    void (*destroy)(void *impl);
+    uint32_t (*update)(void *impl, const uint8_t *config, size_t config_len);
+    void (*set_active)(void *impl, bool active);
+    void (*poll)(void *impl);
+} BhSourceProvider;
+
+#define BH_CONFIG_ENTRIES 32u
+
+typedef struct BhConfig {
+    char *storage;
+    uint32_t count;
+    const char *keys[BH_CONFIG_ENTRIES];
+    const char *values[BH_CONFIG_ENTRIES];
+} BhConfig;
+
+typedef struct BhSizeInt32 {
+    INT32 width;
+    INT32 height;
+} BhSizeInt32;
+
+typedef struct BhWgc {
+    void *item;
+    void *device;
+    void *pool;
+    void *session;
+    BhSizeInt32 size;
+} BhWgc;
+
+typedef struct BhWindowSurface {
+    HDC context;
+    HBITMAP bitmap;
+    HGDIOBJ original;
+    uint32_t *pixels;
+    uint32_t *previous;
+    uint32_t width;
+    uint32_t height;
+    bool published;
+} BhWindowSurface;
 
 uint64_t bh_handle_add(BhHandleKind kind, void *object);
 void *bh_handle_get(uint64_t handle, BhHandleKind kind);
@@ -81,6 +151,7 @@ void bh_media_unlock_exclusive(void);
 
 void bh_win_prepare(void);
 void bh_win_event(uint32_t kind, uint32_t code, uint64_t subject, uint64_t a);
+void bh_win_event_detail(uint32_t kind, uint32_t code, uint64_t subject, uint64_t a, uint64_t b);
 uint32_t bh_win_fail(const char *context, HRESULT result);
 uint32_t bh_win_refuse(const char *message);
 uint64_t bh_win_qpc_to_ns(uint64_t counter);
@@ -102,6 +173,12 @@ uint64_t bh_gfx_add_encoder_target(BhVideoEncoder *encoder, uint32_t width, uint
 uint64_t bh_gfx_add_preview(BhPreview *preview);
 bool bh_media_foundation_start(void);
 void bh_gfx_remove_encoder_target(uint64_t handle);
+uint64_t bh_gfx_add_vcam(BhVcam *vcam, uint32_t width, uint32_t height);
+BhVcam *bh_gfx_take_vcam(uint64_t handle);
+uint64_t bh_gfx_take_any_vcam(BhVcam **vcam_out);
+void bh_gfx_count_readback(uint64_t bytes);
+ID3D11VideoDevice *bh_gfx_video_device(void);
+ID3D11VideoContext *bh_gfx_video_context(void);
 BhPreview *bh_gfx_preview_of(uint64_t handle);
 BhPreview *bh_gfx_take_preview(uint64_t handle);
 uint64_t bh_gfx_import_shared(uint64_t shared_handle, uint32_t flags, uint32_t *width_out, uint32_t *height_out);
@@ -123,16 +200,64 @@ uint64_t bh_encoders_codec_mask(void);
 void bh_packets_reset(void);
 
 void bh_sources_close_all(void);
+uint64_t bh_source_add_web(void *view, uint32_t *slot_out);
 void bh_capture_enum_displays(BhDevice *out, size_t cap, uint64_t *count);
 void bh_capture_enum_windows(BhDevice *out, size_t cap, uint64_t *count);
 void bh_capture_enum_cameras(BhDevice *out, size_t cap, uint64_t *count);
+void bh_capture_enum_apps(BhDevice *out, size_t cap, uint64_t *count);
+
+extern const BhSourceProvider bh_display_provider;
+extern const BhSourceProvider bh_window_provider;
+extern const BhSourceProvider bh_camera_provider;
+extern const BhSourceProvider bh_app_provider;
+extern const BhSourceProvider bh_media_provider;
+extern const BhSourceProvider bh_image_provider;
+extern const BhSourceProvider bh_text_provider;
+
+void bh_publisher_init(BhPublisher *publisher, uint32_t slot, uint64_t handle, uint32_t flags);
+ID3D11Texture2D *bh_publisher_begin(BhPublisher *publisher, uint32_t width, uint32_t height);
+void bh_publisher_end(BhPublisher *publisher, bool publish, uint64_t pts_ns, uint32_t rotation);
+bool bh_publisher_pixels(BhPublisher *publisher, const uint8_t *pixels, uint32_t row_bytes, uint32_t width, uint32_t height);
+void bh_publisher_report(BhPublisher *publisher, uint32_t state, HRESULT result, uint64_t detail);
+void bh_publisher_blank(BhPublisher *publisher);
+void bh_publisher_retire(BhPublisher *publisher);
+
+bool bh_worker_init(BhWorker *worker, void *owner, void (*run)(void *), void (*dispose)(void *));
+bool bh_worker_start(BhWorker *worker);
+bool bh_worker_wait(BhWorker *worker, uint64_t timeout_ns);
+void bh_worker_wake(BhWorker *worker);
+void bh_worker_close(BhWorker *worker);
+
+bool bh_config_parse(const uint8_t *bytes, size_t len, BhConfig *config);
+void bh_config_free(BhConfig *config);
+const char *bh_config_text(const BhConfig *config, const char *key);
+bool bh_config_number(const BhConfig *config, const char *key, double *value_out);
+bool bh_config_flag(const BhConfig *config, const char *key, bool *value_out);
+bool bh_config_color(const BhConfig *config, const char *key, uint32_t *rgba_out);
+bool bh_config_path(const BhConfig *config, const char *key, wchar_t *path_out, int cap);
+
+HRESULT bh_winrt_factory(const wchar_t *name, const GUID *iid, void **factory);
+HRESULT bh_wgc_item_for_window(HWND window, void **item);
+HRESULT bh_wgc_start(BhWgc *capture, ID3D11Device *device);
+void *bh_wgc_latest_frame(BhWgc *capture);
+HRESULT bh_wgc_frame_texture(void *frame, ID3D11Texture2D **texture_out, BhSizeInt32 *content_out);
+void bh_wgc_close_frame(void **frame);
+void bh_wgc_stop(BhWgc *capture);
+
+void bh_window_surface_init(BhWindowSurface *surface);
+void bh_window_surface_release(BhWindowSurface *surface);
+void bh_window_surface_destroy(BhWindowSurface *surface);
+void bh_window_capture(BhPublisher *publisher, HWND window, BhWindowSurface *surface);
+bool bh_dwm_cloaked(HWND window);
+
+void bh_vcam_frame_locked(BhVcam *vcam, ID3D11Texture2D *source, uint64_t pts_ns);
+void bh_vcam_close_all(void);
 
 void bh_audio_enum_endpoints(uint32_t audio_kind, BhDevice *out, size_t cap, uint64_t *count);
 uint64_t bh_audio_open_passive(uint32_t rate, uint32_t channels);
 void bh_audio_feed_passive(uint64_t port, const float *pcm, size_t frames, uint32_t channels, uint64_t pts_ns);
 void bh_audio_close_all(void);
 
-uint64_t bh_source_add_web(void *view, uint32_t *slot_out);
 void bh_web_view_close(void *view);
 void bh_web_tick_all(uint64_t target_ns);
 uint64_t bh_web_engines_mask(void);

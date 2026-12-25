@@ -108,6 +108,8 @@ typedef struct BhGfxState {
 } BhGfxState;
 
 static BhGfxState g_gfx;
+static BhGfxObject *g_vcam_object;
+static uint64_t g_vcam_handle;
 static CRITICAL_SECTION g_gfx_critical;
 static INIT_ONCE g_gfx_critical_once = INIT_ONCE_STATIC_INIT;
 
@@ -162,6 +164,18 @@ IDXGIFactory2 *bh_gfx_factory(void) {
 
 uint32_t bh_gfx_vendor(void) {
     return g_gfx.vendor;
+}
+
+ID3D11VideoDevice *bh_gfx_video_device(void) {
+    return g_gfx.video_device;
+}
+
+ID3D11VideoContext *bh_gfx_video_context(void) {
+    return g_gfx.video_context;
+}
+
+void bh_gfx_count_readback(uint64_t bytes) {
+    g_gfx.readback_bytes += bytes;
 }
 
 bool bh_gfx_pick_adapter(IDXGIFactory1 *factory, IDXGIAdapter1 **adapter_out) {
@@ -501,6 +515,41 @@ uint64_t bh_gfx_add_preview(BhPreview *preview) {
     uint64_t handle = bh_gfx_publish_object_locked(object);
     bh_gfx_unlock();
     return handle;
+}
+
+uint64_t bh_gfx_add_vcam(BhVcam *vcam, uint32_t width, uint32_t height) {
+    uint64_t handle = bh_gfx_add_texture(BH_GFX_VCAM, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, NULL, BH_TEXTURE_PREMULTIPLIED);
+    bh_gfx_lock();
+    BhGfxObject *object = (BhGfxObject *)bh_handle_get(handle, BH_HANDLE_GFX);
+    if (object != NULL) {
+        object->vcam = vcam;
+        g_vcam_object = object;
+        g_vcam_handle = handle;
+    }
+    bh_gfx_unlock();
+    return handle;
+}
+
+BhVcam *bh_gfx_take_vcam(uint64_t handle) {
+    BhVcam *vcam = NULL;
+    bh_gfx_lock();
+    BhGfxObject *found = (BhGfxObject *)bh_handle_get(handle, BH_HANDLE_GFX);
+    if (found != NULL && found->kind == BH_GFX_VCAM) {
+        vcam = found->vcam;
+        g_vcam_object = NULL;
+        g_vcam_handle = 0u;
+        bh_gfx_object_destroy_locked((BhGfxObject *)bh_handle_take(handle, BH_HANDLE_GFX));
+    }
+    bh_gfx_unlock();
+    return vcam;
+}
+
+uint64_t bh_gfx_take_any_vcam(BhVcam **vcam_out) {
+    bh_gfx_lock();
+    uint64_t handle = g_vcam_object != NULL ? g_vcam_handle : 0u;
+    bh_gfx_unlock();
+    *vcam_out = handle != 0u ? bh_gfx_take_vcam(handle) : NULL;
+    return *vcam_out != NULL ? handle : 0u;
 }
 
 void bh_gfx_remove_encoder_target(uint64_t handle) {
@@ -1212,6 +1261,9 @@ static bool bh_gfx_pass_locked(const BhTargetPass *pass, const BhDrawItem *items
         if (ok) {
             bh_win_event(BH_EV_TEXEL_PROBE, 0u, pass->target, texel);
         }
+    }
+    if (ok && target->kind == BH_GFX_VCAM) {
+        bh_vcam_frame_locked(target->vcam, target->texture, pass->pts_ns);
     }
     if (ok && encodes && (pass->flags & BH_PASS_ENCODE) != 0u) {
         ok = bh_gfx_encode_locked(target, pass);

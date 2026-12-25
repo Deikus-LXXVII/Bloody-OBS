@@ -1,0 +1,342 @@
+#include <process.h>
+#include <stdlib.h>
+#include <string.h>
+#include "win_internal.h"
+
+#define BH_WORKER_CLOSE_TIMEOUT_MS 500u
+
+typedef struct BhSource {
+    uint32_t slot;
+    const BhSourceProvider *provider;
+    void *impl;
+} BhSource;
+
+static BhSource *g_sources[BH_MAX_SOURCES];
+static uint8_t g_slot_used[BH_MAX_SOURCES];
+static SRWLOCK g_registry_lock = SRWLOCK_INIT;
+
+static void bh_web_source_destroy(void *impl) {
+    bh_web_view_close(impl);
+}
+
+static const BhSourceProvider bh_web_provider = {NULL, bh_web_source_destroy, NULL, NULL, NULL};
+
+static const BhSourceProvider *bh_source_provider(uint32_t kind) {
+    static const BhSourceProvider *const providers[] = {
+        [BH_SRC_DISPLAY] = &bh_display_provider, [BH_SRC_WINDOW] = &bh_window_provider,
+        [BH_SRC_APP] = &bh_app_provider,         [BH_SRC_CAMERA] = &bh_camera_provider,
+        [BH_SRC_MEDIA] = &bh_media_provider,     [BH_SRC_IMAGE] = &bh_image_provider,
+        [BH_SRC_TEXT] = &bh_text_provider,
+    };
+    return kind < sizeof(providers) / sizeof(providers[0]) ? providers[kind] : NULL;
+}
+
+static uint32_t bh_source_slot_reserve(void) {
+    uint32_t reserved = BH_MAX_SOURCES;
+    AcquireSRWLockExclusive(&g_registry_lock);
+    for (uint32_t i = 0; i < BH_MAX_SOURCES && reserved == BH_MAX_SOURCES; ++i) {
+        if (g_slot_used[i] == 0u) {
+            g_slot_used[i] = 1u;
+            reserved = i;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_registry_lock);
+    return reserved;
+}
+
+static void bh_source_slot_release(uint32_t slot) {
+    bh_common_mailbox_clear(slot);
+    AcquireSRWLockExclusive(&g_registry_lock);
+    g_slot_used[slot] = 0u;
+    ReleaseSRWLockExclusive(&g_registry_lock);
+}
+
+static BhSource *bh_source_reserve(const BhSourceProvider *provider, uint64_t *handle_out) {
+    BhSource *source = (BhSource *)calloc(1, sizeof(BhSource));
+    if (source == NULL) {
+        return NULL;
+    }
+    source->provider = provider;
+    source->slot = bh_source_slot_reserve();
+    if (source->slot >= BH_MAX_SOURCES) {
+        bh_common_set_error("all source slots are in use");
+        free(source);
+        return NULL;
+    }
+    *handle_out = bh_handle_add(BH_HANDLE_SOURCE, source);
+    if (*handle_out == 0u) {
+        bh_source_slot_release(source->slot);
+        free(source);
+        return NULL;
+    }
+    return source;
+}
+
+static void bh_source_publish(BhSource *source, void *impl) {
+    AcquireSRWLockExclusive(&g_registry_lock);
+    source->impl = impl;
+    g_sources[source->slot] = source;
+    ReleaseSRWLockExclusive(&g_registry_lock);
+}
+
+static void bh_source_destroy(BhSource *source) {
+    AcquireSRWLockExclusive(&g_registry_lock);
+    g_sources[source->slot] = NULL;
+    ReleaseSRWLockExclusive(&g_registry_lock);
+    if (source->impl != NULL) {
+        source->provider->destroy(source->impl);
+    }
+    bh_source_slot_release(source->slot);
+    free(source);
+}
+
+uint64_t bh_source_add_web(void *view, uint32_t *slot_out) {
+    uint64_t handle = 0u;
+    BhSource *source = bh_source_reserve(&bh_web_provider, &handle);
+    if (source == NULL) {
+        return 0u;
+    }
+    bh_source_publish(source, view);
+    *slot_out = source->slot;
+    return handle;
+}
+
+uint64_t bh_source_open(const BhSourceDesc *desc, const uint8_t *config, size_t config_len) {
+    const BhSourceProvider *provider = desc != NULL ? bh_source_provider(desc->kind) : NULL;
+    if (provider == NULL) {
+        bh_common_set_error("this source kind is not opened through bh_source_open");
+        return 0u;
+    }
+    if (!bh_gfx_ensure_device()) {
+        return 0u;
+    }
+    uint64_t handle = 0u;
+    BhSource *source = bh_source_reserve(provider, &handle);
+    if (source == NULL) {
+        return 0u;
+    }
+    void *impl = provider->open(desc, config, config_len, source->slot, handle);
+    if (impl == NULL) {
+        bh_source_close(handle);
+        return 0u;
+    }
+    bh_source_publish(source, impl);
+    return handle;
+}
+
+uint32_t bh_source_update(uint64_t source_handle, const uint8_t *config, size_t config_len) {
+    BhSource *source = (BhSource *)bh_handle_get(source_handle, BH_HANDLE_SOURCE);
+    if (source == NULL || source->impl == NULL) {
+        return 0u;
+    }
+    return source->provider->update != NULL ? source->provider->update(source->impl, config, config_len) : 1u;
+}
+
+uint32_t bh_source_active(uint64_t source_handle, uint32_t active) {
+    BhSource *source = (BhSource *)bh_handle_get(source_handle, BH_HANDLE_SOURCE);
+    if (source == NULL || source->impl == NULL) {
+        return 0u;
+    }
+    if (source->provider->set_active != NULL) {
+        AcquireSRWLockExclusive(&g_registry_lock);
+        source->provider->set_active(source->impl, active != 0u);
+        ReleaseSRWLockExclusive(&g_registry_lock);
+    }
+    return 1u;
+}
+
+void bh_source_close(uint64_t source_handle) {
+    BhSource *source = (BhSource *)bh_handle_take(source_handle, BH_HANDLE_SOURCE);
+    if (source != NULL) {
+        bh_source_destroy(source);
+    }
+}
+
+void bh_sources_close_all(void) {
+    BhSource *source = NULL;
+    while ((source = (BhSource *)bh_handle_take_any(BH_HANDLE_SOURCE, NULL)) != NULL) {
+        bh_source_destroy(source);
+    }
+}
+
+uint64_t bh_sources_latch(BhSourceFrame *frames, size_t cap) {
+    AcquireSRWLockExclusive(&g_registry_lock);
+    for (uint32_t i = 0; i < BH_MAX_SOURCES; ++i) {
+        if (g_sources[i] != NULL && g_sources[i]->provider->poll != NULL) {
+            g_sources[i]->provider->poll(g_sources[i]->impl);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_registry_lock);
+    bh_web_tick_all(bh_now_ns());
+    return bh_common_mailbox_latch_all(frames, cap);
+}
+
+void bh_publisher_init(BhPublisher *publisher, uint32_t slot, uint64_t handle, uint32_t flags) {
+    memset(publisher, 0, sizeof(*publisher));
+    InitializeSRWLock(&publisher->lock);
+    publisher->slot = slot;
+    publisher->handle = handle;
+    publisher->flags = flags;
+}
+
+ID3D11Texture2D *bh_publisher_begin(BhPublisher *publisher, uint32_t width, uint32_t height) {
+    AcquireSRWLockExclusive(&publisher->lock);
+    if (!publisher->retired) {
+        if (publisher->texture == 0u || publisher->width != width || publisher->height != height) {
+            bh_common_mailbox_clear(publisher->slot);
+            bh_gfx_release(publisher->texture);
+            publisher->texture = bh_gfx_add_texture(BH_GFX_TEXTURE, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, NULL,
+                                                    publisher->flags);
+            publisher->width = width;
+            publisher->height = height;
+        }
+        bh_gfx_lock();
+        ID3D11Texture2D *texture = bh_gfx_texture_of(publisher->texture);
+        if (texture != NULL) {
+            return texture;
+        }
+        bh_gfx_unlock();
+    }
+    ReleaseSRWLockExclusive(&publisher->lock);
+    return NULL;
+}
+
+void bh_publisher_end(BhPublisher *publisher, bool publish, uint64_t pts_ns, uint32_t rotation) {
+    bh_gfx_unlock();
+    if (publish) {
+        BhSourceFrame frame = {0};
+        frame.source = publisher->handle;
+        frame.texture = publisher->texture;
+        frame.pts_ns = pts_ns;
+        frame.seq = ++publisher->sequence;
+        frame.width = publisher->width;
+        frame.height = publisher->height;
+        frame.format = BH_IMAGE_FORMAT_BGRA8;
+        frame.rotation = rotation;
+        bh_common_mailbox_publish(publisher->slot, &frame);
+    }
+    ReleaseSRWLockExclusive(&publisher->lock);
+}
+
+bool bh_publisher_pixels(BhPublisher *publisher, const uint8_t *pixels, uint32_t row_bytes, uint32_t width, uint32_t height) {
+    ID3D11Texture2D *texture = bh_publisher_begin(publisher, width, height);
+    if (texture == NULL) {
+        return false;
+    }
+    ID3D11DeviceContext_UpdateSubresource(bh_gfx_context(), (ID3D11Resource *)texture, 0, NULL, pixels, row_bytes, 0);
+    bh_publisher_end(publisher, true, bh_now_ns(), 0u);
+    return true;
+}
+
+void bh_publisher_report(BhPublisher *publisher, uint32_t state, HRESULT result, uint64_t detail) {
+    if (publisher->reported_state != state) {
+        publisher->reported_state = state;
+        bh_win_event_detail(BH_EV_SOURCE_STATE, state, publisher->handle, (uint64_t)(uint32_t)result, detail);
+    }
+}
+
+void bh_publisher_blank(BhPublisher *publisher) {
+    AcquireSRWLockExclusive(&publisher->lock);
+    if (!publisher->retired) {
+        bh_common_mailbox_clear(publisher->slot);
+    }
+    ReleaseSRWLockExclusive(&publisher->lock);
+}
+
+void bh_publisher_retire(BhPublisher *publisher) {
+    AcquireSRWLockExclusive(&publisher->lock);
+    publisher->retired = true;
+    bh_common_mailbox_clear(publisher->slot);
+    bh_gfx_release(publisher->texture);
+    publisher->texture = 0u;
+    ReleaseSRWLockExclusive(&publisher->lock);
+}
+
+static void bh_worker_release(BhWorker *worker) {
+    if (atomic_fetch_sub_explicit(&worker->owners, 1, memory_order_acq_rel) != 1) {
+        return;
+    }
+    if (worker->stop != NULL) {
+        CloseHandle(worker->stop);
+    }
+    if (worker->wake != NULL) {
+        CloseHandle(worker->wake);
+    }
+    if (worker->timer != NULL) {
+        CloseHandle(worker->timer);
+    }
+    worker->dispose(worker->owner);
+}
+
+bool bh_worker_init(BhWorker *worker, void *owner, void (*run)(void *), void (*dispose)(void *)) {
+    memset(worker, 0, sizeof(*worker));
+    worker->owner = owner;
+    worker->run = run;
+    worker->dispose = dispose;
+    atomic_store_explicit(&worker->owners, 1, memory_order_relaxed);
+    worker->stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    worker->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    worker->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (worker->stop != NULL && worker->wake != NULL && worker->timer != NULL) {
+        return true;
+    }
+    if (worker->stop != NULL) {
+        CloseHandle(worker->stop);
+    }
+    if (worker->wake != NULL) {
+        CloseHandle(worker->wake);
+    }
+    if (worker->timer != NULL) {
+        CloseHandle(worker->timer);
+    }
+    return false;
+}
+
+static unsigned __stdcall bh_worker_thread(void *argument) {
+    BhWorker *worker = (BhWorker *)argument;
+    worker->run(worker->owner);
+    bh_worker_release(worker);
+    return 0u;
+}
+
+bool bh_worker_start(BhWorker *worker) {
+    atomic_store_explicit(&worker->owners, 2, memory_order_relaxed);
+    worker->thread = (HANDLE)_beginthreadex(NULL, 0, bh_worker_thread, worker, 0, NULL);
+    if (worker->thread == NULL) {
+        atomic_store_explicit(&worker->owners, 1, memory_order_relaxed);
+        return false;
+    }
+    return true;
+}
+
+bool bh_worker_wait(BhWorker *worker, uint64_t timeout_ns) {
+    HANDLE events[3] = {worker->stop, worker->wake, worker->timer};
+    DWORD count = 2u;
+    DWORD immediate = INFINITE;
+    if (timeout_ns == 0u) {
+        immediate = 0u;
+    } else if (timeout_ns != UINT64_MAX) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)(timeout_ns / 100u + 1u);
+        if (SetWaitableTimer(worker->timer, &due, 0, NULL, NULL, FALSE)) {
+            count = 3u;
+        } else {
+            immediate = (DWORD)(timeout_ns / 1000000u);
+        }
+    }
+    return WaitForMultipleObjects(count, events, FALSE, immediate) != WAIT_OBJECT_0;
+}
+
+void bh_worker_wake(BhWorker *worker) {
+    SetEvent(worker->wake);
+}
+
+void bh_worker_close(BhWorker *worker) {
+    if (worker->thread != NULL) {
+        SetEvent(worker->stop);
+        WaitForSingleObject(worker->thread, BH_WORKER_CLOSE_TIMEOUT_MS);
+        CloseHandle(worker->thread);
+        worker->thread = NULL;
+    }
+    bh_worker_release(worker);
+}

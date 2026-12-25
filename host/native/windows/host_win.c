@@ -132,11 +132,16 @@ void bh_win_prepare(void) {
 }
 
 void bh_win_event(uint32_t kind, uint32_t code, uint64_t subject, uint64_t a) {
+    bh_win_event_detail(kind, code, subject, a, 0u);
+}
+
+void bh_win_event_detail(uint32_t kind, uint32_t code, uint64_t subject, uint64_t a, uint64_t b) {
     BhEvent event = {0};
     event.kind = kind;
     event.code = code;
     event.subject = subject;
     event.a = a;
+    event.b = b;
     event.t_ns = bh_now_ns();
     AcquireSRWLockExclusive(&g_event_lock);
     bh_common_event_push(&event);
@@ -218,6 +223,7 @@ void bh_shutdown(void) {
     bh_web_shutdown();
     bh_audio_close_all();
     bh_encoders_close_all();
+    bh_vcam_close_all();
     bh_gfx_shutdown();
     bh_packets_reset();
     bh_common_reset();
@@ -266,6 +272,8 @@ uint64_t bh_enum(uint32_t kind, BhDevice *out, size_t cap) {
         bh_capture_enum_windows(out, cap, &count);
     } else if (kind == BH_SRC_CAMERA) {
         bh_capture_enum_cameras(out, cap, &count);
+    } else if (kind == BH_SRC_APP) {
+        bh_capture_enum_apps(out, cap, &count);
     } else if (kind > BH_ENUM_AUDIO_BASE) {
         bh_audio_enum_endpoints(kind - BH_ENUM_AUDIO_BASE, out, cap, &count);
     }
@@ -360,14 +368,4 @@ void bh_clock_close(uint64_t clock_handle) {
         return;
     }
     free((BhWinClock *)(uintptr_t)clock_handle);
-}
-
-uint64_t bh_vcam_open(const BhTargetDesc *desc) {
-    (void)desc;
-    bh_common_set_error("virtual camera is not implemented on windows yet");
-    return 0u;
-}
-
-void bh_vcam_close(uint64_t vcam) {
-    (void)vcam;
 }
