@@ -218,34 +218,79 @@ def directory_bytes(path):
     return sum(item.stat().st_size for item in walk_files(path))
 
 
+def summarize_idle_runs(samples):
+    errors = [sample["error"] for sample in samples if "error" in sample]
+    valid = [sample for sample in samples if "error" not in sample]
+    keys = ("launch_to_window_ms", "seconds", "processes", "resident_bytes", "footprint_bytes", "cpu_pct_one_core", "wakeups_per_sec")
+    result = {"runs": len(samples), "samples": samples}
+    version = next((sample["version"] for sample in samples if "version" in sample), None)
+    if version is not None:
+        result["version"] = version
+    if errors:
+        result["error"] = "; ".join(errors)
+        result["errors"] = errors
+        return result
+    summary = {}
+    for key in keys:
+        values = [sample[key] for sample in valid if sample.get(key) is not None]
+        if values:
+            summary[key] = summarize(values)
+            result[key] = summary[key]["median"]
+        else:
+            result[key] = None
+    result["summary"] = summary
+    return result
+
+
+def measure_idle_series(app_bin, obs, seconds, count, compare_obs):
+    app_samples = []
+    obs_samples = []
+    for index in range(count):
+        if compare_obs and index % 2 == 1:
+            obs_samples.append(measure_obs_idle(obs, seconds))
+            app_samples.append(measure_idle([str(app_bin)], seconds))
+        else:
+            app_samples.append(measure_idle([str(app_bin)], seconds))
+            if compare_obs:
+                obs_samples.append(measure_obs_idle(obs, seconds))
+    app_idle = summarize_idle_runs(app_samples)
+    obs_idle = summarize_idle_runs(obs_samples) if compare_obs else None
+    return app_idle, obs_idle
+
+
 def app_measurements(app_idle, record, app_bundle_bytes=None, windows_bundle_bytes=None):
     measured = {}
     if app_idle is not None:
+        idle_runs = int(app_idle.get("runs", 1))
         if "error" in app_idle:
             for key in ("rss_mb_max", "idle_cpu_pct_one_core_max", "static_ui_wakeups_per_sec_max"):
-                measured[key] = ([], f"app idle run failed: {app_idle['error']}")
+                measured[key] = ([], idle_runs, f"app idle run failed: {app_idle['error']}")
         else:
+            samples = app_idle.get("samples", [app_idle])
             seconds = app_idle["seconds"]
-            mem_bytes = app_idle["footprint_bytes"] if sys.platform == "darwin" else app_idle["resident_bytes"]
+            mem_key = "footprint_bytes" if sys.platform == "darwin" else "resident_bytes"
             mem_label = "phys_footprint" if sys.platform == "darwin" else "WorkingSetSize"
-            measured["rss_mb_max"] = ([mem_bytes / BYTES_PER_MB], f"bloody-obs idle window {mem_label}; resident {app_idle['resident_bytes'] / BYTES_PER_MB:.1f} MB")
-            measured["idle_cpu_pct_one_core_max"] = ([app_idle["cpu_pct_one_core"]], f"bloody-obs idle window over {seconds:.0f} s")
-            if app_idle["wakeups_per_sec"] is not None:
-                measured["static_ui_wakeups_per_sec_max"] = ([app_idle["wakeups_per_sec"]], f"process-wide pkg idle plus interrupt wakeups over {seconds:.0f} s; includes the render clock, so an upper bound for the UI thread")
+            mem_values = [sample[mem_key] / BYTES_PER_MB for sample in samples]
+            cpu_values = [sample["cpu_pct_one_core"] for sample in samples]
+            measured["rss_mb_max"] = (mem_values, idle_runs, f"bloody-obs idle window {mem_label} ({idle_runs} runs); resident median {app_idle['resident_bytes'] / BYTES_PER_MB:.1f} MB")
+            measured["idle_cpu_pct_one_core_max"] = (cpu_values, idle_runs, f"bloody-obs idle window over {seconds:.0f} s ({idle_runs} runs)")
+            wakeup_values = [sample["wakeups_per_sec"] for sample in samples if sample.get("wakeups_per_sec") is not None]
+            if wakeup_values:
+                measured["static_ui_wakeups_per_sec_max"] = (wakeup_values, idle_runs, f"process-wide pkg idle plus interrupt wakeups over {seconds:.0f} s ({idle_runs} runs); includes the render clock, so an upper bound for the UI thread")
     if record is not None:
         if record["status"] == "not_measured":
-            measured["av_offset_ms_max"] = (None, record["reason"])
+            measured["av_offset_ms_max"] = (None, 1, record["reason"])
         else:
             values = [abs(record["av_offset_ms"])] if record["status"] == "measured" else []
-            measured["av_offset_ms_max"] = (values, record["basis"])
+            measured["av_offset_ms_max"] = (values, 1, record["basis"])
             report = record.get("report")
             if isinstance(report, dict) and "frames" in report and "video_packets" in report:
                 dropped = max(0, int(report["frames"]) - int(report["video_packets"]))
-                measured["dropped_frames_max"] = ([float(dropped)], f"--record-test frames={report['frames']} video_packets={report['video_packets']}")
+                measured["dropped_frames_max"] = ([float(dropped)], 1, f"--record-test frames={report['frames']} video_packets={report['video_packets']}")
     if app_bundle_bytes is not None:
-        measured["macos_bundle_mb_max"] = ([app_bundle_bytes / BYTES_PER_MB], "measured Bloody-OBS.app directory size on disk")
+        measured["macos_bundle_mb_max"] = ([app_bundle_bytes / BYTES_PER_MB], 1, "measured Bloody-OBS.app directory size on disk")
     if windows_bundle_bytes is not None:
-        measured["windows_base_mb_max"] = ([windows_bundle_bytes / BYTES_PER_MB], "measured Windows portable bundle size on disk")
+        measured["windows_base_mb_max"] = ([windows_bundle_bytes / BYTES_PER_MB], 1, "measured Windows portable bundle size on disk")
     return measured
 
 
@@ -266,8 +311,8 @@ def evaluate_budgets(budgets, runs, gate_bytes, app_bytes=None, measured=None, t
                 metrics, scale, basis = GATE_BUDGETS[key]
                 row = {**judge(limit, worst_gate_values(runs, metrics, scale), len(runs)), "basis": basis.format(ticks=ticks)}
             elif key in measured:
-                values, basis = measured[key]
-                row = {**judge(limit, values, 1), "basis": basis} if values is not None else {"status": "not_measured", "limit": limit, "basis": basis}
+                values, expected_count, basis = measured[key]
+                row = {**judge(limit, values, expected_count), "basis": basis} if values is not None else {"status": "not_measured", "limit": limit, "basis": basis}
             elif key in proxies:
                 values, basis = proxies[key]
                 row = {**judge(limit, values, len(runs)), "basis": basis}
@@ -558,6 +603,15 @@ def measure_obs_idle(obs, seconds):
     return result
 
 
+def format_idle_cell(idle, key, scale):
+    summary = idle.get("summary", {})
+    if key in summary and int(idle.get("runs", 1)) > 1:
+        stats = summary[key]
+        return f"{format_number(stats['median'] * scale)} ({format_number(stats['min'] * scale)} to {format_number(stats['max'] * scale)})"
+    value = idle.get(key)
+    return "-" if value is None else format_number(value * scale)
+
+
 def comparison_table(obs_idle, app_idle):
     rows = [
         ("Resident size (MB)", "resident_bytes", 1 / BYTES_PER_MB),
@@ -567,10 +621,12 @@ def comparison_table(obs_idle, app_idle):
         ("Launch to first window (ms, warm cache)", "launch_to_window_ms", 1.0),
         ("Processes", "processes", 1.0),
     ]
-    lines = [f"| Idle window | OBS Studio {obs_idle.get('version', '')} | Bloody-OBS | Bloody-OBS / OBS |", "|---|---:|---:|---:|"]
+    idle_runs = int(app_idle.get("runs", 1))
+    header_suffix = f" ({idle_runs} alternating runs)" if idle_runs > 1 else " (1 run)"
+    lines = [f"| Idle window{header_suffix} | OBS Studio {obs_idle.get('version', '')} | Bloody-OBS | Bloody-OBS / OBS |", "|---|---:|---:|---:|"]
     for label, key, scale in rows:
         theirs, ours = obs_idle.get(key), app_idle.get(key)
-        cells = ["-" if value is None else format_number(value * scale) for value in (theirs, ours)]
+        cells = [format_idle_cell(obs_idle, key, scale), format_idle_cell(app_idle, key, scale)]
         ratio = "-" if not theirs or ours is None else format_number(ours / theirs)
         lines.append(f"| {label} | {cells[0]} | {cells[1]} | {ratio} |")
     for name, result in (("OBS Studio", obs_idle), ("Bloody-OBS", app_idle)):
@@ -624,10 +680,13 @@ def parse_arguments():
     parser.add_argument("--record-check", action="store_true", help="record a short file with --app-bin and measure A/V offset with ffmpeg")
     parser.add_argument("--record-frames", type=int, default=RECORD_CHECK_FRAMES, help="frame count for --record-check")
     parser.add_argument("--app-idle-seconds", type=float, default=0.0, help="measure the idle --app-bin window for this many seconds")
+    parser.add_argument("--idle-runs", type=int, default=None, help="number of alternating idle comparison runs (defaults to --runs)")
     parser.add_argument("--compare-obs", action="store_true", help="also measure an idle OBS window with an isolated profile")
     arguments = parser.parse_args()
     if arguments.runs < 1:
         parser.error("--runs must be at least 1")
+    if arguments.idle_runs is not None and arguments.idle_runs < 1:
+        parser.error("--idle-runs must be at least 1")
     if arguments.record_frames < 1:
         parser.error("--record-frames must be at least 1")
     if arguments.app_bin is None and (arguments.record_check or arguments.app_idle_seconds > 0 or arguments.compare_obs):
@@ -659,8 +718,11 @@ def main():
     ticks = 3600 if arguments.long_jitter else 60
     runs = [run_gate_once(gate_bin, arguments.long_jitter) for _ in range(arguments.runs)]
     record = measure_record(app_bin, budgets["phase1"]["av_offset_ms_max"], arguments.record_frames) if arguments.record_check else None
-    app_idle = measure_idle([str(app_bin)], arguments.app_idle_seconds) if arguments.app_idle_seconds > 0 else None
-    obs_idle = measure_obs_idle(obs, arguments.app_idle_seconds) if arguments.compare_obs else None
+    idle_runs = arguments.runs if arguments.idle_runs is None else arguments.idle_runs
+    if arguments.app_idle_seconds > 0:
+        app_idle, obs_idle = measure_idle_series(app_bin, obs, arguments.app_idle_seconds, idle_runs, arguments.compare_obs)
+    else:
+        app_idle, obs_idle = None, None
     rows = evaluate_budgets(budgets, runs, gate_bytes, app_bytes, app_measurements(app_idle, record, app_bundle_bytes, windows_bundle_bytes), ticks)
     passed = all(run["exit_code"] == 0 and run["report"].get("all_gates_passed") is True for run in runs) and not any(row["status"] == "fail" for row in rows)
     passed = passed and "error" not in (obs_idle or {})
