@@ -43,14 +43,20 @@ fn the_ring_never_hands_out_a_slot_whose_upload_is_in_flight() {
     let mut ring = SurfaceRing::new(WIDTH, HEIGHT);
     let mut surfaces = Vec::new();
     while let Some(surface) = ring.publish(record_without_submitting) {
-        surfaces.push(surface);
+        surfaces.push(Arc::downgrade(&surface));
         assert!(surfaces.len() <= 4, "a pending slot was reused");
     }
     assert_eq!(surfaces.len(), 4);
-    let oldest = surfaces[0].descriptor().handle;
+    let oldest = surfaces[0]
+        .upgrade()
+        .expect("ring still holds slot 0")
+        .descriptor()
+        .handle;
     submit();
-    surfaces.iter().for_each(|surface| await_idle(surface));
-    drop(surfaces);
+    for weak in &surfaces {
+        let surface = weak.upgrade().expect("ring still holds slot");
+        await_idle(&surface);
+    }
     assert_eq!(
         ring.publish(|_| true)
             .map(|surface| surface.descriptor().handle),

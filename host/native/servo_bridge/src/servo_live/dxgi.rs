@@ -213,6 +213,11 @@ impl SharedSurface {
     }
 
     fn record_upload(&self, gpu: &Gpu, pixels: &[u8]) -> bool {
+        if std::thread::current().id() != self.producer
+            || self.upload_pending.load(Ordering::Acquire)
+        {
+            return false;
+        }
         let stride = self.width * BYTES_PER_PIXEL;
         if pixels.len() != stride as usize * self.height as usize {
             return false;

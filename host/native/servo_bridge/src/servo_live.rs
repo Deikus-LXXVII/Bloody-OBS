@@ -563,7 +563,10 @@ impl Embedder {
     }
 
     fn turn(&mut self, inbox: &Receiver<Request>) -> ControlFlow<()> {
-        let parked = self.pages.values().all(|page| page.events.suspended.get());
+        let parked = self
+            .pages
+            .values()
+            .all(|page| page.events.suspended.get() || page.events.crashed.get());
         let first = if parked {
             inbox.recv().map_err(|_| RecvTimeoutError::Disconnected)
         } else {
