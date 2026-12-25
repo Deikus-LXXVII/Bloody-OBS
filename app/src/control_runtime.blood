@@ -27,6 +27,8 @@ pub enum OutputRequest {
     ResumeRecord
     SplitRecord
     Chapter { name: Option<str> }
+    StartVirtualCam
+    StopVirtualCam
 }
 
 @derive(Copy, Eq)
@@ -35,6 +37,7 @@ pub struct OutputFlags {
     pub paused: bool = false
     pub streaming: bool = false
     pub replaying: bool = false
+    pub virtual_cam: bool = false
     pub splittable: bool = false
     pub chaptered: bool = false
 }
@@ -55,7 +58,7 @@ pub struct OutputProgress {
 }
 
 priv fn shown_flags(mirror: bobs.ctl.State) -> OutputFlags {
-    OutputFlags { recording: mirror.record.active, paused: mirror.record.paused, streaming: mirror.stream.active, replaying: mirror.replay_buffer_active, splittable: mirror.record_file_splitting, chaptered: mirror.record_chapters }
+    OutputFlags { recording: mirror.record.active, paused: mirror.record.paused, streaming: mirror.stream.active, replaying: mirror.replay_buffer_active, virtual_cam: mirror.virtual_cam_active, splittable: mirror.record_file_splitting, chaptered: mirror.record_chapters }
 }
 
 priv fn mirror_progress(mut mirror: bobs.ctl.State, progress: OutputProgress) {
@@ -353,6 +356,8 @@ priv fn request_for_output(action: bobs.ctl.OutputAction) -> Option<OutputReques
     match action {
         .StartReplayBuffer => .Some(OutputRequest.StartReplay)
         .StopReplayBuffer => .Some(OutputRequest.StopReplay)
+        .StartVirtualCam => .Some(OutputRequest.StartVirtualCam)
+        .StopVirtualCam => .Some(OutputRequest.StopVirtualCam)
         .PauseRecord => .Some(OutputRequest.PauseRecord)
         .ResumeRecord => .Some(OutputRequest.ResumeRecord)
         .SplitRecordFile => .Some(OutputRequest.SplitRecord)
@@ -499,6 +504,45 @@ pub fn script_engine_state(state: bobs.shell.ShellState, flags: OutputFlags) -> 
     bobs.script.EngineState { scenes, sources, current_scene: current, recording: flags.recording, streaming: flags.streaming, replay_buffer: flags.replaying }
 }
 
+pub struct SlideEntry {
+    pub source: bobs.base.SourceId
+    pub paths: Vec<str>
+    pub show: bobs.studio.SlideShow
+    pub last_index: u64
+}
+
+pub struct SlideUpdate {
+    pub source: bobs.base.SourceId
+    pub path: str
+    pub next_path: str
+    pub blend_progress: f32
+}
+
+priv fn initial_canvas_managers(doc: bobs.doc.Document) -> Vec<bobs.studio.CanvasManager> {
+    let canvases: Vec<bobs.studio.CanvasManager> = []
+    let spec = bobs.studio.CanvasSpec {
+        name: "Main"
+        kind: .Horizontal
+        width: doc.canvas_w
+        height: doc.canvas_h
+        fps_num: doc.rate.num
+        fps_den: doc.rate.den
+        color_format: .Nv12
+        color_space: .Rec709
+        linked_to_main: false
+    }
+    match try bobs.studio.CanvasManager.new(move spec) {
+        .Ok(manager) => canvases.push(move manager)
+        .Err(_) => {
+            let fallback = bobs.studio.CanvasSpec.horizontal("Main")
+            if (try bobs.studio.CanvasManager.new(move fallback)) is .Ok(manager) {
+                canvases.push(move manager)
+            }
+        }
+    }
+    canvases
+}
+
 priv struct LoadedScript {
     id: u64
     path: str
@@ -512,10 +556,15 @@ pub linear struct ControlRuntime {
     pub progress: OutputProgress
     scripts: Vec<bobs.script.ScriptManager>
     loaded: Vec<LoadedScript>
+    py_scripts: Vec<bobs.pyhost.PyScriptManager>
+    py_loaded: Vec<u64>
     reload_after_ms: u64
     pub switcher: bobs.ctl.SceneSwitcher
     pub timer: bobs.ctl.OutputTimer
     pub policy: bobs.studio.SafeModePolicy
+    pub canvases: Vec<bobs.studio.CanvasManager>
+    pub slideshows: Vec<SlideEntry>
+    slide_updates: Vec<SlideUpdate>
     notices: Vec<str>
     mirror_stale: bool
     observed: OutputFlags
@@ -525,7 +574,38 @@ pub linear struct ControlRuntime {
     engine_flags: OutputFlags
 }
 
+priv fn sync_main_canvas_scenes(mut canvases: Vec<bobs.studio.CanvasManager>, program: bobs.base.SceneId, preview: Option<bobs.base.SceneId>) -> Option<str> {
+    if canvases.is_empty() {
+        return .None
+    }
+    let problem = Option<str>.None
+    if (try canvases[0u64].set_program(bobs.studio.CanvasId.main(), program)) is .Err(refused) {
+        problem = .Some(refused.why)
+    }
+    if preview is .Some(scene) {
+        if (try canvases[0u64].set_preview(bobs.studio.CanvasId.main(), scene)) is .Err(refused) {
+            problem = .Some(refused.why)
+        }
+    }
+    problem
+}
+
+priv fn sync_main_canvas_output(mut canvases: Vec<bobs.studio.CanvasManager>, kind: bobs.studio.CanvasOutputKind, active: bool) -> Option<str> {
+    if canvases.is_empty() {
+        return .None
+    }
+    match try canvases[0u64].set_output(bobs.studio.CanvasId.main(), kind, active) {
+        .Ok(_) => .None
+        .Err(refused) => .Some(refused.why)
+    }
+}
+
 pub fn ControlRuntime.new(doc: bobs.doc.Document, policy: bobs.studio.SafeModePolicy) -> ControlRuntime {
+    let canvases = initial_canvas_managers(doc)
+    let notices: Vec<str> = []
+    if sync_main_canvas_scenes(mut canvases, doc.program_scene, doc.preview_scene) is .Some(why) {
+        notices.push("Canvas sync failed: $why")
+    }
     ControlRuntime {
         servers: Vec.new_linear<bobs.net.WsServer>()
         mirror: control_state(doc)
@@ -533,11 +613,16 @@ pub fn ControlRuntime.new(doc: bobs.doc.Document, policy: bobs.studio.SafeModePo
         progress: OutputProgress {}
         scripts: []
         loaded: []
+        py_scripts: Vec.new_linear<bobs.pyhost.PyScriptManager>()
+        py_loaded: []
         reload_after_ms: SCRIPT_RELOAD_MS
         switcher: bobs.ctl.SceneSwitcher.new()
         timer: bobs.ctl.OutputTimer.new()
         policy
-        notices: []
+        canvases
+        slideshows: []
+        slide_updates: []
+        notices
         mirror_stale: true
         observed: OutputFlags {}
         replay_saves_seen: 0u64
@@ -551,16 +636,20 @@ pub fn ControlRuntime.take_notices(mut control: ControlRuntime) -> Vec<str> {
     std.mem.take(mut control.notices)
 }
 
+pub fn ControlRuntime.take_slide_updates(mut control: ControlRuntime) -> Vec<SlideUpdate> {
+    std.mem.take(mut control.slide_updates)
+}
+
 pub fn ControlRuntime.ws_port(control: ControlRuntime) -> Option<u16> {
     if control.servers.is_empty() { .None } else { .Some(control.servers[0u64].port()) }
 }
 
 pub fn ControlRuntime.script_count(control: ControlRuntime) -> u64 {
-    control.loaded.len()
+    control.loaded.len() + control.py_loaded.len()
 }
 
 pub fn ControlRuntime.is_live(control: ControlRuntime) -> bool {
-    !control.servers.is_empty() || !control.loaded.is_empty() || control.switcher.is_active() || control.timer.stream_remaining_ms().is_some() || control.timer.record_remaining_ms().is_some()
+    !control.servers.is_empty() || !control.loaded.is_empty() || !control.py_loaded.is_empty() || !control.slideshows.is_empty() || control.switcher.is_active() || control.timer.stream_remaining_ms().is_some() || control.timer.record_remaining_ms().is_some()
 }
 
 pub fn ControlRuntime.listen(mut control: ControlRuntime, port: u16, password: Option<str>) needs { std.sys.Net } fails { OutputError } {
@@ -614,6 +703,32 @@ priv fn ControlRuntime.reload_changed(mut control: ControlRuntime) needs { std.s
     }
 }
 
+pub fn ControlRuntime.load_py_script(mut control: ControlRuntime, path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { OutputError } {
+    if control.py_scripts.is_empty() {
+        match try bobs.pyhost.PyScriptManager.new(bobs.pyhost.PyHostConfig {}) {
+            .Ok(manager) => control.py_scripts.push_linear(move manager)
+            .Err(refused) => fail output_error("Python scripting could not start: ${refused.message}")
+        }
+    }
+    let settings: Vec<bobs.script.Setting> = []
+    match try control.py_scripts[0u64].load_file(path, settings.view_of()) {
+        .Ok(id) => control.py_loaded.push(id)
+        .Err(refused) => fail output_error("Python script $path failed: ${refused.message}")
+    }
+    control.engine_stale = true
+}
+
+priv fn ControlRuntime.surface_py_logs(mut control: ControlRuntime) {
+    if control.py_scripts.is_empty() {
+        return
+    }
+    for entry in control.py_scripts[0u64].drain_logs() {
+        if entry.level >= 200i64 || entry.message.contains("error") || entry.message.contains("warning") {
+            control.notices.push("[${entry.script}] ${entry.message}")
+        }
+    }
+}
+
 priv fn ControlRuntime.surface_script_logs(mut control: ControlRuntime) {
     for line in control.scripts[0u64].drain_logs() {
         if line.contains("] error: ") || line.contains("] warning: ") {
@@ -640,7 +755,10 @@ priv fn changed_actions(before: bobs.ctl.State, after: bobs.ctl.State) -> Vec<bo
     flag_action(before.record.active, after.record.active, .StartRecord, .StopRecord, mut actions)
     flag_action(before.stream.active, after.stream.active, .StartStream, .StopStream, mut actions)
     flag_action(before.replay_buffer_active, after.replay_buffer_active, .Output(bobs.ctl.OutputAction.StartReplayBuffer), .Output(bobs.ctl.OutputAction.StopReplayBuffer), mut actions)
-    flag_action(before.record.paused, after.record.paused, .Output(bobs.ctl.OutputAction.PauseRecord), .Output(bobs.ctl.OutputAction.ResumeRecord), mut actions)
+    flag_action(before.virtual_cam_active, after.virtual_cam_active, .Output(bobs.ctl.OutputAction.StartVirtualCam), .Output(bobs.ctl.OutputAction.StopVirtualCam), mut actions)
+    if after.record.active {
+        flag_action(before.record.paused, after.record.paused, .Output(bobs.ctl.OutputAction.PauseRecord), .Output(bobs.ctl.OutputAction.ResumeRecord), mut actions)
+    }
     for input in after.inputs {
         for previous in before.inputs {
             if previous.id != input.id {
@@ -680,9 +798,13 @@ priv fn ControlRuntime.refresh(mut control: ControlRuntime, doc: bobs.doc.Docume
     next.record.paused = flags.paused
     next.stream.active = flags.streaming
     next.replay_buffer_active = flags.replaying
+    next.virtual_cam_active = flags.virtual_cam
     next.replay_buffer_available = replay_available
     next.record_file_splitting = flags.splittable
     next.record_chapters = flags.chaptered
+    if sync_main_canvas_scenes(mut control.canvases, doc.program_scene, doc.preview_scene) is .Some(why) {
+        control.notices.push("Canvas sync failed: $why")
+    }
     mirror_progress(mut next, control.progress)
     if !control.servers.is_empty() {
         for action in changed_actions(control.mirror, next) {
@@ -719,6 +841,21 @@ priv fn ControlRuntime.observe_outputs(mut control: ControlRuntime, flags: Outpu
             control.timer.stream_stopped()
         }
     }
+    if before.recording != flags.recording {
+        if sync_main_canvas_output(mut control.canvases, .Record, flags.recording) is .Some(why) {
+            control.notices.push("Canvas output sync failed: $why")
+        }
+    }
+    if before.streaming != flags.streaming {
+        if sync_main_canvas_output(mut control.canvases, .Stream, flags.streaming) is .Some(why) {
+            control.notices.push("Canvas output sync failed: $why")
+        }
+    }
+    if before.virtual_cam != flags.virtual_cam {
+        if sync_main_canvas_output(mut control.canvases, .VirtualCam, flags.virtual_cam) is .Some(why) {
+            control.notices.push("Canvas output sync failed: $why")
+        }
+    }
     control.observed = flags
 }
 
@@ -736,7 +873,7 @@ priv fn ControlRuntime.announce_saved_replay(mut control: ControlRuntime) {
     }
 }
 
-pub fn ControlRuntime.poll(mut control: ControlRuntime, mut state: bobs.shell.ShellState, flags: OutputFlags, elapsed_ms: u64) -> Vec<OutputRequest> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
+pub fn ControlRuntime.poll_with_title(mut control: ControlRuntime, mut state: bobs.shell.ShellState, flags: OutputFlags, elapsed_ms: u64, active_window: str) -> Vec<OutputRequest> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let requests: Vec<OutputRequest> = []
     control.refresh(state.doc, flags, state.profile.replay_seconds > 0u32)
     control.observe_outputs(flags)
@@ -751,6 +888,7 @@ pub fn ControlRuntime.poll(mut control: ControlRuntime, mut state: bobs.shell.Sh
             apply_action(mut state, action, mut requests)
         }
     }
+    let state_changed = control.engine_stale || control.engine_rev != state.doc.rev || control.engine_flags != flags
     if !control.loaded.is_empty() {
         if elapsed_ms >= control.reload_after_ms {
             control.reload_after_ms = SCRIPT_RELOAD_MS
@@ -758,11 +896,8 @@ pub fn ControlRuntime.poll(mut control: ControlRuntime, mut state: bobs.shell.Sh
         } else {
             control.reload_after_ms -= elapsed_ms
         }
-        if control.engine_stale || control.engine_rev != state.doc.rev || control.engine_flags != flags {
+        if state_changed {
             control.scripts[0u64].set_engine_state(script_engine_state(state, flags))
-            control.engine_stale = false
-            control.engine_rev = state.doc.rev
-            control.engine_flags = flags
         }
         control.scripts[0u64].tick(elapsed_ms)
         for command in control.scripts[0u64].drain_commands() {
@@ -771,7 +906,39 @@ pub fn ControlRuntime.poll(mut control: ControlRuntime, mut state: bobs.shell.Sh
         }
         control.surface_script_logs()
     }
-    if control.switcher.tick(elapsed_ms, "", state.doc.program_scene) is .Some(scene) {
+    if !control.py_loaded.is_empty() && !control.py_scripts.is_empty() {
+        if state_changed {
+            control.py_scripts[0u64].set_engine(script_engine_state(state, flags))
+        }
+        if elapsed_ms > 0u64 {
+            for failure in control.py_scripts[0u64].tick(elapsed_ms.to_f64() / 1000.0) {
+                control.notices.push("Python script error: ${failure.message}")
+            }
+        }
+        for command in control.py_scripts[0u64].drain_commands() {
+            apply_script_command(mut state, command, mut requests)
+            control.engine_stale = true
+        }
+        control.surface_py_logs()
+    }
+    if state_changed && (!control.loaded.is_empty() || !control.py_loaded.is_empty()) {
+        control.engine_stale = false
+        control.engine_rev = state.doc.rev
+        control.engine_flags = flags
+    }
+    for entry in mut control.slideshows {
+        let render = entry.show.tick(elapsed_ms)
+        if render.current_index != entry.last_index {
+            entry.last_index = render.current_index
+            control.slide_updates.push(SlideUpdate {
+                source: entry.source
+                path: entry.paths[render.current_index].clone()
+                next_path: entry.paths[render.next_index].clone()
+                blend_progress: render.blend_progress
+            })
+        }
+    }
+    if control.switcher.tick(elapsed_ms, active_window, state.doc.program_scene) is .Some(scene) {
         switch_program(mut state, scene)
     }
     let due = control.timer.tick(elapsed_ms)
@@ -784,8 +951,12 @@ pub fn ControlRuntime.poll(mut control: ControlRuntime, mut state: bobs.shell.Sh
     requests
 }
 
-pub fn ControlRuntime.close(move control: ControlRuntime) needs { std.sys.Net, std.sys.Clock } {
-    let ControlRuntime { servers, scripts, loaded, .. } = control
+pub fn ControlRuntime.poll(mut control: ControlRuntime, mut state: bobs.shell.ShellState, flags: OutputFlags, elapsed_ms: u64) -> Vec<OutputRequest> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    control.poll_with_title(mut state, flags, elapsed_ms, "")
+}
+
+pub fn ControlRuntime.close(move control: ControlRuntime) needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
+    let ControlRuntime { servers, scripts, loaded, py_scripts, .. } = control
     let managers = move scripts
     if !managers.is_empty() {
         for script in loaded {
@@ -796,6 +967,7 @@ pub fn ControlRuntime.close(move control: ControlRuntime) needs { std.sys.Net, s
             }
         }
     }
+    py_scripts.drain_with(|move manager| { let _ = manager.close() })
     servers.drain_with(|move server| { server.close() })
 }
 
@@ -819,24 +991,308 @@ priv fn saved_text(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs 
     text
 }
 
-priv fn save_text(path: str, text: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
+priv const PRIVATE_FILE_MODE: u32 = 384u32
+priv const PRIVATE_DIR_MODE: u32 = 448u32
+priv const PRIVATE_TEMP_ATTEMPTS: u64 = 64u64
+priv const SCRUBBED_VALUE: str = "<redacted>"
+
+priv fn is_journal_upper(byte: u8) -> bool {
+    byte >= 'A' && byte <= 'Z'
+}
+
+priv fn is_journal_lower(byte: u8) -> bool {
+    byte >= 'a' && byte <= 'z'
+}
+
+priv fn is_journal_alpha(byte: u8) -> bool {
+    is_journal_upper(byte) || is_journal_lower(byte)
+}
+
+priv fn is_journal_alnum(byte: u8) -> bool {
+    is_journal_alpha(byte) || (byte >= '0' && byte <= '9')
+}
+
+priv fn is_journal_assign(byte: u8) -> bool {
+    byte == '=' || byte == ':'
+}
+
+priv fn is_journal_boundary(byte: u8) -> bool {
+    is_journal_assign(byte) || byte == ',' || byte == ';' || byte == '?'
+}
+
+priv fn is_journal_wrapper(byte: u8) -> bool {
+    byte == '"' || byte == '\'' || byte == '`' || byte == '(' || byte == ')' || byte == '[' || byte == ']' || byte == '{' || byte == '}' || byte == ',' || byte == ';' || byte == '.'
+}
+
+priv fn journal_lower(text: str) -> str {
+    let lowered = std.bytes.Bytes.new()
+    for index in 0u64..text.len() {
+        let byte = text.byte(index)
+        lowered.push_byte(if is_journal_upper(byte) { byte + 32u8 } else { byte })
     }
+    lowered.to_str() catch {
+        std.Malformed { .. } => SCRUBBED_VALUE.clone()
+    }
+}
+
+priv fn is_journal_auth_scheme(word: str) -> bool {
+    match journal_lower(word.trim_bytes(is_journal_wrapper)) {
+        "bearer" | "basic" | "digest" | "token" => true
+        _ => false
+    }
+}
+
+priv fn is_journal_secret_segment(segment: str) -> bool {
+    match journal_lower(segment) {
+        "key" | "streamkey" | "apikey" | "authkey" | "secret" | "clientsecret" | "token" | "accesstoken" | "authtoken" | "password" | "passwd" | "passphrase" | "authorization" | "auth" | "oauth" | "bearer" => true
+        _ => false
+    }
+}
+
+priv fn journal_names_secret(name: str) -> bool {
+    let start: u64 = 0u64
+    for index in 0u64..name.len() {
+        let byte = name.byte(index)
+        if !is_journal_alnum(byte) {
+            if index > start && is_journal_secret_segment(name[start..index].clone()) {
+                return true
+            }
+            start = index + 1u64
+        } else if index > start && is_journal_upper(byte) && is_journal_lower(name.byte(index - 1u64)) {
+            if is_journal_secret_segment(name[start..index].clone()) {
+                return true
+            }
+            start = index
+        }
+    }
+    name.len() > start && is_journal_secret_segment(name[start..].clone())
+}
+
+priv fn journal_name_start(text: str, end: u64) -> u64 {
+    let start: u64 = 0u64
+    for index in 0u64..end {
+        if is_journal_boundary(text.byte(index)) {
+            start = index + 1u64
+        }
+    }
+    start
+}
+
+priv fn journal_has_assign(text: str) -> bool {
+    for index in 0u64..text.len() {
+        if is_journal_assign(text.byte(index)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn journal_announces_secret(word: str) -> bool {
+    let pairs = word.split("&")
+    let last = pairs[pairs.len() - 1u64].trim_bytes(is_journal_wrapper)
+    let end = last.len()
+    while end > 0u64 && is_journal_assign(last.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    if end < last.len() {
+        return journal_names_secret(last[journal_name_start(last, end)..end].clone())
+    }
+    if !journal_has_assign(last) {
+        return journal_names_secret(last)
+    }
+    let value_start = journal_name_start(last, end)
+    value_start > 0u64 && is_journal_auth_scheme(last[value_start..].clone()) && journal_names_secret(last[journal_name_start(last, value_start - 1u64)..value_start - 1u64].clone())
+}
+
+priv fn journal_secret_value_start(pair: str) -> Option<u64> {
+    let start: u64 = 0u64
+    for index in 0u64..pair.len() {
+        let byte = pair.byte(index)
+        if is_journal_assign(byte) && index + 1u64 < pair.len() && journal_names_secret(pair[start..index].clone()) {
+            return .Some(index + 1u64)
+        }
+        if is_journal_boundary(byte) {
+            start = index + 1u64
+        }
+    }
+    .None
+}
+
+priv fn journal_holds_key_literal(word: str) -> bool {
+    for index in 0u64..word.len() {
+        if index > 0u64 && (is_journal_alnum(word.byte(index - 1u64)) || word.byte(index - 1u64) == '_') {
+            continue
+        }
+        if std.text.matches_at(word, index, "live_") || std.text.matches_at(word, index, "sk_") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn journal_after_separator(tail: str) -> str {
+    for index in 0u64..tail.len() {
+        let byte = tail.byte(index)
+        if byte == '/' || byte == '\\' {
+            return tail[index..].clone()
+        }
+    }
+    ""
+}
+
+priv fn journal_hide_home(text: str, marker: str) -> str {
+    let parts = journal_lower(text).split(marker)
+    let hidden = ""
+    let at: u64 = 0u64
+    for index in 0u64..parts.len() {
+        let length = parts[index].len()
+        if index == 0u64 {
+            hidden.push(text[..length].clone())
+            at = length
+            continue
+        }
+        let tail_start = at + marker.len()
+        hidden.push(text[at..tail_start].clone())
+        hidden.push("~")
+        hidden.push(journal_after_separator(text[tail_start..tail_start + length].clone()))
+        at = tail_start + length
+    }
+    hidden
+}
+
+priv fn scrub_journal_pairs(word: str) -> str {
+    if word.contains("@") || journal_holds_key_literal(word) {
+        return SCRUBBED_VALUE.clone()
+    }
+    let shown: Vec<str> = []
+    let hiding = false
+    for pair in word.split("&") {
+        if journal_secret_value_start(pair) is .Some(at) {
+            shown.push("${pair[..at]}${SCRUBBED_VALUE}")
+            hiding = true
+        } else if hiding && !pair.is_empty() && !journal_has_assign(pair) {
+            shown.push(SCRUBBED_VALUE.clone())
+        } else {
+            shown.push(pair.clone())
+        }
+    }
+    std.text.join(shown, "&")
+}
+
+priv fn scrub_journal_word(word: str) -> str {
+    if word.contains("://") {
+        let pieces = word.split("://")
+        return "${scrub_journal_pairs(pieces[0u64])}://${SCRUBBED_VALUE}"
+    }
+    scrub_journal_pairs(word)
+}
+
+pub fn scrub_journal_entry(event: str) -> str {
+    let flat = event.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    let homeless = journal_hide_home(journal_hide_home(journal_hide_home(flat, "/users/"), "/home/"), "\\users\\")
+    let kept: Vec<str> = []
+    let hide_next = false
+    for word in homeless.split(" ") {
+        if word.is_empty() {
+            continue
+        }
+        if hide_next && (is_journal_auth_scheme(word) || word == "=" || word == ":") {
+            kept.push(word.clone())
+            continue
+        }
+        kept.push(if hide_next { SCRUBBED_VALUE.clone() } else { scrub_journal_word(word) })
+        hide_next = journal_announces_secret(word)
+    }
+    std.text.join(kept, " ")
+}
+
+priv fn write_private_temp(temp_path: str, bytes: [u8]) -> Option<bool> needs { std.sys.Fs } {
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp_path), .ReadWriteCreateNew, PRIVATE_FILE_MODE) {
+        .Ok(opened) => opened
+        .Err(refused) => return if refused.kind == std.sys.IoKind.Exists { .None } else { .Some(false) }
+    }
+    let secured = try {
+        std.sys.set_file_mode(fd, PRIVATE_FILE_MODE)?
+        write_fully_at(fd, 0u64, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if secured is .Err(_) {
+        remove_if_present(temp_path)
+        return .Some(false)
+    }
+    .Some(true)
+}
+
+pub fn write_private_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    for attempt in 0u64..PRIVATE_TEMP_ATTEMPTS {
+        let candidate = if attempt == 0u64 { "$path.tmp" } else { "$path.$attempt.tmp" }
+        match write_private_temp(candidate, bytes) {
+            .Some(true) => {
+                let renamed = try std.sys.Fs.rename(candidate, path)
+                if renamed is .Ok(_) {
+                    return true
+                }
+                remove_if_present(candidate)
+                return false
+            }
+            .Some(false) => return false
+            .None => continue
+        }
+    }
+    false
+}
+
+pub fn ensure_private_directory(path: str) needs { std.sys.Fs } fails { OutputError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail output_error("The folder $path could not be inspected")
+    }
+    if !exists {
+        try {
+            std.sys.Fs.make_dir_all(path)?
+        } catch {
+            std.sys.IoError { .. } => fail output_error("The folder $path could not be created")
+        }
+    }
+    let opened = try std.sys.Fs.open(path, .Read)
+    let chmod_failed = false
+    match move opened {
+        .Ok(fd) => {
+            if (try std.sys.set_file_mode(fd, PRIVATE_DIR_MODE)) is .Err(_) {
+                chmod_failed = true
+            }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .Err(_) => {}
+    }
+    if chmod_failed {
+        fail output_error("The folder $path permissions could not be restricted")
+    }
+}
+
+priv fn save_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    write_private_file(path, text)
 }
 
 pub fn SafetySession.open(path: str, forced_safe: bool) -> SafetySession needs { std.sys.Fs } {
     let lock = Vec.new_linear<std.os.Fd>()
     let secondary = false
     let problem = ""
-    match try std.sys.Fs.open("$path.lock", .ReadWriteCreate) {
+    match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$path.lock"), .ReadWriteCreate, PRIVATE_FILE_MODE) {
         .Ok(fd) => {
+            if (try std.sys.set_file_mode(fd, PRIVATE_FILE_MODE)) is .Err(_) {
+                problem = "The safe mode lock permissions could not be restricted"
+            }
             let locked = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
             if locked is .Err(refused) {
-                secondary = refused.kind == std.sys.IoKind.WouldBlock
+                if refused.kind == std.sys.IoKind.WouldBlock {
+                    secondary = true
+                } else {
+                    problem = "The safe mode state could not be locked"
+                }
             }
             lock.push_linear(move fd)
         }
@@ -869,7 +1325,10 @@ pub fn SafetySession.note(mut session: SafetySession, event: str) needs { std.sy
     if session.secondary || event.is_empty() {
         return
     }
-    let entry = event.replace("\n", " ").replace("\r", " ")
+    let entry = scrub_journal_entry(event)
+    if entry.is_empty() {
+        return
+    }
     if !session.journal.is_empty() && session.journal[session.journal.len() - 1u64] == entry {
         return
     }
