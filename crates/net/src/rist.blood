@@ -607,12 +607,11 @@ priv fn retransmit(mut sender: RistSender, sequences: [u16], now_us: u64, mut bu
     }
 }
 
-pub fn RistSender.receive_rtcp(mut sender: RistSender, data: [u8], now_us: u64, mut media: Vec<Vec<u8>>, mut control: Vec<Vec<u8>>) fails { NetError } {
-    let packets = rist_decode_rtcp(data)?
+priv fn RistSender.apply_rtcp(mut sender: RistSender, packets: [RistRtcp], now_us: u64, mut media: Vec<Vec<u8>>, mut control: Vec<Vec<u8>>) {
     refill_tokens(mut sender, now_us)
     let burst_budget = MAX_RETRANSMITS_PER_COMPOUND
-    for packet in packets {
-        match packet {
+    for index in 0u64..packets.len() {
+        match packets[index] {
             .ReceiverReport { .. } => {
                 sender.peer_reports += 1u64
             }
@@ -629,6 +628,11 @@ pub fn RistSender.receive_rtcp(mut sender: RistSender, data: [u8], now_us: u64, 
             .SenderReport { .. } | .Cname { .. } | .EchoResponse(_) | .Other => {}
         }
     }
+}
+
+pub fn RistSender.receive_rtcp(mut sender: RistSender, data: [u8], now_us: u64, mut media: Vec<Vec<u8>>, mut control: Vec<Vec<u8>>) fails { NetError } {
+    let packets = rist_decode_rtcp(data)?
+    sender.apply_rtcp(packets.view_of(), now_us, mut media, mut control)
 }
 
 pub fn RistSender.stats(sender: RistSender) -> RistStats {
@@ -764,13 +768,17 @@ pub fn RistReceiver.receive_rtp(mut receiver: RistReceiver, datagram: [u8], now_
     }
 }
 
-pub fn RistReceiver.receive_rtcp(mut receiver: RistReceiver, data: [u8]) fails { NetError } {
-    let packets = rist_decode_rtcp(data)?
-    for packet in packets {
-        if packet is .SenderReport { .. } {
+priv fn RistReceiver.apply_rtcp(mut receiver: RistReceiver, packets: [RistRtcp]) {
+    for index in 0u64..packets.len() {
+        if packets[index] is .SenderReport { .. } {
             receiver.peer_reports += 1u64
         }
     }
+}
+
+pub fn RistReceiver.receive_rtcp(mut receiver: RistReceiver, data: [u8]) fails { NetError } {
+    let packets = rist_decode_rtcp(data)?
+    receiver.apply_rtcp(packets.view_of())
 }
 
 priv fn missing_sequences(receiver: RistReceiver) -> Vec<u16> {
@@ -853,6 +861,7 @@ pub linear struct RistSocket {
     priv receivers: Vec<RistReceiver>
     priv media_remote: Option<std.sys.SocketAddr>
     priv control_remote: Option<std.sys.SocketAddr>
+    priv control_pinned: bool
     priv gre_sequence: u32
     priv identity: u32
     priv report_us: u64
@@ -913,6 +922,7 @@ pub fn RistSocket.open(url: RistUrl) -> RistSocket needs { std.sys.Net, std.sys.
             receivers: [],
             media_remote: Option<std.sys.SocketAddr>.Some(address),
             control_remote: Option<std.sys.SocketAddr>.Some(with_port(address, control_port)),
+            control_pinned: url.profile == RistProfile.Main,
             gre_sequence: 0u32,
             identity: seeds.ssrc,
             report_us: 0u64,
@@ -942,6 +952,7 @@ pub fn RistSocket.listen(url: RistUrl, style: RistNackStyle) -> RistSocket needs
             receivers: [RistReceiver.new(url, seeds.ssrc, style)],
             media_remote: Option<std.sys.SocketAddr>.None,
             control_remote: Option<std.sys.SocketAddr>.None,
+            control_pinned: false,
             gre_sequence: 0u32,
             identity: seeds.ssrc,
             report_us: 0u64,
@@ -999,23 +1010,15 @@ priv fn transmit_control(mut socket: RistSocket, packet: [u8]) needs { std.sys.N
     }
 }
 
-priv fn deliver_control(mut socket: RistSocket, data: [u8], now_us: u64) needs { std.sys.Net } fails { NetError } {
+priv fn deliver_control(mut socket: RistSocket, packets: [RistRtcp], now_us: u64) needs { std.sys.Net } fails { NetError } {
     let media: Vec<Vec<u8>> = []
     let replies: Vec<Vec<u8>> = []
-    let refused: u64 = 0u64
     for sender in mut socket.senders {
-        let handled = try sender.receive_rtcp(data, now_us, mut media, mut replies)
-        if handled.is_err() {
-            refused += 1u64
-        }
+        sender.apply_rtcp(packets, now_us, mut media, mut replies)
     }
     for receiver in mut socket.receivers {
-        let handled = try receiver.receive_rtcp(data)
-        if handled.is_err() {
-            refused += 1u64
-        }
+        receiver.apply_rtcp(packets)
     }
-    socket.rejected += refused
     for index in 0u64..media.len() {
         transmit_media(mut socket, media[index].view_of())?
     }
@@ -1035,14 +1038,25 @@ priv fn deliver_media(mut socket: RistSocket, data: [u8], now_us: u64) {
     socket.rejected += refused
 }
 
-priv fn is_rtcp_compound(data: [u8]) -> bool {
-    let decoded = try rist_decode_rtcp(data)
-    let .Ok(packets) = move decoded else { return false }
-    !packets.is_empty()
+priv fn has_recognized_rtcp(packets: [RistRtcp]) -> bool {
+    for index in 0u64..packets.len() {
+        if !(packets[index] is .Other) {
+            return true
+        }
+    }
+    false
 }
 
-priv fn accept_source(mut socket: RistSocket, from: std.sys.SocketAddr, on_control: bool) -> bool {
+priv fn source_allowed(socket: RistSocket, from: std.sys.SocketAddr, on_control: bool) -> bool {
     if !socket.senders.is_empty() {
+        if socket.control_pinned {
+            let .Some(remote) = socket.control_remote else { return false }
+            return remote == from
+        }
+        if socket.profile == RistProfile.Simple && on_control {
+            let .Some(media_source) = socket.media_remote else { return false }
+            return same_host(media_source, from)
+        }
         let .Some(remote) = socket.control_remote else { return false }
         return remote == from
     }
@@ -1052,7 +1066,13 @@ priv fn accept_source(mut socket: RistSocket, from: std.sys.SocketAddr, on_contr
                 return false
             }
         }
-        socket.media_remote = .Some(from)
+        if socket.profile == RistProfile.Simple {
+            if socket.control_remote is .Some(control_source) {
+                if !same_host(control_source, from) {
+                    return false
+                }
+            }
+        }
     }
     if socket.profile == RistProfile.Main || on_control {
         if socket.control_remote is .Some(known) {
@@ -1065,36 +1085,74 @@ priv fn accept_source(mut socket: RistSocket, from: std.sys.SocketAddr, on_contr
                 return false
             }
         }
-        socket.control_remote = .Some(from)
     }
     true
+}
+
+priv fn pin_source(mut socket: RistSocket, from: std.sys.SocketAddr, on_control: bool) {
+    if !socket.senders.is_empty() {
+        if socket.profile == RistProfile.Simple && on_control && !socket.control_pinned {
+            socket.control_remote = .Some(from)
+            socket.control_pinned = true
+        }
+        return
+    }
+    if socket.profile == RistProfile.Main || !on_control {
+        socket.media_remote = .Some(from)
+    }
+    if socket.profile == RistProfile.Main || on_control {
+        socket.control_remote = .Some(from)
+        socket.control_pinned = true
+    }
+}
+
+priv fn accept_source(mut socket: RistSocket, from: std.sys.SocketAddr, on_control: bool) -> bool {
+    if !source_allowed(socket, from, on_control) {
+        return false
+    }
+    pin_source(mut socket, from, on_control)
+    true
+}
+
+priv fn route_control(mut socket: RistSocket, from: std.sys.SocketAddr, data: [u8], now_us: u64) needs { std.sys.Net } fails { NetError } {
+    if !source_allowed(socket, from, true) {
+        return
+    }
+    let decoded = try rist_decode_rtcp(data)
+    let .Ok(packets) = move decoded else {
+        socket.rejected += 1u64
+        return
+    }
+    if packets.is_empty() || (!socket.control_pinned && !has_recognized_rtcp(packets.view_of())) {
+        socket.rejected += 1u64
+        return
+    }
+    pin_source(mut socket, from, true)
+    deliver_control(mut socket, packets.view_of(), now_us)?
 }
 
 priv fn route_datagram(mut socket: RistSocket, from: std.sys.SocketAddr, data: [u8], on_control: bool, now_us: u64) needs { std.sys.Net } fails { NetError } {
     if socket.profile == RistProfile.Main {
         let unwrapped = try rist_gre_unwrap(data)
         let .Ok(frame) = move unwrapped else { return }
-        if frame.protocol != GRE_PROTOCOL_REDUCED || !accept_source(mut socket, from, on_control) {
+        if frame.protocol != GRE_PROTOCOL_REDUCED {
             return
         }
         if frame.destination_port == RIST_DATA_VIRTUAL_PORT {
+            if !accept_source(mut socket, from, on_control) {
+                return
+            }
             deliver_media(mut socket, frame.payload.view_of(), now_us)
         } else {
-            deliver_control(mut socket, frame.payload.view_of(), now_us)?
+            route_control(mut socket, from, frame.payload.view_of(), now_us)?
         }
+    } else if on_control {
+        route_control(mut socket, from, data, now_us)?
     } else {
-        if on_control && !is_rtcp_compound(data) {
-            socket.rejected += 1u64
+        if !accept_source(mut socket, from, false) {
             return
         }
-        if !accept_source(mut socket, from, on_control) {
-            return
-        }
-        if on_control {
-            deliver_control(mut socket, data, now_us)?
-        } else {
-            deliver_media(mut socket, data, now_us)
-        }
+        deliver_media(mut socket, data, now_us)
     }
 }
 
@@ -1119,6 +1177,9 @@ priv fn drain_descriptor(mut socket: RistSocket, on_control: bool) needs { std.s
             .Err(error) => {
                 if would_block(error) {
                     break
+                }
+                if transient_datagram_reset(error) {
+                    continue
                 }
                 fail .SocketFailed
             }
@@ -1180,7 +1241,7 @@ pub fn RistSocket.publish(mut socket: RistSocket, ts_stream: [u8]) -> u64 needs 
 }
 
 pub fn RistSocket.close(move socket: RistSocket) needs { std.sys.Net } {
-    let RistSocket { profile: _, media, control, senders: _, receivers: _, media_remote: _, control_remote: _, gre_sequence: _, identity: _, report_us: _, keepalive_us: _, rejected: _, inbound: _ } = move socket
+    let RistSocket { profile: _, media, control, senders: _, receivers: _, media_remote: _, control_remote: _, control_pinned: _, gre_sequence: _, identity: _, report_us: _, keepalive_us: _, rejected: _, inbound: _ } = move socket
     std.sys.Net.close_quiet(move media)
     close_descriptors(move control)
 }

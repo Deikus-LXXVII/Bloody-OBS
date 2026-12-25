@@ -672,13 +672,12 @@ priv fn link_send(mut link: SrtLink, payload: [u8], now_us: u64) -> Vec<u8> fail
 priv fn link_refill_resend_tokens(mut link: SrtLink, now_us: u64) {
     let earned = std.u64.saturating_sub(now_us, link.resend_refilled_us) / RETRANSMIT_REFILL_US
     if earned > 0u64 {
-        link.resend_refilled_us = now_us
+        link.resend_refilled_us += earned * RETRANSMIT_REFILL_US
         link.resend_tokens = std.num.min(std.u64.saturating_add(link.resend_tokens, earned), RETRANSMIT_BURST_PACKETS)
     }
 }
 
-priv fn link_retransmit(mut link: SrtLink, sequence: u32, now_us: u64, mut replies: Vec<Vec<u8>>) -> bool {
-    link_refill_resend_tokens(mut link, now_us)
+priv fn link_retransmit_ready(mut link: SrtLink, sequence: u32, now_us: u64, mut replies: Vec<Vec<u8>>) -> bool {
     let cooldown = std.num.max(link.rtt_us / 2u64, MIN_RETRANSMIT_COOLDOWN_US)
     if link.resend_tokens == 0u64 || link.send.cooling(sequence, now_us, cooldown) {
         return false
@@ -696,8 +695,12 @@ priv fn link_retransmit(mut link: SrtLink, sequence: u32, now_us: u64, mut repli
     true
 }
 
-priv fn link_drop_request(mut link: SrtLink, first: u32, last: u32, now_us: u64, mut replies: Vec<Vec<u8>>) {
+priv fn link_retransmit(mut link: SrtLink, sequence: u32, now_us: u64, mut replies: Vec<Vec<u8>>) -> bool {
     link_refill_resend_tokens(mut link, now_us)
+    link_retransmit_ready(mut link, sequence, now_us, mut replies)
+}
+
+priv fn link_drop_request_ready(mut link: SrtLink, first: u32, last: u32, now_us: u64, mut replies: Vec<Vec<u8>>) {
     if link.resend_tokens == 0u64 {
         return
     }
@@ -768,9 +771,9 @@ priv fn link_resend_span(mut link: SrtLink, span: SrtSpan, mut scan_budget: u64,
         return
     }
     let at = if behind != 0u32 { oldest_held } else { span.first }
-    while scan_budget > 0u64 && sequence_offset(oldest_held, at).to_u64() < link.send.pending() {
+    while scan_budget > 0u64 && link.resend_tokens > 0u64 && sequence_offset(oldest_held, at).to_u64() < link.send.pending() {
         scan_budget -= 1u64
-        let _ = link_retransmit(mut link, at, now_us, mut replies)
+        let _ = link_retransmit_ready(mut link, at, now_us, mut replies)
         if at == span.last {
             break
         }
@@ -779,12 +782,19 @@ priv fn link_resend_span(mut link: SrtLink, span: SrtSpan, mut scan_budget: u64,
 }
 
 priv fn link_on_nak(mut link: SrtLink, body: [u8], now_us: u64, mut replies: Vec<Vec<u8>>) {
+    link_refill_resend_tokens(mut link, now_us)
+    if link.resend_tokens == 0u64 {
+        return
+    }
     let spans = nak_spans(body)
     if evicted_span(spans.view_of(), link.send.first_sequence()) is .Some(evicted) {
-        link_drop_request(mut link, evicted.first, evicted.last, now_us, mut replies)
+        link_drop_request_ready(mut link, evicted.first, evicted.last, now_us, mut replies)
     }
     let scan_budget = SRT_SEND_CAPACITY
     for index in 0u64..spans.len() {
+        if link.resend_tokens == 0u64 {
+            break
+        }
         link_resend_span(mut link, spans[index], mut scan_budget, now_us, mut replies)
     }
 }
@@ -1562,6 +1572,13 @@ priv fn endpoint_receive(mut socket: SrtSocket, from: std.sys.SocketAddr, now_us
     }
 }
 
+priv fn transient_datagram_reset(error: std.sys.IoError) -> bool {
+    match error.kind {
+        .Other { code } => code == std.os.ECONNRESET
+        _ => false
+    }
+}
+
 priv fn drive_socket(mut socket: SrtSocket) needs { std.sys.Net, std.sys.Clock } fails { NetError } {
     for _ in 0u64..MAX_DATAGRAMS_PER_POLL {
         socket.inbound.clear()
@@ -1575,6 +1592,9 @@ priv fn drive_socket(mut socket: SrtSocket) needs { std.sys.Net, std.sys.Clock }
             .Err(error) => {
                 if would_block(error) {
                     break
+                }
+                if transient_datagram_reset(error) {
+                    continue
                 }
                 fail .SocketFailed
             }
