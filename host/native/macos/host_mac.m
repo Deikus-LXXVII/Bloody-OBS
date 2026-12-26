@@ -11,6 +11,7 @@
 #include <time.h>
 #import "mac_internal.h"
 
+#define BH_MAC_LONGEST_WAIT_SECONDS 1000000000.0
 #define BH_MAC_FINAL_WAIT_NS 8000000ull
 #define BH_MAC_PARKED_WAIT_SECONDS 1.0
 
@@ -156,6 +157,7 @@ void bh_mac_sleep_until(uint64_t deadline_ns) {
 }
 
 bool bh_mac_wait_semaphore(dispatch_semaphore_t semaphore, double seconds) {
+    seconds = MIN(seconds, BH_MAC_LONGEST_WAIT_SECONDS);
     if (!bh_mac_owns_main_run_loop()) {
         return dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * 1e9))) == 0;
     }

@@ -88,10 +88,12 @@ typedef void (^BhMacWebDelivery)(BOOL rendered);
     _Atomic uint32_t busy[BH_MAC_WEB_SURFACES];
     _Atomic int32_t latest;
     _Atomic BOOL closed;
+    _Atomic BOOL needsRedraw;
     NSString *css;
 }
 - (void)installScripts;
 - (void)attachRendererAfterPaint;
+- (void)requestRedraw;
 - (void)renderAtTime:(uint64_t)targetNs batch:(BhMacWebFrameBatch *)batch;
 - (void)close;
 @end
@@ -191,6 +193,10 @@ static NSString *bh_mac_css_script(NSString *css) {
     }
 }
 
+- (void)requestRedraw {
+    atomic_store_explicit(&needsRedraw, YES, memory_order_release);
+}
+
 - (void)attachRendererAfterPaint {
     __weak BhMacWebView *pending = self;
     [web callAsyncJavaScript:@"await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))"
@@ -201,9 +207,13 @@ static NSString *bh_mac_css_script(NSString *css) {
         (void)result;
         (void)error;
         BhMacWebView *ready = pending;
-        if (ready != nil && ready->renderer != nil && ready->renderer.layer == nil) {
+        if (ready == nil || ready->renderer == nil) {
+            return;
+        }
+        if (ready->renderer.layer == nil) {
             ready->renderer.layer = ready->web.layer;
         }
+        [ready requestRedraw];
     }];
 }
 
@@ -252,6 +262,19 @@ static NSString *bh_mac_css_script(NSString *css) {
     if (slot < 0 || renderer.layer == nil) {
         return;
     }
+    [batch flushLayersOnce];
+    [renderer beginFrameAtTime:CACurrentMediaTime() timeStamp:NULL];
+    BOOL forced = atomic_exchange_explicit(&needsRedraw, NO, memory_order_acq_rel);
+    if (!forced && CGRectIsEmpty(renderer.updateBounds)) {
+        [renderer endFrame];
+        return;
+    }
+    id<MTLCommandBuffer> before = [bh_mac_web_commands() commandBuffer];
+    if (before == nil) {
+        [renderer endFrame];
+        [self requestRedraw];
+        return;
+    }
     atomic_store_explicit(&busy[slot], 1u, memory_order_release);
 
     MTLRenderPassDescriptor *clear = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -259,17 +282,10 @@ static NSString *bh_mac_css_script(NSString *css) {
     clear.colorAttachments[0].loadAction = MTLLoadActionClear;
     clear.colorAttachments[0].storeAction = MTLStoreActionStore;
     clear.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
-    id<MTLCommandBuffer> before = [bh_mac_web_commands() commandBuffer];
-    if (before == nil) {
-        atomic_store_explicit(&busy[slot], 0u, memory_order_release);
-        return;
-    }
     [[before renderCommandEncoderWithDescriptor:clear] endEncoding];
     [before commit];
 
-    [batch flushLayersOnce];
     [renderer setDestination:targets[slot]];
-    [renderer beginFrameAtTime:CACurrentMediaTime() timeStamp:NULL];
     [renderer addUpdateRect:renderer.bounds];
     [renderer render];
     [renderer endFrame];
@@ -287,6 +303,8 @@ static NSString *bh_mac_css_script(NSString *css) {
                 .flags = BH_MAC_FRAME_PREMULTIPLIED | BH_MAC_FRAME_FLIP_Y
             };
             owner->host.frame(owner->host.ctx, owner->view, &surface, targetNs);
+        } else {
+            [owner requestRedraw];
         }
         atomic_store_explicit(&owner->busy[slot], 0u, memory_order_release);
     }];
@@ -471,6 +489,16 @@ static void bh_mac_web_probe_alpha(BhMacWebView *view) {
     }
 }
 
+static void (^bh_mac_redraw_after_script(BhMacWebView *view))(id, NSError *) {
+    [view requestRedraw];
+    __weak BhMacWebView *scripted = view;
+    return ^(id result, NSError *error) {
+        (void)result;
+        (void)error;
+        [scripted requestRedraw];
+    };
+}
+
 static uint32_t bh_mac_engine_command(uint64_t view_id, uint32_t op, const uint8_t *arg, size_t len) {
     __block uint32_t accepted = 0u;
     bh_mac_on_main(^{
@@ -487,14 +515,15 @@ static uint32_t bh_mac_engine_command(uint64_t view_id, uint32_t op, const uint8
                     break;
                 case BH_WEB_CMD_RELOAD:
                     [view->web reload];
+                    [view requestRedraw];
                     break;
                 case BH_WEB_CMD_SET_CSS:
                     view->css = text;
                     [view installScripts];
-                    [view->web evaluateJavaScript:bh_mac_css_script(text ?: @"") completionHandler:nil];
+                    [view->web evaluateJavaScript:bh_mac_css_script(text ?: @"") completionHandler:bh_mac_redraw_after_script(view)];
                     break;
                 case BH_WEB_CMD_EVAL_JS:
-                    [view->web evaluateJavaScript:text ?: @"" completionHandler:nil];
+                    [view->web evaluateJavaScript:text ?: @"" completionHandler:bh_mac_redraw_after_script(view)];
                     break;
                 case BH_WEB_CMD_PROBE_ALPHA:
                     bh_mac_web_probe_alpha(view);
@@ -540,7 +569,7 @@ static uint32_t bh_mac_engine_input(uint64_t view_id, const BhInput *event) {
                                  }
                                    inFrame:nil
                             inContentWorld:WKContentWorld.defaultClientWorld
-                         completionHandler:nil];
+                         completionHandler:bh_mac_redraw_after_script(view)];
             accepted = 1u;
         }
     });

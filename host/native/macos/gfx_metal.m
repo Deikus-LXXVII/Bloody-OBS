@@ -6,6 +6,8 @@
 #define BH_MAC_BLEND_MODES 7u
 #define BH_MAC_FRAMES_IN_FLIGHT 3
 #define BH_MAC_TIMING_SAMPLES 512u
+#define BH_MAC_TIMING_WARMUP_SAMPLES 8u
+#define BH_MAC_TIMING_REFRESH_NS 250000000ull
 #define BH_MAC_SAMPLER_POINT 0u
 #define BH_MAC_LOAD_CLEAR 1u
 #define BH_MAC_SOLID_UNIFORM_BYTES 4u
@@ -115,13 +117,16 @@ static id<MTLRenderPipelineState> g_straight_nv12_pipeline;
 static id<MTLFunction> g_fullscreen_vertex;
 static NSMutableArray<BhMacTexture *> *g_scratch;
 static os_unfair_lock g_scratch_lock = OS_UNFAIR_LOCK_INIT;
-static _Thread_local NSUInteger g_scratch_used;
 static id<MTLSamplerState> g_point_sampler;
 static id<MTLSamplerState> g_linear_sampler;
 static dispatch_semaphore_t g_in_flight;
 static os_unfair_lock g_timing_lock = OS_UNFAIR_LOCK_INIT;
 static uint64_t g_gpu_samples[BH_MAC_TIMING_SAMPLES];
 static uint64_t g_gpu_sample_count;
+static uint64_t g_cached_sample_count;
+static uint64_t g_cached_gpu_ns_p50;
+static uint64_t g_cached_gpu_ns_p99;
+static uint64_t g_last_sort_ns;
 static _Atomic uint64_t g_frames;
 static _Atomic uint64_t g_skipped;
 static _Atomic uint64_t g_late;
@@ -140,6 +145,7 @@ static _Atomic uint64_t g_texture_bytes;
 @interface BhMacEffect : NSObject {
 @public
     id<MTLRenderPipelineState> pipeline;
+    id<MTLRenderPipelineState> compositePipeline;
     uint32_t uniformBytes;
     BOOL needsAux;
 }
@@ -151,6 +157,7 @@ static _Atomic uint64_t g_texture_bytes;
 @interface BhMacEncodeJob : NSObject {
 @public
     BhMacVideoEncoder *encoder;
+    BhMacTexture *convertedSource;
     CVPixelBufferRef pixelBuffer;
     uint64_t ptsNs;
     BOOL keyframe;
@@ -160,6 +167,39 @@ static _Atomic uint64_t g_texture_bytes;
 @implementation BhMacEncodeJob
 - (void)dealloc {
     CVPixelBufferRelease(pixelBuffer);
+}
+@end
+
+@class BhMacScratchFrame;
+@class BhMacPreviewFrame;
+@class BhMacCameraFrame;
+@class BhMacTexelProbe;
+
+@interface BhMacFrameWork : NSObject {
+@public
+    id<MTLCommandBuffer> commands;
+    BhMacScratchFrame *scratch;
+    const BhDrawItem *items;
+    BhMacUniformBytes uniforms;
+    NSMutableArray *held;
+    NSMutableArray<BhMacEncodeJob *> *jobs;
+    NSMutableArray<BhMacPreviewFrame *> *previews;
+    NSMutableArray<BhMacCameraFrame *> *cameras;
+    NSMutableArray<BhMacTexelProbe *> *probes;
+}
+@end
+
+@implementation BhMacFrameWork
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        held = [NSMutableArray array];
+        jobs = [NSMutableArray array];
+        previews = [NSMutableArray array];
+        cameras = [NSMutableArray array];
+        probes = [NSMutableArray array];
+    }
+    return self;
 }
 @end
 
@@ -426,6 +466,14 @@ uint64_t bh_gfx_effect(const BhEffectDesc *desc, const uint8_t *code, size_t cod
                                                            error.localizedDescription].UTF8String);
             return 0u;
         }
+        bh_mac_set_blend(descriptor.colorAttachments[0], 0u);
+        descriptor.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        effect->compositePipeline = [g_device newRenderPipelineStateWithDescriptor:descriptor error:&error];
+        if (effect->compositePipeline == nil) {
+            bh_common_set_error([NSString stringWithFormat:@"Metal effect pipeline failed: %@",
+                                                           error.localizedDescription].UTF8String);
+            return 0u;
+        }
         effect->uniformBytes = desc->uniform_bytes;
         if (!bh_mac_reflect_effect(effect, reflection)) {
             bh_common_set_error("custom effect binds resources the host does not provide");
@@ -513,38 +561,82 @@ static bool bh_mac_apply_scissor(id<MTLRenderCommandEncoder> render, const uint3
     return true;
 }
 
-static BhMacTexture *bh_mac_scratch_texture(uint32_t width, uint32_t height) {
-    NSUInteger slot = g_scratch_used++;
-    BhMacTexture *replaced = nil;
+static BhMacTexture *bh_mac_take_sized(NSMutableArray<BhMacTexture *> *textures, uint32_t width, uint32_t height) {
+    for (NSUInteger index = 0; index < textures.count; ++index) {
+        BhMacTexture *texture = textures[index];
+        if (texture->width == width && texture->height == height) {
+            [textures removeObjectAtIndex:index];
+            return texture;
+        }
+    }
+    return nil;
+}
+
+static NSMutableArray<BhMacTexture *> *bh_mac_replace_scratch(NSMutableArray<BhMacTexture *> *textures) {
     os_unfair_lock_lock(&g_scratch_lock);
-    BhMacTexture *texture = slot < g_scratch.count ? g_scratch[slot] : nil;
-    if (texture == nil || texture->width != width || texture->height != height) {
-        replaced = texture;
+    NSMutableArray<BhMacTexture *> *replaced = g_scratch;
+    g_scratch = textures;
+    os_unfair_lock_unlock(&g_scratch_lock);
+    return replaced;
+}
+
+@interface BhMacScratchFrame : NSObject {
+@public
+    NSMutableArray<BhMacTexture *> *idle;
+    NSMutableArray<BhMacTexture *> *leased;
+}
+- (BhMacTexture *)leaseWidth:(uint32_t)width height:(uint32_t)height;
+- (void)recycle:(BhMacTexture *)texture;
+- (void)recycleAll;
+- (void)keepOnlyUsed;
+@end
+
+@implementation BhMacScratchFrame
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        idle = [NSMutableArray array];
+        leased = [NSMutableArray array];
+    }
+    return self;
+}
+
+- (BhMacTexture *)leaseWidth:(uint32_t)width height:(uint32_t)height {
+    BhMacTexture *texture = bh_mac_take_sized(idle, width, height);
+    if (texture == nil) {
+        os_unfair_lock_lock(&g_scratch_lock);
+        texture = bh_mac_take_sized(g_scratch, width, height);
+        os_unfair_lock_unlock(&g_scratch_lock);
+    }
+    if (texture == nil) {
         id<MTLTexture> primary = bh_mac_new_color_texture(width, height, MTLPixelFormatBGRA8Unorm,
                                                           MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
         texture = bh_mac_owned_texture(primary, width, height, NO);
-        if (texture != nil && slot < g_scratch.count) {
-            g_scratch[slot] = texture;
-        } else if (texture != nil) {
-            g_scratch = g_scratch ?: [NSMutableArray array];
-            [g_scratch addObject:texture];
-        }
     }
-    os_unfair_lock_unlock(&g_scratch_lock);
-    (void)replaced;
+    if (texture != nil) {
+        [leased addObject:texture];
+    }
     return texture;
 }
 
-static void bh_mac_trim_scratch(NSUInteger keep) {
-    os_unfair_lock_lock(&g_scratch_lock);
-    if (g_scratch.count > keep) {
-        [g_scratch removeObjectsInRange:NSMakeRange(keep, g_scratch.count - keep)];
-    }
-    os_unfair_lock_unlock(&g_scratch_lock);
+- (void)recycle:(BhMacTexture *)texture {
+    [leased removeObjectIdenticalTo:texture];
+    [idle addObject:texture];
 }
 
+- (void)recycleAll {
+    [idle addObjectsFromArray:leased];
+    [leased removeAllObjects];
+}
+
+- (void)keepOnlyUsed {
+    [self recycleAll];
+    bh_mac_replace_scratch(idle);
+}
+@end
+
 void bh_mac_gfx_release_scratch(void) {
-    bh_mac_trim_scratch(0u);
+    bh_mac_replace_scratch(nil);
 }
 
 static id<MTLRenderCommandEncoder> bh_mac_overwrite_encoder(id<MTLCommandBuffer> commands, id<MTLTexture> target) {
@@ -555,8 +647,8 @@ static id<MTLRenderCommandEncoder> bh_mac_overwrite_encoder(id<MTLCommandBuffer>
     return [commands renderCommandEncoderWithDescriptor:descriptor];
 }
 
-static BhMacTexture *bh_mac_straighten(id<MTLCommandBuffer> commands, BhMacTexture *source) {
-    BhMacTexture *output = bh_mac_scratch_texture(source->width, source->height);
+static BhMacTexture *bh_mac_straighten(BhMacFrameWork *work, BhMacTexture *source) {
+    BhMacTexture *output = [work->scratch leaseWidth:source->width height:source->height];
     if (output == nil) {
         return nil;
     }
@@ -569,7 +661,7 @@ static BhMacTexture *bh_mac_straighten(id<MTLCommandBuffer> commands, BhMacTextu
         .premultiplied = source->premultiplied ? 1u : 0u,
         .flipped = source->flippedVertically ? 1u : 0u
     };
-    id<MTLRenderCommandEncoder> render = bh_mac_overwrite_encoder(commands, output->primary);
+    id<MTLRenderCommandEncoder> render = bh_mac_overwrite_encoder(work->commands, output->primary);
     [render setRenderPipelineState:source->chroma != nil ? g_straight_nv12_pipeline : g_straight_rgba_pipeline];
     [render setFragmentTexture:source->primary atIndex:0];
     if (source->chroma != nil) {
@@ -583,62 +675,114 @@ static BhMacTexture *bh_mac_straighten(id<MTLCommandBuffer> commands, BhMacTextu
     return output;
 }
 
-static id bh_mac_run_effect(
-    id<MTLCommandBuffer> commands,
-    const BhDrawItem *item,
-    const BhMacUniformBytes uniform_bytes,
-    NSMutableArray *held
+@interface BhMacEffectDraw : NSObject {
+@public
+    BhMacEffect *effect;
+    BhMacTexture *source;
+    BhMacTexture *aux;
+    const BhDrawItem *item;
+}
+@end
+
+@implementation BhMacEffectDraw
+@end
+
+static BhMacEffectDraw *bh_mac_resolve_effect(BhMacFrameWork *work, const BhDrawItem *item) {
+    BhMacEffect *effect = item->effect > BH_EFFECT_SOLID ? bh_mac_lookup(item->effect, BhMacEffect.class) : nil;
+    if (effect == nil) {
+        return nil;
+    }
+    BhMacEffectDraw *draw = [[BhMacEffectDraw alloc] init];
+    draw->effect = effect;
+    draw->item = item;
+    draw->source = bh_mac_hold_texture(item->texture, work->held);
+    draw->aux = effect->needsAux ? bh_mac_hold_texture(item->aux_texture, work->held) : nil;
+    bool uniforms_fit = item->uniform_len >= effect->uniformBytes && item->uniform_len <= BH_MAC_INLINE_UNIFORM_LIMIT
+        && (uint64_t)item->uniform_off + item->uniform_len <= work->uniforms.length;
+    bool aux_fits = !effect->needsAux || (draw->aux != nil && draw->aux->primary.textureType == MTLTextureType2D);
+    return draw->source != nil && uniforms_fit && aux_fits ? draw : nil;
+}
+
+static BhMacTexture *bh_mac_straight_input(BhMacFrameWork *work, BhMacTexture *source) {
+    bool straight = source->chroma == nil && !source->premultiplied && !source->flippedVertically;
+    return straight ? source : bh_mac_straighten(work, source);
+}
+
+static void bh_mac_encode_effect(
+    BhMacFrameWork *work,
+    id<MTLRenderCommandEncoder> render,
+    id<MTLRenderPipelineState> pipeline,
+    BhMacEffectDraw *draw,
+    BhMacTexture *input
 ) {
+    const BhDrawItem *item = draw->item;
+    BhMacEffectFrame frame = {.resolution = {(float)input->width, (float)input->height}, .dpr = 1.0f};
+    [render setRenderPipelineState:pipeline];
+    [render setFragmentBytes:&frame length:sizeof(frame) atIndex:0];
+    if (item->uniform_len > 0u) {
+        [render setFragmentBytes:work->uniforms.bytes + item->uniform_off length:item->uniform_len atIndex:1];
+    }
+    [render setFragmentTexture:input->primary atIndex:0];
+    if (draw->aux != nil) {
+        [render setFragmentTexture:draw->aux->primary atIndex:1];
+    }
+    [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+}
+
+static id bh_mac_run_effect(BhMacFrameWork *work, const BhDrawItem *item) {
     if (item->effect <= BH_EFFECT_SOLID) {
         return nil;
     }
-    BhMacEffect *effect = bh_mac_lookup(item->effect, BhMacEffect.class);
-    if (effect == nil) {
-        return NSNull.null;
-    }
-    BhMacTexture *source = bh_mac_hold_texture(item->texture, held);
-    BhMacTexture *aux = effect->needsAux ? bh_mac_hold_texture(item->aux_texture, held) : nil;
-    bool uniforms_fit = item->uniform_len >= effect->uniformBytes && item->uniform_len <= BH_MAC_INLINE_UNIFORM_LIMIT
-        && (uint64_t)item->uniform_off + item->uniform_len <= uniform_bytes.length;
-    bool aux_fits = !effect->needsAux || (aux != nil && aux->primary.textureType == MTLTextureType2D);
-    if (source == nil || !uniforms_fit || !aux_fits) {
-        return NSNull.null;
-    }
-    if (source->chroma != nil || source->premultiplied || source->flippedVertically) {
-        source = bh_mac_straighten(commands, source);
-    }
-    BhMacTexture *output = source != nil ? bh_mac_scratch_texture(source->width, source->height) : nil;
+    BhMacEffectDraw *draw = bh_mac_resolve_effect(work, item);
+    BhMacTexture *input = draw != nil ? bh_mac_straight_input(work, draw->source) : nil;
+    BhMacTexture *output = input != nil ? [work->scratch leaseWidth:input->width height:input->height] : nil;
     if (output == nil) {
         return NSNull.null;
     }
-    BhMacEffectFrame frame = {.resolution = {(float)source->width, (float)source->height}, .dpr = 1.0f};
-    id<MTLRenderCommandEncoder> render = bh_mac_overwrite_encoder(commands, output->primary);
-    [render setRenderPipelineState:effect->pipeline];
-    [render setFragmentBytes:&frame length:sizeof(frame) atIndex:0];
-    if (item->uniform_len > 0u) {
-        [render setFragmentBytes:uniform_bytes.bytes + item->uniform_off length:item->uniform_len atIndex:1];
-    }
-    [render setFragmentTexture:source->primary atIndex:0];
-    if (effect->needsAux) {
-        [render setFragmentTexture:aux->primary atIndex:1];
-    }
-    [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    id<MTLRenderCommandEncoder> render = bh_mac_overwrite_encoder(work->commands, output->primary);
+    bh_mac_encode_effect(work, render, draw->effect->pipeline, draw, input);
     [render endEncoding];
-    [held addObject:output];
+    if (input != draw->source) {
+        [work->scratch recycle:input];
+    }
+    [work->held addObject:output];
     return output;
 }
 
+static bool bh_mac_covers_target(const BhDrawItem *item, BhMacTexture *texture, uint32_t width, uint32_t height) {
+    bool unclipped = (item->scissor[2] == 0u && item->scissor[3] == 0u)
+        || (item->scissor[0] == 0u && item->scissor[1] == 0u && item->scissor[2] >= width && item->scissor[3] >= height);
+    return item->blend == 0u && item->opacity == 1.0f && unclipped
+        && item->uv[0] == 0.0f && item->uv[1] == 0.0f && item->uv[2] == 1.0f && item->uv[3] == 1.0f
+        && item->xform[1] == 0.0f && item->xform[2] == 0.0f && item->xform[4] == 0.0f && item->xform[5] == 0.0f
+        && fabsf(item->xform[0] * (float)texture->width - (float)width) < 0.5f
+        && fabsf(item->xform[3] * (float)texture->height - (float)height) < 0.5f;
+}
+
+static BhMacEffectDraw *bh_mac_direct_effect(BhMacFrameWork *work, id<MTLTexture> target, const BhTargetPass *pass) {
+    if (pass->item_count != 1u) {
+        return nil;
+    }
+    const BhDrawItem *item = &work->items[pass->first_item];
+    BhMacEffectDraw *draw = bh_mac_resolve_effect(work, item);
+    bool direct = draw != nil && draw->source->width == target.width && draw->source->height == target.height
+        && item->xform[0] == 1.0f && item->xform[3] == 1.0f
+        && bh_mac_covers_target(item, draw->source, draw->source->width, draw->source->height)
+        && draw->source->primary != target && (draw->aux == nil || draw->aux->primary != target);
+    return direct ? draw : nil;
+}
+
 static void bh_mac_draw_item(
+    BhMacFrameWork *work,
     id<MTLRenderCommandEncoder> render,
     id<MTLTexture> target,
     const BhDrawItem *item,
-    const BhMacUniformBytes uniform_bytes,
-    BhMacTexture *filtered,
-    NSMutableArray *held
+    BhMacTexture *filtered
 ) {
+    const BhMacUniformBytes uniform_bytes = work->uniforms;
     bool solid = item->effect == BH_EFFECT_SOLID
         && (uint64_t)item->uniform_off + BH_MAC_SOLID_UNIFORM_BYTES <= uniform_bytes.length;
-    BhMacTexture *texture = solid ? nil : (filtered ?: bh_mac_hold_texture(item->texture, held));
+    BhMacTexture *texture = solid ? nil : (filtered ?: bh_mac_hold_texture(item->texture, work->held));
     if ((!solid && texture == nil) || !bh_mac_apply_scissor(render, item->scissor, target.width, target.height)) {
         return;
     }
@@ -673,17 +817,13 @@ static void bh_mac_draw_item(
     [render drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 }
 
-static void bh_mac_render_pass(
-    id<MTLCommandBuffer> commands,
-    id<MTLTexture> target,
-    const BhTargetPass *pass,
-    const BhDrawItem *items,
-    const BhMacUniformBytes uniform_bytes,
-    NSMutableArray *held
-) {
+static void bh_mac_render_pass(BhMacFrameWork *work, id<MTLTexture> target, const BhTargetPass *pass) {
+    [work->scratch recycleAll];
+    BhMacEffectDraw *direct = bh_mac_direct_effect(work, target, pass);
+    BhMacTexture *directInput = direct != nil ? bh_mac_straight_input(work, direct->source) : nil;
     NSMutableDictionary<NSNumber *, id> *filtered = nil;
-    for (uint32_t offset = 0; offset < pass->item_count; ++offset) {
-        id result = bh_mac_run_effect(commands, &items[pass->first_item + offset], uniform_bytes, held);
+    for (uint32_t offset = 0; directInput == nil && offset < pass->item_count; ++offset) {
+        id result = bh_mac_run_effect(work, &work->items[pass->first_item + offset]);
         if (result != nil) {
             filtered = filtered ?: [NSMutableDictionary dictionary];
             filtered[@(offset)] = result;
@@ -695,42 +835,32 @@ static void bh_mac_render_pass(
     descriptor.colorAttachments[0].storeAction = MTLStoreActionStore;
     descriptor.colorAttachments[0].clearColor =
         MTLClearColorMake(pass->clear[0], pass->clear[1], pass->clear[2], pass->clear[3]);
-    id<MTLRenderCommandEncoder> render = [commands renderCommandEncoderWithDescriptor:descriptor];
+    id<MTLRenderCommandEncoder> render = [work->commands renderCommandEncoderWithDescriptor:descriptor];
+    if (directInput != nil) {
+        bh_mac_encode_effect(work, render, direct->effect->compositePipeline, direct, directInput);
+        [render endEncoding];
+        return;
+    }
     for (uint32_t offset = 0; offset < pass->item_count; ++offset) {
         id result = filtered[@(offset)];
         if (result != NSNull.null) {
-            bh_mac_draw_item(render, target, &items[pass->first_item + offset], uniform_bytes, result, held);
+            bh_mac_draw_item(work, render, target, &work->items[pass->first_item + offset], result);
         }
     }
     [render endEncoding];
 }
 
-static BhMacTexture *bh_mac_passthrough_source(
-    const BhMacVideoEncoder *encoder,
-    const BhTargetPass *pass,
-    const BhDrawItem *items,
-    NSMutableArray *held
-) {
+static BhMacTexture *bh_mac_passthrough_source(BhMacFrameWork *work, const BhMacVideoEncoder *encoder, const BhTargetPass *pass) {
     if (pass->item_count != 1u) {
         return nil;
     }
-    const BhDrawItem *item = &items[pass->first_item];
+    const BhDrawItem *item = &work->items[pass->first_item];
     if (item->effect != BH_EFFECT_DEFAULT && item->effect != BH_EFFECT_TEXTURE) {
         return nil;
     }
-    BhMacTexture *texture = bh_mac_hold_texture(item->texture, held);
-    if (texture == nil || texture->chroma != nil || !texture->premultiplied) {
-        return nil;
-    }
-    bool unclipped = (item->scissor[2] == 0u && item->scissor[3] == 0u)
-        || (item->scissor[0] == 0u && item->scissor[1] == 0u
-            && item->scissor[2] >= encoder->width && item->scissor[3] >= encoder->height);
-    bool covers = item->blend == 0u && item->opacity == 1.0f && unclipped
-        && item->uv[0] == 0.0f && item->uv[1] == 0.0f && item->uv[2] == 1.0f && item->uv[3] == 1.0f
-        && item->xform[1] == 0.0f && item->xform[2] == 0.0f && item->xform[4] == 0.0f && item->xform[5] == 0.0f
-        && fabsf(item->xform[0] * (float)texture->width - (float)encoder->width) < 0.5f
-        && fabsf(item->xform[3] * (float)texture->height - (float)encoder->height) < 0.5f;
-    return covers ? texture : nil;
+    BhMacTexture *texture = bh_mac_hold_texture(item->texture, work->held);
+    bool readable = texture != nil && texture->chroma == nil && texture->premultiplied;
+    return readable && bh_mac_covers_target(item, texture, encoder->width, encoder->height) ? texture : nil;
 }
 
 static id<MTLTexture> bh_mac_cached_plane(CVPixelBufferRef buffer, MTLPixelFormat format, size_t plane) {
@@ -769,15 +899,28 @@ static BhMacPlanes *bh_mac_encoder_planes(BhMacVideoEncoder *encoder, CVPixelBuf
     return planes;
 }
 
-static BhMacEncodeJob *bh_mac_encode_pass(
-    id<MTLCommandBuffer> commands,
-    BhMacVideoEncoder *encoder,
-    const BhTargetPass *pass,
-    const BhDrawItem *items,
-    const BhMacUniformBytes uniform_bytes,
-    NSMutableArray *held
-) {
-    CVPixelBufferRef buffer = [encoder beginGpuEncode];
+static BhMacEncodeJob *bh_mac_converted_job(BhMacFrameWork *work, BhMacTexture *source, const BhMacVideoEncoder *encoder) {
+    for (BhMacEncodeJob *job in work->jobs) {
+        if (job->convertedSource == source && job->encoder->width == encoder->width
+            && job->encoder->height == encoder->height && job->encoder->fullRange == encoder->fullRange) {
+            return job;
+        }
+    }
+    return nil;
+}
+
+static void bh_mac_forget_conversions(BhMacFrameWork *work, BhMacTexture *rewritten) {
+    for (BhMacEncodeJob *job in work->jobs) {
+        if (job->convertedSource == rewritten) {
+            job->convertedSource = nil;
+        }
+    }
+}
+
+static BhMacEncodeJob *bh_mac_encode_pass(BhMacFrameWork *work, BhMacVideoEncoder *encoder, const BhTargetPass *pass) {
+    BhMacTexture *direct = bh_mac_passthrough_source(work, encoder, pass);
+    BhMacEncodeJob *converted = direct != nil ? bh_mac_converted_job(work, direct, encoder) : nil;
+    CVPixelBufferRef buffer = converted != nil ? [encoder joinGpuEncode:converted->pixelBuffer] : [encoder beginGpuEncode];
     if (buffer == NULL) {
         return nil;
     }
@@ -786,14 +929,17 @@ static BhMacEncodeJob *bh_mac_encode_pass(
     job->pixelBuffer = buffer;
     job->ptsNs = pass->pts_ns;
     job->keyframe = (pass->flags & BH_PASS_KEYFRAME) != 0u;
+    if (converted != nil) {
+        return job;
+    }
     BhMacPlanes *planes = bh_mac_encoder_planes(encoder, buffer);
     if (planes == nil) {
         dispatch_group_leave(encoder->gpuWork);
         return nil;
     }
-    [held addObject:planes];
+    [work->held addObject:planes];
+    job->convertedSource = direct;
 
-    BhMacTexture *direct = bh_mac_passthrough_source(encoder, pass, items, held);
     id<MTLTexture> source = direct != nil ? direct->primary : nil;
     if (source == nil) {
         if (encoder->composite == nil) {
@@ -802,14 +948,14 @@ static BhMacEncodeJob *bh_mac_encode_pass(
             encoder->composite = bh_mac_owned_texture(primary, encoder->width, encoder->height, YES);
         }
         source = encoder->composite->primary;
-        bh_mac_render_pass(commands, source, pass, items, uniform_bytes, held);
+        bh_mac_render_pass(work, source, pass);
     }
 
     BhMacConvertUniforms convert = {
         .full_range = encoder->fullRange ? 1u : 0u,
         .flipped = direct != nil && direct->flippedVertically ? 1u : 0u
     };
-    id<MTLComputeCommandEncoder> compute = [commands computeCommandEncoder];
+    id<MTLComputeCommandEncoder> compute = [work->commands computeCommandEncoder];
     [compute setComputePipelineState:g_convert_pipeline];
     [compute setTexture:source atIndex:0];
     [compute setTexture:planes->luma atIndex:1];
@@ -859,15 +1005,15 @@ static BhMacTexelProbe *bh_mac_schedule_texel_probe(id<MTLCommandBuffer> command
     return probe;
 }
 
-static void bh_mac_report_texels(id<MTLCommandBuffer> commands, NSArray<BhMacTexelProbe *> *probes) {
-    if (probes.count == 0u) {
+static void bh_mac_report_texels(BhMacFrameWork *work) {
+    if (work->probes.count == 0u) {
         return;
     }
-    [commands waitUntilCompleted];
-    if (commands.status != MTLCommandBufferStatusCompleted) {
+    [work->commands waitUntilCompleted];
+    if (work->commands.status != MTLCommandBufferStatusCompleted) {
         return;
     }
-    for (BhMacTexelProbe *probe in probes) {
+    for (BhMacTexelProbe *probe in work->probes) {
         uint32_t bgra = 0u;
         memcpy(&bgra, probe->staging.contents, sizeof(bgra));
         uint32_t rgba = (bgra & 0xff00ff00u) | ((bgra >> 16) & 0xffu) | ((bgra & 0xffu) << 16);
@@ -973,6 +1119,134 @@ static void bh_mac_finish_job(BhMacEncodeJob *job, id<MTLCommandBuffer> complete
     });
 }
 
+@interface BhMacFrameTiming : NSObject {
+@public
+    _Atomic uint32_t pending;
+    _Atomic uint64_t gpuNs;
+}
+@end
+
+@implementation BhMacFrameTiming
+@end
+
+static void bh_mac_finish_timing(BhMacFrameTiming *timing, id<MTLCommandBuffer> completed) {
+    double seconds = completed.GPUEndTime - completed.GPUStartTime;
+    if (completed.status == MTLCommandBufferStatusCompleted && seconds > 0.0) {
+        atomic_fetch_add_explicit(&timing->gpuNs, (uint64_t)(seconds * 1e9), memory_order_relaxed);
+    }
+    if (atomic_fetch_sub_explicit(&timing->pending, 1u, memory_order_acq_rel) == 1u) {
+        uint64_t total = atomic_load_explicit(&timing->gpuNs, memory_order_relaxed);
+        if (total > 0u) {
+            bh_mac_record_gpu_time(total);
+        }
+    }
+}
+
+static bool bh_mac_pass_reads(const BhTargetPass *pass, const BhDrawItem *items, uint64_t texture) {
+    for (uint32_t offset = 0; offset < pass->item_count; ++offset) {
+        const BhDrawItem *item = &items[pass->first_item + offset];
+        if (item->texture == texture || item->aux_texture == texture) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool bh_mac_passes_conflict(const BhTargetPass *earlier, const BhTargetPass *later, const BhDrawItem *items) {
+    return earlier->target == later->target || bh_mac_pass_reads(earlier, items, later->target)
+        || bh_mac_pass_reads(later, items, earlier->target);
+}
+
+static NSIndexSet *bh_mac_deferred_passes(const BhTargetPass *passes, size_t n_passes, const BhDrawItem *items) {
+    NSMutableIndexSet *deferred = [NSMutableIndexSet indexSet];
+    for (size_t index = 0; index < n_passes; ++index) {
+        BhMacPreview *preview = bh_mac_lookup(passes[index].target, BhMacPreview.class);
+        if (preview != nil) {
+            if (atomic_load_explicit(&preview->visible, memory_order_acquire) != 0u) {
+                [deferred addIndex:index];
+            }
+            continue;
+        }
+        for (NSUInteger earlier = deferred.firstIndex; earlier != NSNotFound; earlier = [deferred indexGreaterThanIndex:earlier]) {
+            if (bh_mac_passes_conflict(&passes[earlier], &passes[index], items)) {
+                [deferred addIndex:index];
+                break;
+            }
+        }
+    }
+    return deferred;
+}
+
+static BhMacFrameWork *bh_mac_begin_work(BhMacScratchFrame *scratch, const BhDrawItem *items, BhMacUniformBytes uniforms) {
+    BhMacFrameWork *work = [[BhMacFrameWork alloc] init];
+    work->commands = [g_queue commandBuffer];
+    work->scratch = scratch;
+    work->items = items;
+    work->uniforms = uniforms;
+    return work;
+}
+
+static void bh_mac_encode_target(BhMacFrameWork *work, const BhTargetPass *pass, bool presenting) {
+    BhMacVideoEncoder *encoder = bh_mac_lookup(pass->target, BhMacVideoEncoder.class);
+    if (encoder != nil) {
+        BhMacEncodeJob *job = bh_mac_encode_pass(work, encoder, pass);
+        if (job == nil) {
+            atomic_fetch_add_explicit(&g_skipped, 1u, memory_order_relaxed);
+        } else {
+            [work->jobs addObject:job];
+        }
+        return;
+    }
+    BhMacPreview *preview = bh_mac_lookup(pass->target, BhMacPreview.class);
+    if (preview != nil) {
+        BhMacPreviewFrame *frame = presenting ? bh_mac_preview_frame(preview, work->previews) : nil;
+        if (frame != nil && frame->drawable != nil) {
+            bh_mac_render_pass(work, frame->drawable.texture, pass);
+        }
+        return;
+    }
+    BhMacVirtualCam *camera = bh_mac_lookup(pass->target, BhMacVirtualCam.class);
+    if (camera != nil) {
+        BhMacCameraFrame *frame = bh_mac_camera_frame(camera, work->cameras);
+        if (frame->texture != nil) {
+            frame->ptsNs = pass->pts_ns;
+            bh_mac_render_pass(work, frame->texture, pass);
+        }
+        return;
+    }
+    BhMacTexture *target = bh_mac_lookup(pass->target, BhMacTexture.class);
+    if (target == nil || (target->primary.usage & MTLTextureUsageRenderTarget) == 0) {
+        return;
+    }
+    [work->held addObject:target];
+    bh_mac_forget_conversions(work, target);
+    bh_mac_render_pass(work, target->primary, pass);
+    if ((pass->flags & BH_PASS_PROBE_TEXEL) != 0u) {
+        BhMacTexelProbe *probe = bh_mac_schedule_texel_probe(work->commands, target, pass);
+        if (probe != nil) {
+            [work->probes addObject:probe];
+        }
+    }
+}
+
+static void bh_mac_commit_work(BhMacFrameWork *work, BhMacFrameTiming *timing, dispatch_semaphore_t in_flight) {
+    NSArray<BhMacEncodeJob *> *jobs = work->jobs;
+    NSArray<BhMacCameraFrame *> *cameras = work->cameras;
+    NSMutableArray *held = work->held;
+    [work->commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        bh_mac_finish_timing(timing, completed);
+        for (BhMacEncodeJob *job in jobs) {
+            bh_mac_finish_job(job, completed);
+        }
+        bh_mac_publish_camera_frames(cameras, completed.status == MTLCommandBufferStatusCompleted);
+        [held removeAllObjects];
+        if (in_flight != nil) {
+            dispatch_semaphore_signal(in_flight);
+        }
+    }];
+    [work->commands commit];
+}
+
 uint64_t bh_gfx_submit(
     const BhFramePlanHead *head,
     const BhTargetPass *passes,
@@ -994,81 +1268,38 @@ uint64_t bh_gfx_submit(
         }
     }
     @autoreleasepool {
+        NSIndexSet *deferred = bh_mac_deferred_passes(passes, n_passes, items);
         if (dispatch_semaphore_wait(g_in_flight, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) != 0) {
             atomic_fetch_add_explicit(&g_skipped, 1u, memory_order_relaxed);
             bh_common_set_error("GPU is more than three frames behind");
             return 0u;
         }
-        id<MTLCommandBuffer> commands = [g_queue commandBuffer];
-        NSMutableArray *held = [NSMutableArray array];
-        NSMutableArray<BhMacEncodeJob *> *jobs = [NSMutableArray array];
+        BhMacScratchFrame *scratch = [[BhMacScratchFrame alloc] init];
         BhMacUniformBytes uniform_bytes = {.bytes = uniforms, .length = uniforms != NULL ? n_uniforms : 0u};
-        NSMutableArray<BhMacPreviewFrame *> *previews = [NSMutableArray array];
-        NSMutableArray<BhMacCameraFrame *> *cameras = [NSMutableArray array];
-        NSMutableArray<BhMacTexelProbe *> *probes = nil;
-        g_scratch_used = 0u;
+        BhMacFrameTiming *timing = [[BhMacFrameTiming alloc] init];
+        atomic_store_explicit(&timing->pending, deferred.count > 0u ? 2u : 1u, memory_order_relaxed);
+
+        BhMacFrameWork *program = bh_mac_begin_work(scratch, items, uniform_bytes);
         for (size_t index = 0; index < n_passes; ++index) {
-            const BhTargetPass *pass = &passes[index];
-            BhMacVideoEncoder *encoder = bh_mac_lookup(pass->target, BhMacVideoEncoder.class);
-            if (encoder != nil) {
-                BhMacEncodeJob *job = bh_mac_encode_pass(commands, encoder, pass, items, uniform_bytes, held);
-                if (job == nil) {
-                    atomic_fetch_add_explicit(&g_skipped, 1u, memory_order_relaxed);
-                } else {
-                    [jobs addObject:job];
-                }
-                continue;
-            }
-            BhMacPreview *preview = bh_mac_lookup(pass->target, BhMacPreview.class);
-            if (preview != nil) {
-                if (atomic_load_explicit(&preview->visible, memory_order_acquire) == 0u) {
-                    continue;
-                }
-                BhMacPreviewFrame *frame = bh_mac_preview_frame(preview, previews);
-                if (frame->drawable != nil) {
-                    bh_mac_render_pass(commands, frame->drawable.texture, pass, items, uniform_bytes, held);
-                }
-                continue;
-            }
-            BhMacVirtualCam *camera = bh_mac_lookup(pass->target, BhMacVirtualCam.class);
-            if (camera != nil) {
-                BhMacCameraFrame *frame = bh_mac_camera_frame(camera, cameras);
-                if (frame->texture != nil) {
-                    frame->ptsNs = pass->pts_ns;
-                    bh_mac_render_pass(commands, frame->texture, pass, items, uniform_bytes, held);
-                }
-                continue;
-            }
-            BhMacTexture *target = bh_mac_lookup(pass->target, BhMacTexture.class);
-            if (target != nil && (target->primary.usage & MTLTextureUsageRenderTarget) != 0) {
-                [held addObject:target];
-                bh_mac_render_pass(commands, target->primary, pass, items, uniform_bytes, held);
-                if ((pass->flags & BH_PASS_PROBE_TEXEL) != 0u) {
-                    BhMacTexelProbe *probe = bh_mac_schedule_texel_probe(commands, target, pass);
-                    if (probe != nil) {
-                        probes = probes ?: [NSMutableArray array];
-                        [probes addObject:probe];
-                    }
-                }
+            if (![deferred containsIndex:index]) {
+                bh_mac_encode_target(program, &passes[index], false);
             }
         }
-        bh_mac_present_frames(commands, previews);
-        bh_mac_trim_scratch(g_scratch_used);
-        dispatch_semaphore_t in_flight = g_in_flight;
-        [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-            double seconds = completed.GPUEndTime - completed.GPUStartTime;
-            if (completed.status == MTLCommandBufferStatusCompleted && seconds > 0.0) {
-                bh_mac_record_gpu_time((uint64_t)(seconds * 1e9));
+        bh_mac_commit_work(program, timing, g_in_flight);
+
+        BhMacFrameWork *presentation = deferred.count > 0u ? bh_mac_begin_work(scratch, items, uniform_bytes) : nil;
+        if (presentation != nil) {
+            for (NSUInteger index = deferred.firstIndex; index != NSNotFound; index = [deferred indexGreaterThanIndex:index]) {
+                bh_mac_encode_target(presentation, &passes[index], true);
             }
-            for (BhMacEncodeJob *job in jobs) {
-                bh_mac_finish_job(job, completed);
-            }
-            bh_mac_publish_camera_frames(cameras, completed.status == MTLCommandBufferStatusCompleted);
-            [held removeAllObjects];
-            dispatch_semaphore_signal(in_flight);
-        }];
-        [commands commit];
-        bh_mac_report_texels(commands, probes);
+            bh_mac_present_frames(presentation->commands, presentation->previews);
+            bh_mac_commit_work(presentation, timing, nil);
+        }
+        [scratch keepOnlyUsed];
+        bh_mac_report_texels(program);
+        if (presentation != nil) {
+            bh_mac_report_texels(presentation);
+        }
         if (head->deadline_ns != 0u && bh_now_ns() > head->deadline_ns) {
             atomic_fetch_add_explicit(&g_late, 1u, memory_order_relaxed);
         }
@@ -1082,21 +1313,35 @@ static int bh_mac_compare_samples(const void *left, const void *right) {
     return a < b ? -1 : (a > b ? 1 : 0);
 }
 
+static void bh_mac_refresh_percentiles_locked(void) {
+    uint64_t now = bh_now_ns();
+    uint64_t recorded = g_gpu_sample_count;
+    bool changed = recorded != g_cached_sample_count;
+    bool due = recorded < BH_MAC_TIMING_WARMUP_SAMPLES || g_cached_sample_count == 0u
+        || (changed && now - g_last_sort_ns >= BH_MAC_TIMING_REFRESH_NS);
+    if (recorded == 0u || !due) {
+        return;
+    }
+    uint64_t sorted[BH_MAC_TIMING_SAMPLES];
+    uint64_t count = MIN(recorded, (uint64_t)BH_MAC_TIMING_SAMPLES);
+    memcpy(sorted, g_gpu_samples, (size_t)count * sizeof(uint64_t));
+    qsort(sorted, (size_t)count, sizeof(uint64_t), bh_mac_compare_samples);
+    g_cached_gpu_ns_p50 = sorted[(count - 1u) * 50u / 100u];
+    g_cached_gpu_ns_p99 = sorted[(count - 1u) * 99u / 100u];
+    g_cached_sample_count = recorded;
+    g_last_sort_ns = now;
+}
+
 uint32_t bh_gfx_stats(BhGfxStats *out) {
     if (out == NULL) {
         return 0u;
     }
     memset(out, 0, sizeof(*out));
-    uint64_t sorted[BH_MAC_TIMING_SAMPLES];
     os_unfair_lock_lock(&g_timing_lock);
-    uint64_t count = MIN(g_gpu_sample_count, (uint64_t)BH_MAC_TIMING_SAMPLES);
-    memcpy(sorted, g_gpu_samples, (size_t)count * sizeof(uint64_t));
+    bh_mac_refresh_percentiles_locked();
+    out->gpu_ns_p50 = g_cached_gpu_ns_p50;
+    out->gpu_ns_p99 = g_cached_gpu_ns_p99;
     os_unfair_lock_unlock(&g_timing_lock);
-    if (count > 0u) {
-        qsort(sorted, (size_t)count, sizeof(uint64_t), bh_mac_compare_samples);
-        out->gpu_ns_p50 = sorted[(count - 1u) * 50u / 100u];
-        out->gpu_ns_p99 = sorted[(count - 1u) * 99u / 100u];
-    }
     out->frames = atomic_load_explicit(&g_frames, memory_order_relaxed);
     out->skipped = atomic_load_explicit(&g_skipped, memory_order_relaxed);
     out->late = atomic_load_explicit(&g_late, memory_order_relaxed);

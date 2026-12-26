@@ -1,6 +1,8 @@
 #include "fxplug_mac.m"
 #include "hotkey_mac.m"
+#import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
 
 #define HARNESS_KEY_F18 79u
 #define HARNESS_MODIFIERS 6400u
@@ -8,6 +10,9 @@
 #define HARNESS_APPLE_MANUFACTURER 0x6170706cu
 #define HARNESS_EVENT_TIMEOUT_NS 5000000000ull
 #define HARNESS_PREVIEW_SUBMITS 11u
+#define HARNESS_STATS_CALLS 1000u
+#define HARNESS_STATS_REFRESH_NS 250000000ull
+#define HARNESS_EDGE 64u
 
 #define EXPECT(condition) \
     do { \
@@ -21,6 +26,30 @@ static _Atomic uint32_t g_acquired_drawables;
 static _Atomic uint32_t g_presented_drawables;
 static IMP g_next_drawable;
 static IMP g_present_drawable;
+
+static _Atomic uint32_t g_sorts;
+static _Atomic int32_t g_live_timers;
+static _Atomic uint32_t g_compute_passes;
+static _Atomic uint32_t g_packets_during_stall;
+static IMP g_compute_encoder;
+static id<CAMetalDrawable> g_last_drawable;
+
+void qsort(void *base, size_t count, size_t width, int (*compare)(const void *, const void *)) {
+    atomic_fetch_add(&g_sorts, 1u);
+    EXPECT(mergesort(base, count, width, compare) == 0);
+}
+
+dispatch_source_t dispatch_source_create(dispatch_source_type_t type, uintptr_t handle, uintptr_t mask, dispatch_queue_t queue) {
+    typedef void *(*Create)(dispatch_source_type_t, uintptr_t, uintptr_t, void *);
+    atomic_fetch_add(&g_live_timers, type == DISPATCH_SOURCE_TYPE_TIMER ? 1 : 0);
+    Create create = (Create)dlsym(RTLD_NEXT, "dispatch_source_create");
+    return (__bridge_transfer dispatch_source_t)create(type, handle, mask, (__bridge void *)queue);
+}
+
+void dispatch_source_cancel(dispatch_source_t source) {
+    atomic_fetch_sub(&g_live_timers, 1);
+    ((void (*)(dispatch_source_t))dlsym(RTLD_NEXT, "dispatch_source_cancel"))(source);
+}
 
 static void harness_start(void) {
     BhInit init = {.abi = BH_ABI_VERSION};
@@ -220,6 +249,257 @@ static void harness_check_preview_drawables(void) {
     bh_shutdown();
 }
 
+static uint64_t harness_image(uint8_t red, uint8_t green, uint8_t blue) {
+    static uint8_t pixels[HARNESS_EDGE * HARNESS_EDGE * 4u];
+    for (size_t offset = 0; offset < sizeof(pixels); offset += 4u) {
+        pixels[offset] = red;
+        pixels[offset + 1u] = green;
+        pixels[offset + 2u] = blue;
+        pixels[offset + 3u] = 255u;
+    }
+    BhImageDesc image = {.w = HARNESS_EDGE, .h = HARNESS_EDGE, .flags = BH_MAC_FRAME_PREMULTIPLIED};
+    return bh_gfx_image(&image, pixels, sizeof(pixels));
+}
+
+static BhDrawItem harness_quad(uint64_t texture, float scale) {
+    return (BhDrawItem){.texture = texture, .sampler = 1u, .opacity = 1.0f, .xform = {scale, 0.0f, 0.0f, scale},
+                        .uv = {0.0f, 0.0f, 1.0f, 1.0f}};
+}
+
+static void harness_submit(const BhTargetPass *passes, uint32_t n_passes, const BhDrawItem *items, uint32_t n_items) {
+    BhFramePlanHead head = {.abi = BH_ABI_VERSION, .pass_count = n_passes, .item_count = n_items};
+    EXPECT(bh_gfx_submit(&head, passes, n_passes, items, n_items, NULL, 0u) != 0u);
+}
+
+static uint64_t harness_encoder(uint32_t queue, uint32_t color) {
+    BhVideoEncDesc desc = {.codec = BH_CODEC_H264, .backend = BH_BACKEND_VIDEOTOOLBOX, .w = 640u, .h = 640u, .fps_num = 60u,
+                           .fps_den = 1u, .bitrate_kbps = 4000u, .keyint_frames = 120u, .color = color, .queue = queue};
+    uint64_t encoder = bh_venc_open(&desc);
+    EXPECT(encoder != 0u);
+    return encoder;
+}
+
+static void harness_check_stats_sorts(void) {
+    harness_start();
+    BhTargetDesc desc = {.kind = BH_TARGET_CANVAS, .w = HARNESS_EDGE, .h = HARNESS_EDGE};
+    uint64_t canvas = bh_gfx_target(&desc);
+    BhDrawItem item = harness_quad(harness_image(9u, 9u, 9u), 1.0f);
+    BhTargetPass pass = {.target = canvas, .item_count = 1u, .load = 1u, .flags = BH_PASS_PROBE_TEXEL};
+    BhGfxStats stats;
+    for (uint32_t frame = 0; frame < 16u; ++frame) {
+        harness_submit(&pass, 1u, &item, 1u);
+    }
+    EXPECT(bh_gfx_stats(&stats) == 1u && stats.gpu_ns_p50 > 0u && stats.gpu_ns_p99 >= stats.gpu_ns_p50);
+    uint64_t began = bh_now_ns();
+    uint32_t settled = atomic_load(&g_sorts);
+    for (uint32_t call = 0; call < HARNESS_STATS_CALLS; ++call) {
+        uint64_t frames = stats.frames;
+        if (call % 100u == 0u) {
+            harness_submit(&pass, 1u, &item, 1u);
+            frames += 1u;
+        }
+        EXPECT(bh_gfx_stats(&stats) == 1u && stats.frames == frames && stats.gpu_ns_p50 > 0u);
+    }
+    uint32_t allowed = (uint32_t)((bh_now_ns() - began) / HARNESS_STATS_REFRESH_NS) + 1u;
+    EXPECT(atomic_load(&g_sorts) - settled <= allowed);
+    bh_mac_sleep_until(bh_now_ns() + HARNESS_STATS_REFRESH_NS + 20000000u);
+    harness_submit(&pass, 1u, &item, 1u);
+    bh_mac_sleep_until(bh_now_ns() + 20000000u);
+    uint32_t before = atomic_load(&g_sorts);
+    EXPECT(bh_gfx_stats(&stats) == 1u && atomic_load(&g_sorts) == before + 1u);
+    EXPECT(bh_gfx_stats(&stats) == 1u && atomic_load(&g_sorts) == before + 1u);
+    bh_shutdown();
+}
+
+static id harness_compute_encoder(id commands, SEL selector) {
+    atomic_fetch_add(&g_compute_passes, 1u);
+    return ((id (*)(id, SEL))g_compute_encoder)(commands, selector);
+}
+
+static uint32_t harness_conversions(const BhTargetPass *passes, uint32_t n_passes, const BhDrawItem *items, uint32_t n_items) {
+    uint32_t before = atomic_load(&g_compute_passes);
+    harness_submit(passes, n_passes, items, n_items);
+    return atomic_load(&g_compute_passes) - before;
+}
+
+static void harness_check_shared_conversion(void) {
+    harness_start();
+    id<MTLCommandBuffer> sample = [[bh_mac_device() newCommandQueue] commandBuffer];
+    Method compute = class_getInstanceMethod(object_getClass(sample), @selector(computeCommandEncoder));
+    EXPECT(compute != NULL);
+    g_compute_encoder = method_setImplementation(compute, (IMP)harness_compute_encoder);
+    BhTargetDesc desc = {.kind = BH_TARGET_CANVAS, .w = 640u, .h = 640u};
+    uint64_t canvas = bh_gfx_target(&desc);
+    uint64_t first = harness_encoder(0u, 0u);
+    uint64_t twin = harness_encoder(1u, 0u);
+    uint64_t full_range = harness_encoder(2u, 1u);
+    BhDrawItem items[2] = {harness_quad(harness_image(200u, 40u, 20u), 10.0f), harness_quad(canvas, 1.0f)};
+    BhTargetPass draw = {.target = canvas, .item_count = 1u, .load = 1u};
+    BhTargetPass encodes[3] = {
+        {.target = first, .pts_ns = 1000000u, .first_item = 1u, .item_count = 1u, .load = 1u, .flags = BH_PASS_ENCODE},
+        {.target = twin, .pts_ns = 1000000u, .first_item = 1u, .item_count = 1u, .load = 1u, .flags = BH_PASS_ENCODE},
+        {.target = full_range, .pts_ns = 1000000u, .first_item = 1u, .item_count = 1u, .load = 1u, .flags = BH_PASS_ENCODE}
+    };
+    BhTargetPass matching[3] = {draw, encodes[0], encodes[1]};
+    BhTargetPass mixed[4] = {draw, encodes[0], encodes[2], encodes[1]};
+    BhTargetPass rewritten[4] = {draw, encodes[0], draw, encodes[1]};
+    EXPECT(harness_conversions(matching, 3u, items, 2u) == 1u);
+    EXPECT(harness_conversions(mixed, 4u, items, 2u) == 2u);
+    EXPECT(harness_conversions(rewritten, 4u, items, 2u) == 2u);
+    bh_enc_close(first);
+    BhGfxStats before;
+    BhGfxStats after;
+    EXPECT(bh_gfx_stats(&before) == 1u);
+    EXPECT(harness_conversions(encodes + 1, 1u, items, 2u) == 1u);
+    bh_enc_close(twin);
+    bh_enc_close(full_range);
+    BhPacket heads[8];
+    static uint8_t bytes[4000000];
+    EXPECT(bh_packets_read(0u, heads, 8u, bytes, sizeof(bytes)) == 3u);
+    EXPECT(bh_packets_read(1u, heads, 8u, bytes, sizeof(bytes)) == 4u);
+    EXPECT(bh_packets_read(2u, heads, 8u, bytes, sizeof(bytes)) == 1u);
+    EXPECT(bh_gfx_stats(&after) == 1u && after.skipped == before.skipped && after.readback_bytes == 0u);
+    bh_shutdown();
+}
+
+static id harness_stalled_drawable(id layer, SEL selector) {
+    atomic_fetch_add(&g_packets_during_stall, bh_packets_wait(0u, bh_now_ns() + 2u * BH_MAC_NS_PER_SECOND));
+    return ((id (*)(id, SEL))g_next_drawable)(layer, selector);
+}
+
+static void harness_check_stalled_drawable(void) {
+    harness_start();
+    Method acquire = class_getInstanceMethod(CAMetalLayer.class, @selector(nextDrawable));
+    EXPECT(acquire != NULL);
+    g_next_drawable = method_setImplementation(acquire, (IMP)harness_stalled_drawable);
+    BhRect rect = {.w = 320u, .h = 180u};
+    uint64_t preview = bh_preview_open(0u, &rect);
+    BhTargetDesc desc = {.kind = BH_TARGET_CANVAS, .w = 640u, .h = 640u};
+    uint64_t canvas = bh_gfx_target(&desc);
+    uint64_t encoder = harness_encoder(0u, 0u);
+    BhDrawItem items[2] = {harness_quad(harness_image(20u, 200u, 40u), 10.0f), harness_quad(canvas, 1.0f)};
+    BhTargetPass passes[3] = {
+        {.target = canvas, .item_count = 1u, .load = 1u},
+        {.target = preview, .first_item = 1u, .item_count = 1u, .load = 1u, .flags = BH_PASS_PRESENT},
+        {.target = encoder, .pts_ns = 1000000u, .first_item = 1u, .item_count = 1u, .load = 1u, .flags = BH_PASS_ENCODE}
+    };
+    harness_submit(passes, 3u, items, 2u);
+    EXPECT(atomic_load(&g_packets_during_stall) == 1u);
+    bh_preview_close(preview);
+    bh_enc_close(encoder);
+    bh_shutdown();
+}
+
+static id harness_keep_drawable(id layer, SEL selector) {
+    g_last_drawable = ((id (*)(id, SEL))g_next_drawable)(layer, selector);
+    return g_last_drawable;
+}
+
+static uint32_t harness_drawable_bgra(NSUInteger x, NSUInteger y) {
+    id<MTLBuffer> staging = [bh_mac_device() newBufferWithLength:4u options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> commands = [[bh_mac_device() newCommandQueue] commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    [blit copyFromTexture:g_last_drawable.texture
+                 sourceSlice:0
+                 sourceLevel:0
+                sourceOrigin:MTLOriginMake(x, y, 0)
+                  sourceSize:MTLSizeMake(1, 1, 1)
+                    toBuffer:staging
+           destinationOffset:0
+      destinationBytesPerRow:4u
+    destinationBytesPerImage:4u];
+    [blit endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    return *(const uint32_t *)staging.contents;
+}
+
+static void harness_check_preview_order(void) {
+    harness_start();
+    Method acquire = class_getInstanceMethod(CAMetalLayer.class, @selector(nextDrawable));
+    EXPECT(acquire != NULL);
+    g_next_drawable = method_setImplementation(acquire, (IMP)harness_keep_drawable);
+    BhRect rect = {.w = HARNESS_EDGE * 2u, .h = HARNESS_EDGE};
+    uint64_t preview = bh_preview_open(0u, &rect);
+    BhMacPreview *shown = bh_mac_lookup(preview, BhMacPreview.class);
+    shown->layer.framebufferOnly = NO;
+    BhTargetDesc desc = {.kind = BH_TARGET_SCRATCH, .w = HARNESS_EDGE, .h = HARNESS_EDGE};
+    uint64_t scratch = bh_gfx_target(&desc);
+    BhDrawItem items[4] = {harness_quad(harness_image(255u, 0u, 0u), 1.0f), harness_quad(scratch, 1.0f),
+                           harness_quad(harness_image(0u, 255u, 0u), 1.0f), harness_quad(scratch, 1.0f)};
+    items[3].xform[4] = (float)HARNESS_EDGE;
+    BhTargetPass passes[4] = {
+        {.target = scratch, .item_count = 1u, .load = 1u},
+        {.target = preview, .first_item = 1u, .item_count = 1u, .load = 1u},
+        {.target = scratch, .first_item = 2u, .item_count = 1u, .load = 1u},
+        {.target = preview, .first_item = 3u, .item_count = 1u, .flags = BH_PASS_PRESENT}
+    };
+    harness_submit(passes, 4u, items, 4u);
+    bh_mac_sleep_until(bh_now_ns() + 100000000u);
+    EXPECT(g_last_drawable != nil);
+    EXPECT(harness_drawable_bgra(HARNESS_EDGE / 2u, HARNESS_EDGE / 2u) == 0xffff0000u);
+    EXPECT(harness_drawable_bgra(HARNESS_EDGE + HARNESS_EDGE / 2u, HARNESS_EDGE / 2u) == 0xff00ff00u);
+    g_last_drawable = nil;
+    shown = nil;
+    bh_preview_close(preview);
+    bh_shutdown();
+}
+
+static uint64_t harness_open_text(const char *config) {
+    BhSourceDesc desc = {.kind = BH_SRC_TEXT};
+    uint64_t source = bh_source_open(&desc, (const uint8_t *)config, strlen(config));
+    EXPECT(source != 0u);
+    return source;
+}
+
+static void harness_update_text(uint64_t source, const char *config) {
+    EXPECT(bh_source_update(source, (const uint8_t *)config, strlen(config)) == 1u);
+}
+
+static void harness_check_text_timer(void) {
+    harness_start();
+    int32_t resting = atomic_load(&g_live_timers);
+    uint64_t source = harness_open_text("text=inline");
+    EXPECT(atomic_load(&g_live_timers) == resting);
+    harness_update_text(source, "file=/tmp/bobs-harness-missing.txt");
+    EXPECT(atomic_load(&g_live_timers) == resting + 1);
+    harness_update_text(source, "size=20");
+    EXPECT(atomic_load(&g_live_timers) == resting + 1);
+    harness_update_text(source, "file=");
+    EXPECT(atomic_load(&g_live_timers) == resting);
+    harness_update_text(source, "file=/tmp/bobs-harness-missing.txt");
+    harness_update_text(source, "text=again");
+    EXPECT(atomic_load(&g_live_timers) == resting);
+    harness_update_text(source, "file=/tmp/bobs-harness-missing.txt");
+    bh_source_close(source);
+    EXPECT(atomic_load(&g_live_timers) == resting);
+    bh_shutdown();
+}
+
+static void harness_check_png_alpha(void) {
+    enum { WIDTH = 256, HEIGHT = 4 };
+    static uint8_t rgba[WIDTH * HEIGHT * 4];
+    static uint8_t png[65536];
+    for (size_t pixel = 0; pixel < WIDTH * HEIGHT; ++pixel) {
+        rgba[pixel * 4u] = (uint8_t)(255u - pixel % WIDTH);
+        rgba[pixel * 4u + 1u] = (uint8_t)(pixel * 7u);
+        rgba[pixel * 4u + 2u] = (uint8_t)(pixel / WIDTH * 80u);
+        rgba[pixel * 4u + 3u] = (uint8_t)(pixel % WIDTH);
+    }
+    uint64_t written = 0u;
+    EXPECT(bh_img_encode_png(rgba, sizeof(rgba), WIDTH, HEIGHT, png, sizeof(png), &written) == 1u);
+    NSData *file = [NSData dataWithBytes:png length:(NSUInteger)written];
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)file, NULL);
+    EXPECT(source != NULL);
+    CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0u, NULL);
+    EXPECT(image != NULL && CGImageGetWidth(image) == WIDTH && CGImageGetHeight(image) == HEIGHT);
+    EXPECT(CGImageGetAlphaInfo(image) == kCGImageAlphaLast && CGImageGetBytesPerRow(image) == WIDTH * 4u);
+    NSData *decoded = (__bridge_transfer NSData *)CGDataProviderCopyData(CGImageGetDataProvider(image));
+    EXPECT(decoded.length == sizeof(rgba) && memcmp(decoded.bytes, rgba, sizeof(rgba)) == 0);
+    CGImageRelease(image);
+    CFRelease(source);
+}
+
 int main(int argc, char **argv) {
     static const struct {
         const char *name;
@@ -228,7 +508,13 @@ int main(int argc, char **argv) {
         {"hotkey-events", harness_check_hotkey_events},
         {"hotkey-handler", harness_check_hotkey_handler},
         {"render-callback", harness_check_render_callback},
-        {"preview-drawables", harness_check_preview_drawables}
+        {"preview-drawables", harness_check_preview_drawables},
+        {"stats-sorts", harness_check_stats_sorts},
+        {"shared-conversion", harness_check_shared_conversion},
+        {"stalled-drawable", harness_check_stalled_drawable},
+        {"preview-order", harness_check_preview_order},
+        {"text-timer", harness_check_text_timer},
+        {"png-alpha", harness_check_png_alpha}
     };
     @autoreleasepool {
         for (size_t index = 0; index < sizeof(checks) / sizeof(checks[0]); ++index) {

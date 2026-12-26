@@ -347,6 +347,28 @@ static NSString *bh_mac_last_lines(NSString *text, NSUInteger count) {
     }
 }
 
+- (void)followFile {
+    BOOL wanted = !closed && bh_mac_setting_path(settings, @"file") != nil;
+    if (wanted == (watcher != nil)) {
+        return;
+    }
+    if (!wanted) {
+        dispatch_source_cancel(watcher);
+        watcher = nil;
+        return;
+    }
+    watcher = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    dispatch_source_set_timer(watcher, dispatch_time(DISPATCH_TIME_NOW, BH_MAC_TEXT_POLL_NS), BH_MAC_TEXT_POLL_NS,
+                              BH_MAC_TEXT_POLL_NS / 4u);
+    __weak BhMacTextSource *follower = self;
+    dispatch_source_set_event_handler(watcher, ^{
+        @autoreleasepool {
+            [follower poll];
+        }
+    });
+    dispatch_resume(watcher);
+}
+
 - (BOOL)apply:(NSDictionary<NSString *, NSString *> *)update {
     __block BOOL applied = NO;
     dispatch_sync(queue, ^{
@@ -359,6 +381,7 @@ static NSString *bh_mac_last_lines(NSString *text, NSUInteger count) {
         [self->settings addEntriesFromDictionary:update];
         memset(&self->stamp, 0, sizeof(self->stamp));
         [self fileChanged];
+        [self followFile];
         applied = [self render];
     });
     return applied;
@@ -379,7 +402,7 @@ static NSString *bh_mac_last_lines(NSString *text, NSUInteger count) {
             return;
         }
         self->closed = YES;
-        dispatch_source_cancel(self->watcher);
+        [self followFile];
     });
 }
 @end
@@ -391,16 +414,6 @@ bool bh_mac_text_attach(BhMacSource *source, const BhSourceDesc *desc, NSDiction
     text->settings = [NSMutableDictionary dictionary];
     text->fixed = CGSizeMake((CGFloat)MIN(desc->w, BH_MAC_STILL_MAX_EDGE), (CGFloat)MIN(desc->h, BH_MAC_STILL_MAX_EDGE));
     text->active = YES;
-    text->watcher = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, text->queue);
-    dispatch_source_set_timer(text->watcher, dispatch_time(DISPATCH_TIME_NOW, BH_MAC_TEXT_POLL_NS), BH_MAC_TEXT_POLL_NS,
-                              BH_MAC_TEXT_POLL_NS / 4u);
-    __weak BhMacTextSource *weakText = text;
-    dispatch_source_set_event_handler(text->watcher, ^{
-        @autoreleasepool {
-            [weakText poll];
-        }
-    });
-    dispatch_resume(text->watcher);
     if (![text apply:settings]) {
         [text close];
         return false;
@@ -618,17 +631,52 @@ bool bh_mac_image_attach(BhMacSource *source, NSDictionary<NSString *, NSString 
     });
 }
 
+static NSData *bh_mac_png_data(const uint8_t *rgba, size_t length, uint32_t width, uint32_t height) {
+    CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, rgba, length, NULL);
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGImageRef image = CGImageCreate(width, height, 8u, 32u, (size_t)width * 4u, space,
+                                     (CGBitmapInfo)kCGImageAlphaLast | kCGBitmapByteOrder32Big, provider, NULL, false,
+                                     kCGRenderingIntentDefault);
+    CGColorSpaceRelease(space);
+    CGDataProviderRelease(provider);
+    NSMutableData *png = [NSMutableData data];
+    CGImageDestinationRef file = image != NULL
+        ? CGImageDestinationCreateWithData((__bridge CFMutableDataRef)png, CFSTR("public.png"), 1u, NULL)
+        : NULL;
+    bool encoded = false;
+    if (file != NULL) {
+        CGImageDestinationAddImage(file, image, NULL);
+        encoded = CGImageDestinationFinalize(file);
+        CFRelease(file);
+    }
+    CGImageRelease(image);
+    return encoded && png.length > 0u ? png : nil;
+}
+
 uint32_t bh_img_encode_png(const uint8_t *rgba, size_t rgba_len, uint32_t width, uint32_t height, uint8_t *out, size_t cap,
                            uint64_t *written_out) {
-    (void)rgba;
-    (void)rgba_len;
-    (void)width;
-    (void)height;
-    (void)out;
-    (void)cap;
-    if (written_out != NULL) {
-        *written_out = 0u;
+    if (written_out == NULL) {
+        bh_common_set_error("PNG encoding needs a length output");
+        return 0u;
     }
-    bh_common_set_error("PNG encoder not yet wired");
-    return 0u;
+    *written_out = 0u;
+    if (rgba == NULL || width == 0u || height == 0u || width > BH_MAC_STILL_MAX_EDGE || height > BH_MAC_STILL_MAX_EDGE
+        || rgba_len != (size_t)width * height * 4u) {
+        bh_common_set_error("PNG encoding needs width*height*4 bytes of RGBA8 up to 16384 pixels a side");
+        return 0u;
+    }
+    @autoreleasepool {
+        NSData *png = bh_mac_png_data(rgba, rgba_len, width, height);
+        if (png == nil) {
+            bh_common_set_error("ImageIO could not encode the PNG");
+            return 0u;
+        }
+        *written_out = png.length;
+        if (out == NULL || png.length > cap) {
+            bh_common_set_error("PNG output buffer is too small");
+            return 0u;
+        }
+        memcpy(out, png.bytes, png.length);
+        return 1u;
+    }
 }
