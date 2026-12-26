@@ -253,11 +253,11 @@ test "the window waits for the most urgent activity" {
     assert window_wait_ms(.MacOs, WindowActivity { websocket: .Some(WebsocketActivity {}) }, 0u64) == ui.app.DEFAULT_IDLE_WAIT_MS
 }
 
-test "a ready socket wakes the window without counting as an edit" {
+test "window messages count as edits and the window declares no descriptor wake" {
     let desktop = Desktop.new(bobs.shell.ShellState.new())
     let cmds = ui.Cmds.new<bobs.shell.ShellMsg>()
     update_window(mut desktop, .ExternalWake, mut cmds)
-    assert desktop.websocket_ready && desktop.edits == 0u64 && cmds.is_empty()
+    assert desktop.edits == 0u64 && cmds.is_empty()
     update_window(mut desktop, .ToggleRecording, mut cmds)
     assert desktop.edits == 1u64 && desktop.requests.len() == 1u64
     update_window(mut desktop, .Quit, mut cmds)
@@ -265,10 +265,6 @@ test "a ready socket wakes the window without counting as an edit" {
     let declared = ui.app.Shell.new<ui.app.Main, bobs.shell.ShellMsg>()
     declare_window(desktop, mut declared)
     assert declared.fd_len() == 0u64
-    desktop.websocket_fds = [bobs.net.WatchedFd { fd: 7i32, id: 0u64 }, bobs.net.WatchedFd { fd: 9i32, id: 1u64 }]
-    let with_sockets = ui.app.Shell.new<ui.app.Main, bobs.shell.ShellMsg>()
-    declare_window(desktop, mut with_sockets)
-    assert with_sockets.fd_len() == 2u64
 }
 
 test "audio plans are sent only for audio changes and wake the audio thread" {
@@ -450,7 +446,7 @@ test "the control mirror is rebuilt only for a listener and once per change" {
         assert !control.is_live() && control.websocket_fds().len() == 1u64
         poll_desktop(mut control, mut desktop, mut store)
         poll_desktop(mut control, mut desktop, mut store)
-        assert control.mirror_builds == 1u64 && control.mirror.program == second
+        assert control.mirror_builds == 0u64
         assert !control.is_behind(desktop, OutputFlags { recording: true })
         let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(control.ws_port() ?? 0u16), Option<std.os.Timespec>.Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))
         match move dialed {
@@ -462,6 +458,7 @@ test "the control mirror is rebuilt only for a listener and once per change" {
                 send_text(socket, "{\"op\":1,\"d\":{\"rpcVersion\":1}}")
                 let identified = answer_from(mut control, mut desktop, mut store, socket, mut client, "\"op\":2")
                 let builds_before = control.mirror_builds
+                assert builds_before == 1u64 && control.mirror.program == second
                 send_text(socket, "{\"op\":6,\"d\":{\"requestType\":\"CreateScene\",\"requestId\":\"made\",\"requestData\":{\"sceneName\":\"Third\"}}}")
                 let made = answer_from(mut control, mut desktop, mut store, socket, mut client, "\"requestId\":\"made\"")
                 for _ in 0u64..3u64 {
@@ -543,8 +540,55 @@ test "transition canvases are released five seconds after the transition and com
     }
 }
 
-test "filter scratch targets follow enabled video filters only" {
-    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.Sim, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
+shareable service TargetTape {
+    fn live() -> u64;
+}
+
+layer bobs.port.Gfx.CountedTargets: bobs.port.Gfx, TargetTape needs { bobs.port.Gfx } {
+    let held: Atomic<u64> = Atomic.new(0u64)
+
+    fn create_target(desc: bobs.hostabi.BhTargetDesc) -> bobs.port.Handle fails { bobs.port.HostError } {
+        let target = bobs.port.Gfx.create_target(desc)?
+        let _ = held.fetch_add(1u64, .AcqRel)
+        target
+    }
+
+    fn release(object: bobs.port.Handle) {
+        let _ = held.fetch_sub(1u64, .AcqRel)
+        bobs.port.Gfx.release(object)
+    }
+
+    fn live() -> u64 {
+        held.load(.Acquire)
+    }
+
+    fn create_effect(desc: bobs.hostabi.BhEffectDesc, code: [u8]) -> bobs.port.Handle fails { bobs.port.HostError } {
+        bobs.port.Gfx.create_effect(desc, code)?
+    }
+
+    fn create_image(desc: bobs.hostabi.BhImageDesc, pixels: [u8]) -> bobs.port.Handle fails { bobs.port.HostError } {
+        bobs.port.Gfx.create_image(desc, pixels)?
+    }
+
+    fn submit(head: bobs.hostabi.BhFramePlanHead, passes: [bobs.hostabi.BhTargetPass], items: [bobs.hostabi.BhDrawItem], uniforms: [u8]) -> bobs.port.Fence fails { bobs.port.HostError } {
+        bobs.port.Gfx.submit(head, passes, items, uniforms)?
+    }
+
+    fn stats() -> bobs.hostabi.BhGfxStats {
+        bobs.port.Gfx.stats()
+    }
+}
+
+fn render_ticks(snap: bobs.compose.SceneSnapshot, mut renderer: bobs.engine.Renderer, first: u64, count: u64) needs { bobs.port.Sources, bobs.port.Gfx } fails { bobs.port.HostError } {
+    for index in first..first + count {
+        let _ = bobs.engine.render_tick(snap, mut renderer, bobs.hostabi.BhTick { index, target_ns: index * 16_666_667u64, woke_ns: index * 16_666_667u64, missed: 0u32, flags: 0u32 })?
+    }
+}
+
+test "filter textures follow enabled video filters only and are released before the idle clock stops" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.Sim, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim, bobs.port.Gfx.CountedTargets } {
+        let grace = bobs.compose.FILTER_TEXTURE_GRACE_TICKS.to_u64()
+        assert grace < bobs.engine.IDLE_GRACE_TICKS.to_u64()
         let state = bobs.shell.ShellState.new()
         let source = add_source(mut state, "Card", bobs.doc.SourceKind.Color { rgba: 0xff0000ffu32 })
         let stage = Stage.open(state.doc)?
@@ -552,37 +596,47 @@ test "filter scratch targets follow enabled video filters only" {
         defer bobs.engine.SnapshotLink.close(move link)
         let control_loop = bobs.engine.LoopControl.new()
         let current = link.reader_buffer()
+        let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        defer renderer.release_filter_textures()
         let _ = state.doc.apply(bobs.doc.Cmd.AddFilter { source, effect: "noise_gate" })?
         publish_stage(mut stage, mut state, link, control_loop, mut current, TEST_SECOND_NS)
-        assert current.targets.filter_scratch_a == 0u64 && current.targets.filter_scratch_b == 0u64
+        let unfiltered = TargetTape.live()
+        render_ticks(current, mut renderer, 0u64, 1u64)?
+        assert TargetTape.live() == unfiltered
 
         let _ = state.doc.apply(bobs.doc.Cmd.AddFilter { source, effect: "color_correction" })?
         let video = state.doc.filters[1u64].id
         for round in 0u64..2u64 {
             let began = (10u64 + round * 20u64) * TEST_SECOND_NS
+            let first = 100u64 + round * 1000u64
             let _ = state.doc.apply(bobs.doc.Cmd.SetFilterEnabled { filter: video, enabled: true })?
             publish_stage(mut stage, mut state, link, control_loop, mut current, began)
-            let scratch = current.targets.filter_scratch_a
-            assert scratch != 0u64 && current.targets.filter_scratch_b != 0u64
+            render_ticks(current, mut renderer, first, 1u64)?
+            let filtered = TargetTape.live()
+            assert filtered > unfiltered
 
             let _ = state.doc.apply(bobs.doc.Cmd.SetFilterEnabled { filter: video, enabled: false })?
             publish_stage(mut stage, mut state, link, control_loop, mut current, began + TEST_SECOND_NS)
-            assert current.targets.filter_scratch_a == scratch
-            assert stage.idle_targets_due_ns(began) == Option<u64>.Some(began + 6u64 * TEST_SECOND_NS)
+            assert stage.idle_targets_due_ns(began).is_none()
+            render_ticks(current, mut renderer, first + 1u64, 1u64)?
+            assert TargetTape.live() == filtered
             let _ = state.doc.apply(bobs.doc.Cmd.SetFilterEnabled { filter: video, enabled: true })?
             publish_stage(mut stage, mut state, link, control_loop, mut current, began + 2u64 * TEST_SECOND_NS)
-            assert current.targets.filter_scratch_a == scratch && stage.idle_targets_due_ns(began).is_none()
+            render_ticks(current, mut renderer, first + 2u64, 1u64)?
+            assert TargetTape.live() >= filtered && TargetTape.live() <= filtered + 1u64
+            render_ticks(current, mut renderer, first + 3u64, grace + 1u64)?
+            assert TargetTape.live() == filtered
 
             let _ = state.doc.apply(bobs.doc.Cmd.SetFilterEnabled { filter: video, enabled: false })?
             publish_stage(mut stage, mut state, link, control_loop, mut current, began + 3u64 * TEST_SECOND_NS)
-            publish_stage(mut stage, mut state, link, control_loop, mut current, began + 8u64 * TEST_SECOND_NS - 1u64)
-            assert current.targets.filter_scratch_a == scratch
-            publish_stage(mut stage, mut state, link, control_loop, mut current, began + 8u64 * TEST_SECOND_NS)
-            assert current.targets.filter_scratch_a == 0u64 && current.targets.filter_scratch_b == 0u64
-            stage.reclaim_retired(current.rev)
-            assert stage.retired_targets.is_empty()
+            render_ticks(current, mut renderer, first + 100u64, grace - 1u64)?
+            assert TargetTape.live() > unfiltered
+            render_ticks(current, mut renderer, first + 99u64 + grace, 2u64)?
+            assert TargetTape.live() == unfiltered
         }
+        renderer.release_filter_textures()
         stage.release_all()
+        assert TargetTape.live() == 0u64
     }
 }
 

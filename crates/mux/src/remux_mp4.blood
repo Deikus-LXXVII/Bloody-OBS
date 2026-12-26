@@ -13,8 +13,8 @@ priv const TRUN_SIZE: u32 = 0x00_0200u32
 priv const TRUN_FLAGS: u32 = 0x00_0400u32
 priv const TRUN_COMPOSITION: u32 = 0x00_0800u32
 priv const SAMPLE_NON_SYNC: u32 = 0x0001_0000u32
+priv const MP4_MAX_PACKETS: u64 = 16_777_216u64
 priv const MP4_CHAPTER_TICK_LIMIT: u64 = 100_000_000_000_000u64
-priv const REMUX_MAX_PACKETS: u64 = 16_777_216u64
 
 @derive(Copy)
 struct Mp4Box {
@@ -24,18 +24,18 @@ struct Mp4Box {
     end: u64
 }
 
-priv fn read_box(data: [u8], at: u64, limit: u64) -> Option<Mp4Box> fails { MuxError } {
+priv fn read_box(mut data: SourceReader, at: u64, limit: u64) -> Option<Mp4Box> needs { RemuxSource } fails { MuxError } {
     if at >= limit || limit - at < 8u64 {
         return Option<Mp4Box>.None
     }
-    let size = read_unsigned(data, at, 4u64)?
-    let kind = read_unsigned(data, at + 4u64, 4u64)?.to_u32()
+    let size = read_unsigned(mut data, at, 4u64)?
+    let kind = read_unsigned(mut data, at + 4u64, 4u64)?.to_u32()
     let header: u64 = 8u64
     if size == 1u64 {
         if limit - at < 16u64 {
             return Option<Mp4Box>.None
         }
-        size = read_unsigned(data, at + 8u64, 8u64)?
+        size = read_unsigned(mut data, at + 8u64, 8u64)?
         header = 16u64
     } else if size == 0u64 {
         size = limit - at
@@ -49,41 +49,52 @@ priv fn read_box(data: [u8], at: u64, limit: u64) -> Option<Mp4Box> fails { MuxE
     Option<Mp4Box>.Some(Mp4Box { kind, start: at, body: at + header, end: at + size })
 }
 
-priv fn boxes_within(data: [u8], from: u64, to: u64) -> Vec<Mp4Box> fails { MuxError } {
-    let found: Vec<Mp4Box> = []
-    let at = from
-    loop (more: bool = true) {
-        if !more {
-            break
-        }
-        let .Some(child) = read_box(data, at, to)? else { continue(false) }
+priv fn next_box(mut data: SourceReader, mut at: u64, limit: u64) -> Option<Mp4Box> needs { RemuxSource } fails { MuxError } {
+    let found = read_box(mut data, at, limit)?
+    if found is .Some(child) {
         at = child.end
-        found.push(child)
-        continue(true)
     }
     found
 }
 
-priv fn find_box(data: [u8], parent: Mp4Box, kind: str) -> Option<Mp4Box> fails { MuxError } {
-    let wanted = enhanced_fourcc_value(kind)
-    for child in boxes_within(data, parent.body, parent.end)? {
-        if child.kind == wanted {
-            return Option<Mp4Box>.Some(child)
+priv fn first_box(boxes: Vec<Mp4Box>, kind: u32) -> Option<Mp4Box> {
+    for candidate in boxes {
+        if candidate.kind == kind {
+            return Option<Mp4Box>.Some(candidate)
         }
     }
     Option<Mp4Box>.None
 }
 
-priv fn need_box(data: [u8], parent: Mp4Box, kind: str) -> Mp4Box fails { MuxError } {
-    let .Some(found) = find_box(data, parent, kind)? else { fail malformed() }
+priv fn find_boxes(mut data: SourceReader, parent: Mp4Box, kinds: [str]) -> Vec<Mp4Box> needs { RemuxSource } fails { MuxError } {
+    let wanted: Vec<u32> = []
+    for kind in kinds {
+        wanted.push(enhanced_fourcc_value(kind))
+    }
+    let found: Vec<Mp4Box> = []
+    let at = parent.body
+    while next_box(mut data, mut at, parent.end)? is .Some(child) {
+        if wanted.contains(child.kind) && first_box(found, child.kind).is_none() {
+            found.push(child)
+        }
+    }
     found
 }
 
-priv fn box_uint(data: [u8], parent: Mp4Box, offset: u64, width: u64) -> u64 fails { MuxError } {
+priv fn pick_box(boxes: Vec<Mp4Box>, kind: str) -> Option<Mp4Box> {
+    first_box(boxes, enhanced_fourcc_value(kind))
+}
+
+priv fn need_box(boxes: Vec<Mp4Box>, kind: str) -> Mp4Box fails { MuxError } {
+    let .Some(found) = pick_box(boxes, kind) else { fail malformed() }
+    found
+}
+
+priv fn box_uint(mut data: SourceReader, parent: Mp4Box, offset: u64, width: u64) -> u64 needs { RemuxSource } fails { MuxError } {
     if offset > parent.end - parent.body || width > parent.end - parent.body - offset {
         fail malformed()
     }
-    read_unsigned(data, parent.body + offset, width)?
+    read_unsigned(mut data, parent.body + offset, width)?
 }
 
 priv fn signed_32(value: u64) -> i64 {
@@ -122,16 +133,16 @@ struct Mp4Edit {
     skip: u64 = 0u64
 }
 
-priv fn read_edit_list(data: [u8], trak: Mp4Box) -> Mp4Edit fails { MuxError } {
+priv fn read_edit_list(mut data: SourceReader, track_boxes: Vec<Mp4Box>) -> Mp4Edit needs { RemuxSource } fails { MuxError } {
     let edit = Mp4Edit {}
-    let .Some(edts) = find_box(data, trak, "edts")? else { return edit }
-    let .Some(elst) = find_box(data, edts, "elst")? else { return edit }
-    let wide: u64 = if box_uint(data, elst, 0u64, 1u64)? == 1u64 { 8u64 } else { 4u64 }
-    let count = box_uint(data, elst, 4u64, 4u64)?
+    let .Some(edts) = pick_box(track_boxes, "edts") else { return edit }
+    let .Some(elst) = pick_box(find_boxes(mut data, edts, ["elst"])?, "elst") else { return edit }
+    let wide: u64 = if box_uint(mut data, elst, 0u64, 1u64)? == 1u64 { 8u64 } else { 4u64 }
+    let count = box_uint(mut data, elst, 4u64, 4u64)?
     let at = 8u64
     for _ in 0u64..count {
-        let duration = box_uint(data, elst, at, wide)?
-        let media_time = box_uint(data, elst, at + wide, wide)?
+        let duration = box_uint(mut data, elst, at, wide)?
+        let media_time = box_uint(mut data, elst, at + wide, wide)?
         at += 2u64 * wide + 4u64
         let empty = if wide == 8u64 { media_time == std.u64.MAX } else { media_time == 0xffff_ffffu64 }
         if empty {
@@ -167,15 +178,15 @@ priv fn mp4_codec(kind: u32) -> TrackCodec fails { MuxError } {
     }
 }
 
-priv fn table_entries(data: [u8], table: Mp4Box, header: u64, width: u64) -> u64 fails { MuxError } {
-    let count = box_uint(data, table, header - 4u64, 4u64)?
+priv fn table_entries(mut data: SourceReader, table: Mp4Box, header: u64, width: u64) -> u64 needs { RemuxSource } fails { MuxError } {
+    let count = box_uint(mut data, table, header - 4u64, 4u64)?
     if count > (table.end - table.body - header) / width {
         fail malformed()
     }
     count
 }
 
-priv fn mp4_payload_budget(data_len: u64, top: Vec<Mp4Box>) -> u64 {
+priv fn mp4_payload_budget(mut data: SourceReader) -> u64 needs { RemuxSource } fails { MuxError } {
     let metadata: u64 = 0u64
     let ftyp = enhanced_fourcc_value("ftyp")
     let styp = enhanced_fourcc_value("styp")
@@ -185,28 +196,29 @@ priv fn mp4_payload_budget(data_len: u64, top: Vec<Mp4Box>) -> u64 {
     let free = enhanced_fourcc_value("free")
     let skip = enhanced_fourcc_value("skip")
     let mdat = enhanced_fourcc_value("mdat")
-    for child in top {
+    let at: u64 = 0u64
+    while next_box(mut data, mut at, data.length)? is .Some(child) {
         if child.kind == ftyp || child.kind == styp || child.kind == moov || child.kind == moof || child.kind == sidx || child.kind == free || child.kind == skip {
             metadata += child.end - child.start
         } else if child.kind == mdat {
             metadata += child.body - child.start
         }
     }
-    if metadata >= data_len { 0u64 } else { data_len - metadata }
+    if metadata >= data.length { 0u64 } else { data.length - metadata }
 }
 
-priv fn read_sample_sizes(data: [u8], stbl: Mp4Box, mut source: Mp4Source) -> Vec<u64> fails { MuxError } {
+priv fn read_sample_sizes(mut data: SourceReader, tables: Vec<Mp4Box>, mut source: Mp4Source) -> Vec<u64> needs { RemuxSource } fails { MuxError } {
     let sizes: Vec<u64> = []
-    let stsz = need_box(data, stbl, "stsz")?
-    let uniform = box_uint(data, stsz, 4u64, 4u64)?
-    let count = box_uint(data, stsz, 8u64, 4u64)?
+    let stsz = need_box(tables, "stsz")?
+    let uniform = box_uint(mut data, stsz, 4u64, 4u64)?
+    let count = box_uint(mut data, stsz, 8u64, 4u64)?
     if uniform == 0u64 {
-        let listed = table_entries(data, stsz, 12u64, 4u64)?
+        let listed = table_entries(mut data, stsz, 12u64, 4u64)?
         if listed > source.packet_limit - source.total_packets {
             fail malformed()
         }
         for index in 0u64..listed {
-            let size = box_uint(data, stsz, 12u64 + index * 4u64, 4u64)?
+            let size = box_uint(mut data, stsz, 12u64 + index * 4u64, 4u64)?
             if size == 0u64 || size > source.remaining_bytes {
                 fail malformed()
             }
@@ -227,37 +239,37 @@ priv fn read_sample_sizes(data: [u8], stbl: Mp4Box, mut source: Mp4Source) -> Ve
     sizes
 }
 
-priv fn read_sample_tables(data: [u8], stbl: Mp4Box, timescale: u32, mut source: Mp4Source) -> Vec<SourcePacket> fails { MuxError } {
-    let sizes = read_sample_sizes(data, stbl, mut source)?
+priv fn read_sample_tables(mut data: SourceReader, tables: Vec<Mp4Box>, timescale: u32, mut source: Mp4Source) -> Vec<SourcePacket> needs { RemuxSource } fails { MuxError } {
+    let sizes = read_sample_sizes(mut data, tables, mut source)?
     let packets: Vec<SourcePacket> = []
     if sizes.is_empty() {
         return packets
     }
-    let narrow = find_box(data, stbl, "stco")?
+    let narrow = pick_box(tables, "stco")
     let width: u64 = if narrow.is_some() { 4u64 } else { 8u64 }
     let offsets = match narrow {
         .Some(found) => found
-        .None => need_box(data, stbl, "co64")?
+        .None => need_box(tables, "co64")?
     }
-    let stsc = need_box(data, stbl, "stsc")?
-    let chunk_count = table_entries(data, offsets, 8u64, width)?
-    let run_count = table_entries(data, stsc, 8u64, 12u64)?
+    let stsc = need_box(tables, "stsc")?
+    let chunk_count = table_entries(mut data, offsets, 8u64, width)?
+    let run_count = table_entries(mut data, stsc, 8u64, 12u64)?
     let run: u64 = 0u64
     for chunk in 0u64..chunk_count {
-        while run + 1u64 < run_count && box_uint(data, stsc, 8u64 + (run + 1u64) * 12u64, 4u64)? <= chunk + 1u64 {
+        while run + 1u64 < run_count && box_uint(mut data, stsc, 8u64 + (run + 1u64) * 12u64, 4u64)? <= chunk + 1u64 {
             run += 1u64
         }
         if run_count == 0u64 {
             fail malformed()
         }
-        let per_chunk = box_uint(data, stsc, 12u64 + run * 12u64, 4u64)?
-        let at = box_uint(data, offsets, 8u64 + chunk * width, width)?
+        let per_chunk = box_uint(mut data, stsc, 12u64 + run * 12u64, 4u64)?
+        let at = box_uint(mut data, offsets, 8u64 + chunk * width, width)?
         for _ in 0u64..per_chunk {
             if packets.len() >= sizes.len() {
                 break
             }
             let size = sizes[packets.len()]
-            if at > data.len() || size > data.len() - at {
+            if at > data.length || size > data.length - at {
                 fail malformed()
             }
             packets.push(SourcePacket { offset: at, size })
@@ -268,12 +280,12 @@ priv fn read_sample_tables(data: [u8], stbl: Mp4Box, timescale: u32, mut source:
         fail malformed()
     }
 
-    let stts = need_box(data, stbl, "stts")?
+    let stts = need_box(tables, "stts")?
     let sample: u64 = 0u64
     let dts = 0i64
-    for entry in 0u64..table_entries(data, stts, 8u64, 8u64)? {
-        let count = box_uint(data, stts, 8u64 + entry * 8u64, 4u64)?
-        let duration = box_uint(data, stts, 12u64 + entry * 8u64, 4u64)?
+    for entry in 0u64..table_entries(mut data, stts, 8u64, 8u64)? {
+        let count = box_uint(mut data, stts, 8u64 + entry * 8u64, 4u64)?
+        let duration = box_uint(mut data, stts, 12u64 + entry * 8u64, 4u64)?
         if count > packets.len() - sample {
             fail malformed()
         }
@@ -290,11 +302,11 @@ priv fn read_sample_tables(data: [u8], stbl: Mp4Box, timescale: u32, mut source:
         fail malformed()
     }
 
-    if find_box(data, stbl, "ctts")? is .Some(ctts) {
+    if pick_box(tables, "ctts") is .Some(ctts) {
         let at: u64 = 0u64
-        for entry in 0u64..table_entries(data, ctts, 8u64, 8u64)? {
-            let count = box_uint(data, ctts, 8u64 + entry * 8u64, 4u64)?
-            let composition = signed_32(box_uint(data, ctts, 12u64 + entry * 8u64, 4u64)?)
+        for entry in 0u64..table_entries(mut data, ctts, 8u64, 8u64)? {
+            let count = box_uint(mut data, ctts, 8u64 + entry * 8u64, 4u64)?
+            let composition = signed_32(box_uint(mut data, ctts, 12u64 + entry * 8u64, 4u64)?)
             if count > packets.len() - at {
                 fail malformed()
             }
@@ -304,12 +316,12 @@ priv fn read_sample_tables(data: [u8], stbl: Mp4Box, timescale: u32, mut source:
             }
         }
     }
-    if find_box(data, stbl, "stss")? is .Some(stss) {
+    if pick_box(tables, "stss") is .Some(stss) {
         for packet in mut packets {
             packet.keyframe = false
         }
-        for entry in 0u64..table_entries(data, stss, 8u64, 4u64)? {
-            let number = box_uint(data, stss, 8u64 + entry * 4u64, 4u64)?
+        for entry in 0u64..table_entries(mut data, stss, 8u64, 4u64)? {
+            let number = box_uint(mut data, stss, 8u64 + entry * 4u64, 4u64)?
             if number == 0u64 || number > packets.len() {
                 fail malformed()
             }
@@ -319,49 +331,57 @@ priv fn read_sample_tables(data: [u8], stbl: Mp4Box, timescale: u32, mut source:
     packets
 }
 
-priv fn read_track(data: [u8], trak: Mp4Box, mut source: Mp4Source) fails { MuxError } {
-    let tkhd = need_box(data, trak, "tkhd")?
-    let id_at: u64 = if box_uint(data, tkhd, 0u64, 1u64)? == 1u64 { 20u64 } else { 12u64 }
-    let id = box_uint(data, tkhd, id_at, 4u64)?
+priv fn read_track(mut data: SourceReader, trak: Mp4Box, mut source: Mp4Source) needs { RemuxSource } fails { MuxError } {
+    let track_boxes = find_boxes(mut data, trak, ["tref", "tkhd", "mdia", "edts"])?
+    if pick_box(track_boxes, "tref") is .Some(tref) {
+        if pick_box(find_boxes(mut data, tref, ["chap"])?, "chap") is .Some(chap) {
+            source.chapter_tracks.push(box_uint(mut data, chap, 0u64, 4u64)?)
+        }
+    }
+    let tkhd = need_box(track_boxes, "tkhd")?
+    let id_at: u64 = if box_uint(mut data, tkhd, 0u64, 1u64)? == 1u64 { 20u64 } else { 12u64 }
+    let id = box_uint(mut data, tkhd, id_at, 4u64)?
     if tkhd.end - tkhd.body < 8u64 {
         fail malformed()
     }
-    let width = (read_unsigned(data, tkhd.end - 8u64, 4u64)? >> 16u64).to_u32()
-    let height = (read_unsigned(data, tkhd.end - 4u64, 4u64)? >> 16u64).to_u32()
-    let mdia = need_box(data, trak, "mdia")?
-    let mdhd = need_box(data, mdia, "mdhd")?
-    let scale_at: u64 = if box_uint(data, mdhd, 0u64, 1u64)? == 1u64 { 20u64 } else { 12u64 }
-    let timescale = box_uint(data, mdhd, scale_at, 4u64)?.to_u32()
+    let width = (read_unsigned(mut data, tkhd.end - 8u64, 4u64)? >> 16u64).to_u32()
+    let height = (read_unsigned(mut data, tkhd.end - 4u64, 4u64)? >> 16u64).to_u32()
+    let media_boxes = find_boxes(mut data, need_box(track_boxes, "mdia")?, ["mdhd", "hdlr", "minf"])?
+    let mdhd = need_box(media_boxes, "mdhd")?
+    let scale_at: u64 = if box_uint(mut data, mdhd, 0u64, 1u64)? == 1u64 { 20u64 } else { 12u64 }
+    let timescale = box_uint(mut data, mdhd, scale_at, 4u64)?.to_u32()
     if timescale == 0u32 {
         fail malformed()
     }
-    let hdlr = need_box(data, mdia, "hdlr")?
-    let handler = box_uint(data, hdlr, 8u64, 4u64)?.to_u32()
-    let minf = need_box(data, mdia, "minf")?
-    let stbl = need_box(data, minf, "stbl")?
+    let hdlr = need_box(media_boxes, "hdlr")?
+    let handler = box_uint(mut data, hdlr, 8u64, 4u64)?.to_u32()
+    let stbl = need_box(find_boxes(mut data, need_box(media_boxes, "minf")?, ["stbl"])?, "stbl")?
     if handler == enhanced_fourcc_value("sbtl") || handler == enhanced_fourcc_value("subt") {
         fail unsupported()
     }
-    if handler == enhanced_fourcc_value("text") {
-        let text_packets = read_sample_tables(data, stbl, timescale, mut source)?
+    let is_text = handler == enhanced_fourcc_value("text")
+    if !is_text && handler != enhanced_fourcc_value("vide") && handler != enhanced_fourcc_value("soun") {
+        return
+    }
+    let tables = find_boxes(mut data, stbl, ["stsd", "stsz", "stco", "co64", "stsc", "stts", "ctts", "stss"])?
+    if is_text {
+        keep_metadata(mut data, 0u64)?
+        let text_packets = read_sample_tables(mut data, tables, timescale, mut source)?
         source.text_tracks.push(Mp4TextTrack { id, timescale, packets: move text_packets })
         return
     }
-    if handler != enhanced_fourcc_value("vide") && handler != enhanced_fourcc_value("soun") {
-        return
-    }
-    let stsd = need_box(data, stbl, "stsd")?
-    if box_uint(data, stsd, 4u64, 4u64)? != 1u64 {
+    let stsd = need_box(tables, "stsd")?
+    if box_uint(mut data, stsd, 4u64, 4u64)? != 1u64 {
         fail unsupported()
     }
-    let .Some(description) = read_box(data, stsd.body + 8u64, stsd.end)? else { fail malformed() }
+    let .Some(description) = read_box(mut data, stsd.body + 8u64, stsd.end)? else { fail malformed() }
     let codec = mp4_codec(description.kind)?
-    let entry = std.bytes.Bytes.new()
-    entry.push_bytes(data[description.start..description.end])
-    let edit = read_edit_list(data, trak)?
+    let entry = copy_range(mut data, description.start, description.end)?
+    keep_metadata(mut data, entry.len())?
+    let edit = read_edit_list(mut data, track_boxes)?
     let skip = bounded_time(edit.skip, timescale)?
     let delay_ns = ticks_to_ns(bounded_time(edit.delay, source.movie_timescale)?, source.movie_timescale)
-    let packets = read_sample_tables(data, stbl, timescale, mut source)?
+    let packets = read_sample_tables(mut data, tables, timescale, mut source)?
     let state = Mp4TrackState { id }
     if !packets.is_empty() {
         let last = packets.len() - 1u64
@@ -371,26 +391,26 @@ priv fn read_track(data: [u8], trak: Mp4Box, mut source: Mp4Source) fails { MuxE
     source.movie.tracks.push(SourceTrack { number: id, codec, timescale, entry, width, height, delay_ns, skip_ticks: skip, packets: move packets })
 }
 
-priv fn read_chapter_index(data: [u8], moov: Mp4Box, mut movie: SourceMovie) fails { MuxError } {
-    let .Some(udta) = find_box(data, moov, "udta")? else { return }
-    let .Some(chpl) = find_box(data, udta, "chpl")? else { return }
-    let at: u64 = if box_uint(data, chpl, 0u64, 1u64)? == 0u64 { 4u64 } else { 8u64 }
-    let count = box_uint(data, chpl, at, 1u64)?
+priv fn read_chapter_index(mut data: SourceReader, udta: Mp4Box, mut movie: SourceMovie) needs { RemuxSource } fails { MuxError } {
+    let .Some(chpl) = pick_box(find_boxes(mut data, udta, ["chpl"])?, "chpl") else { return }
+    let at: u64 = if box_uint(mut data, chpl, 0u64, 1u64)? == 0u64 { 4u64 } else { 8u64 }
+    let count = box_uint(mut data, chpl, at, 1u64)?
     at += 1u64
     for _ in 0u64..count {
-        let ticks = box_uint(data, chpl, at, 8u64)?
-        let length = box_uint(data, chpl, at + 8u64, 1u64)?
+        let ticks = box_uint(mut data, chpl, at, 8u64)?
+        let length = box_uint(mut data, chpl, at + 8u64, 1u64)?
         at += 9u64
         if ticks > MP4_CHAPTER_TICK_LIMIT || length > chpl.end - chpl.body - at {
             fail malformed()
         }
-        let title = std.text.from_utf8_lossy(data[chpl.body + at..chpl.body + at + length])
+        let title = read_text(mut data, chpl.body + at, chpl.body + at + length)?
+        keep_metadata(mut data, title.len())?
         movie.chapters.push(Chapter { title: move title, at_ns: ticks.to_i64() * CHAPTER_TICK_NS })
         at += length
     }
 }
 
-priv fn read_chapter_track(data: [u8], mut source: Mp4Source) fails { MuxError } {
+priv fn read_chapter_track(mut data: SourceReader, mut source: Mp4Source) needs { RemuxSource } fails { MuxError } {
     if !source.movie.chapters.is_empty() {
         return
     }
@@ -399,57 +419,63 @@ priv fn read_chapter_track(data: [u8], mut source: Mp4Source) fails { MuxError }
             continue
         }
         for packet in track.packets {
+            if source.movie.chapters.len() == CHAPTER_COUNT_LIMIT {
+                return
+            }
             if packet.size < 2u64 {
                 continue
             }
-            let length = std.num.min(read_unsigned(data, packet.offset, 2u64)?, packet.size - 2u64)
-            let title = std.text.from_utf8_lossy(data[packet.offset + 2u64..packet.offset + 2u64 + length])
+            let head = copy_range(mut data, packet.offset, packet.offset + std.num.min(packet.size, 2u64 + SOURCE_TEXT_BYTES))?
+            let text = head.view_of()
+            let length = std.num.min((text[0u64].to_u64() << 8u64) | text[1u64].to_u64(), head.len() - 2u64)
+            let title = std.text.from_utf8_lossy(text[2u64..2u64 + length])
+            keep_metadata(mut data, title.len())?
             source.movie.chapters.push(Chapter { title: move title, at_ns: ticks_to_ns(packet.dts, track.timescale) })
         }
         return
     }
 }
 
-priv fn read_movie_box(data: [u8], moov: Mp4Box, mut source: Mp4Source) fails { MuxError } {
-    let mvhd = need_box(data, moov, "mvhd")?
-    let scale_at: u64 = if box_uint(data, mvhd, 0u64, 1u64)? == 1u64 { 20u64 } else { 12u64 }
-    source.movie_timescale = box_uint(data, mvhd, scale_at, 4u64)?.to_u32()
+priv fn read_movie_box(mut data: SourceReader, moov: Mp4Box, mut source: Mp4Source) needs { RemuxSource } fails { MuxError } {
+    let movie_boxes = find_boxes(mut data, moov, ["mvhd", "mvex", "udta"])?
+    let mvhd = need_box(movie_boxes, "mvhd")?
+    let scale_at: u64 = if box_uint(mut data, mvhd, 0u64, 1u64)? == 1u64 { 20u64 } else { 12u64 }
+    source.movie_timescale = box_uint(mut data, mvhd, scale_at, 4u64)?.to_u32()
     if source.movie_timescale == 0u32 {
         fail malformed()
     }
-    for child in boxes_within(data, moov.body, moov.end)? {
-        if child.kind != enhanced_fourcc_value("trak") {
-            continue
+    let at = moov.body
+    while next_box(mut data, mut at, moov.end)? is .Some(child) {
+        if child.kind == enhanced_fourcc_value("trak") {
+            read_track(mut data, child, mut source)?
         }
-        if find_box(data, child, "tref")? is .Some(tref) {
-            if find_box(data, tref, "chap")? is .Some(chap) {
-                source.chapter_tracks.push(box_uint(data, chap, 0u64, 4u64)?)
-            }
-        }
-        read_track(data, child, mut source)?
     }
-    if find_box(data, moov, "mvex")? is .Some(mvex) {
-        for trex in boxes_within(data, mvex.body, mvex.end)? {
+    if pick_box(movie_boxes, "mvex") is .Some(mvex) {
+        at = mvex.body
+        while next_box(mut data, mut at, mvex.end)? is .Some(trex) {
             if trex.kind != enhanced_fourcc_value("trex") {
                 continue
             }
-            let id = box_uint(data, trex, 4u64, 4u64)?
+            let id = box_uint(mut data, trex, 4u64, 4u64)?
             for index in 0u64..source.states.len() {
                 if source.states[index].id == id {
-                    source.states[index].trex_duration = box_uint(data, trex, 12u64, 4u64)?
-                    source.states[index].trex_size = box_uint(data, trex, 16u64, 4u64)?
-                    source.states[index].trex_flags = box_uint(data, trex, 20u64, 4u64)?
+                    source.states[index].trex_duration = box_uint(mut data, trex, 12u64, 4u64)?
+                    source.states[index].trex_size = box_uint(mut data, trex, 16u64, 4u64)?
+                    source.states[index].trex_flags = box_uint(mut data, trex, 20u64, 4u64)?
                 }
             }
         }
     }
-    read_chapter_index(data, moov, mut source.movie)?
+    if pick_box(movie_boxes, "udta") is .Some(udta) {
+        read_chapter_index(mut data, udta, mut source.movie)?
+    }
 }
 
-priv fn read_track_fragment(data: [u8], traf: Mp4Box, moof_start: u64, previous_end: Option<u64>, mut source: Mp4Source) -> u64 fails { MuxError } {
-    let tfhd = need_box(data, traf, "tfhd")?
-    let flags = box_uint(data, tfhd, 0u64, 4u64)?.to_u32() & 0xff_ffffu32
-    let id = box_uint(data, tfhd, 4u64, 4u64)?
+priv fn read_track_fragment(mut data: SourceReader, traf: Mp4Box, moof_start: u64, previous_end: Option<u64>, mut source: Mp4Source) -> u64 needs { RemuxSource } fails { MuxError } {
+    let fragment_boxes = find_boxes(mut data, traf, ["tfhd", "tfdt"])?
+    let tfhd = need_box(fragment_boxes, "tfhd")?
+    let flags = box_uint(mut data, tfhd, 0u64, 4u64)?.to_u32() & 0xff_ffffu32
+    let id = box_uint(mut data, tfhd, 4u64, 4u64)?
     let index: u64 = 0u64
     while index < source.states.len() && source.states[index].id != id {
         index += 1u64
@@ -460,7 +486,7 @@ priv fn read_track_fragment(data: [u8], traf: Mp4Box, moof_start: u64, previous_
     let at = 8u64
     let base = if (flags & TFHD_DEFAULT_BASE_IS_MOOF) != 0u32 { moof_start } else { previous_end ?? moof_start }
     if (flags & TFHD_BASE_DATA_OFFSET) != 0u32 {
-        base = box_uint(data, tfhd, at, 8u64)?
+        base = box_uint(mut data, tfhd, at, 8u64)?
         at += 8u64
     }
     if (flags & TFHD_DESCRIPTION_INDEX) != 0u32 {
@@ -470,38 +496,39 @@ priv fn read_track_fragment(data: [u8], traf: Mp4Box, moof_start: u64, previous_
     let default_size = source.states[index].trex_size
     let default_flags = source.states[index].trex_flags
     if (flags & TFHD_DEFAULT_DURATION) != 0u32 {
-        default_duration = box_uint(data, tfhd, at, 4u64)?
+        default_duration = box_uint(mut data, tfhd, at, 4u64)?
         at += 4u64
     }
     if (flags & TFHD_DEFAULT_SIZE) != 0u32 {
-        default_size = box_uint(data, tfhd, at, 4u64)?
+        default_size = box_uint(mut data, tfhd, at, 4u64)?
         at += 4u64
     }
     if (flags & TFHD_DEFAULT_FLAGS) != 0u32 {
-        default_flags = box_uint(data, tfhd, at, 4u64)?
+        default_flags = box_uint(mut data, tfhd, at, 4u64)?
     }
     let timescale = source.movie.tracks[index].timescale
     let dts = source.states[index].next_dts
-    if find_box(data, traf, "tfdt")? is .Some(tfdt) {
-        let width: u64 = if box_uint(data, tfdt, 0u64, 1u64)? == 1u64 { 8u64 } else { 4u64 }
-        dts = bounded_time(box_uint(data, tfdt, 4u64, width)?, timescale)?
+    if pick_box(fragment_boxes, "tfdt") is .Some(tfdt) {
+        let width: u64 = if box_uint(mut data, tfdt, 0u64, 1u64)? == 1u64 { 8u64 } else { 4u64 }
+        dts = bounded_time(box_uint(mut data, tfdt, 4u64, width)?, timescale)?
     }
-    if base > data.len() {
-        return data.len()
+    if base > data.length {
+        return data.length
     }
     let position = base
-    for child in boxes_within(data, traf.body, traf.end)? {
+    let next_run = traf.body
+    while next_box(mut data, mut next_run, traf.end)? is .Some(child) {
         if child.kind != enhanced_fourcc_value("trun") {
             continue
         }
-        let run_flags = box_uint(data, child, 0u64, 4u64)?.to_u32() & 0xff_ffffu32
-        let count = box_uint(data, child, 4u64, 4u64)?
-        if count > data.len() {
+        let run_flags = box_uint(mut data, child, 0u64, 4u64)?.to_u32() & 0xff_ffffu32
+        let count = box_uint(mut data, child, 4u64, 4u64)?
+        if count > data.length {
             fail malformed()
         }
         let row = 8u64
         if (run_flags & TRUN_DATA_OFFSET) != 0u32 {
-            let offset = base.to_i64() + signed_32(box_uint(data, child, row, 4u64)?)
+            let offset = base.to_i64() + signed_32(box_uint(mut data, child, row, 4u64)?)
             if offset < 0i64 {
                 fail malformed()
             }
@@ -511,7 +538,7 @@ priv fn read_track_fragment(data: [u8], traf: Mp4Box, moof_start: u64, previous_
         let first_flags = default_flags
         let overrides_first = (run_flags & TRUN_FIRST_SAMPLE_FLAGS) != 0u32
         if overrides_first {
-            first_flags = box_uint(data, child, row, 4u64)?
+            first_flags = box_uint(mut data, child, row, 4u64)?
             row += 4u64
         }
         let row_width: u64 = 0u64
@@ -537,25 +564,25 @@ priv fn read_track_fragment(data: [u8], traf: Mp4Box, moof_start: u64, previous_
             let sample_flags = if sample == 0u64 && overrides_first { first_flags } else { default_flags }
             let composition = 0i64
             if (run_flags & TRUN_DURATION) != 0u32 {
-                duration = box_uint(data, child, row, 4u64)?
+                duration = box_uint(mut data, child, row, 4u64)?
                 row += 4u64
             }
             if (run_flags & TRUN_SIZE) != 0u32 {
-                size = box_uint(data, child, row, 4u64)?
+                size = box_uint(mut data, child, row, 4u64)?
                 row += 4u64
             }
             if (run_flags & TRUN_FLAGS) != 0u32 {
-                sample_flags = box_uint(data, child, row, 4u64)?
+                sample_flags = box_uint(mut data, child, row, 4u64)?
                 row += 4u64
             }
             if (run_flags & TRUN_COMPOSITION) != 0u32 {
-                composition = signed_32(box_uint(data, child, row, 4u64)?)
+                composition = signed_32(box_uint(mut data, child, row, 4u64)?)
                 row += 4u64
             }
             if size == 0u64 {
                 fail malformed()
             }
-            if position > data.len() || size > data.len() - position {
+            if position > data.length || size > data.length - position {
                 break
             }
             if source.total_packets >= source.packet_limit || size > source.remaining_bytes {
@@ -574,35 +601,37 @@ priv fn read_track_fragment(data: [u8], traf: Mp4Box, moof_start: u64, previous_
     position
 }
 
-priv fn demux_mp4(data: [u8]) -> SourceMovie fails { MuxError } {
-    let top = boxes_within(data, 0u64, data.len())?
-    let payload_budget = mp4_payload_budget(data.len(), top)
+priv fn demux_mp4(mut data: SourceReader) -> SourceMovie needs { RemuxSource } fails { MuxError } {
+    let payload_budget = mp4_payload_budget(mut data)?
     let source = Mp4Source {
-        packet_limit: std.num.min(payload_budget, REMUX_MAX_PACKETS),
+        packet_limit: std.num.min(payload_budget, MP4_MAX_PACKETS),
         remaining_bytes: payload_budget
     }
     let described = false
-    for child in top {
-        if child.kind == enhanced_fourcc_value("moov") && !described {
-            read_movie_box(data, child, mut source)?
+    let at: u64 = 0u64
+    while !described && next_box(mut data, mut at, data.length)? is .Some(child) {
+        if child.kind == enhanced_fourcc_value("moov") {
+            read_movie_box(mut data, child, mut source)?
             described = true
         }
     }
     if !described {
         fail malformed()
     }
-    for child in top {
+    at = 0u64
+    while next_box(mut data, mut at, data.length)? is .Some(child) {
         if child.kind != enhanced_fourcc_value("moof") {
             continue
         }
         let previous_end: Option<u64> = Option<u64>.None
-        for traf in boxes_within(data, child.body, child.end)? {
+        let next_fragment = child.body
+        while next_box(mut data, mut next_fragment, child.end)? is .Some(traf) {
             if traf.kind == enhanced_fourcc_value("traf") {
-                previous_end = Option<u64>.Some(read_track_fragment(data, traf, child.start, previous_end, mut source)?)
+                previous_end = Option<u64>.Some(read_track_fragment(mut data, traf, child.start, previous_end, mut source)?)
             }
         }
     }
-    read_chapter_track(data, mut source)?
+    read_chapter_track(mut data, mut source)?
     for index in 0u64..source.movie.tracks.len() {
         if source.movie.tracks[index].packets.is_empty() {
             continue

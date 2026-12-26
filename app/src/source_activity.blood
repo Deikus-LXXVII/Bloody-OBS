@@ -1,0 +1,214 @@
+namespace bobs.app;
+
+struct SourceActivity {
+    rev: Option<u64> = .None
+    settled_rev: u64 = 0u64
+    switch_serial: u64 = 0u64
+    switch_rev: Option<u64> = .None
+    cached_pending: bool = false
+    shown: ActiveSources = ActiveSources {}
+}
+
+priv struct ActiveSources {
+    program: Set<u32> = Set.new<u32>()
+    all: Set<u32> = Set.new<u32>()
+}
+
+priv fn SourceActivity.follow(mut activity: SourceActivity, doc: bobs.doc.Document) {
+    let pending = activity.outgoing_pending(doc)
+    if activity.rev != .Some(doc.rev) || activity.cached_pending != pending {
+        activity.shown = active_sources(doc, pending)
+        activity.rev = .Some(doc.rev)
+        activity.cached_pending = pending
+    }
+}
+
+priv fn switch_pending(doc: bobs.doc.Document, settled_rev: u64, switch_serial: u64, switch_rev: Option<u64>) -> bool {
+    if !animates(doc.program_switch) || doc.program_switch.from == doc.program_scene {
+        return false
+    }
+    if switch_serial != doc.program_switch.serial {
+        return true
+    }
+    match switch_rev {
+        .Some(target_rev) => settled_rev < target_rev
+        .None => true
+    }
+}
+
+fn SourceActivity.outgoing_pending(activity: SourceActivity, doc: bobs.doc.Document) -> bool {
+    switch_pending(doc, activity.settled_rev, activity.switch_serial, activity.switch_rev)
+}
+
+fn SourceActivity.track_switch(mut activity: SourceActivity, doc: bobs.doc.Document) {
+    if activity.switch_serial != doc.program_switch.serial {
+        activity.switch_serial = doc.program_switch.serial
+        activity.switch_rev = .None
+        activity.rev = .None
+    }
+}
+
+fn SourceActivity.mark_switch_published(mut activity: SourceActivity, serial: u64, snapshot_rev: u64) {
+    if activity.switch_serial != serial {
+        activity.switch_serial = serial
+        activity.switch_rev = .Some(snapshot_rev)
+        activity.rev = .None
+    } else if activity.switch_rev.is_none() {
+        activity.switch_rev = .Some(snapshot_rev)
+        activity.rev = .None
+    }
+}
+
+fn SourceActivity.set_settled_rev(mut activity: SourceActivity, settled_rev: u64) -> bool {
+    if settled_rev <= activity.settled_rev {
+        return false
+    }
+    activity.settled_rev = settled_rev
+    activity.rev = .None
+    true
+}
+
+fn SourceActivity.is_active(mut activity: SourceActivity, doc: bobs.doc.Document, source: bobs.base.SourceId) -> bool {
+    activity.follow(doc)
+    activity.shown.all.contains(source.raw)
+}
+
+fn SourceActivity.program_shows(mut activity: SourceActivity, doc: bobs.doc.Document, source: bobs.base.SourceId) -> bool {
+    activity.follow(doc)
+    activity.shown.program.contains(source.raw)
+}
+
+priv fn is_audio_only_kind(kind: bobs.doc.SourceKind) -> bool {
+    match kind {
+        .AudioInput { .. } | .AudioOutput { .. } | .AppAudio { .. } => true
+        _ => false
+    }
+}
+
+priv fn active_sources(doc: bobs.doc.Document, keep_outgoing: bool) -> ActiveSources {
+    let walk = SceneWalk.of(doc)
+    let program_roots: Vec<bobs.base.SceneId> = [doc.program_scene]
+    if keep_outgoing {
+        program_roots.push(doc.program_switch.from)
+    }
+    let program = walk.shown_from(doc, move program_roots)
+    let all = program.clone()
+    if doc.preview_scene is .Some(preview) && preview != doc.program_scene {
+        all.append(walk.shown_from(doc, [preview]))
+    }
+    for source in doc.sources {
+        if is_audio_only_kind(source.kind) {
+            let _ = all.insert(source.id.raw)
+        }
+    }
+    ActiveSources { program, all }
+}
+
+fn sources_in_view(doc: bobs.doc.Document, view: bobs.compose.ProjectorView) -> Set<u32> {
+    match view {
+        .Program => sources_shown_from(doc, [doc.program_scene])
+        .Preview => sources_shown_from(doc, [doc.preview_scene ?? doc.program_scene])
+        .Scene { scene } => sources_shown_from(doc, [scene])
+        .Source { source } => {
+            let shown: Set<u32> = if shown_scene(doc, source) is .Some(inner) { sources_shown_from(doc, [inner]) } else { [] }
+            let _ = shown.insert(source.raw)
+            shown
+        }
+    }
+}
+
+priv fn sources_shown_from(doc: bobs.doc.Document, move roots: Vec<bobs.base.SceneId>) -> Set<u32> {
+    let walk = SceneWalk.of(doc)
+    walk.shown_from(doc, move roots)
+}
+
+priv struct SceneWalk {
+    source_places: Map<u32, u64>
+    scene_items: Map<u32, Vec<u64>>
+    visibility: ItemVisibility
+}
+
+priv fn SceneWalk.of(doc: bobs.doc.Document) -> SceneWalk {
+    let source_places: Map<u32, u64> = Map.with_capacity(doc.sources.len())
+    for index in 0u64..doc.sources.len() {
+        let _ = source_places.ensure(doc.sources[index].id.raw, index)
+    }
+    let scene_items: Map<u32, Vec<u64>> = Map.with_capacity(doc.scenes.len())
+    for index in 0u64..doc.items.len() {
+        scene_items.push_entry(doc.items[index].scene.raw, index)
+    }
+    SceneWalk { source_places, scene_items, visibility: ItemVisibility.of(doc) }
+}
+
+priv fn SceneWalk.shown_from(mut walk: SceneWalk, doc: bobs.doc.Document, move level: Vec<bobs.base.SceneId>) -> Set<u32> {
+    let shown: Set<u32> = []
+    let reached: Set<u32> = []
+    for _ in 0u32..=bobs.compose.MAX_NEST_DEPTH {
+        let deeper: Vec<bobs.base.SceneId> = []
+        for scene in level {
+            if !reached.insert(scene.raw) {
+                continue
+            }
+            let .Some(members) = walk.scene_items.get_view(scene.raw) else {
+                continue
+            }
+            for member in 0u64..members.len() {
+                let index = members[member]
+                let source = doc.items[index].source.raw
+                if shown.contains(source) || !walk.visibility.shows(doc, index) {
+                    continue
+                }
+                let _ = shown.insert(source)
+                if walk.source_places.get_view(source) is .Some(place) && doc.sources[place].kind is .Nested { scene: inner } {
+                    deeper.push(inner)
+                }
+            }
+        }
+        level = move deeper
+    }
+    shown
+}
+
+@derive(Copy, Eq)
+priv enum ItemVerdict {
+    Unknown
+    Shown
+    Hidden
+}
+
+priv struct ItemVisibility {
+    places: Map<u32, u64>
+    verdicts: Vec<ItemVerdict>
+    trail: Vec<u64> = []
+}
+
+priv fn ItemVisibility.of(doc: bobs.doc.Document) -> ItemVisibility {
+    let places: Map<u32, u64> = Map.with_capacity(doc.items.len())
+    for index in 0u64..doc.items.len() {
+        let _ = places.ensure(doc.items[index].id.raw, index)
+    }
+    ItemVisibility { places, verdicts: Vec.filled(doc.items.len(), ItemVerdict.Unknown) }
+}
+
+priv fn ItemVisibility.shows(mut visibility: ItemVisibility, doc: bobs.doc.Document, index: u64) -> bool {
+    visibility.trail.clear()
+    let verdict = ItemVerdict.Shown
+    let cursor: Option<bobs.base.ItemId> = .Some(doc.items[index].id)
+    while cursor is .Some(item) && visibility.places.lookup(item.raw) is .Some(place) {
+        if visibility.verdicts[place] != .Unknown {
+            verdict = visibility.verdicts[place]
+            break
+        }
+        verdict = if doc.items[place].visible { ItemVerdict.Shown } else { ItemVerdict.Hidden }
+        visibility.verdicts[place] = verdict
+        visibility.trail.push(place)
+        if verdict == .Hidden {
+            break
+        }
+        cursor = doc.items[place].parent_group
+    }
+    for place in visibility.trail {
+        visibility.verdicts[place] = verdict
+    }
+    verdict == .Shown
+}
