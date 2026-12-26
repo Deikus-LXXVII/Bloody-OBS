@@ -40,6 +40,8 @@ priv const OUTPUT_PENDING_WAIT_MS: u64 = 16u64
 priv const OUTPUT_REFRESH_MS: u64 = 250u64
 priv const CONTROL_WAIT_MS: u64 = 16u64
 priv const EVENT_WAIT_MS: u64 = 33u64
+priv const HELD_PUBLISH_WAIT_MS: u64 = 2u64
+priv const EDITED_HOLD_NS: u64 = 250_000_000u64
 priv const METER_WAIT_MS: u64 = 50u64
 const TARGET_RECHECK_NS: u64 = 2_000_000_000u64
 priv const WEBSOCKET_TRAFFIC_NS: u64 = 250_000_000u64
@@ -1198,6 +1200,15 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
     change
 }
 
+priv fn SourceSet.is_starting(set: SourceSet) -> bool needs { bobs.port.Sources } {
+    for live in set.open {
+        if live.active && live.handle.raw != 0u64 && bobs.port.Sources.is_starting(live.handle) {
+            return true
+        }
+    }
+    false
+}
+
 pub fn SourceSet.close_all(mut set: SourceSet) needs { bobs.port.Sources } {
     for live in set.open {
         if live.handle.raw != 0u64 {
@@ -1931,6 +1942,13 @@ pub struct Stage {
     targets_published: bool
     rebind_due: bool
     shot_view: Option<bobs.compose.ProjectorView> = .None
+    held: Option<HeldPublish> = .None
+}
+
+@derive(Copy)
+priv struct HeldPublish {
+    rev: u64
+    since_ns: u64
 }
 
 priv fn create_canvas(width: u32, height: u32) -> u64 needs { bobs.port.Gfx } fails { bobs.port.HostError } {
@@ -2059,6 +2077,18 @@ fn Stage.release_all(mut stage: Stage) needs { bobs.port.Gfx, bobs.port.Sources 
     stage.targets.filter_scratch_b = 0u64
 }
 
+priv fn Stage.holds_publish(mut stage: Stage, rev: u64) -> bool needs { bobs.port.Clock, bobs.port.Sources } {
+    if !stage.sources.is_starting() {
+        stage.held = .None
+        return false
+    }
+    let now_ns = bobs.port.Clock.now_ns()
+    let held = stage.held ?? HeldPublish { rev, since_ns: now_ns }
+    let holds = held.rev == rev || now_ns < held.since_ns + EDITED_HOLD_NS
+    stage.held = if holds { .Some(held) } else { .None }
+    holds
+}
+
 fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, seen_rev: u64, os: bobs.base.Os, servo_installed: bool) -> bool needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx } {
     let redraw = false
     if state.doc.rev != stage.published_rev || stage.rebind_due {
@@ -2070,7 +2100,7 @@ fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.
         }
         stage.stale = true
     }
-    if stage.stale {
+    if stage.stale && !stage.holds_publish(state.doc.rev) {
         let fitted = try {
             stage.fit_targets(state.doc)?
             true
@@ -2272,7 +2302,7 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         if redraw {
             runner.invalidate(ui.app.MAIN)
         }
-        if stage.stale && !stage.unfit {
+        if stage.stale && !stage.unfit && stage.held.is_none() {
             runner.wake_now()
         }
         if std.mem.replace(mut desktop.websocket_ready, false) || control.had_traffic() {
@@ -2293,7 +2323,7 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             follows_targets: stage.sources.awaits_targets(desktop.shell.doc) || follows_audio_apps(desktop.shell.doc)
             websocket: control.websocket_activity(now_ns < traffic_until_ns)
         }
-        let wait_ms = window_wait_ms(os, activity, now_ns)
+        let wait_ms = if stage.held.is_some() { HELD_PUBLISH_WAIT_MS } else { window_wait_ms(os, activity, now_ns) }
         runner.set_idle_wait_ms(std.num.min(wait_ms, size_watch_ms(mut stage.sources, desk, now_ns) ?? wait_ms))
     }
     if stage.preview is .Some(preview) {
