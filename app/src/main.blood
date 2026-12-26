@@ -1873,8 +1873,8 @@ struct TransitionWatch {
     retries: u32 = 0u32
 }
 
-fn TransitionWatch.wait_ms(mut watch: TransitionWatch, doc: bobs.doc.Document, settled_serial: u64, renderer_exited: bool, now_ns: u64) -> Option<u64> {
-    if renderer_exited || !outgoing_pending(doc, settled_serial) {
+fn TransitionWatch.wait_ms(mut watch: TransitionWatch, doc: bobs.doc.Document, source_activity: SourceActivity, renderer_exited: bool, now_ns: u64) -> Option<u64> {
+    if renderer_exited || !source_activity.outgoing_pending(doc) {
         watch = TransitionWatch {}
         return .None
     }
@@ -1892,6 +1892,19 @@ fn TransitionWatch.wait_ms(mut watch: TransitionWatch, doc: bobs.doc.Document, s
     let shift = std.num.min(watch.retries, 6u32)
     watch.retries = std.num.min(watch.retries + 1u32, 6u32)
     .Some(std.num.min(TRANSITION_RETRY_BASE_MS << shift, TRANSITION_RETRY_MAX_MS))
+}
+
+fn needs_transition_wake(doc: bobs.doc.Document, source_activity: SourceActivity, web_settled_rev: u64, live_settled_rev: u64) -> bool {
+    let pending_now = source_activity.outgoing_pending(doc)
+    let web_pending = switch_pending(doc, web_settled_rev, source_activity.switch_serial, source_activity.switch_rev)
+    (pending_now && live_settled_rev != source_activity.settled_rev) || (web_pending && !pending_now)
+}
+
+fn idle_wait_budget_ms(os: bobs.base.Os, activity: WindowActivity, mut set: SourceSet, desk: Shared<CaptureDesk>, doc: bobs.doc.Document, mut watch: TransitionWatch, renderer_exited: bool, now_ns: u64) -> u64 {
+    let wait_ms = window_wait_ms(os, activity, now_ns)
+    let size_ms = size_watch_ms(mut set, desk, now_ns) ?? wait_ms
+    let transition_ms = watch.wait_ms(doc, set.activity, renderer_exited, now_ns) ?? wait_ms
+    std.num.min(wait_ms, std.num.min(size_ms, transition_ms))
 }
 
 @derive(Copy)
@@ -2044,16 +2057,17 @@ fn Stage.release_all(mut stage: Stage) needs { bobs.port.Gfx, bobs.port.Sources 
     stage.targets.filter_scratch_b = 0u64
 }
 
-priv fn Stage.sync_transition_settled(mut stage: Stage, doc: bobs.doc.Document, settled_serial: u64) {
-    let was_pending = outgoing_pending(doc, stage.sources.activity.settled_serial)
-    let _ = stage.sources.activity.set_settled(settled_serial)
-    if was_pending && !outgoing_pending(doc, settled_serial) {
+priv fn Stage.sync_transition_settled(mut stage: Stage, doc: bobs.doc.Document, settled_rev: u64) {
+    stage.sources.activity.track_switch(doc)
+    let was_pending = stage.sources.activity.outgoing_pending(doc)
+    let _ = stage.sources.activity.set_settled_rev(settled_rev)
+    if was_pending && !stage.sources.activity.outgoing_pending(doc) {
         stage.rebind_due = true
     }
 }
 
 fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, seen_rev: u64, os: bobs.base.Os, servo_installed: bool) -> bool needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx } {
-    stage.sync_transition_settled(state.doc, control_loop.settled_serial.load(.Acquire))
+    stage.sync_transition_settled(state.doc, control_loop.settled_rev.load(.Acquire))
     let redraw = false
     let doc_changed = state.doc.rev != stage.published_doc_rev
     if doc_changed || stage.rebind_due {
@@ -2063,9 +2077,7 @@ fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.
             state.status_notice = "A source could not be opened"
             redraw = true
         }
-        if doc_changed || change.changed {
-            stage.stale = true
-        }
+        stage.stale = true
     }
     if stage.stale {
         let fitted = try {
@@ -2085,6 +2097,7 @@ fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.
             let snapshot_rev = if state.doc.rev > floor { state.doc.rev } else { floor + 1u64 }
             state.size_preview_target(mut stage.targets)
             if control_loop.publish_at(link, state.doc, stage.bindings, stage.targets, snapshot_rev) {
+                stage.sources.activity.mark_switch_published(state.doc.program_switch.serial, snapshot_rev)
                 stage.published_rev = snapshot_rev
                 stage.published_doc_rev = state.doc.rev
                 stage.targets_published = true
@@ -2205,8 +2218,8 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         for slide in control.take_slide_updates() {
             let _ = stage.sources.update_image_path(slide.source, slide.path)
         }
-        stage.sync_transition_settled(desktop.shell.doc, control_loop.settled_serial.load(.Acquire))
-        let web_settled = stage.sources.activity.settled_serial
+        stage.sync_transition_settled(desktop.shell.doc, control_loop.settled_rev.load(.Acquire))
+        let web_settled_rev = stage.sources.activity.settled_rev
         if events.tick(mut desktop, mut stage, flags, now_ns) {
             redraw = true
         }
@@ -2292,15 +2305,10 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             follows_targets: stage.sources.awaits_targets(desktop.shell.doc) || follows_audio_apps(desktop.shell.doc)
             websocket: control.websocket_activity(now_ns < traffic_until_ns)
         }
-        let wait_ms = window_wait_ms(os, activity, now_ns)
-        let size_ms = size_watch_ms(mut stage.sources, desk, now_ns) ?? wait_ms
-        let settled_serial = stage.sources.activity.settled_serial
-        let transition_ms = transition_watch.wait_ms(desktop.shell.doc, settled_serial, control_loop.exited.load(.Acquire), now_ns) ?? wait_ms
-        let pending_now = outgoing_pending(desktop.shell.doc, settled_serial)
-        if (pending_now && control_loop.settled_serial.load(.Acquire) != settled_serial) || (outgoing_pending(desktop.shell.doc, web_settled) && !pending_now) {
+        if needs_transition_wake(desktop.shell.doc, stage.sources.activity, web_settled_rev, control_loop.settled_rev.load(.Acquire)) {
             runner.wake_now()
         }
-        runner.set_idle_wait_ms(std.num.min(wait_ms, std.num.min(size_ms, transition_ms)))
+        runner.set_idle_wait_ms(idle_wait_budget_ms(os, activity, mut stage.sources, desk, desktop.shell.doc, mut transition_watch, control_loop.exited.load(.Acquire), now_ns))
     }
     if stage.preview is .Some(preview) {
         bobs.port.Preview.close(preview)
