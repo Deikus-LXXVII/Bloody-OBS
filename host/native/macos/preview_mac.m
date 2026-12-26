@@ -22,6 +22,45 @@ static NSView *bh_mac_ui_metal_view(NSView *content) {
     return nil;
 }
 
+static void bh_mac_preview_sighted(BhMacPreview *preview, bool seen) {
+    uint32_t unseen = seen ? 0u : 1u;
+    if (atomic_exchange_explicit(&preview->unseen, unseen, memory_order_acq_rel) > unseen) {
+        bh_mac_announce_preview_return();
+    }
+}
+
+static void bh_mac_preview_look(BhMacPreview *preview) {
+    NSWindow *window = preview->window;
+    if (window != nil) {
+        bh_mac_preview_sighted(preview, (window.occlusionState & NSWindowOcclusionStateVisible) != 0u);
+    }
+}
+
+static void bh_mac_preview_follow_window(BhMacPreview *preview) {
+    __weak BhMacPreview *followed = preview;
+    preview->occlusionObserver = [NSNotificationCenter.defaultCenter
+        addObserverForName:NSWindowDidChangeOcclusionStateNotification
+                    object:preview->window
+                     queue:nil
+                usingBlock:^(__unused NSNotification *note) {
+                    BhMacPreview *current = followed;
+                    if (current != nil) {
+                        bh_mac_preview_look(current);
+                    }
+                }];
+    bh_mac_preview_look(preview);
+}
+
+static void bh_mac_preview_detach(BhMacPreview *preview) {
+    if (preview->occlusionObserver != nil) {
+        [NSNotificationCenter.defaultCenter removeObserver:preview->occlusionObserver];
+        preview->occlusionObserver = nil;
+    }
+    [preview->view removeFromSuperview];
+    preview->view = nil;
+    preview->window = nil;
+}
+
 static void bh_mac_place_preview(BhMacPreview *preview, const BhRect *rect) {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -70,6 +109,7 @@ uint64_t bh_preview_open(uint64_t ui_host, const BhRect *rect_px) {
                 NSView *ui_view = bh_mac_ui_metal_view(content);
                 [content addSubview:view positioned:ui_view != nil ? NSWindowBelow : NSWindowAbove relativeTo:ui_view];
                 preview->view = view;
+                bh_mac_preview_follow_window(preview);
             }
             atomic_store_explicit(&preview->visible, 1u, memory_order_release);
             bh_mac_place_preview(preview, &rect);
@@ -95,15 +135,26 @@ uint32_t bh_preview_place(uint64_t preview, const BhRect *rect_px, uint32_t visi
     }
 }
 
+uint32_t bh_preview_seen(uint64_t preview) {
+    @autoreleasepool {
+        BhMacPreview *found = bh_mac_lookup(preview, BhMacPreview.class);
+        if (found == nil || atomic_load_explicit(&found->unseen, memory_order_acquire) == 0u) {
+            return 1u;
+        }
+        bh_mac_on_main(^{
+            bh_mac_preview_look(found);
+        });
+        return atomic_load_explicit(&found->unseen, memory_order_acquire) != 0u ? 0u : 1u;
+    }
+}
+
 void bh_preview_close(uint64_t preview) {
     BhMacPreview *found = bh_mac_claim(preview, BhMacPreview.class);
     if (found == nil) {
         return;
     }
     bh_mac_on_main(^{
-        [found->view removeFromSuperview];
-        found->view = nil;
-        found->window = nil;
+        bh_mac_preview_detach(found);
     });
 }
 
@@ -114,9 +165,7 @@ void bh_mac_preview_close_all(void) {
     }
     bh_mac_on_main(^{
         for (BhMacPreview *preview in previews) {
-            [preview->view removeFromSuperview];
-            preview->view = nil;
-            preview->window = nil;
+            bh_mac_preview_detach(preview);
         }
     });
 }

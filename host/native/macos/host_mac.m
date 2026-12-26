@@ -42,6 +42,7 @@ static os_unfair_lock g_event_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock g_activity_lock = OS_UNFAIR_LOCK_INIT;
 static id g_activity;
 static uint32_t g_activity_users;
+static _Atomic uint32_t g_preview_returned;
 
 static void bh_mac_clock_set_demand(BhMacClock *clock, uint32_t consumers);
 
@@ -605,6 +606,7 @@ void bh_shutdown(void) {
         bh_mac_audio_close_all();
         bh_mac_encoders_close_all();
         bh_mac_preview_close_all();
+        atomic_store(&g_preview_returned, 0u);
         bh_mac_vcam_close_all();
         bh_mac_fx_close_all();
         bh_mac_gfx_release_scratch();
@@ -850,6 +852,9 @@ static bool bh_mac_clock_park(BhMacClock *clock) {
     if (atomic_load(&clock->demand) != 0u) {
         return false;
     }
+    if (atomic_load(&g_preview_returned) != 0u) {
+        return true;
+    }
     if (on_run_loop) {
         bh_mac_park_on_run_loop(clock->wake, bh_now_ns() + (uint64_t)(BH_MAC_PARKED_WAIT_SECONDS * 1e9));
     } else {
@@ -898,6 +903,23 @@ static void bh_mac_clock_set_demand(BhMacClock *clock, uint32_t consumers) {
     if (atomic_load(&clock->parksOnMain) != 0u) {
         dispatch_async(dispatch_get_main_queue(), ^{});
     }
+}
+
+void bh_mac_announce_preview_return(void) {
+    atomic_store(&g_preview_returned, 1u);
+    os_unfair_lock_lock(&g_registry_lock);
+    NSArray<BhMacClock *> *clocks = g_clocks.allValues;
+    os_unfair_lock_unlock(&g_registry_lock);
+    for (BhMacClock *clock in clocks) {
+        dispatch_semaphore_signal(clock->wake);
+        if (atomic_load(&clock->parksOnMain) != 0u) {
+            dispatch_async(dispatch_get_main_queue(), ^{});
+        }
+    }
+}
+
+uint32_t bh_gfx_take_preview_return(void) {
+    return atomic_exchange(&g_preview_returned, 0u);
 }
 
 uint32_t bh_clock_demand(uint64_t clock_handle, uint32_t consumers) {
