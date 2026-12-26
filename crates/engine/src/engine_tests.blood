@@ -11,6 +11,14 @@ layer bobs.port.Sources.Ticking: bobs.port.Sources needs { bobs.port.Sources } {
     ..
 }
 
+priv layer bobs.port.Sources.SmallStill: bobs.port.Sources needs { bobs.port.Sources } {
+    fn latch(mut frames: [bobs.hostabi.BhSourceFrame]) -> u64 {
+        frames[0] = bobs.hostabi.BhSourceFrame { source: 100u64, texture: 1100u64, pts_ns: 1u64, seq: 1u64, width: 320u32, height: 180u32, format: 0u32, color: 0u32, flags: 0u32, rotation: 0u32 }
+        1u64
+    }
+    ..
+}
+
 layer bobs.port.Gfx.FailFirst: bobs.port.Gfx needs { bobs.port.Gfx } {
     let attempts: Atomic<u64> = Atomic.new(0u64)
 
@@ -21,6 +29,94 @@ layer bobs.port.Gfx.FailFirst: bobs.port.Gfx needs { bobs.port.Gfx } {
         bobs.port.Gfx.submit(head, passes, items, uniforms)?
     }
     ..
+}
+
+priv layer bobs.port.Gfx.FailEvery: bobs.port.Gfx needs { bobs.port.Gfx } {
+    fn submit(head: bobs.hostabi.BhFramePlanHead, passes: [bobs.hostabi.BhTargetPass], items: [bobs.hostabi.BhDrawItem], uniforms: [u8]) -> bobs.port.Fence fails { bobs.port.HostError } {
+        fail bobs.port.HostError { code: 7u32 }
+    }
+    ..
+}
+
+priv layer bobs.port.Sources.Shrinking: bobs.port.Sources needs { bobs.port.Sources } {
+    let sequence: Atomic<u64> = Atomic.new(0u64)
+
+    fn latch(mut frames: [bobs.hostabi.BhSourceFrame]) -> u64 {
+        let seq = sequence.fetch_add(1u64, .Relaxed) + 1u64
+        frames[0] = bobs.hostabi.BhSourceFrame { source: 100u64, texture: 1100u64, pts_ns: seq, seq, width: 640u32 - seq.to_u32(), height: 360u32, format: 0u32, color: 0u32, flags: 0u32, rotation: 0u32 }
+        1u64
+    }
+    ..
+}
+
+priv shareable service FilterTextureLedger {
+    fn live() -> u64;
+    fn created() -> u64;
+    fn unresolved() -> u64;
+    fn allow(count: u64);
+}
+
+priv layer bobs.port.Gfx.FilterLedger: bobs.port.Gfx, FilterTextureLedger needs { bobs.port.Gfx } {
+    let made: Atomic<u64> = Atomic.new(0u64)
+    let freed: Atomic<u64> = Atomic.new(0u64)
+    let allowed: Atomic<u64> = Atomic.new(1000u64)
+    let unsupplied: Atomic<u64> = Atomic.new(0u64)
+
+    fn create_target(desc: bobs.hostabi.BhTargetDesc) -> bobs.port.Handle fails { bobs.port.HostError } {
+        if made.load(.Relaxed) >= allowed.load(.Relaxed) {
+            fail bobs.port.HostError { code: 9u32 }
+        }
+        let texture = bobs.port.Gfx.create_target(desc)?
+        let _ = made.fetch_add(1u64, .Relaxed)
+        texture
+    }
+
+    fn release(object: bobs.port.Handle) {
+        let _ = freed.fetch_add(1u64, .Relaxed)
+        bobs.port.Gfx.release(object)
+    }
+
+    fn submit(head: bobs.hostabi.BhFramePlanHead, passes: [bobs.hostabi.BhTargetPass], items: [bobs.hostabi.BhDrawItem], uniforms: [u8]) -> bobs.port.Fence fails { bobs.port.HostError } {
+        for pass in passes {
+            if pass.target >= bobs.compose.PENDING_TEXTURE {
+                let _ = unsupplied.fetch_add(1u64, .Relaxed)
+            }
+        }
+        for item in items {
+            if item.texture >= bobs.compose.PENDING_TEXTURE {
+                let _ = unsupplied.fetch_add(1u64, .Relaxed)
+            }
+        }
+        bobs.port.Gfx.submit(head, passes, items, uniforms)?
+    }
+
+    fn live() -> u64 {
+        made.load(.Relaxed) - freed.load(.Relaxed)
+    }
+
+    fn created() -> u64 {
+        made.load(.Relaxed)
+    }
+
+    fn unresolved() -> u64 {
+        unsupplied.load(.Relaxed)
+    }
+
+    fn allow(count: u64) {
+        allowed.store(count, .Relaxed)
+    }
+
+    fn create_effect(desc: bobs.hostabi.BhEffectDesc, code: [u8]) -> bobs.port.Handle fails { bobs.port.HostError } {
+        bobs.port.Gfx.create_effect(desc, code)?
+    }
+
+    fn create_image(desc: bobs.hostabi.BhImageDesc, pixels: [u8]) -> bobs.port.Handle fails { bobs.port.HostError } {
+        bobs.port.Gfx.create_image(desc, pixels)?
+    }
+
+    fn stats() -> bobs.hostabi.BhGfxStats {
+        bobs.port.Gfx.stats()
+    }
 }
 
 priv struct Show {
@@ -357,6 +453,141 @@ test "a failed submit is redrawn on the next tick" {
         assert render_tick(current, mut renderer, tick_at(1u64))? == bobs.compose.PlanOutcome.Render
         assert render_tick(current, mut renderer, tick_at(2u64))? == bobs.compose.PlanOutcome.SkipUnchanged
         assert bobs.port.GfxTape.submits() == 1u64
+    }
+}
+
+priv fn filtered_show() -> Show fails { bobs.doc.Rejected } {
+    let show = show()?
+    let screen = show.bindings[0u64].source
+    let _ = show.doc.apply(bobs.doc.Cmd.AddFilter { source: screen, effect: "chroma_key" })?
+    let _ = show.doc.apply(bobs.doc.Cmd.AddFilter { source: screen, effect: "color_correction" })?
+    let _ = show.doc.apply(bobs.doc.Cmd.AddFilter { source: screen, effect: "sharpen" })?
+    show
+}
+
+test "filter textures are created once, reused by warm ticks and released after the filtered scene is left" {
+    provide { bobs.port.Sources.Sim, bobs.port.Sources.Ticking, bobs.port.Gfx.Sim, bobs.port.Gfx.FilterLedger } {
+        let show = filtered_show()?
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let renderer = Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        assert publish(link, show)
+        assert latest_snapshot(link, mut current)
+        assert warm_ticks(current, mut renderer, 0u64, 2u64)? == 2u64
+        let created = FilterTextureLedger.created()
+        assert created == 2u64 && FilterTextureLedger.live() == created
+        let before = std.perf.heap_allocs()
+        assert warm_ticks(current, mut renderer, 2u64, 200u64)? == 200u64
+        assert std.perf.heap_allocs() - before == 0u64
+        assert FilterTextureLedger.created() == created && FilterTextureLedger.unresolved() == 0u64
+
+        let _ = show.doc.apply(bobs.doc.Cmd.SetProgram { scene: show.other, kind: bobs.doc.TransitionKind.Cut, dur_ns: 0u64 })?
+        assert publish(link, show)
+        assert latest_snapshot(link, mut current)
+        let grace = bobs.compose.FILTER_TEXTURE_GRACE_TICKS.to_u64()
+        let _ = warm_ticks(current, mut renderer, 202u64, grace - 1u64)?
+        assert FilterTextureLedger.live() == created
+        let _ = warm_ticks(current, mut renderer, 201u64 + grace, 1u64)?
+        assert FilterTextureLedger.live() == 0u64 && FilterTextureLedger.created() == created
+    }
+}
+
+test "a held filter result is painted again after the submit that painted it fails" {
+    provide { bobs.port.Sources.Sim, bobs.port.Sources.SmallStill, bobs.port.Gfx.Sim, bobs.port.Gfx.FailFirst } {
+        let show = filtered_show()?
+        show.targets.preview = 0u64
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let renderer = Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        assert publish(link, show)
+        assert latest_snapshot(link, mut current)
+        assert (try render_tick(current, mut renderer, tick_at(0u64))).is_err()
+        assert render_tick(current, mut renderer, tick_at(1u64))? == bobs.compose.PlanOutcome.Render
+        assert renderer.plan.head.pass_count == 4u32
+        renderer.planner.damage.invalidate()
+        assert render_tick(current, mut renderer, tick_at(2u64))? == bobs.compose.PlanOutcome.Render
+        assert renderer.plan.head.pass_count == 1u32
+    }
+}
+
+test "a long run of failed submits keeps a bounded number of filter textures" {
+    provide { bobs.port.Sources.Sim, bobs.port.Sources.Shrinking, bobs.port.Gfx.Sim, bobs.port.Gfx.FilterLedger, bobs.port.Gfx.FailEvery } {
+        let show = filtered_show()?
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let renderer = Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        assert publish(link, show)
+        assert latest_snapshot(link, mut current)
+        for tick in 0u64..200u64 {
+            assert (try render_tick(current, mut renderer, tick_at(tick))).is_err()
+            assert FilterTextureLedger.live() <= 4u64
+        }
+        assert FilterTextureLedger.created() > 200u64
+    }
+}
+
+test "a refused filter result draws the first filter inline until the texture arrives" {
+    provide { bobs.port.Sources.Sim, bobs.port.Sources.SmallStill, bobs.port.Gfx.Sim, bobs.port.Gfx.FilterLedger } {
+        let show = filtered_show()?
+        show.targets.preview = 0u64
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let renderer = Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        assert publish(link, show)
+        assert latest_snapshot(link, mut current)
+        for allowed in 0u64..2u64 {
+            FilterTextureLedger.allow(allowed)
+            assert warm_ticks(current, mut renderer, allowed, 1u64)? == 1u64
+            assert renderer.plan.head.pass_count == 1u32 && renderer.plan.items[0u64].texture == 1100u64
+        }
+        FilterTextureLedger.allow(2u64)
+        assert warm_ticks(current, mut renderer, 2u64, 2u64)? == 1u64
+        assert renderer.plan.head.pass_count == 4u32 && FilterTextureLedger.unresolved() == 0u64
+        assert warm_ticks(current, mut renderer, 4u64, 60u64)? == 0u64
+        assert FilterTextureLedger.live() == 1u64
+    }
+}
+
+test "stopping the renderer releases every filter texture" {
+    provide { bobs.port.Sources.Sim, bobs.port.Sources.Ticking, bobs.port.Gfx.Sim, bobs.port.Gfx.FilterLedger } {
+        let show = filtered_show()?
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let renderer = Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        assert publish(link, show)
+        assert latest_snapshot(link, mut current)
+        assert warm_ticks(current, mut renderer, 0u64, 1u64)? == 1u64
+        assert FilterTextureLedger.live() == 2u64
+        renderer.release_filter_textures()
+        assert FilterTextureLedger.live() == 0u64
+        assert warm_ticks(current, mut renderer, 1u64, 1u64)? == 1u64
+        assert FilterTextureLedger.live() == 2u64 && FilterTextureLedger.unresolved() == 0u64
+    }
+}
+
+test "a refused filter texture draws the first filter inline and is retried on the next tick" {
+    provide { bobs.port.Sources.Sim, bobs.port.Sources.Ticking, bobs.port.Gfx.Sim, bobs.port.Gfx.FilterLedger } {
+        let show = filtered_show()?
+        show.targets.preview = 0u64
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let renderer = Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        assert publish(link, show)
+        assert latest_snapshot(link, mut current)
+        FilterTextureLedger.allow(1u64)
+        assert warm_ticks(current, mut renderer, 0u64, 1u64)? == 1u64
+        assert renderer.plan.head.pass_count == 1u32
+        assert renderer.plan.items[0u64].effect == bobs.compose.effect_code("chroma_key") && renderer.plan.items[0u64].texture == 1100u64
+        FilterTextureLedger.allow(2u64)
+        assert warm_ticks(current, mut renderer, 1u64, 1u64)? == 1u64
+        assert renderer.plan.head.pass_count == 3u32
+        assert FilterTextureLedger.live() == 2u64 && FilterTextureLedger.unresolved() == 0u64
     }
 }
 
