@@ -20,10 +20,13 @@ priv fn reference_scene_activates(doc: bobs.doc.Document, scene: bobs.base.Scene
     false
 }
 
-priv fn reference_is_active(doc: bobs.doc.Document, source: bobs.base.SourceId) -> bool {
+priv fn reference_is_active(doc: bobs.doc.Document, source: bobs.base.SourceId, settled_serial: u64) -> bool {
     for known in doc.sources {
-        if known.id == source && is_audio_only_kind(known.kind) {
-            return true
+        if known.id == source {
+            match known.kind {
+                .AudioInput { .. } | .AudioOutput { .. } | .AppAudio { .. } => return true
+                .Display { .. } | .Window { .. } | .AppCapture { .. } | .Camera { .. } | .Image { .. } | .Color { .. } | .Text { .. } | .Media { .. } | .Browser { .. } | .Nested { .. } | .Group => {}
+            }
         }
     }
     if reference_scene_activates(doc, doc.program_scene, source, bobs.compose.MAX_NEST_DEPTH) {
@@ -32,7 +35,8 @@ priv fn reference_is_active(doc: bobs.doc.Document, source: bobs.base.SourceId) 
     if doc.preview_scene is .Some(preview) && reference_scene_activates(doc, preview, source, bobs.compose.MAX_NEST_DEPTH) {
         return true
     }
-    animates(doc.program_switch) && doc.program_switch.from != doc.program_scene && reference_scene_activates(doc, doc.program_switch.from, source, bobs.compose.MAX_NEST_DEPTH)
+    let switch_animates = doc.program_switch.kind != bobs.doc.TransitionKind.Cut && doc.program_switch.dur_ns > 0u64
+    switch_animates && doc.program_switch.from != doc.program_scene && doc.program_switch.serial != settled_serial && reference_scene_activates(doc, doc.program_switch.from, source, bobs.compose.MAX_NEST_DEPTH)
 }
 
 priv fn reference_view_shows(doc: bobs.doc.Document, view: bobs.compose.ProjectorView, source: bobs.base.SourceId) -> bool {
@@ -63,7 +67,7 @@ priv struct Agreement {
 
 priv fn Agreement.compare(mut agreement: Agreement, mut activity: SourceActivity, doc: bobs.doc.Document) needs { std.r#test.Asserts } {
     for source in doc.sources {
-        let expected = reference_is_active(doc, source.id)
+        let expected = reference_is_active(doc, source.id, activity.settled_serial)
         assert activity.is_active(doc, source.id) == expected
         agreement.compared += 1u64
         if !expected {
@@ -71,7 +75,7 @@ priv fn Agreement.compare(mut agreement: Agreement, mut activity: SourceActivity
         }
     }
     let absent = bobs.base.SourceId { raw: ABSENT_SOURCE }
-    assert activity.is_active(doc, absent) == reference_is_active(doc, absent)
+    assert activity.is_active(doc, absent) == reference_is_active(doc, absent, activity.settled_serial)
 }
 
 priv fn compare_view(doc: bobs.doc.Document, view: bobs.compose.ProjectorView) needs { std.r#test.Asserts } {
@@ -122,6 +126,9 @@ priv fn shuffled_document(mut random: std.rand.Rng) -> bobs.doc.Document fails {
         let id = if random.next() % 16u64 == 0u64 { doc.sources[index].id } else { bobs.base.SourceId { raw: 700u32 + index.to_u32() } }
         doc.sources.push(bobs.doc.Source { id, name: "Nested $index", kind: .Nested { scene } })
     }
+    doc.sources.push(bobs.doc.Source { id: bobs.base.SourceId { raw: 750u32 }, name: "Mic", kind: .AudioInput { device: "mic" } })
+    doc.sources.push(bobs.doc.Source { id: bobs.base.SourceId { raw: 751u32 }, name: "Desktop", kind: .AudioOutput { device: "speakers" } })
+    doc.sources.push(bobs.doc.Source { id: bobs.base.SourceId { raw: 752u32 }, name: "AppAudio", kind: .AppAudio { app: "1234" } })
     let count = 1u64 + random.next() % 12u64
     for index in 0u64..count {
         let parent: Option<bobs.base.ItemId> = if random.next() % 3u64 == 0u64 { .Some(bobs.base.ItemId { raw: 800u32 + (random.next() % (count + 1u64)).to_u32() }) } else { .None }
@@ -143,13 +150,15 @@ test "one walk finds the same active sources as asking for each source, also in 
     let agreement = Agreement { compared: 0u64, idle: 0u64 }
     for _ in 0u64..150u64 {
         let doc = shuffled_document(mut random)?
-        agreement.compare(mut SourceActivity {}, doc)
+        let activity = SourceActivity {}
+        let _ = activity.set_settled(picked(mut random, [0u64, 1u64, 2u64]))
+        agreement.compare(mut activity, doc)
         compare_view(doc, .Program)
         compare_view(doc, .Preview)
         compare_view(doc, .Scene { scene: picked_scene(mut random, doc) })
         compare_view(doc, .Source { source: picked_source(mut random, doc) })
     }
-    assert agreement.compared == 1650u64 && agreement.idle > 100u64 && agreement.idle < 1550u64
+    assert agreement.compared == 2100u64 && agreement.idle > 100u64 && agreement.idle < 1600u64
 }
 
 priv fn random_command(mut random: std.rand.Rng, doc: bobs.doc.Document) -> bobs.doc.Cmd {
@@ -191,11 +200,22 @@ test "remembered activity follows every edit, rejected edit, undo and transition
             let group = bobs.base.ItemId { raw: doc.last_created }
             let _ = doc.apply(.SetItemGroup { item: doc.items[index].id, group: .Some(group) })?
         }
+        let _ = doc.apply(.AddSource { name: "Mic", kind: .AudioInput { device: "mic" } })?
+        let _ = doc.apply(.AddSource { name: "Desktop", kind: .AudioOutput { device: "speakers" } })?
+        let _ = doc.apply(.AddSource { name: "AppAudio", kind: .AppAudio { app: "1234" } })?
         let activity = SourceActivity {}
         agreement.compare(mut activity, doc)
         for _ in 0u64..60u64 {
             if (try doc.apply(random_command(mut random, doc))).is_err() {
                 rejected += 1u64
+            }
+            if random.next() % 3u64 == 0u64 {
+                let target_serial = match random.next() % 3u64 {
+                    0u64 => doc.program_switch.serial
+                    1u64 => std.u64.saturating_sub(doc.program_switch.serial, 1u64)
+                    _ => 0u64
+                }
+                let _ = activity.set_settled(target_serial)
             }
             agreement.compare(mut activity, doc)
         }
@@ -632,5 +652,215 @@ test "removing the last scene item over obs-websocket deactivates the source" {
         assert !set.activity.is_active(bench.desktop.shell.doc, clip) && !live_entry_active(set, clip)
         assert ActivityLog.deactivations() == 1u64 && ActivityLog.activations() == 0u64
         set.close_all()
+    }
+}
+
+priv fn refresh_with_settled(mut stage: Stage, mut shell: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, mut current: bobs.compose.SceneSnapshot, settled_serial: u64) needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx } {
+    let _ = bobs.engine.latest_snapshot(link, mut current)
+    control_loop.settled_serial.store(settled_serial, .Release)
+    let _ = stage.refresh(mut shell, link, control_loop, control_loop.seen_rev.load(.Acquire), .MacOs, false)
+    let _ = bobs.engine.latest_snapshot(link, mut current)
+}
+
+test "after the renderer reports the end, outgoing sources get set_active(false) once and the document stays unchanged" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ActivityTap, bobs.port.Web.Sim, bobs.port.Gfx.Sim } {
+        let shell = bobs.shell.ShellState.new()
+        let first = shell.doc.program_scene
+        let _ = shell.doc.apply(.AddScene { name: "Second" })?
+        let second = bobs.base.SceneId { raw: shell.doc.last_created }
+        let old_clip = place_source(mut shell.doc, first, "OldClip", media_kind("/old.mp4", true, false))?
+        let new_clip = place_source(mut shell.doc, second, "NewClip", media_kind("/new.mp4", false, false))?
+        let stage = Stage.open(shell.doc)?
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let control_loop = bobs.engine.LoopControl.new()
+        refresh_with_settled(mut stage, mut shell, link, control_loop, mut current, shell.doc.program_switch.serial)
+        assert live_entry_active(stage.sources, old_clip) && !live_entry_active(stage.sources, new_clip)
+        let settled_before = shell.doc.program_switch.serial
+        ActivityLog.reset_counts()
+        let _ = shell.doc.apply(.SetProgram { scene: second, kind: .Fade, dur_ns: 300_000_000u64 })?
+        let fade_serial = shell.doc.program_switch.serial
+        let rev_after_switch = shell.doc.rev
+        let undo_after_switch = shell.doc.undo_stack.len()
+        let json_after_switch = shell.doc.to_json()
+        refresh_with_settled(mut stage, mut shell, link, control_loop, mut current, settled_before)
+        assert live_entry_active(stage.sources, old_clip) && live_entry_active(stage.sources, new_clip)
+        assert ActivityLog.deactivations() == 0u64
+        refresh_with_settled(mut stage, mut shell, link, control_loop, mut current, settled_before)
+        assert live_entry_active(stage.sources, old_clip) && ActivityLog.deactivations() == 0u64
+        let published_before_end = stage.published_rev
+        refresh_with_settled(mut stage, mut shell, link, control_loop, mut current, fade_serial)
+        assert !stage.sources.activity.is_active(shell.doc, old_clip) && !live_entry_active(stage.sources, old_clip)
+        assert stage.sources.activity.is_active(shell.doc, new_clip) && live_entry_active(stage.sources, new_clip)
+        assert ActivityLog.deactivations() == 1u64 && ActivityLog.resets() == 0u64
+        assert stage.published_rev == published_before_end
+        assert shell.doc.rev == rev_after_switch
+        assert shell.doc.undo_stack.len() == undo_after_switch
+        assert shell.doc.to_json() == json_after_switch
+        refresh_with_settled(mut stage, mut shell, link, control_loop, mut current, fade_serial)
+        assert ActivityLog.deactivations() == 1u64
+        stage.release_all()
+    }
+}
+
+test "a fade handles mid-transition switches, switch-backs, durations, shared sources, nested scenes, and studio preview" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ActivityTap, bobs.port.Web.Sim, bobs.port.Gfx.Sim } {
+        let doc = bobs.doc.Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+        let first = doc.program_scene
+        let _ = doc.apply(.AddScene { name: "Second" })?
+        let second = bobs.base.SceneId { raw: doc.last_created }
+        let _ = doc.apply(.AddScene { name: "Third" })?
+        let third = bobs.base.SceneId { raw: doc.last_created }
+        let _ = doc.apply(.AddScene { name: "Inner" })?
+        let inner = bobs.base.SceneId { raw: doc.last_created }
+        let first_clip = place_source(mut doc, first, "FirstClip", media_kind("/1.mp4", true, false))?
+        let second_clip = place_source(mut doc, second, "SecondClip", media_kind("/2.mp4", true, false))?
+        let third_clip = place_source(mut doc, third, "ThirdClip", media_kind("/3.mp4", true, false))?
+        let shared = place_source(mut doc, first, "Shared", media_kind("/shared.mp4", false, false))?
+        let _ = doc.apply(.AddItem { scene: second, source: shared })?
+        let inner_clip = place_source(mut doc, inner, "InnerClip", media_kind("/inner.mp4", false, false))?
+        let _ = place_source(mut doc, first, "Nested", .Nested { scene: inner })?
+        let set = SourceSet { open: [] }
+        let bindings: Vec<bobs.compose.SourceBinding> = []
+        let _ = set.activity.set_settled(doc.program_switch.serial)
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        ActivityLog.reset_counts()
+        let _ = doc.apply(.SetProgram { scene: second, kind: .Fade, dur_ns: 300_000_000u64 })?
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert live_entry_active(set, first_clip) && live_entry_active(set, inner_clip) && live_entry_active(set, shared) && live_entry_active(set, second_clip)
+        assert ActivityLog.deactivations() == 0u64
+        let _ = doc.apply(.SetProgram { scene: third, kind: .Fade, dur_ns: 300_000_000u64 })?
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert !live_entry_active(set, first_clip) && !live_entry_active(set, inner_clip)
+        assert live_entry_active(set, second_clip) && live_entry_active(set, third_clip) && live_entry_active(set, shared)
+        assert ActivityLog.deactivations() == 2u64
+        let _ = set.activity.set_settled(doc.program_switch.serial)
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert !live_entry_active(set, second_clip) && !live_entry_active(set, shared) && live_entry_active(set, third_clip)
+        assert ActivityLog.deactivations() == 4u64
+        ActivityLog.reset_counts()
+        let _ = doc.apply(.SetProgram { scene: first, kind: .Fade, dur_ns: 300_000_000u64 })?
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert live_entry_active(set, third_clip) && live_entry_active(set, first_clip) && live_entry_active(set, inner_clip) && live_entry_active(set, shared)
+        let _ = doc.apply(.SetProgram { scene: third, kind: .Fade, dur_ns: 300_000_000u64 })?
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert live_entry_active(set, third_clip) && live_entry_active(set, first_clip) && ActivityLog.deactivations() == 0u64
+        let _ = set.activity.set_settled(doc.program_switch.serial)
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert !live_entry_active(set, first_clip) && !live_entry_active(set, inner_clip) && !live_entry_active(set, shared) && live_entry_active(set, third_clip)
+        assert ActivityLog.deactivations() == 3u64
+        ActivityLog.reset_counts()
+        let _ = doc.apply(.SetProgram { scene: first, kind: .Fade, dur_ns: 300_000_000u64 })?
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert ActivityLog.resets() == 1u64
+        let _ = set.activity.set_settled(doc.program_switch.serial)
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert !live_entry_active(set, third_clip) && ActivityLog.deactivations() == 1u64
+        let _ = doc.apply(.SetProgram { scene: second, kind: .Fade, dur_ns: 0u64 })?
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert !live_entry_active(set, first_clip) && live_entry_active(set, second_clip) && live_entry_active(set, shared)
+        let _ = doc.apply(.SetPreview { scene: .Some(second) })?
+        let _ = doc.apply(.SetProgram { scene: first, kind: .Fade, dur_ns: bobs.doc.MAX_TRANSITION_NS })?
+        let watch = TransitionWatch {}
+        assert watch.wait_ms(doc, set.activity.settled_serial, false, 100u64) == .Some(60_034u64)
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert live_entry_active(set, second_clip) && live_entry_active(set, first_clip)
+        let _ = set.activity.set_settled(doc.program_switch.serial)
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert live_entry_active(set, second_clip) && live_entry_active(set, first_clip)
+        let _ = doc.apply(.SetPreview { scene: .None })?
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert !live_entry_active(set, second_clip) && live_entry_active(set, first_clip) && live_entry_active(set, shared)
+        set.close_all()
+    }
+}
+
+test "deleting or undoing the old scene, stalled or stopped renderers, lifecycle flags, and 100 fast fades behave cleanly" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ActivityTap, bobs.port.Web.Journal, bobs.port.Gfx.Sim } {
+        let shell = bobs.shell.ShellState.new()
+        let first = shell.doc.program_scene
+        let _ = shell.doc.apply(.AddScene { name: "Second" })?
+        let second = bobs.base.SceneId { raw: shell.doc.last_created }
+        let _ = shell.doc.apply(.AddScene { name: "Third" })?
+        let third = bobs.base.SceneId { raw: shell.doc.last_created }
+        let restart_clip = place_source(mut shell.doc, first, "RestartClip", media_kind("/restart.mp4", true, false))?
+        let close_clip = place_source(mut shell.doc, first, "CloseClip", media_kind("/close.mp4", false, true))?
+        let stop_page = place_source(mut shell.doc, first, "StopPage", browser_shown_only(true))?
+        let keep_page = place_source(mut shell.doc, first, "KeepPage", browser_shown_only(false))?
+        let _ = place_source(mut shell.doc, second, "SecondClip", media_kind("/second.mp4", false, false))?
+        let _ = place_source(mut shell.doc, third, "ThirdClip", media_kind("/third.mp4", false, false))?
+        let stage = Stage.open(shell.doc)?
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let control_loop = bobs.engine.LoopControl.new()
+        let desk = WebDesk.new(.MacOs, false, bobs.studio.SafeModePolicy.normal())
+        let actions: Vec<bobs.engine.WatchdogAction> = []
+        refresh_with_settled(mut stage, mut shell, link, control_loop, mut current, shell.doc.program_switch.serial)
+        desk.sync_sources(shell.doc, mut stage.sources, 1_000_000_000u64, mut actions)
+        assert handle_in(stage.sources, close_clip) != 0u64 && handle_in(stage.sources, stop_page) != 0u64
+        ActivityLog.reset_counts()
+        let _ = shell.doc.apply(.SetProgram { scene: second, kind: .Fade, dur_ns: 300_000_000u64 })?
+        let fade_serial = shell.doc.program_switch.serial
+        let settled_before = fade_serial - 1u64
+        let rev_before_end = shell.doc.rev
+        let undo_before_end = shell.doc.undo_stack.len()
+        let json_before_end = shell.doc.to_json()
+        refresh_with_settled(mut stage, mut shell, link, control_loop, mut current, settled_before)
+        assert live_entry_active(stage.sources, restart_clip) && live_entry_active(stage.sources, close_clip) && live_entry_active(stage.sources, stop_page)
+        let watch = TransitionWatch {}
+        assert watch.wait_ms(shell.doc, settled_before, false, 0u64) == .Some(334u64)
+        assert watch.wait_ms(shell.doc, settled_before, false, 400_000_000u64) == .Some(33u64)
+        assert watch.wait_ms(shell.doc, settled_before, false, 400_000_000u64) == .Some(66u64)
+        assert watch.wait_ms(shell.doc, settled_before, false, 400_000_000u64) == .Some(132u64)
+        assert watch.wait_ms(shell.doc, settled_before, false, 400_000_000u64) == .Some(264u64)
+        assert watch.wait_ms(shell.doc, settled_before, false, 400_000_000u64) == .Some(528u64)
+        assert watch.wait_ms(shell.doc, settled_before, false, 400_000_000u64) == .Some(1056u64)
+        assert watch.wait_ms(shell.doc, settled_before, false, 400_000_000u64) == .Some(2000u64)
+        assert watch.wait_ms(shell.doc, settled_before, false, 400_000_000u64) == .Some(2000u64)
+        assert watch.wait_ms(shell.doc, settled_before, true, 400_000_000u64).is_none()
+        assert live_entry_active(stage.sources, restart_clip) && ActivityLog.deactivations() == 0u64
+        let published_before_end = stage.published_rev
+        refresh_with_settled(mut stage, mut shell, link, control_loop, mut current, fade_serial)
+        desk.sync_sources(shell.doc, mut stage.sources, 2_000_000_000u64, mut actions)
+        assert !live_entry_active(stage.sources, restart_clip) && !live_entry_active(stage.sources, keep_page)
+        assert handle_in(stage.sources, close_clip) == 0u64 && handle_in(stage.sources, stop_page) == 0u64
+        assert stage.published_rev > published_before_end
+        assert shell.doc.rev == rev_before_end && shell.doc.undo_stack.len() == undo_before_end && shell.doc.to_json() == json_before_end
+        assert ActivityLog.deactivations() == 2u64 && ActivityLog.resets() == 0u64
+        assert watch.wait_ms(shell.doc, fade_serial, false, 500_000_000u64).is_none()
+        assert desk.watched.len() == 1u64
+        let _ = shell.doc.apply(.SetProgram { scene: first, kind: .Fade, dur_ns: 300_000_000u64 })?
+        refresh_with_settled(mut stage, mut shell, link, control_loop, mut current, fade_serial)
+        assert handle_in(stage.sources, close_clip) != 0u64 && handle_in(stage.sources, stop_page) != 0u64
+        assert live_entry_active(stage.sources, restart_clip) && ActivityLog.resets() == 1u64
+        let _ = shell.doc.apply(.SetProgram { scene: second, kind: .Fade, dur_ns: 300_000_000u64 })?
+        let delete_fade_serial = shell.doc.program_switch.serial
+        let _ = shell.doc.apply(.RemoveScene { scene: first })?
+        refresh_with_settled(mut stage, mut shell, link, control_loop, mut current, fade_serial)
+        assert !live_entry_active(stage.sources, restart_clip) && handle_in(stage.sources, close_clip) == 0u64
+        let _ = shell.doc.apply(.Undo)?
+        refresh_with_settled(mut stage, mut shell, link, control_loop, mut current, fade_serial)
+        assert live_entry_active(stage.sources, restart_clip) && handle_in(stage.sources, close_clip) != 0u64
+        let _ = shell.doc.apply(.RemoveScene { scene: first })?
+        refresh_with_settled(mut stage, mut shell, link, control_loop, mut current, delete_fade_serial)
+        let _ = shell.doc.apply(.Undo)?
+        refresh_with_settled(mut stage, mut shell, link, control_loop, mut current, delete_fade_serial)
+        assert !live_entry_active(stage.sources, restart_clip) && handle_in(stage.sources, close_clip) == 0u64
+        let scenes = [first, second, third]
+        let base_serial = shell.doc.program_switch.serial
+        for step in 0u64..100u64 {
+            let next_scene = scenes[(step + 1u64) % 3u64]
+            let _ = shell.doc.apply(.SetProgram { scene: next_scene, kind: .Fade, dur_ns: 300_000_000u64 })?
+            refresh_with_settled(mut stage, mut shell, link, control_loop, mut current, base_serial)
+        }
+        let final_serial = shell.doc.program_switch.serial
+        assert live_entry_active(stage.sources, restart_clip) && handle_in(stage.sources, close_clip) != 0u64
+        ActivityLog.reset_counts()
+        refresh_with_settled(mut stage, mut shell, link, control_loop, mut current, final_serial)
+        assert !live_entry_active(stage.sources, restart_clip) && handle_in(stage.sources, close_clip) == 0u64
+        assert ActivityLog.deactivations() == 2u64
+        stage.release_all()
     }
 }
