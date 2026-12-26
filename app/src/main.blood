@@ -774,6 +774,8 @@ pub struct LiveSource {
     pub active: bool
     signature: str
     refusal_shown: bool = false
+    pending_target: bool = false
+    min_scan_generation: u64 = 0u64
     frame_wait: FrameWait = FrameWait {}
 }
 
@@ -1058,9 +1060,35 @@ priv fn source_lifecycle(doc: bobs.doc.Document, source: bobs.base.SourceId) -> 
     }
 }
 
+priv fn app_target_demand(os: bobs.base.Os, app: str) -> TargetDemand {
+    if app.is_empty() || process_id(app) != 0u64 {
+        return TargetDemand {}
+    }
+    TargetDemand { windows: os == bobs.base.Os.MacOs && app == bobs.doc.ANY_FULLSCREEN_APP, apps: true }
+}
+
+priv fn request_target_demand(os: bobs.base.Os, request: CaptureRequest) -> TargetDemand {
+    match request {
+        .Window { .. } => TargetDemand { windows: true, apps: false }
+        .App { app, .. } => app_target_demand(os, app)
+        _ => TargetDemand {}
+    }
+}
+
 priv fn open_live_with(mut live: LiveSource, request: CaptureRequest, os: bobs.base.Os, mut change: SourceChange, mut targets: TargetList) needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
+    let needed = request_target_demand(os, request)
+    if targets.mode == .CachedOnly && needed.any() && (!targets.covers(needed) || live.min_scan_generation > targets.generation) {
+        live.active = true
+        live.pending_target = true
+        if live.min_scan_generation < targets.min_next_generation {
+            live.min_scan_generation = targets.min_next_generation
+        }
+        targets.missed_cached = true
+        return
+    }
     live.handle = open_capture_with(request, os, mut targets)
     live.active = true
+    live.pending_target = false
     change.changed = true
     let failed_to_open = live.handle.raw == 0u64
     if failed_to_open && !live.refusal_shown {
@@ -1083,23 +1111,13 @@ fn target_demand(set: SourceSet, doc: bobs.doc.Document, os: bobs.base.Os, inclu
         if live.kind_tag == bobs.hostabi.SRC_WINDOW.to_u8() {
             demand.windows = true
         } else if live.kind_tag == bobs.hostabi.SRC_APP.to_u8() && doc.source_index(live.source) is .Some(at) {
-            if doc.sources[at].kind is .AppCapture { app, .. } && !app.is_empty() && process_id(app) == 0u64 {
-                demand.apps = true
-                if os == bobs.base.Os.MacOs && app == bobs.doc.ANY_FULLSCREEN_APP {
-                    demand.windows = true
-                }
+            if doc.sources[at].kind is .AppCapture { app, .. } {
+                demand = TargetDemand.merge(demand, app_target_demand(os, app))
             }
         }
     }
     if include_audio_apps {
-        for source in doc.sources {
-            if source.kind is .AppAudio { app } && !app.is_empty() && process_id(app) == 0u64 {
-                demand.apps = true
-                if os == bobs.base.Os.MacOs && app == bobs.doc.ANY_FULLSCREEN_APP {
-                    demand.windows = true
-                }
-            }
-        }
+        demand = TargetDemand.merge(demand, audio_apps_demand(doc, os))
     }
     demand
 }
@@ -1113,21 +1131,33 @@ fn SourceSet.awaits_targets(set: SourceSet, doc: bobs.doc.Document) -> bool {
     false
 }
 
-fn SourceSet.attach_waiting_with(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.base.Os, servo_installed: bool, mut targets: TargetList) -> bool needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
-    let attached = false
+@derive(Copy)
+priv struct AttachOutcome {
+    attached: bool = false
+    refused: bool = false
+}
+
+fn SourceSet.attach_waiting_with(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.base.Os, servo_installed: bool, mut targets: TargetList) -> AttachOutcome needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
+    let outcome = AttachOutcome {}
     for index in 0u64..set.open.len() {
         if !set.open[index].awaits_target(doc) {
             continue
         }
         if doc.source_index(set.open[index].source) is .Some(at) && capture_request(doc, doc.sources[at].kind, os, servo_installed) is .Some(request) {
+            let needed = request_target_demand(os, request)
+            if targets.mode == .CachedOnly && needed.any() && (set.open[index].min_scan_generation > targets.generation || !targets.covers(needed)) {
+                continue
+            }
             let change = SourceChange { changed: false, refused: false }
             open_live_with(mut set.open[index], request, os, mut change, mut targets)
             if set.open[index].handle.raw != 0u64 {
-                attached = true
+                outcome.attached = true
+            } else if change.refused {
+                outcome.refused = true
             }
         }
     }
-    attached
+    outcome
 }
 
 priv fn SourceSet.holds(set: SourceSet, source: bobs.base.SourceId) -> bool {
@@ -1152,7 +1182,7 @@ pub fn SourceSet.update_image_path(mut set: SourceSet, source: bobs.base.SourceI
     false
 }
 
-fn SourceSet.reconcile_with(mut set: SourceSet, doc: bobs.doc.Document, view: Option<bobs.compose.ProjectorView>, os: bobs.base.Os, servo_installed: bool, mut bindings: Vec<bobs.compose.SourceBinding>, mut targets: TargetList) -> SourceChange needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
+fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Option<bobs.compose.ProjectorView>, os: bobs.base.Os, servo_installed: bool, mut bindings: Vec<bobs.compose.SourceBinding>, mut targets: TargetList) -> SourceChange needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
     let change = SourceChange { changed: false, refused: false }
     let kept: Vec<LiveSource> = []
     for live in set.open {
@@ -1165,7 +1195,7 @@ fn SourceSet.reconcile_with(mut set: SourceSet, doc: bobs.doc.Document, view: Op
                 let signature = signature_of(request)
                 let tag = kind_tag_of(request)
                 if signature == live.signature && tag == live.kind_tag {
-                    kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature: live.signature.clone(), refusal_shown: live.refusal_shown, frame_wait: live.frame_wait })
+                    kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature: live.signature.clone(), refusal_shown: live.refusal_shown, pending_target: live.pending_target, min_scan_generation: live.min_scan_generation, frame_wait: live.frame_wait })
                 } else if tag == live.kind_tag && is_updatable_kind(tag) && live.handle.raw != 0u64 && bobs.port.Sources.update(live.handle, config_of(request)) {
                     kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature, frame_wait: live.frame_wait })
                     change.changed = true
@@ -1211,10 +1241,16 @@ fn SourceSet.reconcile_with(mut set: SourceSet, doc: bobs.doc.Document, view: Op
                 change.changed = true
             }
             set.open[index].active = false
+            set.open[index].pending_target = false
+            set.open[index].min_scan_generation = 0u64
             continue
         }
-        if !is_open && !set.open[index].active && wanted_active {
+        let retry_pending = targets.mode == .SyncOnMiss && set.open[index].pending_target
+        if !is_open && (!set.open[index].active || retry_pending) && wanted_active {
             if doc.source_index(source) is .Some(at) && capture_request(doc, doc.sources[at].kind, os, servo_installed) is .Some(request) {
+                if targets.mode == .CachedOnly {
+                    set.open[index].min_scan_generation = targets.min_next_generation
+                }
                 open_live_with(mut set.open[index], request, os, mut change, mut targets)
             }
         }
@@ -1231,11 +1267,6 @@ fn SourceSet.reconcile_with(mut set: SourceSet, doc: bobs.doc.Document, view: Op
         }
     }
     change
-}
-
-pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Option<bobs.compose.ProjectorView>, os: bobs.base.Os, servo_installed: bool, mut bindings: Vec<bobs.compose.SourceBinding>) -> SourceChange needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
-    let targets = TargetList.fresh()
-    set.reconcile_with(doc, view, os, servo_installed, mut bindings, mut targets)
 }
 
 pub fn SourceSet.close_all(mut set: SourceSet) needs { bobs.port.Sources } {
@@ -1255,6 +1286,8 @@ pub struct Desktop {
     pub passive_audio: Vec<PassiveAudio>
     pub audio_apps: Vec<ResolvedApp> = []
     audio_apps_rev: Option<u64> = .None
+    audio_apps_pending: bool = false
+    audio_apps_min_scan: u64 = 0u64
     mirrored_at: Option<DesktopMark> = .None
     websocket_fds: Vec<bobs.net.WatchedFd> = []
     websocket_ready: bool = false
@@ -1731,49 +1764,52 @@ fn push_audio_plan(mut marks: LoopMarks, desktop: Desktop, encoder: u64, link: A
     marks.plan_edits = desktop.edits
 }
 
-fn follow_capture_targets_async(target_link: TargetLink, mut scanner: TargetScanner, mut marks: LoopMarks, mut desktop: Desktop, mut stage: Stage, os: bobs.base.Os, servo_installed: bool, now_ns: u64) needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
-    let received = scanner.take_result(target_link, now_ns)
-    if received {
+fn follow_capture_targets_async(target_link: TargetLink, mut scanner: TargetScanner, mut marks: LoopMarks, mut desktop: Desktop, mut stage: Stage, os: bobs.base.Os, servo_installed: bool, now_ns: u64) -> bool needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
+    let redraw = false
+    let _ = sync_audio_apps_change(mut desktop, mut scanner, os)
+    if scanner.take_result(target_link, now_ns) is .Some(delivered) {
         if now_ns >= marks.targets_checked_ns + TARGET_RECHECK_NS {
             marks.targets_checked_ns = now_ns
         }
-        let _ = refresh_audio_apps_with(mut desktop, os, true, mut scanner.latest)
-        if stage.sources.attach_waiting_with(desktop.shell.doc, os, servo_installed, mut scanner.latest) {
+        let audio_demand = audio_apps_demand(desktop.shell.doc, os)
+        if audio_demand.any() && (!desktop.audio_apps_pending || delivered.generation >= desktop.audio_apps_min_scan) && delivered.covers(audio_demand) {
+            let _ = refresh_audio_apps_with(mut desktop, os, true, mut delivered)
+        }
+        let outcome = stage.sources.attach_waiting_with(desktop.shell.doc, os, servo_installed, mut delivered)
+        if outcome.attached {
             stage.rebind_due = true
         }
-        scanner.latest.missed_cached = false
-    } else if desktop.audio_apps_rev != .Some(desktop.shell.doc.rev) {
-        if follows_audio_apps(desktop.shell.doc) {
-            scanner.recheck_requested = true
-        } else {
-            let _ = refresh_audio_apps_with(mut desktop, os, false, mut scanner.latest)
+        if outcome.refused {
+            desktop.shell.status_notice = "A source could not be opened"
+            redraw = true
         }
     }
-    let recheck = marks.targets_checked_ns == 0u64 || now_ns >= marks.targets_checked_ns + TARGET_RECHECK_NS || scanner.recheck_requested
+    let force_queue = scanner.recheck_requested
+    let recheck = marks.targets_checked_ns == 0u64 || now_ns >= marks.targets_checked_ns + TARGET_RECHECK_NS || force_queue
     if !recheck {
-        return
+        return redraw
     }
     let demand = target_demand(stage.sources, desktop.shell.doc, os, follows_audio_apps(desktop.shell.doc))
     if !demand.any() {
         scanner.recheck_requested = false
-        return
+        return redraw
     }
-    if scanner.dispatch(target_link, demand, now_ns) {
+    if scanner.dispatch(target_link, demand, force_queue, now_ns) {
         marks.targets_checked_ns = now_ns
     }
+    redraw
 }
 
-fn request_missing_targets(target_link: TargetLink, mut scanner: TargetScanner, mut marks: LoopMarks, desktop: Desktop, stage: Stage, os: bobs.base.Os, now_ns: u64) {
-    if !scanner.latest.missed_cached && !scanner.recheck_requested {
+fn request_missing_targets(target_link: TargetLink, mut scanner: TargetScanner, mut marks: LoopMarks, desktop: Desktop, stage: Stage, os: bobs.base.Os, missed_cached: bool, now_ns: u64) {
+    if !missed_cached && !scanner.recheck_requested {
         return
     }
-    scanner.latest.missed_cached = false
     let demand = target_demand(stage.sources, desktop.shell.doc, os, follows_audio_apps(desktop.shell.doc))
     if !demand.any() {
         scanner.recheck_requested = false
         return
     }
-    if scanner.dispatch(target_link, demand, now_ns) {
+    if scanner.dispatch(target_link, demand, true, now_ns) {
         marks.targets_checked_ns = now_ns
     }
 }
@@ -2140,7 +2176,7 @@ fn Stage.refresh_with(mut stage: Stage, mut state: bobs.shell.ShellState, link: 
     let redraw = false
     if state.doc.rev != stage.published_rev || stage.rebind_due {
         stage.rebind_due = false
-        let change = stage.sources.reconcile_with(state.doc, stage.shot_view, os, servo_installed, mut stage.bindings, mut targets)
+        let change = stage.sources.reconcile(state.doc, stage.shot_view, os, servo_installed, mut stage.bindings, mut targets)
         if change.refused {
             state.status_notice = "A source could not be opened"
             redraw = true
@@ -2179,23 +2215,10 @@ fn Stage.refresh_with(mut stage: Stage, mut state: bobs.shell.ShellState, link: 
 
 fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, seen_rev: u64, os: bobs.base.Os, servo_installed: bool) -> bool needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx } {
     let targets = TargetList.fresh()
-    let redraw = false
-    if state.doc.rev != stage.published_rev || stage.rebind_due {
-        stage.rebind_due = false
-        let change = stage.sources.reconcile(state.doc, stage.shot_view, os, servo_installed, mut stage.bindings)
-        if change.refused {
-            state.status_notice = "A source could not be opened"
-            redraw = true
-        }
-        stage.stale = true
-    }
-    if stage.stale {
-        return stage.refresh_with(mut state, link, control_loop, seen_rev, os, servo_installed, mut targets) || redraw
-    }
-    redraw
+    stage.refresh_with(mut state, link, control_loop, seen_rev, os, servo_installed, mut targets)
 }
 
-priv fn sync_stage_with(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, seen_rev: u64, window: ui.Size, scale: f32, ui_host: u64, os: bobs.base.Os, servo_installed: bool, mut targets: TargetList) -> bool needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx } {
+priv fn sync_stage(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, seen_rev: u64, window: ui.Size, scale: f32, ui_host: u64, os: bobs.base.Os, servo_installed: bool, mut targets: TargetList) -> bool needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx } {
     stage.reclaim_retired(seen_rev)
     let redraw = false
     let moved = state.place_preview(window, scale)
@@ -2224,11 +2247,6 @@ priv fn sync_stage_with(mut stage: Stage, mut state: bobs.shell.ShellState, link
         redraw = true
     }
     redraw
-}
-
-priv fn sync_stage(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, seen_rev: u64, window: ui.Size, scale: f32, ui_host: u64, os: bobs.base.Os, servo_installed: bool) -> bool needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx } {
-    let targets = TargetList.fresh()
-    sync_stage_with(mut stage, mut state, link, control_loop, seen_rev, window, scale, ui_host, os, servo_installed, mut targets)
 }
 
 priv fn render_thread(link: bobs.engine.SnapshotLink, control: bobs.engine.LoopControl, desk: Shared<CaptureDesk>) -> bool needs { bobs.host.Sys, bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx } {
@@ -2323,7 +2341,9 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         if !panel.is_active() && sync_profile(mut desktop.shell) {
             redraw = true
         }
-        follow_capture_targets_async(targets, mut scanner, mut marks, mut desktop, mut stage, os, servo_installed, now_ns)
+        if follow_capture_targets_async(targets, mut scanner, mut marks, mut desktop, mut stage, os, servo_installed, now_ns) {
+            redraw = true
+        }
         push_audio_plan(mut marks, desktop, panel.shown.audio_encoder, audio)
         if receive_meters(mut marks, mut desktop.shell, audio) {
             redraw = true
@@ -2355,10 +2375,11 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             }
             let size = ui.Size { w: info.w, h: info.h }
             let seen_rev = control_loop.seen_rev.load(.Acquire)
-            if sync_stage_with(mut stage, mut desktop.shell, link, control_loop, seen_rev, size, info.scale, runner.window_handle(ui.app.MAIN), os, servo_installed, mut scanner.latest) {
+            let stage_targets = scanner.cached_list()
+            if sync_stage(mut stage, mut desktop.shell, link, control_loop, seen_rev, size, info.scale, runner.window_handle(ui.app.MAIN), os, servo_installed, mut stage_targets) {
                 redraw = true
             }
-            request_missing_targets(targets, mut scanner, mut marks, desktop, stage, os, now_ns)
+            request_missing_targets(targets, mut scanner, mut marks, desktop, stage, os, stage_targets.missed_cached, now_ns)
             if sync_live_sizes(stage.sources, desk, mut desktop.shell.doc) {
                 redraw = true
             }
@@ -2633,7 +2654,7 @@ fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.Sys, 
         let render = fork { render_thread(link, control_loop, desk) }
         let mixing = fork { audio_worker(audio, audio_policy) }
         let remuxing = fork { remux_worker(remux) }
-        let scanning = fork { target_worker(targets) }
+        let scanning = fork { target_worker(os, targets) }
         let encoding = fork { output_worker(os, outputs, audio, control_loop, places) }
         let driven = try drive_window(mut stage, link, control_loop, audio, mut desktop, outputs, mut control, mut store, desk, remux, targets, mut filters, mut safety, mut events, places, os, servo_installed)
         control_loop.request_stop()

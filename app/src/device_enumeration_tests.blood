@@ -55,21 +55,8 @@ test "starting the window lists no devices" {
     }
 }
 
-priv fn test_follow_capture_targets(mut marks: LoopMarks, mut desktop: Desktop, mut stage: Stage, os: bobs.base.Os, servo_installed: bool, now_ns: u64) needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
-    let recheck = now_ns >= marks.targets_checked_ns + TARGET_RECHECK_NS
-    let targets = TargetList.fresh()
-    let _ = refresh_audio_apps_with(mut desktop, os, recheck, mut targets)
-    if !recheck {
-        return
-    }
-    if stage.sources.attach_waiting_with(desktop.shell.doc, os, servo_installed, mut targets) {
-        stage.rebind_due = true
-    }
-    marks.targets_checked_ns = now_ns
-}
-
 test "idle passes with media and browser sources list no devices until a refresh asks" {
-    provide { std.sys.Host, bobs.port.Devices.Workspace, bobs.port.Devices.Counted, bobs.port.Clock.Sim, bobs.port.Events.Slot, bobs.port.Hotkeys.Sim, bobs.port.Web.Journal, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Devices.Workspace, bobs.port.Devices.Counted, bobs.port.Clock.Sim, bobs.port.Events.Slot, bobs.port.Hotkeys.Sim, bobs.port.Web.Journal, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
         let shell = bobs.shell.ShellState.new()
         let _ = add_source(mut shell, "Page", .Browser { url: "https://example.test/page", w: 640u32, h: 360u32, fps: 30u32, css: "", engine: .Auto, stop_when_hidden: false })
         let _ = add_source(mut shell, "Clip", .Media { path: "/clip.mp4", looping: true })
@@ -83,13 +70,24 @@ test "idle passes with media and browser sources list no devices until a refresh
         defer bobs.engine.SnapshotLink.close(move link)
         let control_loop = bobs.engine.LoopControl.new()
         let stage = Stage.open(desktop.shell.doc)?
-        for pass in 1u64..6u64 {
-            let now_ns = pass * TARGET_RECHECK_NS
-            let _ = drain(mut desktop, mut store, rules, mut asked, false)
-            let _ = events.tick(mut desktop, mut stage, OutputFlags {}, now_ns)
-            test_follow_capture_targets(mut marks, mut desktop, mut stage, .MacOs, false, now_ns)
-            let _ = stage.refresh(mut desktop.shell, link, control_loop, 0u64, .MacOs, false)
+        let target_link = TargetLink.new()
+        let scanner = TargetScanner.new()
+        scope {
+            let worker = fork { target_worker(.MacOs, target_link) }
+            for pass in 1u64..6u64 {
+                let now_ns = pass * TARGET_RECHECK_NS
+                let _ = drain(mut desktop, mut store, rules, mut asked, false)
+                let _ = events.tick(mut desktop, mut stage, OutputFlags {}, now_ns)
+                let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, now_ns)
+                let stage_targets = scanner.cached_list()
+                let _ = stage.refresh_with(mut desktop.shell, link, control_loop, 0u64, .MacOs, false, mut stage_targets)
+                request_missing_targets(target_link, mut scanner, mut marks, desktop, stage, .MacOs, stage_targets.missed_cached, now_ns)
+                assert !scanner.in_flight
+            }
+            target_link.stop_accepting()
+            worker.join_ok()
         }
+        target_link.close()
         let opened = stage.sources.open.len()
         let listed_while_idle = EnumerationTape.enumerations()
         tell(mut desktop.shell, .RefreshDevices)
@@ -161,7 +159,7 @@ priv layer bobs.port.Devices.KindCounted: bobs.port.Devices, EnumerationTape nee
     }
 
     fn enumerate(kind: u32, mut out: [bobs.hostabi.BhDevice]) -> u64 {
-        if kind == bobs.hostabi.SRC_WINDOW || kind == bobs.hostabi.SRC_APP {
+        if kind == bobs.hostabi.SRC_WINDOW || kind == bobs.hostabi.SRC_APP || kind == bobs.hostabi.ENUM_APP_ALL {
             let _ = counted.fetch_add(1u64, .AcqRel)
         }
         bobs.port.Devices.enumerate(kind, mut out)
@@ -215,26 +213,40 @@ priv layer bobs.port.Sources.RefuseStale: bobs.port.Sources, SourceOpenTape need
 }
 
 test "many missing windows share one list query per pass" {
-    provide { std.sys.Host, bobs.port.Devices.Workspace, bobs.port.Devices.KindCounted, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Devices.Workspace, bobs.port.Devices.KindCounted, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
         let desktop = Desktop.new(bobs.shell.ShellState.new())
         for index in 0u64..16u64 {
             let _ = add_source(mut desktop.shell, "Missing $index", window_named("missing-window-$index"))
         }
         let stage = Stage.open(desktop.shell.doc)?
-        let _ = stage.sources.reconcile(desktop.shell.doc, .None, .MacOs, false, mut stage.bindings)
-        let after_reconcile = EnumerationTape.enumerations()
-        assert after_reconcile == 1u64
         let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
-        for pass in 1u64..6u64 {
-            test_follow_capture_targets(mut marks, mut desktop, mut stage, .MacOs, false, pass * TARGET_RECHECK_NS)
+        let target_link = TargetLink.new()
+        let scanner = TargetScanner.new()
+        scope {
+            let worker = fork { target_worker(.MacOs, target_link) }
+            let stage_targets = scanner.cached_list()
+            let _ = stage.sources.reconcile(desktop.shell.doc, .None, .MacOs, false, mut stage.bindings, mut stage_targets)
+            assert EnumerationTape.enumerations() == 0u64
+            request_missing_targets(target_link, mut scanner, mut marks, desktop, stage, .MacOs, stage_targets.missed_cached, TARGET_RECHECK_NS)
+            assert scanner.in_flight && wait_target_result(target_link)
+            assert follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, TARGET_RECHECK_NS)
+            assert EnumerationTape.enumerations() == 1u64
+            for pass in 2u64..7u64 {
+                let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, pass * TARGET_RECHECK_NS)
+                assert scanner.in_flight && wait_target_result(target_link)
+                let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, pass * TARGET_RECHECK_NS)
+            }
+            assert EnumerationTape.enumerations() == 6u64
+            target_link.stop_accepting()
+            worker.join_ok()
         }
-        assert EnumerationTape.enumerations() - after_reconcile == 5u64
+        target_link.close()
         stage.release_all()
     }
 }
 
 test "mixed missing windows, apps, and fullscreen audio share one window and one app query per pass" {
-    provide { std.sys.Host, bobs.port.Devices.Workspace, bobs.port.Devices.KindCounted, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Devices.Workspace, bobs.port.Devices.KindCounted, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
         let desktop = Desktop.new(bobs.shell.ShellState.new())
         for index in 0u64..4u64 {
             let _ = add_source(mut desktop.shell, "Missing window $index", window_named("missing-window-$index"))
@@ -242,14 +254,28 @@ test "mixed missing windows, apps, and fullscreen audio share one window and one
         }
         let _ = add_source(mut desktop.shell, "Fullscreen audio", .AppAudio { app: bobs.doc.ANY_FULLSCREEN_APP })
         let stage = Stage.open(desktop.shell.doc)?
-        let _ = stage.sources.reconcile(desktop.shell.doc, .None, .MacOs, false, mut stage.bindings)
-        let after_reconcile = EnumerationTape.enumerations()
-        assert after_reconcile == 2u64
         let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
-        for pass in 1u64..4u64 {
-            test_follow_capture_targets(mut marks, mut desktop, mut stage, .MacOs, false, pass * TARGET_RECHECK_NS)
+        let target_link = TargetLink.new()
+        let scanner = TargetScanner.new()
+        scope {
+            let worker = fork { target_worker(.MacOs, target_link) }
+            let stage_targets = scanner.cached_list()
+            let _ = stage.sources.reconcile(desktop.shell.doc, .None, .MacOs, false, mut stage.bindings, mut stage_targets)
+            assert EnumerationTape.enumerations() == 0u64
+            request_missing_targets(target_link, mut scanner, mut marks, desktop, stage, .MacOs, stage_targets.missed_cached, TARGET_RECHECK_NS)
+            assert scanner.in_flight && wait_target_result(target_link)
+            let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, TARGET_RECHECK_NS)
+            assert EnumerationTape.enumerations() == 2u64
+            for pass in 2u64..5u64 {
+                let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, pass * TARGET_RECHECK_NS)
+                assert scanner.in_flight && wait_target_result(target_link)
+                let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, pass * TARGET_RECHECK_NS)
+            }
+            assert EnumerationTape.enumerations() == 8u64
+            target_link.stop_accepting()
+            worker.join_ok()
         }
-        assert EnumerationTape.enumerations() - after_reconcile == 6u64
+        target_link.close()
         stage.release_all()
     }
 }
@@ -269,31 +295,25 @@ test "the ui turn returns without waiting for a blocked window list query and at
             let target_link = TargetLink.new()
             let scanner = TargetScanner.new()
             scope {
-                let worker = fork { target_worker(target_link) }
-                let _ = stage.sources.reconcile_with(desktop.shell.doc, .None, .MacOs, false, mut stage.bindings, mut scanner.latest)
+                let worker = fork { target_worker(.MacOs, target_link) }
+                let stage_targets = scanner.cached_list()
+                let _ = stage.sources.reconcile(desktop.shell.doc, .None, .MacOs, false, mut stage.bindings, mut stage_targets)
                 assert GateControl.started_count() == 0u64
-                assert scanner.latest.missed_cached
-                request_missing_targets(target_link, mut scanner, mut marks, desktop, stage, .MacOs, TARGET_RECHECK_NS)
+                assert stage_targets.missed_cached
+                request_missing_targets(target_link, mut scanner, mut marks, desktop, stage, .MacOs, stage_targets.missed_cached, TARGET_RECHECK_NS)
                 assert scanner.in_flight
                 assert scanner.wait_ms(TARGET_RECHECK_NS) == .Some(TARGET_POLL_WAIT_MS)
                 assert scanner.wait_ms(TARGET_RECHECK_NS + TARGET_FAST_POLL_NS) == .Some(TARGET_SLOW_POLL_WAIT_MS)
-                follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, TARGET_RECHECK_NS + TARGET_FAST_POLL_NS)
+                assert !follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, TARGET_RECHECK_NS + TARGET_FAST_POLL_NS)
                 assert GateControl.finished_count() == 0u64 && scanner.in_flight
                 let entered_ok = (try entered.recv()).is_ok()
                 assert entered_ok
                 assert GateControl.started_count() == 1u64 && GateControl.finished_count() == 0u64
-                follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, 2u64 * TARGET_RECHECK_NS)
+                assert !follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, 2u64 * TARGET_RECHECK_NS)
                 assert GateControl.started_count() == 1u64 && GateControl.finished_count() == 0u64
                 GateControl.open_gate()
-                let received_ok = match try target_link.results.recv() {
-                    .Ok(completed) => {
-                        let _ = target_link.results.try_send(move completed)
-                        true
-                    }
-                    .Err(_) => false
-                }
-                assert received_ok
-                follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, 2u64 * TARGET_RECHECK_NS)
+                assert wait_target_result(target_link)
+                let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, 2u64 * TARGET_RECHECK_NS)
                 assert GateControl.finished_count() == 1u64 && !scanner.in_flight && stage.rebind_due
                 assert handle_in(stage.sources, first) != 0u64 && handle_in(stage.sources, second) != 0u64
                 target_link.stop_accepting()
@@ -314,13 +334,583 @@ test "a stale window list refuses safely and asks for a refresh, and missing mac
         Workspace.launch()
         let stale = TargetList.fresh()
         let _ = stale.ensure_windows()
-        let _ = stale.ensure_apps()
+        let _ = stale.ensure_apps(.MacOs)
         stale.mode = .CachedOnly
-        let _ = stage.sources.reconcile_with(desktop.shell.doc, .None, .MacOs, false, mut stage.bindings, mut stale)
+        let _ = stage.sources.reconcile(desktop.shell.doc, .None, .MacOs, false, mut stage.bindings, mut stale)
         assert handle_in(stage.sources, game) == 0u64
         assert handle_in(stage.sources, missing_app) == 0u64
         assert stale.missed_cached
         assert SourceOpenTape.app_opens() == 0u64
         stage.release_all()
+    }
+}
+
+priv shareable service SwapControl {
+    fn switch_windows();
+}
+
+priv layer bobs.port.Devices.SwappingWindow: bobs.port.Devices, SwapControl {
+    let phase: Atomic<u64> = Atomic.new(0u64)
+
+    fn switch_windows() {
+        phase.store(1u64, .Release)
+    }
+
+    fn enumerate(kind: u32, mut out: [bobs.hostabi.BhDevice]) -> u64 {
+        if kind == bobs.hostabi.SRC_WINDOW {
+            if phase.load(.Acquire) == 0u64 {
+                out[0u64] = sized_device(kind, 502u64, "Old tab - Brave", "Chrome_WidgetWin_1:brave.exe", 1_280u32, 720u32, 1u32)
+            } else {
+                out[0u64] = sized_device(kind, 508u64, "New tab - Brave", "Chrome_WidgetWin_1:brave.exe", 1_280u32, 720u32, 1u32)
+            }
+            return 1u64
+        }
+        0u64
+    }
+
+    fn permission(kind: u32, request: bool) -> u32 {
+        let _ = kind
+        let _ = request
+        1u32
+    }
+
+    fn last_error(mut msg: [u8]) -> u64 {
+        let _ = msg
+        0u64
+    }
+}
+
+priv fn wait_target_result(target_link: TargetLink) -> bool {
+    match try target_link.results.recv() {
+        .Ok(completed) => {
+            let _ = target_link.results.try_send(move completed)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+test "a cached list from an earlier scan is never reused for a new window source" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Devices.SwappingWindow, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim, bobs.port.Clock.Sim } {
+        let desktop = Desktop.new(bobs.shell.ShellState.new())
+        let first = add_source(mut desktop.shell, "First", window_named("Old tab - Brave:Chrome_WidgetWin_1:brave.exe"))
+        let stage = Stage.open(desktop.shell.doc)?
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let control_loop = bobs.engine.LoopControl.new()
+        let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+        let target_link = TargetLink.new()
+        let scanner = TargetScanner.new()
+        scope {
+            let worker = fork { target_worker(.Windows, target_link) }
+            let stage_targets = scanner.cached_list()
+            let _ = sync_stage(mut stage, mut desktop.shell, link, control_loop, 0u64, ui.Size { w: WINDOW_W, h: WINDOW_H }, 2.0f32, 0u64, .Windows, false, mut stage_targets)
+            request_missing_targets(target_link, mut scanner, mut marks, desktop, stage, .Windows, stage_targets.missed_cached, TARGET_RECHECK_NS)
+            assert wait_target_result(target_link)
+            assert !follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .Windows, false, TARGET_RECHECK_NS)
+            assert handle_in(stage.sources, first) != 0u64
+            SwapControl.switch_windows()
+            let second = add_source(mut desktop.shell, "Second", window_named("New tab - Brave:Chrome_WidgetWin_1:brave.exe"))
+            let next_targets = scanner.cached_list()
+            let _ = sync_stage(mut stage, mut desktop.shell, link, control_loop, 0u64, ui.Size { w: WINDOW_W, h: WINDOW_H }, 2.0f32, 0u64, .Windows, false, mut next_targets)
+            assert handle_in(stage.sources, second) == 0u64 && next_targets.missed_cached
+            request_missing_targets(target_link, mut scanner, mut marks, desktop, stage, .Windows, next_targets.missed_cached, TARGET_RECHECK_NS + 1u64)
+            assert scanner.in_flight && wait_target_result(target_link)
+            let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .Windows, false, TARGET_RECHECK_NS + 1u64)
+            assert handle_in(stage.sources, second) != 0u64
+            target_link.stop_accepting()
+            worker.join_ok()
+        }
+        target_link.close()
+        stage.release_all()
+    }
+}
+
+test "a source added while a scan is in flight waits for a scan started after it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim, bobs.port.Clock.Sim } {
+        let gate = std.sync.Channel.new<u64>(1u64)
+        defer gate.release()
+        let entered = std.sync.Channel.new<u64>(1u64)
+        defer entered.release()
+        provide { bobs.port.Devices.Gated(gate, entered) } {
+            let desktop = Desktop.new(bobs.shell.ShellState.new())
+            let first = add_source(mut desktop.shell, "First", window_named("missing-before-scan"))
+            let stage = Stage.open(desktop.shell.doc)?
+            let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+            defer bobs.engine.SnapshotLink.close(move link)
+            let control_loop = bobs.engine.LoopControl.new()
+            let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+            let target_link = TargetLink.new()
+            let scanner = TargetScanner.new()
+            scope {
+                let worker = fork { target_worker(.MacOs, target_link) }
+                let first_targets = scanner.cached_list()
+                let _ = sync_stage(mut stage, mut desktop.shell, link, control_loop, 0u64, ui.Size { w: WINDOW_W, h: WINDOW_H }, 2.0f32, 0u64, .MacOs, false, mut first_targets)
+                request_missing_targets(target_link, mut scanner, mut marks, desktop, stage, .MacOs, first_targets.missed_cached, TARGET_RECHECK_NS)
+                let entered_ok = (try entered.recv()).is_ok()
+                assert entered_ok
+                let second = add_source(mut desktop.shell, "Second", window_named("window:901:com.example.late"))
+                let second_targets = scanner.cached_list()
+                let _ = sync_stage(mut stage, mut desktop.shell, link, control_loop, 0u64, ui.Size { w: WINDOW_W, h: WINDOW_H }, 2.0f32, 0u64, .MacOs, false, mut second_targets)
+                request_missing_targets(target_link, mut scanner, mut marks, desktop, stage, .MacOs, second_targets.missed_cached, TARGET_RECHECK_NS + 1u64)
+                assert scanner.in_flight && scanner.pending_demand.windows
+                GateControl.open_gate()
+                assert wait_target_result(target_link)
+                assert follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, TARGET_RECHECK_NS + 2u64)
+                assert handle_in(stage.sources, first) == 0u64 && handle_in(stage.sources, second) == 0u64
+                assert scanner.in_flight && GateControl.finished_count() == 1u64
+                let entered_second = (try entered.recv()).is_ok()
+                assert entered_second
+                assert GateControl.started_count() == 2u64 && GateControl.finished_count() == 1u64
+                GateControl.open_gate()
+                assert wait_target_result(target_link)
+                let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, TARGET_RECHECK_NS + 3u64)
+                assert GateControl.finished_count() == 2u64 && handle_in(stage.sources, second) != 0u64
+                target_link.stop_accepting()
+                worker.join_ok()
+            }
+            target_link.close()
+            stage.release_all()
+        }
+    }
+}
+
+test "a pending window before the first list arrives does not set the refusal notice" {
+    provide { std.sys.Host, bobs.port.Devices.Workspace, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim, bobs.port.Clock.Sim } {
+        Workspace.launch()
+        let desktop = Desktop.new(bobs.shell.ShellState.new())
+        let game = add_source(mut desktop.shell, "Game", window_named("Discovery:TankWindowClass:Discovery.exe"))
+        let stage = Stage.open(desktop.shell.doc)?
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let control_loop = bobs.engine.LoopControl.new()
+        let scanner = TargetScanner.new()
+        let stage_targets = scanner.cached_list()
+        let redraw = sync_stage(mut stage, mut desktop.shell, link, control_loop, 0u64, ui.Size { w: WINDOW_W, h: WINDOW_H }, 2.0f32, 0u64, .Windows, false, mut stage_targets)
+        assert handle_in(stage.sources, game) == 0u64
+        assert desktop.shell.status_notice.is_empty() && !redraw
+        stage.release_all()
+    }
+}
+
+test "unrelated document edits with an app audio source do not trigger extra scans" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Devices.Workspace, bobs.port.Devices.KindCounted, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+        let desktop = Desktop.new(bobs.shell.ShellState.new())
+        let _ = add_source(mut desktop.shell, "Chat sound", .AppAudio { app: "Discord.exe" })
+        let stage = Stage.open(desktop.shell.doc)?
+        let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+        let target_link = TargetLink.new()
+        let scanner = TargetScanner.new()
+        scope {
+            let worker = fork { target_worker(.Windows, target_link) }
+            let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .Windows, false, TARGET_RECHECK_NS)
+            assert wait_target_result(target_link)
+            let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .Windows, false, TARGET_RECHECK_NS)
+            let after_first = EnumerationTape.enumerations()
+            for step in 1u64..11u64 {
+                desktop.shell.doc.rev += 1u64
+                let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .Windows, false, TARGET_RECHECK_NS + step)
+                if scanner.in_flight {
+                    assert wait_target_result(target_link)
+                    let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .Windows, false, TARGET_RECHECK_NS + step)
+                }
+            }
+            assert after_first == 1u64
+            assert EnumerationTape.enumerations() == 1u64
+            desktop.shell.doc.sources[0u64].kind = .AppAudio { app: "brave.exe" }
+            desktop.shell.doc.rev += 1u64
+            let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .Windows, false, TARGET_RECHECK_NS + 20u64)
+            assert scanner.in_flight && wait_target_result(target_link)
+            let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .Windows, false, TARGET_RECHECK_NS + 20u64)
+            assert EnumerationTape.enumerations() == 2u64 && desktop.audio_apps[0u64].process == 2_000_000_003u64
+            target_link.stop_accepting()
+            worker.join_ok()
+        }
+        target_link.close()
+        stage.release_all()
+    }
+}
+
+test "a screenshot refresh before the first list arrives opens a pending window source" {
+    provide { std.sys.Host, bobs.port.Devices.Workspace, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim, bobs.port.Clock.Sim } {
+        Workspace.launch()
+        let desktop = Desktop.new(bobs.shell.ShellState.new())
+        let game = add_source(mut desktop.shell, "Game", window_named("Discovery:TankWindowClass:Discovery.exe"))
+        let stage = Stage.open(desktop.shell.doc)?
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let control_loop = bobs.engine.LoopControl.new()
+        let scanner = TargetScanner.new()
+        let stage_targets = scanner.cached_list()
+        let _ = sync_stage(mut stage, mut desktop.shell, link, control_loop, 0u64, ui.Size { w: WINDOW_W, h: WINDOW_H }, 2.0f32, 0u64, .Windows, false, mut stage_targets)
+        assert handle_in(stage.sources, game) == 0u64
+        stage.rebind_due = true
+        let _ = stage.refresh(mut desktop.shell, link, control_loop, 0u64, .Windows, false)
+        assert handle_in(stage.sources, game) != 0u64 && stage.bindings.len() == 1u64
+        stage.release_all()
+    }
+}
+
+priv layer bobs.port.Devices.WindowlessMacApp: bobs.port.Devices {
+    fn enumerate(kind: u32, mut out: [bobs.hostabi.BhDevice]) -> u64 {
+        if kind == bobs.hostabi.SRC_APP {
+            out[0u64] = listed_device(kind, 101u64, "Editor", "com.example.editor")
+            return 1u64
+        }
+        if kind == bobs.hostabi.ENUM_APP_ALL {
+            out[0u64] = listed_device(bobs.hostabi.SRC_APP, 101u64, "Editor", "com.example.editor")
+            out[1u64] = listed_device(bobs.hostabi.SRC_APP, 202u64, "MenuBar", "com.example.menubar")
+            return 2u64
+        }
+        0u64
+    }
+
+    fn permission(kind: u32, request: bool) -> u32 {
+        let _ = kind
+        let _ = request
+        1u32
+    }
+
+    fn last_error(mut msg: [u8]) -> u64 {
+        let _ = msg
+        0u64
+    }
+}
+
+test "macos app capture opens a running app without a titled layer-0 window without changing the picker" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Devices.WindowlessMacApp, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+        let desktop = Desktop.new(bobs.shell.ShellState.new())
+        refresh_available_devices(mut desktop.shell, .MacOs)
+        assert desktop.shell.available_devices.apps.len() == 1u64
+        assert desktop.shell.available_devices.apps[0u64].value == "com.example.editor"
+        let menubar = add_source(mut desktop.shell, "MenuBar", app_named("com.example.menubar"))
+        let stage = Stage.open(desktop.shell.doc)?
+        let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+        let target_link = TargetLink.new()
+        let scanner = TargetScanner.new()
+        scope {
+            let worker = fork { target_worker(.MacOs, target_link) }
+            let stage_targets = scanner.cached_list()
+            let _ = stage.sources.reconcile(desktop.shell.doc, .None, .MacOs, false, mut stage.bindings, mut stage_targets)
+            request_missing_targets(target_link, mut scanner, mut marks, desktop, stage, .MacOs, stage_targets.missed_cached, TARGET_RECHECK_NS)
+            assert scanner.in_flight && wait_target_result(target_link)
+            let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, TARGET_RECHECK_NS)
+            assert handle_in(stage.sources, menubar) != 0u64
+            target_link.stop_accepting()
+            worker.join_ok()
+        }
+        target_link.close()
+        stage.release_all()
+    }
+}
+
+priv layer bobs.port.Devices.ReusedWindowId: bobs.port.Devices, SwapControl {
+    let phase: Atomic<u64> = Atomic.new(0u64)
+
+    fn switch_windows() {
+        phase.store(1u64, .Release)
+    }
+
+    fn enumerate(kind: u32, mut out: [bobs.hostabi.BhDevice]) -> u64 {
+        if kind == bobs.hostabi.SRC_WINDOW {
+            if phase.load(.Acquire) == 0u64 {
+                out[0u64] = sized_device(kind, 502u64, "Old - Secret", "window:502:com.example.old", 1_280u32, 720u32, 1u32)
+            } else {
+                out[0u64] = sized_device(kind, 502u64, "New - Private", "window:502:com.example.new", 1_280u32, 720u32, 1u32)
+            }
+            return 1u64
+        }
+        0u64
+    }
+
+    fn permission(kind: u32, request: bool) -> u32 {
+        let _ = kind
+        let _ = request
+        1u32
+    }
+
+    fn last_error(mut msg: [u8]) -> u64 {
+        let _ = msg
+        0u64
+    }
+}
+
+test "a reused window id for another app is never opened" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Devices.ReusedWindowId, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim, bobs.port.Clock.Sim } {
+        let desktop = Desktop.new(bobs.shell.ShellState.new())
+        let first = add_source(mut desktop.shell, "First", window_named("window:502:com.example.old"))
+        let stage = Stage.open(desktop.shell.doc)?
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let control_loop = bobs.engine.LoopControl.new()
+        let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+        let target_link = TargetLink.new()
+        let scanner = TargetScanner.new()
+        scope {
+            let worker = fork { target_worker(.MacOs, target_link) }
+            let initial = scanner.cached_list()
+            let _ = sync_stage(mut stage, mut desktop.shell, link, control_loop, 0u64, ui.Size { w: WINDOW_W, h: WINDOW_H }, 2.0f32, 0u64, .MacOs, false, mut initial)
+            request_missing_targets(target_link, mut scanner, mut marks, desktop, stage, .MacOs, initial.missed_cached, TARGET_RECHECK_NS)
+            assert wait_target_result(target_link)
+            let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, TARGET_RECHECK_NS)
+            assert handle_in(stage.sources, first) != 0u64
+            SwapControl.switch_windows()
+            let second = add_source(mut desktop.shell, "Second", window_named("window:502:com.example.old"))
+            let next_targets = scanner.cached_list()
+            let _ = sync_stage(mut stage, mut desktop.shell, link, control_loop, 0u64, ui.Size { w: WINDOW_W, h: WINDOW_H }, 2.0f32, 0u64, .MacOs, false, mut next_targets)
+            assert handle_in(stage.sources, second) == 0u64 && next_targets.missed_cached
+            request_missing_targets(target_link, mut scanner, mut marks, desktop, stage, .MacOs, next_targets.missed_cached, TARGET_RECHECK_NS + 1u64)
+            assert scanner.in_flight && wait_target_result(target_link)
+            assert follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, TARGET_RECHECK_NS + 1u64)
+            assert handle_in(stage.sources, second) == 0u64
+            target_link.stop_accepting()
+            worker.join_ok()
+        }
+        target_link.close()
+        stage.release_all()
+    }
+}
+
+priv layer bobs.port.Devices.DuplicateTitles: bobs.port.Devices, SwapControl {
+    let phase: Atomic<u64> = Atomic.new(0u64)
+
+    fn switch_windows() {
+        phase.store(1u64, .Release)
+    }
+
+    fn enumerate(kind: u32, mut out: [bobs.hostabi.BhDevice]) -> u64 {
+        if kind == bobs.hostabi.SRC_WINDOW {
+            if phase.load(.Acquire) == 0u64 {
+                out[0u64] = sized_device(kind, 101u64, "App - Shared", "window:101:com.example.app", 1_280u32, 720u32, 1u32)
+                out[1u64] = sized_device(kind, 102u64, "App - Shared", "window:102:com.example.app", 1_280u32, 720u32, 1u32)
+                return 2u64
+            }
+            out[0u64] = sized_device(kind, 102u64, "App - Shared", "window:102:com.example.app", 1_280u32, 720u32, 1u32)
+            return 1u64
+        }
+        0u64
+    }
+
+    fn permission(kind: u32, request: bool) -> u32 {
+        let _ = kind
+        let _ = request
+        1u32
+    }
+
+    fn last_error(mut msg: [u8]) -> u64 {
+        let _ = msg
+        0u64
+    }
+}
+
+test "two windows with the same title stay distinct by window id" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Devices.DuplicateTitles, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim, bobs.port.Clock.Sim } {
+        let desktop = Desktop.new(bobs.shell.ShellState.new())
+        let chosen = add_source(mut desktop.shell, "Chosen", window_named("window:101:com.example.app"))
+        let stage = Stage.open(desktop.shell.doc)?
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let control_loop = bobs.engine.LoopControl.new()
+        let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+        let target_link = TargetLink.new()
+        let scanner = TargetScanner.new()
+        scope {
+            let worker = fork { target_worker(.MacOs, target_link) }
+            SwapControl.switch_windows()
+            let stage_targets = scanner.cached_list()
+            let _ = sync_stage(mut stage, mut desktop.shell, link, control_loop, 0u64, ui.Size { w: WINDOW_W, h: WINDOW_H }, 2.0f32, 0u64, .MacOs, false, mut stage_targets)
+            request_missing_targets(target_link, mut scanner, mut marks, desktop, stage, .MacOs, stage_targets.missed_cached, TARGET_RECHECK_NS)
+            assert scanner.in_flight && wait_target_result(target_link)
+            assert follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, TARGET_RECHECK_NS)
+            assert handle_in(stage.sources, chosen) == 0u64
+            target_link.stop_accepting()
+            worker.join_ok()
+        }
+        target_link.close()
+        stage.release_all()
+    }
+}
+
+priv shareable service LastAppDeviceTape {
+    fn last_device() -> u64;
+}
+
+priv layer bobs.port.Sources.RecordAppDevice: bobs.port.Sources, LastAppDeviceTape needs { bobs.port.Sources } {
+    let seen: Atomic<u64> = Atomic.new(0u64)
+
+    fn last_device() -> u64 {
+        seen.load(.Acquire)
+    }
+
+    fn open(desc: bobs.hostabi.BhSourceDesc, config: [u8]) -> bobs.port.Handle fails { bobs.port.HostError } {
+        if desc.kind == bobs.hostabi.SRC_APP {
+            seen.store(desc.device, .Release)
+        }
+        bobs.port.Sources.open(desc, config)?
+    }
+
+    fn update(source: bobs.port.Handle, config: [u8]) -> bool {
+        bobs.port.Sources.update(source, config)
+    }
+
+    fn set_active(source: bobs.port.Handle, active: bool) -> bool {
+        bobs.port.Sources.set_active(source, active)
+    }
+
+    fn close(source: bobs.port.Handle) {
+        bobs.port.Sources.close(source)
+    }
+
+    fn latch(mut frames: [bobs.hostabi.BhSourceFrame]) -> u64 {
+        bobs.port.Sources.latch(mut frames)
+    }
+}
+
+priv layer bobs.port.Devices.RestartingApp: bobs.port.Devices, SwapControl {
+    let phase: Atomic<u64> = Atomic.new(0u64)
+
+    fn switch_windows() {
+        phase.store(1u64, .Release)
+    }
+
+    fn enumerate(kind: u32, mut out: [bobs.hostabi.BhDevice]) -> u64 {
+        if kind == bobs.hostabi.SRC_APP || kind == bobs.hostabi.ENUM_APP_ALL {
+            let pid = if phase.load(.Acquire) == 0u64 { 101u64 } else { 202u64 }
+            out[0u64] = listed_device(bobs.hostabi.SRC_APP, pid, "Discord", "Discord.exe")
+            return 1u64
+        }
+        0u64
+    }
+
+    fn permission(kind: u32, request: bool) -> u32 {
+        let _ = kind
+        let _ = request
+        1u32
+    }
+
+    fn last_error(mut msg: [u8]) -> u64 {
+        let _ = msg
+        0u64
+    }
+}
+
+test "a restarted app with a new pid opens from a scan started after the new source" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Devices.RestartingApp, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Sources.RecordAppDevice, bobs.port.Preview.Sim, bobs.port.Gfx.Sim, bobs.port.Clock.Sim } {
+        let desktop = Desktop.new(bobs.shell.ShellState.new())
+        let first = add_source(mut desktop.shell, "First", app_named("Discord.exe"))
+        let stage = Stage.open(desktop.shell.doc)?
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let control_loop = bobs.engine.LoopControl.new()
+        let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+        let target_link = TargetLink.new()
+        let scanner = TargetScanner.new()
+        scope {
+            let worker = fork { target_worker(.Windows, target_link) }
+            let initial = scanner.cached_list()
+            let _ = sync_stage(mut stage, mut desktop.shell, link, control_loop, 0u64, ui.Size { w: WINDOW_W, h: WINDOW_H }, 2.0f32, 0u64, .Windows, false, mut initial)
+            request_missing_targets(target_link, mut scanner, mut marks, desktop, stage, .Windows, initial.missed_cached, TARGET_RECHECK_NS)
+            assert wait_target_result(target_link)
+            let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .Windows, false, TARGET_RECHECK_NS)
+            assert handle_in(stage.sources, first) != 0u64 && LastAppDeviceTape.last_device() == 101u64
+            SwapControl.switch_windows()
+            let second = add_source(mut desktop.shell, "Second", app_named("Discord.exe"))
+            let next_targets = scanner.cached_list()
+            let _ = sync_stage(mut stage, mut desktop.shell, link, control_loop, 0u64, ui.Size { w: WINDOW_W, h: WINDOW_H }, 2.0f32, 0u64, .Windows, false, mut next_targets)
+            assert handle_in(stage.sources, second) == 0u64 && LastAppDeviceTape.last_device() == 101u64
+            request_missing_targets(target_link, mut scanner, mut marks, desktop, stage, .Windows, next_targets.missed_cached, TARGET_RECHECK_NS + 1u64)
+            assert scanner.in_flight && wait_target_result(target_link)
+            let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .Windows, false, TARGET_RECHECK_NS + 1u64)
+            assert handle_in(stage.sources, second) != 0u64 && LastAppDeviceTape.last_device() == 202u64
+            target_link.stop_accepting()
+            worker.join_ok()
+        }
+        target_link.close()
+        stage.release_all()
+    }
+}
+
+priv layer bobs.port.Devices.GatedAudio(gate: std.sync.Channel<u64>, entered: std.sync.Channel<u64>): bobs.port.Devices, GateControl {
+    let started: Atomic<u64> = Atomic.new(0u64)
+    let finished: Atomic<u64> = Atomic.new(0u64)
+
+    fn open_gate() {
+        let _ = gate.try_send(1u64)
+    }
+
+    fn started_count() -> u64 {
+        started.load(.Acquire)
+    }
+
+    fn finished_count() -> u64 {
+        finished.load(.Acquire)
+    }
+
+    fn enumerate(kind: u32, mut out: [bobs.hostabi.BhDevice]) -> u64 {
+        if kind == bobs.hostabi.SRC_APP || kind == bobs.hostabi.ENUM_APP_ALL {
+            let number = started.fetch_add(1u64, .AcqRel) + 1u64
+            let _ = entered.try_send(number)
+            let _ = gate.recv() catch {
+                std.sync.ChannelClosed { .. } => 0u64
+            }
+            let _ = finished.fetch_add(1u64, .AcqRel)
+            if number == 1u64 {
+                out[0u64] = listed_device(bobs.hostabi.SRC_APP, 301u64, "Discord", "Discord.exe")
+                return 1u64
+            }
+            out[0u64] = listed_device(bobs.hostabi.SRC_APP, 402u64, "Brave", "brave.exe")
+            return 1u64
+        }
+        0u64
+    }
+
+    fn permission(kind: u32, request: bool) -> u32 {
+        let _ = kind
+        let _ = request
+        1u32
+    }
+
+    fn last_error(mut msg: [u8]) -> u64 {
+        let _ = msg
+        0u64
+    }
+}
+
+test "an app audio retarget while a scan is in flight ignores the earlier scan" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+        let gate = std.sync.Channel.new<u64>(1u64)
+        defer gate.release()
+        let entered = std.sync.Channel.new<u64>(1u64)
+        defer entered.release()
+        provide { bobs.port.Devices.GatedAudio(gate, entered) } {
+            let desktop = Desktop.new(bobs.shell.ShellState.new())
+            let _ = add_source(mut desktop.shell, "Chat sound", .AppAudio { app: "Discord.exe" })
+            let stage = Stage.open(desktop.shell.doc)?
+            let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+            let target_link = TargetLink.new()
+            let scanner = TargetScanner.new()
+            scope {
+                let worker = fork { target_worker(.Windows, target_link) }
+                let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .Windows, false, TARGET_RECHECK_NS)
+                assert (try entered.recv()).is_ok()
+                desktop.shell.doc.sources[0u64].kind = .AppAudio { app: "brave.exe" }
+                desktop.shell.doc.rev += 1u64
+                let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .Windows, false, TARGET_RECHECK_NS + 1u64)
+                assert desktop.audio_apps_pending && desktop.audio_apps_min_scan == 2u64
+                GateControl.open_gate()
+                assert wait_target_result(target_link)
+                let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .Windows, false, TARGET_RECHECK_NS + 2u64)
+                assert desktop.audio_apps[0u64].process == 0u64 && desktop.audio_apps_pending && scanner.in_flight
+                assert (try entered.recv()).is_ok()
+                GateControl.open_gate()
+                assert wait_target_result(target_link)
+                let _ = follow_capture_targets_async(target_link, mut scanner, mut marks, mut desktop, mut stage, .Windows, false, TARGET_RECHECK_NS + 3u64)
+                assert desktop.audio_apps[0u64].process == 402u64 && !desktop.audio_apps_pending
+                target_link.stop_accepting()
+                worker.join_ok()
+            }
+            target_link.close()
+            stage.release_all()
+        }
     }
 }

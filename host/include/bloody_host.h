@@ -27,7 +27,8 @@ enum {
     BH_SRC_MEDIA = 5,
     BH_SRC_IMAGE = 6,
     BH_SRC_TEXT = 7,
-    BH_SRC_WEB = 8
+    BH_SRC_WEB = 8,
+    BH_ENUM_APP_ALL = 15
 };
 
 enum {

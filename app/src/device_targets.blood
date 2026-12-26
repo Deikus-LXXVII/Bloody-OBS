@@ -1,6 +1,7 @@
 namespace bobs.app;
 
 priv const MAX_LISTED_DEVICES: u64 = 256u64
+priv const MAX_LISTED_APPS: u64 = 1_024u64
 priv const MAX_PROCESS_ID: u64 = 2_147_483_647u64
 priv const TARGET_QUEUE: u64 = 1u64
 const TARGET_POLL_WAIT_MS: u64 = 16u64
@@ -39,6 +40,7 @@ struct TargetScanRequest {
 
 struct TargetList {
     generation: u64 = 0u64
+    min_next_generation: u64 = 0u64
     windows: Vec<bobs.hostabi.BhDevice> = []
     apps: Vec<bobs.hostabi.BhDevice> = []
     has_windows: bool = false
@@ -55,6 +57,21 @@ fn TargetList.cached() -> TargetList {
     TargetList { mode: .CachedOnly }
 }
 
+fn TargetList.cached_at(min_next_generation: u64) -> TargetList {
+    TargetList { mode: .CachedOnly, min_next_generation }
+}
+
+fn TargetList.covers(targets: TargetList, demand: TargetDemand) -> bool {
+    (!demand.windows || targets.has_windows) && (!demand.apps || targets.has_apps)
+}
+
+fn app_enum_kind(os: bobs.base.Os) -> (u32, u64) {
+    match os {
+        .MacOs => (bobs.hostabi.ENUM_APP_ALL, MAX_LISTED_APPS)
+        .Windows => (bobs.hostabi.SRC_APP, MAX_LISTED_DEVICES)
+    }
+}
+
 fn TargetList.ensure_windows(mut targets: TargetList) -> bool needs { bobs.port.Devices } {
     if targets.has_windows {
         return true
@@ -68,7 +85,7 @@ fn TargetList.ensure_windows(mut targets: TargetList) -> bool needs { bobs.port.
     true
 }
 
-fn TargetList.ensure_apps(mut targets: TargetList) -> bool needs { bobs.port.Devices } {
+fn TargetList.ensure_apps(mut targets: TargetList, os: bobs.base.Os) -> bool needs { bobs.port.Devices } {
     if targets.has_apps {
         return true
     }
@@ -76,7 +93,8 @@ fn TargetList.ensure_apps(mut targets: TargetList) -> bool needs { bobs.port.Dev
         targets.missed_cached = true
         return false
     }
-    targets.apps = listed_devices(bobs.hostabi.SRC_APP)
+    let (kind, limit) = app_enum_kind(os)
+    targets.apps = listed_devices_up_to(kind, limit)
     targets.has_apps = true
     true
 }
@@ -102,7 +120,8 @@ fn TargetLink.close(move link: TargetLink) {
     results.release()
 }
 
-fn target_worker(link: TargetLink) needs { bobs.port.Devices } {
+fn target_worker(os: bobs.base.Os, link: TargetLink) needs { bobs.port.Devices } {
+    let (app_kind, app_limit) = app_enum_kind(os)
     loop {
         let request = link.requests.recv() catch {
             std.sync.ChannelClosed { .. } => return
@@ -114,7 +133,7 @@ fn target_worker(link: TargetLink) needs { bobs.port.Devices } {
         if link.stop.load(.Acquire) {
             return
         }
-        let apps: Vec<bobs.hostabi.BhDevice> = if request.demand.apps { listed_devices(bobs.hostabi.SRC_APP) } else { [] }
+        let apps: Vec<bobs.hostabi.BhDevice> = if request.demand.apps { listed_devices_up_to(app_kind, app_limit) } else { [] }
         let _ = link.results.try_send(TargetList {
             generation: request.generation
             windows
@@ -130,39 +149,44 @@ fn target_poll_wait_ms(in_flight_since_ns: u64, now_ns: u64) -> u64 {
     if now_ns < in_flight_since_ns + TARGET_FAST_POLL_NS { TARGET_POLL_WAIT_MS } else { TARGET_SLOW_POLL_WAIT_MS }
 }
 
+@derive(Copy)
 struct TargetScanner {
-    latest: TargetList
     in_flight: bool = false
     in_flight_since_ns: u64 = 0u64
     in_flight_demand: TargetDemand = TargetDemand {}
     pending_demand: TargetDemand = TargetDemand {}
     recheck_requested: bool = false
-    next_generation: u64 = 1u64
+    started_scans: u64 = 0u64
 }
 
 fn TargetScanner.new() -> TargetScanner {
-    TargetScanner { latest: TargetList.cached() }
+    TargetScanner {}
+}
+
+fn TargetScanner.cached_list(scanner: TargetScanner) -> TargetList {
+    TargetList.cached_at(scanner.started_scans + 1u64)
 }
 
 fn TargetScanner.wait_ms(scanner: TargetScanner, now_ns: u64) -> Option<u64> {
     if scanner.in_flight { .Some(target_poll_wait_ms(scanner.in_flight_since_ns, now_ns)) } else { .None }
 }
 
-fn TargetScanner.dispatch(mut scanner: TargetScanner, link: TargetLink, demand: TargetDemand, now_ns: u64) -> bool {
+fn TargetScanner.dispatch(mut scanner: TargetScanner, link: TargetLink, demand: TargetDemand, force_queue: bool, now_ns: u64) -> bool {
     if !demand.any() {
         return false
     }
     if scanner.in_flight {
-        if !scanner.in_flight_demand.covers(demand) {
+        if force_queue || !scanner.in_flight_demand.covers(demand) {
             scanner.pending_demand = TargetDemand.merge(scanner.pending_demand, demand)
         }
         return false
     }
-    let request = TargetScanRequest { generation: scanner.next_generation, demand }
+    let generation = scanner.started_scans + 1u64
+    let request = TargetScanRequest { generation, demand }
     if link.requests.try_send(move request) is .Err(_) {
         return false
     }
-    scanner.next_generation += 1u64
+    scanner.started_scans = generation
     scanner.in_flight = true
     scanner.in_flight_since_ns = now_ns
     scanner.in_flight_demand = demand
@@ -170,28 +194,18 @@ fn TargetScanner.dispatch(mut scanner: TargetScanner, link: TargetLink, demand: 
     true
 }
 
-fn TargetScanner.take_result(mut scanner: TargetScanner, link: TargetLink, now_ns: u64) -> bool {
+fn TargetScanner.take_result(mut scanner: TargetScanner, link: TargetLink, now_ns: u64) -> Option<TargetList> {
     let .Ok(result) = link.results.try_recv() else {
-        return false
+        return .None
     }
     scanner.in_flight = false
     scanner.in_flight_demand = TargetDemand {}
-    if result.has_windows {
-        scanner.latest.windows = move result.windows
-        scanner.latest.has_windows = true
-    }
-    if result.has_apps {
-        scanner.latest.apps = move result.apps
-        scanner.latest.has_apps = true
-    }
-    scanner.latest.generation = result.generation
-    scanner.latest.missed_cached = false
     if scanner.pending_demand.any() {
         let next = scanner.pending_demand
         scanner.pending_demand = TargetDemand {}
-        let _ = scanner.dispatch(link, next, now_ns)
+        let _ = scanner.dispatch(link, next, false, now_ns)
     }
-    true
+    .Some(result)
 }
 priv const MAC_DISPLAY_ID_PREFIX: str = "display:"
 priv const MAC_WINDOW_ID_PREFIX: str = "window:"
@@ -236,12 +250,16 @@ priv fn fixed_text(field: [u8]) -> str {
     std.text.from_utf8_lossy(field[0u64..end])
 }
 
-priv fn listed_devices(kind: u32) -> Vec<bobs.hostabi.BhDevice> needs { bobs.port.Devices } {
+priv fn listed_devices_up_to(kind: u32, limit: u64) -> Vec<bobs.hostabi.BhDevice> needs { bobs.port.Devices } {
     let blank = bobs.hostabi.BhDevice { id: 0u64, kind: 0u32, flags: 0u32, w: 0u32, h: 0u32, name: [0u8; 112], uid: [0u8; 128] }
-    let listed = Vec.filled(MAX_LISTED_DEVICES, blank)
-    let count = std.num.min(bobs.port.Devices.enumerate(kind, mut listed), MAX_LISTED_DEVICES)
+    let listed = Vec.filled(limit, blank)
+    let count = std.num.min(bobs.port.Devices.enumerate(kind, mut listed), limit)
     listed.truncate(count)
     listed
+}
+
+priv fn listed_devices(kind: u32) -> Vec<bobs.hostabi.BhDevice> needs { bobs.port.Devices } {
+    listed_devices_up_to(kind, MAX_LISTED_DEVICES)
 }
 
 priv fn device_with_text(devices: Vec<bobs.hostabi.BhDevice>, wanted: str, text_of: (bobs.hostabi.BhDevice) -> str) -> u64 {
@@ -389,7 +407,7 @@ priv fn app_device_with(os: bobs.base.Os, app: str, mut targets: TargetList) -> 
     if given != 0u64 || app.is_empty() {
         return given
     }
-    if !targets.ensure_apps() {
+    if !targets.ensure_apps(os) {
         return 0u64
     }
     app_among_with(os, targets.apps, app, mut targets)
@@ -412,7 +430,7 @@ priv fn app_target_with(os: bobs.base.Os, app: str, mut targets: TargetList) -> 
         }
         return if found == 0u64 { .None } else { .Some(AppTarget { device: found, config: [] }) }
     }
-    if !targets.ensure_apps() {
+    if !targets.ensure_apps(os) {
         return .None
     }
     let found = app_among_with(os, targets.apps, app, mut targets)
@@ -461,6 +479,43 @@ fn follows_audio_apps(doc: bobs.doc.Document) -> bool {
     false
 }
 
+fn audio_apps_demand(doc: bobs.doc.Document, os: bobs.base.Os) -> TargetDemand {
+    let demand = TargetDemand {}
+    for source in doc.sources {
+        if source.kind is .AppAudio { app } && !app.is_empty() && process_id(app) == 0u64 {
+            demand.apps = true
+            if os == bobs.base.Os.MacOs && app == bobs.doc.ANY_FULLSCREEN_APP {
+                demand.windows = true
+            }
+        }
+    }
+    demand
+}
+
+fn sync_audio_apps_change(mut desktop: Desktop, mut scanner: TargetScanner, os: bobs.base.Os) -> bool {
+    if desktop.audio_apps_rev == .Some(desktop.shell.doc.rev) {
+        return false
+    }
+    let tapped = tapped_apps(desktop.shell.doc)
+    let retargeted = !same_tap_targets(tapped, desktop.audio_apps)
+    desktop.audio_apps_rev = .Some(desktop.shell.doc.rev)
+    if !retargeted {
+        return false
+    }
+    desktop.audio_apps = move tapped
+    desktop.edits += 1u64
+    let needed = audio_apps_demand(desktop.shell.doc, os)
+    if needed.any() {
+        desktop.audio_apps_pending = true
+        desktop.audio_apps_min_scan = scanner.started_scans + 1u64
+        scanner.recheck_requested = true
+    } else {
+        desktop.audio_apps_pending = false
+        desktop.audio_apps_min_scan = 0u64
+    }
+    true
+}
+
 priv fn refresh_audio_apps_with(mut desktop: Desktop, os: bobs.base.Os, recheck: bool, mut targets: TargetList) -> bool needs { bobs.port.Devices } {
     if !recheck && desktop.audio_apps_rev == .Some(desktop.shell.doc.rev) {
         return false
@@ -471,24 +526,11 @@ priv fn refresh_audio_apps_with(mut desktop: Desktop, os: bobs.base.Os, recheck:
         desktop.audio_apps_rev = .Some(desktop.shell.doc.rev)
         return false
     }
-    let needs_apps = for index in 0u64..tapped.len() {
-        if tapped[index].process == 0u64 && !tapped[index].app.is_empty() {
-            break true
-        }
-    } else {
-        false
-    }
-    if needs_apps && !targets.ensure_apps() {
+    let needed = audio_apps_demand(desktop.shell.doc, os)
+    if needed.apps && !targets.ensure_apps(os) {
         return false
     }
-    let needs_windows = os == bobs.base.Os.MacOs && for index in 0u64..tapped.len() {
-        if tapped[index].app == bobs.doc.ANY_FULLSCREEN_APP {
-            break true
-        }
-    } else {
-        false
-    }
-    if needs_windows && !targets.ensure_windows() {
+    if needed.windows && !targets.ensure_windows() {
         return false
     }
     desktop.audio_apps_rev = .Some(desktop.shell.doc.rev)
@@ -505,6 +547,8 @@ priv fn refresh_audio_apps_with(mut desktop: Desktop, os: bobs.base.Os, recheck:
         desktop.audio_apps = move tapped
         desktop.edits += 1u64
     }
+    desktop.audio_apps_pending = false
+    desktop.audio_apps_min_scan = 0u64
     changed
 }
 
