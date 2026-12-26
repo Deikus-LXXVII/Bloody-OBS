@@ -1406,6 +1406,10 @@ priv fn settle_devices(os: bobs.base.Os, link: TargetLink, mut scanner: TargetSc
     arrived
 }
 
+priv fn nothing_awaited(shell: bobs.shell.ShellState) -> bool {
+    shell.device_request == bobs.shell.DeviceRequest.Idle
+}
+
 priv fn open_properties(mut desktop: Desktop, source: bobs.base.SourceId) {
     tell(mut desktop.shell, .OpenStripPanel { source, panel: .Properties })
 }
@@ -1481,7 +1485,7 @@ test "opening properties lists exactly the device classes its picker shows" {
                     assert arrived
                     assert listed_kinds(kinds) == expected
                     assert shown_count(desktop.shell.available_devices, kind) == shown
-                    assert !desktop.shell.awaited_devices.any()
+                    assert nothing_awaited(desktop.shell)
                 }
             }
         }
@@ -1556,7 +1560,7 @@ test "the audio settings tab and its refresh list only audio endpoints" {
             }
             tell(mut desktop.shell, .RefreshDevices)
             let _ = drain(mut desktop, mut store, rules, mut asked, false)
-            assert listed_kinds(kinds) == audio && !desktop.shell.awaited_devices.any()
+            assert listed_kinds(kinds) == audio && nothing_awaited(desktop.shell)
             let listed = desktop.shell.available_devices
             assert listed.audio_inputs.len() == 1u64 && listed.audio_outputs.len() == 1u64
             assert listed.displays.is_empty() && listed.windows.is_empty() && listed.apps.is_empty() && listed.cameras.is_empty()
@@ -1728,9 +1732,10 @@ test "fifty quick opens and closes and two hundred sources list once per shown c
             }
             link.close()
             stage.release_all()
-            assert settled && !scanner.in_flight && !desktop.shell.awaited_devices.any()
+            assert settled && !scanner.in_flight && nothing_awaited(desktop.shell)
             assert burst == 1u64 && browsing == 0u64
-            assert listed_kinds(kinds).len() <= 50u64
+            let repeated = listed_kinds(kinds).len()
+            assert repeated >= 2u64 && repeated <= 50u64
             assert desktop.shell.available_devices.windows.len() == 7u64
         }
     }
@@ -1760,7 +1765,7 @@ test "a denied screen permission lists once, ends the wait and leaves the list e
             }
             link.close()
             stage.release_all()
-            assert settled && !desktop.shell.awaited_devices.any()
+            assert settled && nothing_awaited(desktop.shell)
             assert listed_kinds(kinds) == [bobs.hostabi.SRC_WINDOW]
             assert desktop.shell.available_devices.windows.is_empty()
         }
@@ -1820,6 +1825,102 @@ test "the scanned macos pickers hold the same entries as a direct listing" {
             stage.release_all()
             assert settled && desktop.shell.available_devices.apps.len() == 1u64
             assert desktop.shell.available_devices.apps[0u64].value == "com.example.editor"
+        }
+    }
+}
+
+test "a dialog that changes or closes before its request is served lists nothing for the old one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+        let kinds = std.sync.Channel.new<u32>(64u64)
+        defer kinds.release()
+        provide { bobs.port.Devices.Workspace, bobs.port.Devices.Tallied(kinds) } {
+            for os in [bobs.base.Os.Windows, bobs.base.Os.MacOs] {
+                let desktop = Desktop.new(bobs.shell.ShellState.new())
+                let window = add_source(mut desktop.shell, "Window", window_named(""))
+                let display = add_source(mut desktop.shell, "Display", display_named(""))
+                let store = SettingsStore.open("", false)
+                let stage = Stage.open(desktop.shell.doc)?
+                let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+                let link = TargetLink.new()
+                let scanner = TargetScanner.new()
+                let rules = HostRules { os, record_dir: "", catalogs: [] }
+                let asked: Vec<OutputRequest> = []
+                let quiet = false
+                let settled = true
+                let switched: Vec<u32> = []
+                let closed: Vec<u32> = []
+                scope {
+                    let worker = fork { target_worker(os, link) }
+                    open_properties(mut desktop, window)
+                    select_source(mut desktop, display)
+                    let _ = drain(mut desktop, mut store, rules, mut asked, false)
+                    quiet = nothing_awaited(desktop.shell)
+                    settled = settle_devices(os, link, mut scanner, mut marks, mut desktop, mut store, mut stage) && settled
+                    switched = listed_kinds(kinds)
+                    close_dialog(mut desktop)
+                    open_properties(mut desktop, window)
+                    close_dialog(mut desktop)
+                    settled = settle_devices(os, link, mut scanner, mut marks, mut desktop, mut store, mut stage) && settled
+                    closed = listed_kinds(kinds)
+                    link.stop_accepting()
+                    worker.join_ok()
+                }
+                link.close()
+                stage.release_all()
+                assert quiet
+                assert settled && scanner.started_scans == 0u64
+                assert switched == [bobs.hostabi.SRC_DISPLAY]
+                assert closed.is_empty()
+                assert desktop.shell.available_devices.windows.is_empty() && nothing_awaited(desktop.shell)
+            }
+        }
+    }
+}
+
+test "a dialog opened during a background scan takes the list of the next scan" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+        let kinds = std.sync.Channel.new<u32>(64u64)
+        defer kinds.release()
+        provide { bobs.port.Devices.Unpluggable, bobs.port.Devices.Tallied(kinds) } {
+            let desktop = Desktop.new(bobs.shell.ShellState.new())
+            let window = add_source(mut desktop.shell, "Window", window_named(""))
+            let store = SettingsStore.open("", false)
+            let stage = Stage.open(desktop.shell.doc)?
+            let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+            let link = TargetLink.new()
+            let scanner = TargetScanner.new()
+            let rules = HostRules { os: .MacOs, record_dir: "", catalogs: [] }
+            let asked: Vec<OutputRequest> = []
+            let scanned = false
+            let older: u64 = 99u64
+            scope {
+                let worker = fork { target_worker(.MacOs, link) }
+                let started = scanner.dispatch(link, TargetDemand { windows: true }, 0u64)
+                let _ = scanner.dispatch(link, TargetDemand { apps: true }, 0u64)
+                scanned = started && wait_target_result(link)
+                Unplugging.unplug()
+                open_properties(mut desktop, window)
+                let _ = drain(mut desktop, mut store, rules, mut asked, false)
+                let _ = follow_capture_targets_async(link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, 0u64)
+                older = desktop.shell.available_devices.windows.len()
+                scanned = scanner.in_flight && wait_target_result(link) && scanned
+                let _ = follow_capture_targets_async(link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, 0u64)
+                link.stop_accepting()
+                worker.join_ok()
+            }
+            link.close()
+            stage.release_all()
+            assert scanned && older == 0u64
+            assert desktop.shell.available_devices.windows.len() == 1u64 && nothing_awaited(desktop.shell)
+            assert scanner.started_scans == 2u64 && !scanner.in_flight
+            assert listed_kinds(kinds) == [bobs.hostabi.SRC_WINDOW, bobs.hostabi.SRC_WINDOW, bobs.hostabi.ENUM_APP_ALL]
+
+            let direct = Desktop.new(bobs.shell.ShellState.new())
+            let other = add_source(mut direct.shell, "Window", window_named(""))
+            open_properties(mut direct, other)
+            let _ = drain(mut direct, mut store, HostRules { os: .Windows, record_dir: "", catalogs: [] }, mut asked, false)
+            assert listed_kinds(kinds) == [bobs.hostabi.SRC_WINDOW]
+            assert direct.shell.available_devices.windows.len() == 1u64 && nothing_awaited(direct.shell)
         }
     }
 }
