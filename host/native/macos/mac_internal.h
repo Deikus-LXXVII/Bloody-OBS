@@ -177,6 +177,8 @@ void bh_mac_encoders_close_all(void);
 void bh_mac_audio_close_all(void);
 uint64_t bh_mac_audio_open_passive(uint32_t rate, uint32_t channels);
 void bh_mac_audio_feed_passive(uint64_t port, const float *pcm, size_t frames, uint32_t channels, uint64_t pts_ns);
+void bh_mac_audio_pace_passive(uint64_t port, uint64_t host_ns, uint64_t media_ns, double speed, bool discard);
+void bh_mac_audio_finish_passive(uint64_t port);
 uint64_t bh_mac_web_engines_mask(void);
 void bh_mac_web_close_all(void);
 void bh_mac_preview_close_all(void);
