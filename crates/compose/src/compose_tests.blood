@@ -257,6 +257,39 @@ test "a cut switches without a transition pass" {
     assert state.program.transition.progress(10u64) == 1.0f32
 }
 
+test "a switch from a scene to itself is immediate for every transition kind, including mid-fade" {
+    let stage = stage()?
+    let snap = snapshot_of(stage)
+    let state = planner()
+    state.program.advance(snap, 0u64)
+    let kinds: [bobs.doc.TransitionKind; 7] = [bobs.doc.TransitionKind.Cut, bobs.doc.TransitionKind.Fade, bobs.doc.TransitionKind.Swipe, bobs.doc.TransitionKind.Slide, bobs.doc.TransitionKind.Stinger, bobs.doc.TransitionKind.FadeToColor, bobs.doc.TransitionKind.LumaWipe]
+    let next_serial: u64 = 2u64
+    for kind in kinds {
+        stage.doc.program_switch = bobs.doc.ProgramSwitch { serial: next_serial, from: stage.main, kind, dur_ns: 1000u64 }
+        refresh(mut snap, stage)
+        state.program.advance(snap, 10u64 * next_serial)
+        assert state.program.transition == Transition.Idle { scene: stage.main }
+        assert state.program.seen_serial == next_serial
+        assert state.program.transition.progress(10u64 * next_serial) == 1.0f32
+        next_serial += 1u64
+    }
+    stage.doc.program_switch = bobs.doc.ProgramSwitch { serial: next_serial, from: stage.main, kind: bobs.doc.TransitionKind.Fade, dur_ns: 1000u64 }
+    stage.doc.program_scene = stage.other
+    refresh(mut snap, stage)
+    state.program.advance(snap, 100u64)
+    assert state.program.transition.is_running()
+    let loaded_serial = next_serial + 1u64
+    stage.doc.program_switch = bobs.doc.ProgramSwitch { serial: loaded_serial, from: stage.other, kind: bobs.doc.TransitionKind.FadeToColor, dur_ns: 1000u64 }
+    refresh(mut snap, stage)
+    state.program.advance(snap, 120u64)
+    assert state.program.transition == Transition.Idle { scene: stage.other }
+    assert state.program.seen_serial == loaded_serial
+    let plan = empty_plan()
+    let frames: Vec<bobs.hostabi.BhSourceFrame> = []
+    assert plan_frame(snap, frames, tick_at(1u64, 120u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.passes.len() == 2u64 && plan.passes[0].target == snap.targets.canvas && plan.passes[1].target == snap.targets.preview
+}
+
 test "a new canvas size is damage even when the revision matches" {
     let stage = stage()?
     let snap = snapshot_of(stage)
@@ -1146,36 +1179,25 @@ priv fn CameraWall.chains_painted_at(mut wall: CameraWall, now_ns: u64) -> u64 {
     planned_filter_texels(wall.state, wall.plan) / (2u64 * SMALL_STAGE)
 }
 
-test "resting results are painted again once a second and only a fair share of them in one plan" {
-    let wall = camera_wall(64u64, 320u32, 180u32, ["chroma_key", "color_correction"])?
-    wall.plan = FramePlan.with_capacity(PlanCapacity { passes: 256u64 })
-    let start_ns: u64 = 7_310_000_000u64
-    assert wall.chains_painted_at(start_ns) == 64u64
-    for second in 0u64..3u64 {
-        let painted: u64 = 0u64
-        for tick in 1u64..=60u64 {
-            let chains = wall.chains_painted_at(start_ns + (second * 60u64 + tick) * SIXTY_HZ_TICK_NS)
-            assert chains <= 2u64
-            painted += chains
+test "resting results are painted once and take no texture however long they rest" {
+    for step_ns in [SIXTY_HZ_TICK_NS, 90_000_000_000u64] {
+        let wall = camera_wall(64u64, 320u32, 180u32, ["chroma_key", "color_correction"])?
+        wall.frames[7u64].width = 300u32
+        wall.plan = FramePlan.with_capacity(PlanCapacity { passes: 256u64 })
+        let _ = wall.chains_painted_at(0u64)
+        for tick in 1u64..=FILTER_TEXTURE_GRACE_TICKS.to_u64() {
+            assert wall.chains_painted_at(tick * step_ns) == 0u64
         }
-        assert painted == 64u64
+        while wall.state.filters.take_retired().is_some() {}
+        assert wall.held_textures() == 64u64
+        for tick in 25u64..400u64 {
+            assert wall.chains_painted_at(tick * step_ns) == 0u64
+            assert wall.held_textures() == 64u64 && wall.state.filters.take_retired().is_none()
+        }
     }
 }
 
-test "every resting result is painted again within a second of its last paint at any redraw rate" {
-    for step_ns in [16_666_667u64, 41_666_667u64, 250_000_000u64, 1_000_000_000u64, 90_000_000_000u64] {
-        let wall = camera_wall(5u64, 320u32, 180u32, ["chroma_key", "color_correction"])?
-        assert wall.chains_painted_at(3_000_000_000u64) == 5u64
-        let painted: u64 = 0u64
-        let steps = std.num.max((1_000_000_000u64 + step_ns - 1u64) / step_ns, 1u64)
-        for step in 1u64..=steps {
-            painted += wall.chains_painted_at(3_000_000_000u64 + step * step_ns)
-        }
-        assert painted == 5u64
-    }
-}
-
-test "an idle scene skips its ticks however old its results are and repaints them on its next redraw" {
+test "an idle scene skips its ticks and paints its results again only after a loss" {
     let wall = camera_wall(5u64, 320u32, 180u32, ["chroma_key", "color_correction"])?
     wall.snap.targets.encoders.clear()
     assert wall.planned_at(0u64) == PlanOutcome.Render
@@ -1188,7 +1210,140 @@ test "an idle scene skips its ticks however old its results are and repaints the
         assert wall.planned_at(tick * SIXTY_HZ_TICK_NS) == PlanOutcome.Render
         assert wall.plan.passes.len() == 1u64 && wall.plan.passes[0u64].target == 40u64
     }
-    assert wall.chains_painted_at(501u64 * SIXTY_HZ_TICK_NS) == 5u64
+    assert wall.chains_painted_at(501u64 * SIXTY_HZ_TICK_NS) == 0u64
+    wall.state.invalidate()
+    assert wall.chains_painted_at(502u64 * SIXTY_HZ_TICK_NS) == 5u64
+    assert wall.chains_painted_at(503u64 * SIXTY_HZ_TICK_NS) == 0u64
+}
+
+priv const STAGE_TEXELS: u64 = 2_073_600u64
+
+priv fn CameraWall.held_texels(wall: CameraWall) -> u64 {
+    let texels: u64 = 0u64
+    for result in wall.state.filters.results {
+        texels += if result.handle != 0u64 { texel_count(result.size) } else { 0u64 }
+    }
+    texels
+}
+
+priv fn CameraWall.scratch_texels(wall: CameraWall) -> u64 {
+    let texels: u64 = 0u64
+    for scratch in wall.state.filters.scratches {
+        texels += if scratch.handle != 0u64 { texel_count(scratch.size) } else { 0u64 }
+    }
+    texels
+}
+
+test "two hundred deep chains hold sixteen canvases of results and paint the rest on every plan" {
+    let wall = camera_wall(200u64, 640u32, 360u32, ["chroma_key", "color_correction", "sharpen", "luma_key", "color_key", "hdr_tone_map"])?
+    wall.plan = FramePlan.with_capacity(PlanCapacity { passes: 2048u64, items: 4096u64, uniform_bytes: 262_144u64 })
+    let camera: u64 = 640u64 * 360u64
+    let most_held: u64 = 0u64
+    for tick in 0u64..40u64 {
+        let painted = wall.painted_texels(tick)
+        assert painted == if tick == 0u64 { 200u64 * 6u64 * camera } else { 56u64 * 6u64 * camera }
+        assert wall.scratch_texels() == 2u64 * camera
+        most_held = std.num.max(most_held, wall.held_texels())
+        let drawn: u64 = 0u64
+        for item in wall.plan.items {
+            drawn += if item.uv[2] <= 1.0f32 && item.texture != 0u64 { 1u64 } else { 0u64 }
+        }
+        assert drawn >= 200u64
+    }
+    assert most_held == 144u64 * camera && most_held <= 16u64 * STAGE_TEXELS
+}
+
+test "two hundred sources of different sizes hold sixteen canvases of results" {
+    let wall = camera_wall(200u64, 640u32, 360u32, ["chroma_key", "color_correction", "sharpen"])?
+    wall.plan = FramePlan.with_capacity(PlanCapacity { passes: 1024u64, items: 4096u64, uniform_bytes: 262_144u64 })
+    let shown_texels: u64 = 0u64
+    for index in 0u64..200u64 {
+        wall.frames[index].width = 640u32 - index.to_u32()
+        shown_texels += wall.frames[index].width.to_u64() * 360u64
+    }
+    for tick in 0u64..60u64 {
+        let _ = wall.painted_texels(tick)
+        assert wall.held_texels() <= 16u64 * STAGE_TEXELS
+        assert wall.scratch_texels() <= 2u64 * shown_texels
+        while wall.state.filters.take_retired().is_some() {}
+    }
+    assert wall.held_texels() > 15u64 * STAGE_TEXELS
+}
+
+test "a switch between two scenes that both fill the limit holds the new scene from its third plan" {
+    let wall = camera_wall(16u64, 1920u32, 1080u32, ["chroma_key", "color_correction"])?
+    wall.plan = FramePlan.with_capacity(PlanCapacity { passes: 256u64 })
+    let shown_scenes: [bobs.base.SceneId; 2] = [wall.stage.other, wall.stage.main]
+    for index in 0u64..16u64 {
+        let source = add_source(mut wall.stage.doc, "Second $index", bobs.doc.SourceKind.Display { display: "second:$index", cursor: false })?
+        for effect in ["chroma_key", "color_correction"] {
+            let _ = apply(mut wall.stage.doc, bobs.doc.Cmd.AddFilter { source, effect: effect.clone() })?
+        }
+        let _ = add_item(mut wall.stage.doc, wall.stage.other, source)?
+        let camera = wall.frames[0u64]
+        camera.source = 600u64 + index
+        camera.texture = 1600u64 + index
+        wall.frames.push(camera)
+        wall.snap.bindings.push(SourceBinding { source, handle: 600u64 + index, animated: false })
+    }
+    wall.rebuild()
+    for tick in 0u64..4u64 {
+        let _ = wall.painted_texels(tick)
+    }
+    assert wall.painted_texels(4u64) == 0u64 && wall.held_texels() == 16u64 * STAGE_TEXELS
+    let tick: u64 = 5u64
+    for scene in shown_scenes {
+        let _ = apply(mut wall.stage.doc, bobs.doc.Cmd.SetProgram { scene, kind: bobs.doc.TransitionKind.Cut, dur_ns: 0u64 })?
+        wall.rebuild()
+        for planned in 0u64..6u64 {
+            assert (wall.painted_texels(tick) == 0u64) == (planned >= 2u64)
+            assert wall.held_texels() <= 16u64 * STAGE_TEXELS
+            tick += 1u64
+        }
+    }
+}
+
+test "a result that waited for room takes the place of a source that left and moves no other result" {
+    let wall = camera_wall(17u64, 1920u32, 1080u32, ["chroma_key", "color_correction"])?
+    wall.plan = FramePlan.with_capacity(PlanCapacity { passes: 256u64 })
+    for tick in 0u64..4u64 {
+        let _ = wall.painted_texels(tick)
+    }
+    assert wall.painted_texels(4u64) == STAGE_TEXELS && wall.held_texels() == 16u64 * STAGE_TEXELS
+    let _ = apply(mut wall.stage.doc, bobs.doc.Cmd.RemoveItem { item: wall.stage.doc.items[wall.stage.doc.items.len() - 17u64].id })?
+    wall.rebuild()
+    assert wall.painted_texels(5u64) == STAGE_TEXELS && wall.painted_texels(6u64) == STAGE_TEXELS
+    for tick in 7u64..12u64 {
+        assert wall.painted_texels(tick) == 0u64 && wall.held_texels() == 16u64 * STAGE_TEXELS
+    }
+}
+
+test "a smaller canvas gives back results that no longer fit" {
+    let wall = camera_wall(80u64, 320u32, 180u32, ["chroma_key", "color_correction"])?
+    wall.plan = FramePlan.with_capacity(PlanCapacity { passes: 512u64 })
+    let _ = wall.painted_texels(0u64)
+    assert wall.painted_texels(1u64) == 0u64 && wall.held_texels() == 80u64 * SMALL_STAGE
+    wall.snap.canvas_w = 640u32
+    wall.snap.canvas_h = 360u32
+    for tick in 2u64..5u64 {
+        assert wall.painted_texels(tick) > 0u64
+        assert wall.held_texels() <= 16u64 * 640u64 * 360u64
+    }
+}
+
+test "without held results every plan paints two scratch textures and ends in the scene as before" {
+    for os in [bobs.base.Os.MacOs, bobs.base.Os.Windows] {
+        let wall = camera_wall(16u64, 320u32, 180u32, ["chroma_key", "color_correction", "sharpen", "luma_key"])?
+        wall.state = PlannerState.with_capacity(PlanCapacity.on(os))
+        assert wall.painted_texels(0u64) == 16u64 * if os == bobs.base.Os.MacOs { 4u64 } else { 3u64 } * SMALL_STAGE
+        for tick in 1u64..40u64 {
+            assert wall.painted_texels(tick) == if os == bobs.base.Os.MacOs { 0u64 } else { 16u64 * 3u64 * SMALL_STAGE }
+        }
+        if os == bobs.base.Os.Windows {
+            assert wall.held_textures() == 2u64 && wall.held_texels() == 0u64
+            assert item_in_pass(wall.plan, 3u64, 0u64).effect == effect_code("luma_key")
+        }
+    }
 }
 
 test "a source that fills the canvas keeps its filter uniforms untouched" {

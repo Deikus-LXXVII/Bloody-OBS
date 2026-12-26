@@ -53,7 +53,8 @@ priv const METER_STEP_DB: f32 = 0.5f32
 priv const LOUDNESS_STEP: f32 = 0.1f32
 priv const NANOS_PER_MILLI: u64 = 1_000_000u64
 priv const MAX_COLLECTION_BYTES: u64 = 16_777_216u64
-priv const MAX_REMUX_BYTES: u64 = 2_147_483_648u64
+priv const REMUX_COPY_BYTES: u64 = 1_048_576u64
+priv const REMUX_COPY_GAP_BYTES: u64 = 32_768u64
 priv const MIN_RECORD_SIDE: u32 = 64u32
 priv const MAX_RECORD_SIDE: u32 = 7_680u32
 priv const KNOWN_OPTIONS: [str; 17] = ["--safe-mode", "--ws-port", "--ws-password", "--ws-password-env", "--import-obs", "--script", "--py-script", "--autoconfig", "--screenshot", "--record-test", "--frames", "--width", "--height", "--record-format", "--codec", "--remux", "--headless-ui-check"]
@@ -590,7 +591,7 @@ priv fn record_stages(frames: u64, width: u32, height: u32, os: bobs.base.Os, fo
     }
 
     let card_frame = bobs.hostabi.BhSourceFrame { source: CARD_SOURCE_HANDLE, texture: card_texture.raw, pts_ns: 0u64, seq: 0u64, width: card_side, height: card_side, format: 0u32, color: 0u32, flags: bobs.hostabi.FRAME_PREMULTIPLIED, rotation: 0u32 }
-    let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity {})
+    let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity.on(os))
     defer renderer.release_filter_textures()
     let tone = ToneTrack.new()?
     let priming_samples = aac_priming_samples(os)
@@ -779,6 +780,7 @@ pub struct LiveSource {
     pub active: bool
     signature: str
     refusal_shown: bool = false
+    min_scan_generation: u64 = 0u64
     frame_wait: FrameWait = FrameWait {}
 }
 
@@ -932,7 +934,7 @@ fn open_browser(url: str, width: u32, height: u32, fps: u32, engine: u32, css: s
     view
 }
 
-fn open_capture(request: CaptureRequest, os: bobs.base.Os) -> bobs.port.Handle needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
+fn open_capture_with(request: CaptureRequest, os: bobs.base.Os, mut targets: TargetList) -> bobs.port.Handle needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
     try {
         match request {
             .Display { cursor, display } => {
@@ -943,14 +945,14 @@ fn open_capture(request: CaptureRequest, os: bobs.base.Os) -> bobs.port.Handle n
                 bobs.port.Sources.open(bobs.hostabi.BhSourceDesc { kind: bobs.hostabi.SRC_DISPLAY, flags: cursor_flags(os, cursor), w: 0u32, h: 0u32, fps_num: RECORD_FPS, fps_den: 1u32, device }, nothing)?
             }
             .Window { cursor, name } => {
-                let device = window_device(os, name)
+                let device = window_device_with(os, name, mut targets)
                 if device == 0u64 {
                     return bobs.port.Handle { raw: 0u64 }
                 }
                 bobs.port.Sources.open(bobs.hostabi.BhSourceDesc { kind: bobs.hostabi.SRC_WINDOW, flags: cursor_flags(os, cursor), w: 0u32, h: 0u32, fps_num: RECORD_FPS, fps_den: 1u32, device }, std.bytes.of_str(name))?
             }
             .App { cursor, app } => {
-                let .Some(target) = app_target(os, app) else {
+                let .Some(target) = app_target_with(os, app, mut targets) else {
                     return bobs.port.Handle { raw: 0u64 }
                 }
                 bobs.port.Sources.open(bobs.hostabi.BhSourceDesc { kind: bobs.hostabi.SRC_APP, flags: cursor_flags(os, cursor), w: 0u32, h: 0u32, fps_num: RECORD_FPS, fps_den: 1u32, device: target.device }, target.config)?
@@ -1019,9 +1021,27 @@ priv fn source_lifecycle(doc: bobs.doc.Document, source: bobs.base.SourceId) -> 
     }
 }
 
-priv fn open_live(mut live: LiveSource, request: CaptureRequest, os: bobs.base.Os, mut change: SourceChange) needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
-    live.handle = open_capture(request, os)
+priv fn app_target_demand(os: bobs.base.Os, app: str) -> TargetDemand {
+    if app.is_empty() || process_id(app) != 0u64 {
+        return TargetDemand {}
+    }
+    TargetDemand { windows: os == bobs.base.Os.MacOs && app == bobs.doc.ANY_FULLSCREEN_APP, apps: true }
+}
+
+priv fn request_target_demand(os: bobs.base.Os, request: CaptureRequest) -> TargetDemand {
+    match request {
+        .Window { .. } => TargetDemand { windows: true, apps: false }
+        .App { app, .. } => app_target_demand(os, app)
+        _ => TargetDemand {}
+    }
+}
+
+priv fn open_live_with(mut live: LiveSource, request: CaptureRequest, os: bobs.base.Os, mut change: SourceChange, mut targets: TargetList) needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
+    live.handle = open_capture_with(request, os, mut targets)
     live.active = true
+    if live.handle.raw == 0u64 && live.min_scan_generation < targets.min_next_generation {
+        live.min_scan_generation = targets.min_next_generation
+    }
     change.changed = true
     let failed_to_open = live.handle.raw == 0u64
     if failed_to_open && !live.refusal_shown {
@@ -1031,8 +1051,39 @@ priv fn open_live(mut live: LiveSource, request: CaptureRequest, os: bobs.base.O
 }
 
 priv fn LiveSource.awaits_target(live: LiveSource, mut activity: SourceActivity, doc: bobs.doc.Document) -> bool {
-    let attaches = live.kind_tag == bobs.hostabi.SRC_WINDOW.to_u8() || live.kind_tag == bobs.hostabi.SRC_APP.to_u8()
-    attaches && live.active && live.handle.raw == 0u64 && activity.is_active(doc, live.source)
+    if !live.active || live.handle.raw != 0u64 || !activity.is_active(doc, live.source) {
+        return false
+    }
+    let .Some(at) = doc.source_index(live.source) else {
+        return false
+    }
+    if live.kind_tag == bobs.hostabi.SRC_WINDOW.to_u8() {
+        return doc.sources[at].kind is .Window { window, .. } && !window.trim().is_empty()
+    }
+    if live.kind_tag == bobs.hostabi.SRC_APP.to_u8() {
+        return doc.sources[at].kind is .AppCapture { app, .. } && !app.is_empty()
+    }
+    false
+}
+
+fn target_demand(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.base.Os, include_audio_apps: bool) -> TargetDemand {
+    let demand = TargetDemand {}
+    for index in 0u64..set.open.len() {
+        if !set.open[index].awaits_target(mut set.activity, doc) {
+            continue
+        }
+        if set.open[index].kind_tag == bobs.hostabi.SRC_WINDOW.to_u8() {
+            demand.windows = true
+        } else if set.open[index].kind_tag == bobs.hostabi.SRC_APP.to_u8() && doc.source_index(set.open[index].source) is .Some(at) {
+            if doc.sources[at].kind is .AppCapture { app, .. } {
+                demand = TargetDemand.merge(demand, app_target_demand(os, app))
+            }
+        }
+    }
+    if include_audio_apps {
+        demand = TargetDemand.merge(demand, audio_apps_demand(doc, os))
+    }
+    demand
 }
 
 fn SourceSet.awaits_targets(mut set: SourceSet, doc: bobs.doc.Document) -> bool {
@@ -1044,21 +1095,36 @@ fn SourceSet.awaits_targets(mut set: SourceSet, doc: bobs.doc.Document) -> bool 
     false
 }
 
-fn SourceSet.attach_waiting(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.base.Os, servo_installed: bool) -> bool needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
-    let attached = false
+@derive(Copy)
+priv struct AttachOutcome {
+    attached: bool = false
+    refused: bool = false
+}
+
+fn SourceSet.attach_waiting_with(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.base.Os, servo_installed: bool, mut targets: TargetList) -> AttachOutcome needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
+    let outcome = AttachOutcome {}
     for index in 0u64..set.open.len() {
         if !set.open[index].awaits_target(mut set.activity, doc) {
             continue
         }
         if doc.source_index(set.open[index].source) is .Some(at) && capture_request(doc, doc.sources[at].kind, os, servo_installed) is .Some(request) {
+            if signature_of(request) != set.open[index].signature || kind_tag_of(request) != set.open[index].kind_tag {
+                continue
+            }
+            let needed = request_target_demand(os, request)
+            if targets.mode == .CachedOnly && needed.any() && (set.open[index].min_scan_generation > targets.generation || !targets.covers(needed)) {
+                continue
+            }
             let change = SourceChange { changed: false, refused: false }
-            open_live(mut set.open[index], request, os, mut change)
+            open_live_with(mut set.open[index], request, os, mut change, mut targets)
             if set.open[index].handle.raw != 0u64 {
-                attached = true
+                outcome.attached = true
+            } else if change.refused {
+                outcome.refused = true
             }
         }
     }
-    attached
+    outcome
 }
 
 priv fn SourceSet.holds(set: SourceSet, source: bobs.base.SourceId) -> bool {
@@ -1186,7 +1252,7 @@ priv fn SourceSet.awaits_render(set: SourceSet) -> bool {
     false
 }
 
-pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Option<bobs.compose.ProjectorView>, os: bobs.base.Os, servo_installed: bool, mut bindings: Vec<bobs.compose.SourceBinding>) -> SourceChange needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
+pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Option<bobs.compose.ProjectorView>, os: bobs.base.Os, servo_installed: bool, mut bindings: Vec<bobs.compose.SourceBinding>, mut targets: TargetList) -> SourceChange needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
     let change = SourceChange { changed: false, refused: false }
     let viewed: Set<u32> = if view is .Some(shown) { sources_in_view(doc, shown) } else { [] }
     let kept: Vec<LiveSource> = []
@@ -1200,7 +1266,7 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
                 let signature = signature_of(request)
                 let tag = kind_tag_of(request)
                 if signature == live.signature && tag == live.kind_tag {
-                    kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature: live.signature.clone(), refusal_shown: live.refusal_shown, frame_wait: live.frame_wait })
+                    kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature: live.signature.clone(), refusal_shown: live.refusal_shown, min_scan_generation: live.min_scan_generation, frame_wait: live.frame_wait })
                 } else if tag == live.kind_tag && is_updatable_kind(tag) && live.handle.raw != 0u64 && bobs.port.Sources.update(live.handle, config_of(request)) {
                     kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature, frame_wait: live.frame_wait })
                     change.changed = true
@@ -1226,7 +1292,7 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
         let live = LiveSource { source: source.id, handle: bobs.port.Handle { raw: 0u64 }, kind_tag: kind_tag_of(request), active: false, signature: signature_of(request) }
         if !source_lifecycle(doc, source.id).opens_on_activate || viewed.contains(source.id.raw) || set.activity.is_active(doc, source.id) {
             set.free_device(live, os)
-            open_live(mut live, request, os, mut change)
+            open_live_with(mut live, request, os, mut change, mut targets)
         }
         set.open.push(live)
     }
@@ -1246,11 +1312,12 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
                 change.changed = true
             }
             set.open[index].active = false
+            set.open[index].min_scan_generation = 0u64
             continue
         }
         if !is_open && !set.open[index].active && wanted_active {
             if doc.source_index(source) is .Some(at) && capture_request(doc, doc.sources[at].kind, os, servo_installed) is .Some(request) {
-                open_live(mut set.open[index], request, os, mut change)
+                open_live_with(mut set.open[index], request, os, mut change, mut targets)
             }
         }
         let handle = set.open[index].handle
@@ -1295,6 +1362,7 @@ pub struct Desktop {
     pub passive_audio: Vec<PassiveAudio>
     pub audio_apps: Vec<ResolvedApp> = []
     audio_apps_rev: Option<u64> = .None
+    audio_apps_min_scan: u64 = 0u64
     mirrored_at: Option<DesktopMark> = .None
 }
 
@@ -1727,16 +1795,89 @@ fn push_audio_plan(mut marks: LoopMarks, desktop: Desktop, encoder: u64, link: A
     marks.plan_edits = desktop.edits
 }
 
-fn follow_capture_targets(mut marks: LoopMarks, mut desktop: Desktop, mut stage: Stage, os: bobs.base.Os, servo_installed: bool, now_ns: u64) needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
-    let recheck = now_ns >= marks.targets_checked_ns + TARGET_RECHECK_NS
-    let _ = refresh_audio_apps(mut desktop, os, recheck)
-    if !recheck {
-        return
-    }
-    if stage.sources.attach_waiting(desktop.shell.doc, os, servo_installed) {
+priv fn apply_attach_outcome(outcome: AttachOutcome, mut desktop: Desktop, mut stage: Stage) -> bool {
+    if outcome.attached {
         stage.rebind_due = true
     }
-    marks.targets_checked_ns = now_ns
+    if outcome.refused {
+        desktop.shell.status_notice = "A source could not be opened"
+        return true
+    }
+    false
+}
+
+priv fn note_stage_check(mut marks: LoopMarks, had_waiting: bool, targets: TargetList, mut stage: Stage, doc: bobs.doc.Document, now_ns: u64) {
+    if !had_waiting && (targets.has_windows || targets.has_apps || stage.sources.awaits_targets(doc)) {
+        marks.targets_checked_ns = now_ns
+    }
+}
+
+fn follow_capture_targets_async(target_link: TargetLink, mut scanner: TargetScanner, mut marks: LoopMarks, mut desktop: Desktop, mut stage: Stage, os: bobs.base.Os, servo_installed: bool, now_ns: u64) -> bool needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
+    let redraw = false
+    if desktop.audio_apps_rev != .Some(desktop.shell.doc.rev) {
+        let fresh = TargetList.fresh()
+        let _ = refresh_audio_apps_with(mut desktop, os, false, mut fresh)
+        if fresh.has_windows || fresh.has_apps {
+            desktop.audio_apps_min_scan = scanner.started_scans + 1u64
+            if marks.targets_checked_ns == 0u64 && !stage.sources.awaits_targets(desktop.shell.doc) && fresh.covers(audio_apps_demand(desktop.shell.doc, os)) {
+                marks.targets_checked_ns = now_ns
+            }
+        }
+    }
+    if os == bobs.base.Os.Windows {
+        if marks.targets_checked_ns != 0u64 && now_ns < marks.targets_checked_ns + TARGET_RECHECK_NS {
+            return false
+        }
+        let demand = target_demand(mut stage.sources, desktop.shell.doc, os, follows_audio_apps(desktop.shell.doc))
+        if !demand.any() && !stage.sources.awaits_targets(desktop.shell.doc) {
+            return false
+        }
+        let targets = TargetList.fresh()
+        if follows_audio_apps(desktop.shell.doc) {
+            let _ = refresh_audio_apps_with(mut desktop, os, true, mut targets)
+        }
+        let outcome = stage.sources.attach_waiting_with(desktop.shell.doc, os, servo_installed, mut targets)
+        if apply_attach_outcome(outcome, mut desktop, mut stage) {
+            redraw = true
+        }
+        marks.targets_checked_ns = now_ns
+        return redraw
+    }
+    if scanner.take_result(target_link, now_ns) is .Some(delivered) {
+        if now_ns >= marks.targets_checked_ns + TARGET_RECHECK_NS {
+            marks.targets_checked_ns = now_ns
+        }
+        let audio_demand = audio_apps_demand(desktop.shell.doc, os)
+        if audio_demand.any() && delivered.generation >= desktop.audio_apps_min_scan && delivered.covers(audio_demand) {
+            let _ = refresh_audio_apps_with(mut desktop, os, true, mut delivered)
+        }
+        let outcome = stage.sources.attach_waiting_with(desktop.shell.doc, os, servo_installed, mut delivered)
+        if apply_attach_outcome(outcome, mut desktop, mut stage) {
+            redraw = true
+        }
+    }
+    stage.next_scan_generation = scanner.started_scans + 1u64
+    if marks.targets_checked_ns != 0u64 && now_ns < marks.targets_checked_ns + TARGET_RECHECK_NS {
+        return redraw
+    }
+    let demand = target_demand(mut stage.sources, desktop.shell.doc, os, follows_audio_apps(desktop.shell.doc))
+    if !demand.any() && !stage.sources.awaits_targets(desktop.shell.doc) {
+        return redraw
+    }
+    if demand.any() {
+        if scanner.dispatch(target_link, demand, now_ns) {
+            stage.next_scan_generation = scanner.started_scans + 1u64
+            marks.targets_checked_ns = now_ns
+        }
+    } else {
+        let direct = TargetList { mode: .CachedOnly }
+        let outcome = stage.sources.attach_waiting_with(desktop.shell.doc, os, servo_installed, mut direct)
+        if apply_attach_outcome(outcome, mut desktop, mut stage) {
+            redraw = true
+        }
+        marks.targets_checked_ns = now_ns
+    }
+    redraw
 }
 
 fn submit_requests(mut panel: OutputPanel, link: OutputLink, mut desktop: Desktop, catalogs: Vec<str>) -> bool needs { bobs.port.Packets, std.sys.Fs, std.sys.Env } {
@@ -1928,7 +2069,6 @@ fn websocket_wait_ms(os: bobs.base.Os, activity: WebsocketActivity, now_ns: u64)
     wait_until_ms(quiet_ms, activity.deadline_ns, now_ns)
 }
 
-@derive(Copy)
 struct WindowActivity {
     outputs_pending: bool = false
     outputs_active: bool = false
@@ -1937,6 +2077,7 @@ struct WindowActivity {
     remux_busy: bool = false
     has_meters: bool = false
     follows_targets: bool = false
+    target_wait_ms: Option<u64> = .None
     websocket: Option<WebsocketActivity> = .None
     deadline_ns: Option<u64> = .None
 }
@@ -1956,7 +2097,70 @@ fn window_wait_ms(os: bobs.base.Os, activity: WindowActivity, now_ns: u64) -> u6
         ui.app.DEFAULT_IDLE_WAIT_MS
     }
     let due_ms = wait_until_ms(wait_ms, activity.deadline_ns, now_ns)
-    if activity.websocket is .Some(websocket) { std.num.min(due_ms, websocket_wait_ms(os, websocket, now_ns)) } else { due_ms }
+    let with_targets = if activity.target_wait_ms is .Some(target_ms) { std.num.min(due_ms, target_ms) } else { due_ms }
+    if activity.websocket is .Some(websocket) { std.num.min(with_targets, websocket_wait_ms(os, websocket, now_ns)) } else { with_targets }
+}
+
+priv const TRANSITION_SETTLE_SLACK_NS: u64 = 33_000_000u64
+priv const TRANSITION_RETRY_BASE_MS: u64 = 33u64
+priv const TRANSITION_RETRY_MAX_MS: u64 = 2_000u64
+
+@derive(Copy)
+struct TransitionWatch {
+    serial: u64 = 0u64
+    deadline_ns: u64 = 0u64
+    retries: u32 = 0u32
+}
+
+fn TransitionWatch.wait_ms(mut watch: TransitionWatch, doc: bobs.doc.Document, source_activity: SourceActivity, renderer_exited: bool, now_ns: u64) -> Option<u64> {
+    if renderer_exited || !source_activity.outgoing_pending(doc) {
+        watch = TransitionWatch {}
+        return .None
+    }
+    if source_activity.switch_serial != doc.program_switch.serial || source_activity.switch_rev.is_none() {
+        return .None
+    }
+    if watch.serial != doc.program_switch.serial {
+        watch.serial = doc.program_switch.serial
+        watch.retries = 0u32
+        let frame_ns = std.num.min(doc.rate.frame_ns(2u64), TRANSITION_RETRY_MAX_MS * NANOS_PER_MILLI)
+        let slack_ns = std.num.max(frame_ns, TRANSITION_SETTLE_SLACK_NS)
+        watch.deadline_ns = std.u64.saturating_add(now_ns, std.u64.saturating_add(doc.program_switch.dur_ns, slack_ns))
+    }
+    if now_ns < watch.deadline_ns {
+        let remaining_ns = watch.deadline_ns - now_ns
+        return .Some(std.num.max((remaining_ns + NANOS_PER_MILLI - 1u64) / NANOS_PER_MILLI, 1u64))
+    }
+    let shift = std.num.min(watch.retries, 6u32)
+    watch.retries = std.num.min(watch.retries + 1u32, 6u32)
+    .Some(std.num.min(TRANSITION_RETRY_BASE_MS << shift, TRANSITION_RETRY_MAX_MS))
+}
+
+fn needs_transition_wake(doc: bobs.doc.Document, source_activity: SourceActivity, web_settled_rev: u64, live_settled_rev: u64) -> bool {
+    let pending_now = source_activity.outgoing_pending(doc)
+    let web_pending = switch_pending(doc, web_settled_rev, source_activity.switch_serial, source_activity.switch_rev)
+    (pending_now && live_settled_rev != source_activity.settled_rev) || (web_pending && !pending_now)
+}
+
+@derive(Copy)
+struct TransitionWake {
+    wake_now: bool
+    wait_ms: u64
+}
+
+fn finish_transition_wake(mut stage: Stage, doc: bobs.doc.Document, control_loop: bobs.engine.LoopControl, web_settled_rev: u64, os: bobs.base.Os, activity: WindowActivity, desk: Shared<CaptureDesk>, mut watch: TransitionWatch, socket_wait_ms: u64, now_ns: u64) -> TransitionWake needs { bobs.port.Clock, bobs.port.Sources } {
+    let live_settled_rev = control_loop.settled_rev.load(.Acquire)
+    stage.sync_transition_settled(doc, live_settled_rev)
+    let wake_now = needs_transition_wake(doc, stage.sources.activity, web_settled_rev, live_settled_rev)
+    let base_wait_ms = stage.handover_wait_ms(bobs.port.Clock.now_ns()) ?? idle_wait_budget_ms(os, activity, mut stage.sources, desk, doc, mut watch, control_loop.exited.load(.Acquire), now_ns)
+    TransitionWake { wake_now, wait_ms: std.num.min(base_wait_ms, socket_wait_ms) }
+}
+
+fn idle_wait_budget_ms(os: bobs.base.Os, activity: WindowActivity, mut set: SourceSet, desk: Shared<CaptureDesk>, doc: bobs.doc.Document, mut watch: TransitionWatch, renderer_exited: bool, now_ns: u64) -> u64 {
+    let wait_ms = window_wait_ms(os, activity, now_ns)
+    let size_ms = size_watch_ms(mut set, desk, now_ns) ?? wait_ms
+    let transition_ms = watch.wait_ms(doc, set.activity, renderer_exited, now_ns) ?? wait_ms
+    std.num.min(wait_ms, std.num.min(size_ms, transition_ms))
 }
 
 @derive(Copy)
@@ -1975,6 +2179,7 @@ pub struct Stage {
     preview: Option<bobs.port.Handle>
     preview_refused: bool
     published_rev: u64
+    published_doc_rev: u64 = 0u64
     stale: bool
     unfit: bool
     targets_published: bool
@@ -1986,6 +2191,7 @@ pub struct Stage {
     transition_due_ns: Option<u64> = .None
     held: Option<HeldPublish> = .None
     reconciled_rev: u64 = 0u64
+    next_scan_generation: u64 = 1u64
 }
 
 @derive(Copy)
@@ -2147,12 +2353,23 @@ fn Stage.handover_wait_ms(mut stage: Stage, now_ns: u64) -> Option<u64> needs { 
     if holds || stage.sources.awaits_render() { .Some(STAGE_HANDOVER_WAIT_MS) } else { .None }
 }
 
-fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, seen_rev: u64, os: bobs.base.Os, servo_installed: bool) -> bool needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx } {
+priv fn Stage.sync_transition_settled(mut stage: Stage, doc: bobs.doc.Document, settled_rev: u64) {
+    stage.sources.activity.track_switch(doc)
+    let was_pending = stage.sources.activity.outgoing_pending(doc)
+    let _ = stage.sources.activity.set_settled_rev(settled_rev)
+    if was_pending && !stage.sources.activity.outgoing_pending(doc) {
+        stage.rebind_due = true
+    }
+}
+
+fn Stage.refresh_with(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, seen_rev: u64, os: bobs.base.Os, servo_installed: bool, mut targets: TargetList) -> bool needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx } {
+    stage.sync_transition_settled(state.doc, control_loop.settled_rev.load(.Acquire))
     let redraw = false
-    if state.doc.rev != stage.reconciled_rev || stage.rebind_due {
+    let doc_changed = state.doc.rev != stage.reconciled_rev
+    if doc_changed || stage.rebind_due {
         stage.rebind_due = false
         stage.reconciled_rev = state.doc.rev
-        let change = stage.sources.reconcile(state.doc, stage.shot_view, os, servo_installed, mut stage.bindings)
+        let change = stage.sources.reconcile(state.doc, stage.shot_view, os, servo_installed, mut stage.bindings, mut targets)
         if change.refused {
             state.status_notice = "A source could not be opened"
             redraw = true
@@ -2170,19 +2387,18 @@ fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.
             state.status_notice = "Studio mode or transitions are unavailable"
             redraw = true
         }
-        let publish_due = fitted || !stage.unfit || state.doc.rev != stage.published_rev
+        let publish_due = fitted || !stage.unfit || state.doc.rev != stage.published_doc_rev
         stage.unfit = !fitted
         if publish_due {
             let floor = std.num.max(seen_rev, stage.published_rev)
-            if state.doc.rev <= floor {
-                state.doc.rev = floor + 1u64
-                stage.reconciled_rev = state.doc.rev
-            }
+            let snapshot_rev = if state.doc.rev > floor { state.doc.rev } else { floor + 1u64 }
             state.size_preview_target(mut stage.targets)
-            if control_loop.publish(link, state.doc, stage.bindings, stage.targets) {
-                stage.published_rev = state.doc.rev
+            if control_loop.publish_at(link, state.doc, stage.bindings, stage.targets, snapshot_rev) {
+                stage.sources.activity.mark_switch_published(state.doc.program_switch.serial, snapshot_rev)
+                stage.published_rev = snapshot_rev
+                stage.published_doc_rev = state.doc.rev
                 stage.targets_published = true
-                stage.mark_retired(state.doc.rev)
+                stage.mark_retired(snapshot_rev)
                 stage.stale = !fitted
             }
         }
@@ -2190,7 +2406,12 @@ fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.
     redraw
 }
 
-priv fn sync_stage(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, seen_rev: u64, window: ui.Size, scale: f32, ui_host: u64, os: bobs.base.Os, servo_installed: bool) -> bool needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx } {
+fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, seen_rev: u64, os: bobs.base.Os, servo_installed: bool) -> bool needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx } {
+    let targets = TargetList.fresh_at(stage.next_scan_generation)
+    stage.refresh_with(mut state, link, control_loop, seen_rev, os, servo_installed, mut targets)
+}
+
+priv fn sync_stage(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, seen_rev: u64, window: ui.Size, scale: f32, ui_host: u64, os: bobs.base.Os, servo_installed: bool, mut targets: TargetList) -> bool needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx } {
     stage.reclaim_retired(seen_rev)
     let redraw = false
     let moved = state.place_preview(window, scale)
@@ -2215,7 +2436,7 @@ priv fn sync_stage(mut stage: Stage, mut state: bobs.shell.ShellState, link: bob
             }
         }
     }
-    if stage.refresh(mut state, link, control_loop, seen_rev, os, servo_installed) {
+    if stage.refresh_with(mut state, link, control_loop, seen_rev, os, servo_installed, mut targets) {
         redraw = true
     }
     redraw
@@ -2225,7 +2446,7 @@ priv fn render_thread(link: bobs.engine.SnapshotLink, control: bobs.engine.LoopC
     let _ = bobs.host.Sys.thread_promote(bobs.hostabi.ROLE_RENDER)
     provide { bobs.port.Gfx.TransparentCapture(desk.share()), bobs.port.Sources.MeasuredCapture(desk.share()) } {
         try {
-            bobs.engine.render_loop(link, control, bobs.compose.PlanCapacity {})?
+            bobs.engine.render_loop(link, control, bobs.compose.PlanCapacity.on(host_os()))?
             true
         } catch {
             bobs.port.HostError { .. } => false
@@ -2243,7 +2464,7 @@ priv fn output_worker(os: bobs.base.Os, link: OutputLink, audio: AudioLink, cont
     output_loop(os, link, audio, control_loop, places)
 }
 
-priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, audio: AudioLink, mut desktop: Desktop, outputs: OutputLink, mut control: ControlRuntime, mut store: SettingsStore, saves: SaveLink, desk: Shared<CaptureDesk>, remux: RemuxLink, mut filters: FxCache, mut safety: SafetySession, mut events: HostEvents, places: OutputPlaces, os: bobs.base.Os, servo_installed: bool) needs { bobs.port.Devices, bobs.port.Events, bobs.port.Hotkeys, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx, bobs.port.AudioIo, bobs.port.Packets, bobs.port.Snapshots, bobs.port.Telemetry, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { AppError } {
+priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, audio: AudioLink, mut desktop: Desktop, outputs: OutputLink, mut control: ControlRuntime, mut store: SettingsStore, saves: SaveLink, desk: Shared<CaptureDesk>, remux: RemuxLink, targets: TargetLink, mut filters: FxCache, mut safety: SafetySession, mut events: HostEvents, places: OutputPlaces, os: bobs.base.Os, servo_installed: bool) needs { bobs.port.Devices, bobs.port.Events, bobs.port.Hotkeys, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx, bobs.port.AudioIo, bobs.port.Packets, bobs.port.Snapshots, bobs.port.Telemetry, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { AppError } {
     let runner = ui.app.Runner.open<ui.app.Main, bobs.shell.ShellMsg>()
     defer runner.close()
     runner.wake_now()
@@ -2253,6 +2474,8 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
     let traffic_until_ns: u64 = 0u64
     let watches = SocketWatches {}
     let marks = LoopMarks { last_ns: started_ns, fps_since_ns: started_ns }
+    let scanner = TargetScanner.new()
+    let transition_watch = TransitionWatch {}
     let rules = HostRules { os, record_dir: places.record_dir.clone(), catalogs: service_catalog_paths(os, places.state_dir) }
     while runner.next(mut desktop, declare_window, draw_window, update_window) {
         let now_ns = std.sys.Clock.now()
@@ -2299,6 +2522,8 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         for slide in control.take_slide_updates() {
             let _ = stage.sources.update_image_path(slide.source, slide.path)
         }
+        stage.sync_transition_settled(desktop.shell.doc, control_loop.settled_rev.load(.Acquire))
+        let web_settled_rev = stage.sources.activity.settled_rev
         if events.tick(mut desktop, mut stage, flags, now_ns) {
             redraw = true
         }
@@ -2313,7 +2538,9 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         if !panel.is_active() && sync_profile(mut desktop.shell) {
             redraw = true
         }
-        follow_capture_targets(mut marks, mut desktop, mut stage, os, servo_installed, now_ns)
+        if follow_capture_targets_async(targets, mut scanner, mut marks, mut desktop, mut stage, os, servo_installed, now_ns) {
+            redraw = true
+        }
         push_audio_plan(mut marks, desktop, panel.shown.audio_encoder, audio)
         if receive_meters(mut marks, mut desktop.shell, audio) {
             redraw = true
@@ -2346,9 +2573,13 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             stage.retire_idle_targets(desktop.shell.doc, now_ns)
             let size = ui.Size { w: info.w, h: info.h }
             let seen_rev = control_loop.seen_rev.load(.Acquire)
-            if sync_stage(mut stage, mut desktop.shell, link, control_loop, seen_rev, size, info.scale, runner.window_handle(ui.app.MAIN), os, servo_installed) {
+            let had_waiting = stage.sources.awaits_targets(desktop.shell.doc) || follows_audio_apps(desktop.shell.doc)
+            let stage_targets = TargetList.fresh_at(scanner.started_scans + 1u64)
+            stage.next_scan_generation = scanner.started_scans + 1u64
+            if sync_stage(mut stage, mut desktop.shell, link, control_loop, seen_rev, size, info.scale, runner.window_handle(ui.app.MAIN), os, servo_installed, mut stage_targets) {
                 redraw = true
             }
+            note_stage_check(mut marks, had_waiting, stage_targets, mut stage, desktop.shell.doc, now_ns)
             if sync_live_sizes(stage.sources, desk, mut desktop.shell.doc) {
                 redraw = true
             }
@@ -2386,12 +2617,15 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             remux_busy: remux.is_busy()
             has_meters: !desktop.shell.meters.is_empty()
             follows_targets: stage.sources.awaits_targets(desktop.shell.doc) || follows_audio_apps(desktop.shell.doc)
+            target_wait_ms: scanner.wait_ms(now_ns)
             websocket: watches.wakes_of(control, now_ns < traffic_until_ns, ended_ns)
             deadline_ns: earliest(store.save_due_ns(now_ns), stage.idle_targets_due_ns(now_ns))
         }
-        let base_wait_ms = stage.handover_wait_ms(bobs.port.Clock.now_ns()) ?? window_wait_ms(os, activity, now_ns)
-        let wait_ms = std.num.min(base_wait_ms, socket_wait_ms)
-        runner.set_idle_wait_ms(std.num.min(wait_ms, size_watch_ms(mut stage.sources, desk, now_ns) ?? wait_ms))
+        let wake = finish_transition_wake(mut stage, desktop.shell.doc, control_loop, web_settled_rev, os, activity, desk, mut transition_watch, socket_wait_ms, now_ns)
+        if wake.wake_now {
+            runner.wake_now()
+        }
+        runner.set_idle_wait_ms(wake.wait_ms)
     }
     watches.close()
     if stage.preview is .Some(preview) {
@@ -2602,6 +2836,7 @@ fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.Sys, 
     let audio = AudioLink.new()
     let remux = RemuxLink.new()
     let saves = SaveLink.new()
+    let targets = TargetLink.new()
     let platform = match os {
         .MacOs => "macos"
         .Windows => "windows"
@@ -2629,11 +2864,13 @@ fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.Sys, 
         let mixing = fork { audio_worker(audio, audio_policy) }
         let remuxing = fork { remux_worker(remux) }
         let saving = fork { save_worker(saves) }
+        let scanning = fork { target_worker(os, targets) }
         let encoding = fork { output_worker(os, outputs, audio, control_loop, places) }
-        let driven = try drive_window(mut stage, link, control_loop, audio, mut desktop, outputs, mut control, mut store, saves, desk, remux, mut filters, mut safety, mut events, places, os, servo_installed)
+        let driven = try drive_window(mut stage, link, control_loop, audio, mut desktop, outputs, mut control, mut store, saves, desk, remux, targets, mut filters, mut safety, mut events, places, os, servo_installed)
         control_loop.request_stop()
         audio.request_stop()
         remux.stop_accepting()
+        targets.stop_accepting()
         let finished = render.join_ok()
         let _ = mixing.join_ok()
         saves.stop_accepting()
@@ -2646,6 +2883,7 @@ fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.Sys, 
             std.sys.Stdio.eprintln("bloody-obs: $notice")
         }
         remuxing.join_ok()
+        scanning.join_ok()
         if driven is .Err(refused) {
             refusal = refused.stage.clone()
         }
@@ -2658,6 +2896,7 @@ fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.Sys, 
     }
     remux.close()
     saves.close()
+    targets.close()
     events.close()
     control.close()
     filters.release_all()
@@ -2723,49 +2962,152 @@ priv fn remux_format_name(format: bobs.mux.RemuxSourceFormat) -> str {
     }
 }
 
-priv fn write_new_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { AppError } {
-    let fd = try {
-        std.sys.Fs.open(path, .ReadWriteCreateNew)?
-    } catch {
-        std.sys.IoError { .. } => fail failed("the output file already exists or cannot be created")
-    }
-    let written = try std.sys.Fs.write_all(fd, bytes)
-    std.sys.Fs.close_quiet(move fd)
-    if written is .Err(_) {
-        remove_if_present(path)
-        fail failed("cannot write the output file")
+layer bobs.mux.RemuxSource.Recording(fd: std.os.Fd): bobs.mux.RemuxSource needs { std.sys.Fs } {
+    fn read_at(at: u64, length: u64, mut into: std.bytes.Bytes) -> u64 fails { bobs.mux.MuxError } {
+        try {
+            std.sys.Fs.read_at(fd, at, length, mut into)?
+        } catch {
+            std.sys.IoError { .. } => fail bobs.mux.MuxError { kind: .SourceUnreadable }
+        }
     }
 }
 
-pub fn remux_file_with_limit(input: str, output: str, max_bytes: u64) -> RemuxSummary needs { std.sys.Fs } fails { AppError } {
-    let data = try {
-        std.sys.Fs.read_regular_bounded_nofollow(input, max_bytes)?
+priv fn open_recording(path: str) -> std.os.Fd needs { std.sys.Fs } fails { AppError } {
+    try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     } catch {
         std.sys.IoError { kind, .. } => {
             if kind is .Invalid || kind is .IsDir {
-                fail failed("the input file must be a regular file of at most 2 GiB")
+                fail failed("the input file must be a regular file")
             }
             fail failed("cannot read the input file")
         }
     }
-    match move bobs.mux.remux_to_mp4(data.view_of(), .Auto) {
-        .Ok(remuxed) => {
-            write_new_file(output, remuxed.bytes.view_of())?
-            RemuxSummary {
-                mode: "remux"
-                format: remux_format_name(remuxed.report.format)
-                video_packets: remuxed.report.video_packets
-                audio_packets: remuxed.report.audio_packets
-                output_bytes: remuxed.report.output_bytes
-                ok: true
-            }
+}
+
+priv fn inspect_recording(recording: std.os.Fd) -> std.sys.Stat needs { std.sys.Fs } fails { AppError } {
+    let stat = try {
+        std.sys.Fs.stat_fd(recording)?
+    } catch {
+        std.sys.IoError { .. } => fail failed("cannot read the input file")
+    }
+    if !(stat.kind is .File) {
+        fail failed("the input file must be a regular file")
+    }
+    stat
+}
+
+priv fn require_unedited(recording: std.os.Fd, opened: std.sys.Stat) needs { std.sys.Fs } fails { AppError } {
+    let copied = inspect_recording(recording)?
+    if copied.len <= opened.len && copied.modified != opened.modified {
+        fail failed("the input file changed during the remux")
+    }
+}
+
+priv fn read_recording(recording: std.os.Fd, at: u64, length: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { AppError } {
+    into.clear()
+    while into.len() < length {
+        let count = std.sys.Fs.read_at(recording, at + into.len(), length - into.len(), mut into) ?? 0u64
+        if count == 0u64 {
+            fail failed("cannot read the input file")
         }
-        .Err(refused) => fail failed("the recording cannot be remuxed: ${refused.kind}")
+    }
+}
+
+priv fn write_output(output: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { AppError } {
+    if (try write_fully_at(output, at, bytes)) is .Err(_) {
+        fail failed("cannot write the output file")
+    }
+}
+
+priv fn write_remuxed(recording: std.os.Fd, opened: std.sys.Stat, output: std.os.Fd, plan: bobs.mux.RemuxPlan) needs { std.sys.Fs } fails { AppError } {
+    let written = plan.head.len()
+    let incoming = std.bytes.Bytes.with_capacity(REMUX_COPY_BYTES)
+    let outgoing = std.bytes.Bytes.with_capacity(2u64 * REMUX_COPY_BYTES)
+    let index: u64 = 0u64
+    let copied: u64 = 0u64
+    while index < plan.media.len() {
+        let start = plan.media[index].offset + copied
+        let end = start + std.num.min(plan.media[index].size - copied, REMUX_COPY_BYTES)
+        let last = index
+        let useful = end - start
+        while last + 1u64 < plan.media.len() && end == plan.media[last].offset + plan.media[last].size {
+            let next = plan.media[last + 1u64]
+            if next.offset < end || next.offset - end > REMUX_COPY_GAP_BYTES {
+                break
+            }
+            useful += next.size
+            if next.offset + next.size - start > std.num.min(REMUX_COPY_BYTES, 2u64 * useful) {
+                break
+            }
+            end = next.offset + next.size
+            last += 1u64
+        }
+        read_recording(recording, start, end - start, mut incoming)?
+        for piece in index..last + 1u64 {
+            let range = plan.media[piece]
+            let from = std.num.max(range.offset, start) - start
+            let to = std.num.min(range.offset + range.size, end) - start
+            outgoing.push_bytes(incoming.view_of()[from..to])
+        }
+        if outgoing.len() >= REMUX_COPY_BYTES {
+            write_output(output, written, outgoing.view_of())?
+            written += outgoing.len()
+            outgoing.clear()
+        }
+        copied = end - plan.media[last].offset
+        index = last
+        if copied == plan.media[last].size {
+            index += 1u64
+            copied = 0u64
+        }
+    }
+    outgoing.push_bytes(plan.tail.view_of())
+    write_output(output, written, outgoing.view_of())?
+    require_unedited(recording, opened)?
+    write_output(output, 0u64, plan.head.view_of())?
+}
+
+priv fn create_remuxed(recording: std.os.Fd, opened: std.sys.Stat, path: str, plan: bobs.mux.RemuxPlan) needs { std.sys.Fs } fails { AppError } {
+    let output = try {
+        std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    } catch {
+        std.sys.IoError { .. } => fail failed("the output file already exists or cannot be created")
+    }
+    let written = try write_remuxed(recording, opened, output, plan)
+    std.sys.Fs.close_quiet(move output)
+    if written is .Err(refused) {
+        remove_if_present(path)
+        fail failed(refused.stage)
     }
 }
 
 pub fn remux_file(input: str, output: str) -> RemuxSummary needs { std.sys.Fs } fails { AppError } {
-    remux_file_with_limit(input, output, MAX_REMUX_BYTES)?
+    let recording = open_recording(input)?
+    defer std.sys.Fs.close_quiet(move recording)
+    let opened = inspect_recording(recording)?
+    let planned = provide { bobs.mux.RemuxSource.Recording(recording) } {
+        bobs.mux.plan_remux(opened.len, .Auto)
+    }
+    match move planned {
+        .Ok(plan) => {
+            create_remuxed(recording, opened, output, plan)?
+            RemuxSummary {
+                mode: "remux"
+                format: remux_format_name(plan.report.format)
+                video_packets: plan.report.video_packets
+                audio_packets: plan.report.audio_packets
+                output_bytes: plan.report.output_bytes
+                ok: true
+            }
+        }
+        .Err(refused) => {
+            if refused.kind == .SourceUnreadable {
+                fail failed("cannot read the input file")
+            }
+            fail failed("the recording cannot be remuxed: ${refused.kind}")
+        }
+    }
 }
 
 priv fn report_remux(input: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {

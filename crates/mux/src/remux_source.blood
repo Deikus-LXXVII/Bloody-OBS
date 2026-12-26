@@ -1,0 +1,157 @@
+namespace bobs.mux;
+
+priv const SOURCE_WINDOW_COUNT: u64 = 4u64
+priv const SOURCE_WINDOW_BYTES: u64 = 65_536u64
+priv const SOURCE_PROBE_BYTES: u64 = 4_096u64
+priv const SOURCE_TEXT_BYTES: u64 = 512u64
+priv const SOURCE_FIELD_LIMIT: u64 = 16_777_216u64
+priv const SOURCE_KEPT_METADATA_LIMIT: u64 = 67_108_864u64
+priv const SOURCE_KEPT_FIELD_COST: u64 = 64u64
+priv const REMUX_MAX_PACKETS: u64 = 33_554_432u64
+
+pub service RemuxSource {
+    fn read_at(at: u64, length: u64, mut into: std.bytes.Bytes) -> u64 fails { MuxError };
+}
+
+layer RemuxSource.Memory(data: [u8]): RemuxSource {
+    fn read_at(at: u64, length: u64, mut into: std.bytes.Bytes) -> u64 {
+        let from = std.num.min(at, data.len())
+        let count = std.num.min(length, data.len() - from)
+        into.push_bytes(data[from..from + count])
+        count
+    }
+}
+
+struct SourceWindow {
+    start: u64 = 0u64
+    last_used: u64 = 0u64
+    bytes: std.bytes.Bytes
+}
+
+struct SourceReader {
+    length: u64
+    windows: Vec<SourceWindow>
+    current: u64 = 0u64
+    uses: u64 = 0u64
+    packets_left: u64 = REMUX_MAX_PACKETS
+    kept_metadata: u64 = 0u64
+}
+
+priv fn open_source(length: u64) -> SourceReader {
+    let windows: Vec<SourceWindow> = []
+    for _ in 0u64..SOURCE_WINDOW_COUNT {
+        windows.push(SourceWindow { bytes: std.bytes.Bytes.new() })
+    }
+    SourceReader { length, windows }
+}
+
+priv fn read_whole(at: u64, length: u64, mut into: std.bytes.Bytes) needs { RemuxSource } fails { MuxError } {
+    let read: u64 = 0u64
+    while read < length {
+        let count = RemuxSource.read_at(at + read, length - read, mut into)?
+        if count == 0u64 || count > length - read {
+            fail refusal(MuxErrorKind.SourceUnreadable)
+        }
+        read += count
+    }
+}
+
+priv fn window_holds(window: SourceWindow, at: u64, length: u64) -> bool {
+    at >= window.start && at - window.start <= window.bytes.len() && length <= window.bytes.len() - (at - window.start)
+}
+
+priv fn follows_window(window: SourceWindow, at: u64) -> bool {
+    !window.bytes.is_empty() && at >= window.start && at - window.start <= window.bytes.len() + SOURCE_WINDOW_BYTES
+}
+
+priv fn select_window(mut source: SourceReader, at: u64, length: u64) needs { RemuxSource } fails { MuxError } {
+    let chosen: u64 = 0u64
+    let sequential = false
+    for index in 0u64..source.windows.len() {
+        if window_holds(source.windows[index], at, length) {
+            source.uses += 1u64
+            source.windows[index].last_used = source.uses
+            source.current = index
+            return
+        }
+        if sequential {
+            continue
+        }
+        if follows_window(source.windows[index], at) {
+            chosen = index
+            sequential = true
+        } else if source.windows[index].last_used < source.windows[chosen].last_used {
+            chosen = index
+        }
+    }
+    let wanted = std.num.max(length, if sequential { SOURCE_WINDOW_BYTES } else { SOURCE_PROBE_BYTES })
+    source.uses += 1u64
+    source.current = chosen
+    source.windows[chosen].last_used = source.uses
+    source.windows[chosen].start = at
+    source.windows[chosen].bytes.clear()
+    read_whole(at, std.num.min(wanted, source.length - at), mut source.windows[chosen].bytes)?
+}
+
+priv fn require_span(source: SourceReader, at: u64, length: u64) fails { MuxError } {
+    if at > source.length || length > source.length - at {
+        fail malformed()
+    }
+}
+
+priv fn read_unsigned(mut source: SourceReader, at: u64, width: u64) -> u64 needs { RemuxSource } fails { MuxError } {
+    if width > 8u64 {
+        fail malformed()
+    }
+    require_span(source, at, width)?
+    if width == 0u64 {
+        return 0u64
+    }
+    if !window_holds(source.windows[source.current], at, width) {
+        select_window(mut source, at, width)?
+    }
+    let offset = at - source.windows[source.current].start
+    let value: u64 = 0u64
+    for byte in source.windows[source.current].bytes.view_of()[offset..offset + width] {
+        value = (value << 8u64) | byte.to_u64()
+    }
+    value
+}
+
+priv fn read_byte(mut source: SourceReader, at: u64) -> u8 needs { RemuxSource } fails { MuxError } {
+    read_unsigned(mut source, at, 1u64)?.to_u8()
+}
+
+priv fn copy_range(mut source: SourceReader, from: u64, to: u64) -> std.bytes.Bytes needs { RemuxSource } fails { MuxError } {
+    if to < from || to - from > SOURCE_FIELD_LIMIT {
+        fail malformed()
+    }
+    require_span(source, from, to - from)?
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    read_whole(from, to - from, mut out)?
+    out
+}
+
+priv fn read_text(mut source: SourceReader, from: u64, to: u64) -> str needs { RemuxSource } fails { MuxError } {
+    if to < from {
+        fail malformed()
+    }
+    require_span(source, from, to - from)?
+    let kept = std.num.min(to - from, SOURCE_TEXT_BYTES)
+    std.text.from_utf8_lossy(copy_range(mut source, from, from + kept)?.view_of())
+}
+
+priv fn keep_metadata(mut source: SourceReader, bytes: u64) fails { MuxError } {
+    let cost = std.num.min(bytes, SOURCE_KEPT_METADATA_LIMIT) + SOURCE_KEPT_FIELD_COST
+    if cost > SOURCE_KEPT_METADATA_LIMIT - source.kept_metadata {
+        fail malformed()
+    }
+    source.kept_metadata += cost
+}
+
+priv fn admit_packet(mut source: SourceReader) fails { MuxError } {
+    if source.packets_left == 0u64 {
+        fail malformed()
+    }
+    source.packets_left -= 1u64
+}

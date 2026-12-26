@@ -3,6 +3,7 @@ use crate::abi::{
     SURFACE_FLAG_PREMULTIPLIED_ALPHA,
 };
 use crate::servo_live::shared_context::CompletionStatus;
+use std::cmp::Reverse;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +26,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 const BYTES_PER_PIXEL: u32 = 4;
+const GETDATA_MAY_FLUSH: u32 = 0;
 const GL_MUTEX_KEY: u64 = 0;
 const GL_MUTEX_TIMEOUT_MS: u32 = 100;
 
@@ -89,32 +91,43 @@ impl GlTexture {
     }
 }
 
-fn primary_adapter() -> Option<IDXGIAdapter1> {
-    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
-    (0..)
+fn hardware_adapters() -> Vec<IDXGIAdapter1> {
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return Vec::new();
+    };
+    let mut adapters: Vec<(usize, IDXGIAdapter1)> = (0..)
         .map_while(|index| unsafe { factory.EnumAdapters1(index) }.ok())
         .filter_map(|adapter| {
             let description = unsafe { adapter.GetDesc1() }.ok()?;
             let software = description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
             (!software).then_some((description.DedicatedVideoMemory, adapter))
         })
-        .reduce(|best, candidate| {
-            if candidate.0 > best.0 {
-                candidate
-            } else {
-                best
-            }
-        })
-        .map(|(_, adapter)| adapter)
+        .collect();
+    adapters.sort_by_key(|(video_memory, _)| Reverse(*video_memory));
+    adapters.into_iter().map(|(_, adapter)| adapter).collect()
+}
+
+fn primary_adapter() -> Option<IDXGIAdapter1> {
+    hardware_adapters().into_iter().next()
+}
+
+pub fn devices_host_adapter_first() -> impl DoubleEndedIterator<Item = ID3D11Device> {
+    hardware_adapters()
+        .into_iter()
+        .filter_map(|adapter| create_gpu_on(&adapter))
+        .map(|gpu| gpu.device)
 }
 
 fn create_gpu() -> Option<Gpu> {
-    let adapter = primary_adapter()?;
+    create_gpu_on(&primary_adapter()?)
+}
+
+fn create_gpu_on(adapter: &IDXGIAdapter1) -> Option<Gpu> {
     let mut device = None;
     let mut context = None;
     unsafe {
         D3D11CreateDevice(
-            &adapter,
+            adapter,
             D3D_DRIVER_TYPE_UNKNOWN,
             HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -259,10 +272,16 @@ impl SharedSurface {
     }
 
     pub fn in_use(&self) -> bool {
-        !self.upload_status().frees_surface()
+        !self
+            .query_upload(D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32)
+            .frees_surface()
     }
 
     pub fn upload_status(&self) -> CompletionStatus {
+        self.query_upload(GETDATA_MAY_FLUSH)
+    }
+
+    fn query_upload(&self, flags: u32) -> CompletionStatus {
         if !self.upload_pending.load(Ordering::Acquire) {
             return CompletionStatus::Complete;
         }
@@ -275,7 +294,7 @@ impl SharedSurface {
                 &*self.uploaded,
                 Some(std::ptr::from_mut(&mut finished).cast::<c_void>()),
                 size_of::<BOOL>() as u32,
-                D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+                flags,
             )
         };
         let status = polled_status(polled, finished.as_bool());

@@ -313,11 +313,13 @@ static bool bh_mac_owns_normal_window(SCShareableContent *content, SCRunningAppl
     return false;
 }
 
-uint64_t bh_mac_enum_apps(BhDevice *out, size_t cap) {
+static uint64_t bh_mac_list_apps(bool require_normal_window, BhDevice *out, size_t cap) {
     SCShareableContent *content = bh_mac_shareable_content();
     uint64_t count = 0;
     for (SCRunningApplication *application in content.applications) {
-        if (application.applicationName.length == 0 || !bh_mac_owns_normal_window(content, application)) {
+        bool hasNormalWindow = application.applicationName.length > 0 && bh_mac_owns_normal_window(content, application);
+        if (require_normal_window ? !hasNormalWindow
+                                  : (application.applicationName.length == 0 && application.bundleIdentifier.length == 0)) {
             continue;
         }
         if (out != NULL && count < cap) {
@@ -325,12 +327,21 @@ uint64_t bh_mac_enum_apps(BhDevice *out, size_t cap) {
             memset(device, 0, sizeof(*device));
             device->id = (uint64_t)application.processID;
             device->kind = BH_SRC_APP;
+            device->flags = hasNormalWindow ? 1u : 0u;
             bh_mac_copy_text(device->name, sizeof(device->name), application.applicationName);
             bh_mac_copy_text(device->uid, sizeof(device->uid), application.bundleIdentifier);
         }
         count += 1u;
     }
     return count;
+}
+
+uint64_t bh_mac_enum_apps(BhDevice *out, size_t cap) {
+    return bh_mac_list_apps(true, out, cap);
+}
+
+uint64_t bh_mac_enum_all_apps(BhDevice *out, size_t cap) {
+    return bh_mac_list_apps(false, out, cap);
 }
 
 static NSArray<SCRunningApplication *> *bh_mac_applications(SCShareableContent *content, pid_t process, NSString *bundle) {
@@ -393,6 +404,31 @@ static SCDisplay *bh_mac_application_display(SCShareableContent *content, NSArra
     return chosen;
 }
 
+static bool bh_mac_window_matches(SCWindow *window, const BhSourceDesc *desc, NSString *identifier) {
+    if (window.windowID != (CGWindowID)desc->device) {
+        return false;
+    }
+    if (identifier == nil || identifier.length <= 7u || ![identifier.lowercaseString hasPrefix:@"window:"]) {
+        return true;
+    }
+    NSRange separator = [identifier rangeOfString:@":" options:0 range:NSMakeRange(7u, identifier.length - 7u)];
+    if (separator.location == NSNotFound || separator.location == 7u || separator.location + 1u >= identifier.length) {
+        return true;
+    }
+    for (NSUInteger index = 7u; index < separator.location; index += 1u) {
+        unichar ch = [identifier characterAtIndex:index];
+        if (ch < '0' || ch > '9') {
+            return true;
+        }
+    }
+    NSString *expectedBundle = [identifier substringFromIndex:separator.location + 1u];
+    NSString *ownerBundle = window.owningApplication.bundleIdentifier;
+    if ([expectedBundle isEqualToString:@"(null)"]) {
+        return ownerBundle == nil;
+    }
+    return ownerBundle != nil && [ownerBundle caseInsensitiveCompare:expectedBundle] == NSOrderedSame;
+}
+
 static SCContentFilter *bh_mac_filter(SCShareableContent *content, const BhSourceDesc *desc, NSString *identifier, CGSize *pixels) {
     if (desc->kind == BH_SRC_APP) {
         NSArray<SCRunningApplication *> *applications = bh_mac_applications(content, (pid_t)desc->device, identifier);
@@ -418,7 +454,7 @@ static SCContentFilter *bh_mac_filter(SCShareableContent *content, const BhSourc
         return [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
     }
     for (SCWindow *window in content.windows) {
-        if (window.windowID != (CGWindowID)desc->device) {
+        if (!bh_mac_window_matches(window, desc, identifier)) {
             continue;
         }
         SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
