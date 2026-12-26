@@ -1104,3 +1104,129 @@ test "idle_wait_budget_ms and needs_transition_wake schedule a single wake for a
         assert idle_wait_budget_ms(.MacOs, quiet, mut set, desk, doc, mut watch, false, 500_000_000u64) == ui.app.DEFAULT_IDLE_WAIT_MS
     }
 }
+
+priv fn step_real_render(link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, mut current: bobs.compose.SceneSnapshot, mut renderer: bobs.engine.Renderer, index: u64, now_ns: u64) needs { bobs.port.Sources, bobs.port.Gfx } fails { bobs.port.HostError } {
+    let _ = bobs.engine.latest_snapshot(link, mut current)
+    let _ = bobs.engine.render_tick(current, mut renderer, bobs.hostabi.BhTick { index, target_ns: now_ns, woke_ns: now_ns, missed: 0u32, flags: 0u32 })?
+    if !renderer.planner.program.transition.is_running() {
+        control_loop.settled_rev.store(current.rev, .Release)
+    }
+}
+
+test "reloading a collection saved with FadeToColor or Stinger does not start a transition into itself, including mid-fade" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ActivityTap, bobs.port.Web.Sim, bobs.port.Gfx.Sim } {
+        let doc_a = bobs.doc.Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+        let scene_a = doc_a.program_scene
+        let _ = doc_a.apply(.AddScene { name: "SecondA" })?
+        let scene_a2 = bobs.base.SceneId { raw: doc_a.last_created }
+        let _ = place_source(mut doc_a, scene_a, "BackA", .Color { rgba: 0x112233ffu32 })?
+        doc_a.program_switch = bobs.doc.ProgramSwitch { serial: 1u64, from: scene_a, kind: .FadeToColor, dur_ns: 300_000_000u64 }
+        let saved_a = doc_a.to_json()
+        let shell = bobs.shell.ShellState.new()
+        shell.doc = bobs.doc.Document.from_json(saved_a)?
+        let stage = Stage.open(shell.doc)?
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let control_loop = bobs.engine.LoopControl.new()
+        let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        let _ = stage.refresh(mut shell, link, control_loop, control_loop.seen_rev.load(.Acquire), .MacOs, false)
+        step_real_render(link, control_loop, mut current, mut renderer, 1u64, 0u64)?
+        assert renderer.planner.program.transition == bobs.compose.Transition.Idle { scene: scene_a }
+        let doc_b = bobs.doc.Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+        let scene_b = doc_b.program_scene
+        replace_document(mut shell, move doc_b)
+        let _ = stage.refresh(mut shell, link, control_loop, control_loop.seen_rev.load(.Acquire), .MacOs, false)
+        step_real_render(link, control_loop, mut current, mut renderer, 2u64, 100_000_000u64)?
+        assert renderer.planner.program.transition == bobs.compose.Transition.Idle { scene: scene_b }
+        let serial_before_reload = shell.doc.program_switch.serial
+        let reloaded_a = bobs.doc.Document.from_json(saved_a)?
+        replace_document(mut shell, move reloaded_a)
+        assert shell.doc.program_switch.serial > serial_before_reload
+        let _ = stage.refresh(mut shell, link, control_loop, control_loop.seen_rev.load(.Acquire), .MacOs, false)
+        step_real_render(link, control_loop, mut current, mut renderer, 3u64, 200_000_000u64)?
+        assert !renderer.planner.program.transition.is_running()
+        assert renderer.planner.program.transition == bobs.compose.Transition.Idle { scene: scene_a }
+        assert renderer.plan.passes.len() == 1u64 && renderer.plan.passes[0u64].target == stage.targets.canvas
+        let _ = shell.doc.apply(.SetProgram { scene: scene_a2, kind: .Fade, dur_ns: 300_000_000u64 })?
+        let _ = stage.refresh(mut shell, link, control_loop, control_loop.seen_rev.load(.Acquire), .MacOs, false)
+        step_real_render(link, control_loop, mut current, mut renderer, 4u64, 300_000_000u64)?
+        assert renderer.planner.program.transition.is_running()
+        let doc_c = bobs.doc.Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+        let scene_c = doc_c.program_scene
+        doc_c.program_switch = bobs.doc.ProgramSwitch { serial: 1u64, from: scene_c, kind: .Stinger, dur_ns: 300_000_000u64 }
+        let reloaded_c = bobs.doc.Document.from_json(doc_c.to_json())?
+        replace_document(mut shell, move reloaded_c)
+        let _ = stage.refresh(mut shell, link, control_loop, control_loop.seen_rev.load(.Acquire), .MacOs, false)
+        step_real_render(link, control_loop, mut current, mut renderer, 5u64, 350_000_000u64)?
+        assert !renderer.planner.program.transition.is_running()
+        assert renderer.planner.program.transition == bobs.compose.Transition.Idle { scene: scene_c }
+        assert control_loop.settled_rev.load(.Acquire) == current.rev
+        stage.release_all()
+    }
+}
+
+test "finish_transition_wake rests the outgoing scene after real render_tick with no other event" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ActivityTap, bobs.port.Web.Sim, bobs.port.Gfx.Sim } {
+        let shell = bobs.shell.ShellState.new()
+        let first = shell.doc.program_scene
+        let _ = shell.doc.apply(.AddScene { name: "Empty" })?
+        let empty = bobs.base.SceneId { raw: shell.doc.last_created }
+        let clip = place_source(mut shell.doc, first, "Clip", media_kind("/clip.mp4", false, false))?
+        let close_clip = place_source(mut shell.doc, first, "CloseClip", media_kind("/close.mp4", false, true))?
+        let stage = Stage.open(shell.doc)?
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let control_loop = bobs.engine.LoopControl.new()
+        let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        let desk = CaptureDesk.open()
+        defer Shared.release(move desk)
+        let watch = TransitionWatch {}
+        let quiet = WindowActivity {}
+        let _ = stage.refresh(mut shell, link, control_loop, control_loop.seen_rev.load(.Acquire), .MacOs, false)
+        step_real_render(link, control_loop, mut current, mut renderer, 1u64, 0u64)?
+        let settled_initial = control_loop.settled_rev.load(.Acquire)
+        let _ = finish_transition_wake(mut stage, shell.doc, control_loop, settled_initial, .MacOs, quiet, desk, mut watch, 0u64)
+        let now_ns = 12_000_000_000u64
+        let _ = shell.doc.apply(.SetProgram { scene: empty, kind: .Fade, dur_ns: 300_000_000u64 })?
+        let _ = stage.refresh(mut shell, link, control_loop, control_loop.seen_rev.load(.Acquire), .MacOs, false)
+        step_real_render(link, control_loop, mut current, mut renderer, 2u64, now_ns)?
+        let fade_rev = current.rev
+        assert renderer.planner.program.transition.is_running()
+        let wake = finish_transition_wake(mut stage, shell.doc, control_loop, settled_initial, .MacOs, quiet, desk, mut watch, now_ns)
+        assert !wake.wake_now && wake.wait_ms == 334u64
+        assert live_entry_active(stage.sources, clip) && handle_in(stage.sources, close_clip) != 0u64
+        now_ns += wake.wait_ms * 1_000_000u64
+        step_real_render(link, control_loop, mut current, mut renderer, 3u64, now_ns)?
+        assert !renderer.planner.program.transition.is_running() && control_loop.settled_rev.load(.Acquire) == fade_rev
+        let _ = stage.refresh(mut shell, link, control_loop, control_loop.seen_rev.load(.Acquire), .MacOs, false)
+        let _ = bobs.engine.latest_snapshot(link, mut current)
+        assert !live_entry_active(stage.sources, clip) && handle_in(stage.sources, close_clip) == 0u64
+        assert binding_handle_in(current, close_clip) == 0u64
+        let wake_after = finish_transition_wake(mut stage, shell.doc, control_loop, settled_initial, .MacOs, quiet, desk, mut watch, now_ns)
+        assert wake_after.wake_now && wake_after.wait_ms == ui.app.DEFAULT_IDLE_WAIT_MS
+        let settled_wake = finish_transition_wake(mut stage, shell.doc, control_loop, fade_rev, .MacOs, quiet, desk, mut watch, now_ns)
+        assert !settled_wake.wake_now && settled_wake.wait_ms == ui.app.DEFAULT_IDLE_WAIT_MS
+        let _ = shell.doc.apply(.SetProgram { scene: first, kind: .Cut, dur_ns: 0u64 })?
+        let _ = stage.refresh(mut shell, link, control_loop, control_loop.seen_rev.load(.Acquire), .MacOs, false)
+        step_real_render(link, control_loop, mut current, mut renderer, 4u64, 25_000_000_000u64)?
+        let cut_rev = control_loop.settled_rev.load(.Acquire)
+        let _ = finish_transition_wake(mut stage, shell.doc, control_loop, cut_rev, .MacOs, quiet, desk, mut watch, 25_000_000_000u64)
+        let _ = shell.doc.apply(.SetProgram { scene: empty, kind: .Fade, dur_ns: 300_000_000u64 })?
+        let _ = stage.refresh(mut shell, link, control_loop, control_loop.seen_rev.load(.Acquire), .MacOs, false)
+        step_real_render(link, control_loop, mut current, mut renderer, 5u64, 37_000_000_000u64)?
+        let race_fade_rev = current.rev
+        let _ = stage.refresh(mut shell, link, control_loop, control_loop.seen_rev.load(.Acquire), .MacOs, false)
+        assert live_entry_active(stage.sources, clip)
+        step_real_render(link, control_loop, mut current, mut renderer, 6u64, 37_334_000_000u64)?
+        let race_wake = finish_transition_wake(mut stage, shell.doc, control_loop, cut_rev, .MacOs, quiet, desk, mut watch, 37_000_000_000u64)
+        assert race_wake.wake_now && stage.rebind_due && stage.sources.activity.settled_rev == race_fade_rev
+        assert race_wake.wait_ms == 2_000u64
+        let _ = stage.refresh(mut shell, link, control_loop, control_loop.seen_rev.load(.Acquire), .MacOs, false)
+        let _ = bobs.engine.latest_snapshot(link, mut current)
+        assert !live_entry_active(stage.sources, clip) && handle_in(stage.sources, close_clip) == 0u64
+        assert binding_handle_in(current, close_clip) == 0u64
+        stage.release_all()
+    }
+}
