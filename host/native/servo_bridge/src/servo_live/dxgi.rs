@@ -209,9 +209,9 @@ fn read_texture(gpu: &Gpu, texture: &ID3D11Texture2D) -> Option<Vec<u8>> {
 
 pub struct SharedSurface {
     gpu: Gpu,
-    texture: ID3D11Texture2D,
+    texture: ManuallyDrop<ID3D11Texture2D>,
     handle: HANDLE,
-    uploaded: ID3D11Query,
+    uploaded: ManuallyDrop<ID3D11Query>,
     upload_pending: AtomicBool,
     producer: ThreadId,
     width: u32,
@@ -248,9 +248,9 @@ impl SharedSurface {
         .ok()?;
         Some(Self {
             gpu: gpu.clone(),
-            texture,
+            texture: ManuallyDrop::new(texture),
             handle,
-            uploaded,
+            uploaded: ManuallyDrop::new(uploaded),
             upload_pending: AtomicBool::new(false),
             producer: std::thread::current().id(),
             width,
@@ -272,7 +272,7 @@ impl SharedSurface {
         let mut finished = BOOL(0);
         let polled = unsafe {
             self.gpu.context.GetData(
-                &self.uploaded,
+                &*self.uploaded,
                 Some(std::ptr::from_mut(&mut finished).cast::<c_void>()),
                 size_of::<BOOL>() as u32,
                 D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
@@ -293,7 +293,7 @@ impl SharedSurface {
     }
 
     fn mark_upload(&self) {
-        unsafe { self.gpu.context.End(&self.uploaded) };
+        unsafe { self.gpu.context.End(&*self.uploaded) };
         self.upload_pending.store(true, Ordering::Release);
     }
 
@@ -302,7 +302,7 @@ impl SharedSurface {
             && source.while_acquired(|| unsafe {
                 self.gpu
                     .context
-                    .CopyResource(&self.texture, &source.texture);
+                    .CopyResource(&*self.texture, &source.texture);
             });
         if copied {
             self.mark_upload();
@@ -317,7 +317,7 @@ impl SharedSurface {
         }
         unsafe {
             self.gpu.context.UpdateSubresource(
-                &self.texture,
+                &*self.texture,
                 0,
                 None,
                 pixels.as_ptr().cast(),
@@ -344,7 +344,15 @@ impl SharedSurface {
 
 impl Drop for SharedSurface {
     fn drop(&mut self) {
-        let _ = unsafe { CloseHandle(self.handle) };
+        if self.in_use() {
+            log::warn!("The GPU may still use a released surface; its texture is kept");
+            return;
+        }
+        unsafe {
+            let _ = CloseHandle(self.handle);
+            ManuallyDrop::drop(&mut self.uploaded);
+            ManuallyDrop::drop(&mut self.texture);
+        }
     }
 }
 

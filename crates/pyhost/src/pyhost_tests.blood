@@ -957,3 +957,468 @@ test "sending to a child that never reads stdin times out at the deadline" {
         unread_stdin_cannot_outlast_the_deadline()?
     }
 }
+
+priv const IDLE_SCENE_READER: str = r#"
+import obspython as obs
+
+
+def report(pressed):
+    if pressed:
+        obs.script_log(obs.LOG_INFO, "scene %s of %d" % (obs.obs_source_get_name(obs.obs_frontend_get_current_scene()), len(obs.obs_frontend_get_scene_names())))
+
+
+def go_game(pressed):
+    if pressed:
+        obs.obs_frontend_set_current_scene(obs.obs_get_source_by_name("Game"))
+
+
+obs.obs_hotkey_register_frontend("report", "Report", report)
+obs.obs_hotkey_register_frontend("go_game", "Go", go_game)
+"#
+
+priv const SLOW_TIMER: str = r#"
+import __main__
+import obspython as obs
+
+refreshes = 0
+original_refresh = __main__.frontend.refresh
+
+
+def counting_refresh(engine):
+    global refreshes
+    refreshes += 1
+    original_refresh(engine)
+
+
+__main__.frontend.refresh = counting_refresh
+
+
+def on_timer():
+    current = obs.obs_source_get_name(obs.obs_frontend_get_current_scene())
+    obs.script_log(obs.LOG_INFO, "timer %s after %d refreshes" % (current, refreshes))
+
+
+obs.timer_add(on_timer, 200)
+"#
+
+priv const LATE_WORK: str = r#"
+import obspython as obs
+
+
+def once():
+    obs.remove_current_callback()
+    obs.script_log(obs.LOG_INFO, "once fired")
+
+
+def long_timer():
+    obs.script_log(obs.LOG_INFO, "long fired")
+
+
+def script_update(settings):
+    if obs.obs_data_get_bool(settings, "arm"):
+        obs.timer_add(once, 200)
+
+
+def add_once(pressed):
+    if pressed:
+        obs.timer_add(once, 200)
+
+
+def add_long(pressed):
+    if pressed:
+        obs.timer_add(long_timer, 1000)
+
+
+def start_ticking(pressed):
+    global script_tick
+    if pressed:
+        def script_tick(seconds):
+            obs.script_log(obs.LOG_INFO, "tick %.3f" % seconds)
+
+
+def stop_ticking(pressed):
+    global script_tick
+    if pressed:
+        script_tick = None
+
+
+obs.obs_hotkey_register_frontend("add_once", "Once", add_once)
+obs.obs_hotkey_register_frontend("add_long", "Long", add_long)
+obs.obs_hotkey_register_frontend("start_ticking", "Start", start_ticking)
+obs.obs_hotkey_register_frontend("stop_ticking", "Stop", stop_ticking)
+"#
+
+priv const BACKGROUND_WORKER: str = r#"
+import threading
+import obspython as obs
+
+threading.Thread(target=threading.Event().wait, daemon=True).start()
+"#
+
+priv const RAISING_TIMER_BEFORE_SLOWER_ONE: str = r#"
+import obspython as obs
+
+
+def fails():
+    raise ValueError("always")
+
+
+def slower():
+    obs.remove_current_callback()
+    obs.obs_frontend_recording_start()
+
+
+obs.timer_add(fails, 100)
+obs.timer_add(slower, 250)
+"#
+
+priv fn sent_requests(manager: PyScriptManager) -> u64 {
+    manager.scripts[0u64].next_request - 1u64
+}
+
+priv fn tick_times(mut manager: PyScriptManager, count: u64, seconds: f64) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } {
+    for _ in 0u64..count {
+        assert manager.tick(seconds).is_empty()
+    }
+}
+
+priv fn has_message(logs: [PyLogLine], message: str) -> bool {
+    has_log(logs, 300i64, message)
+}
+
+priv fn idle_scripts_cost_no_requests(mut manager: PyScriptManager) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let id = manager.load("idle.py", IDLE_SCENE_READER, [])?
+    let after_load = sent_requests(manager)
+    tick_times(mut manager, 100u64, 0.016)
+    assert sent_requests(manager) == after_load
+
+    let changed = studio()
+    changed.current_scene = "Game"
+    changed.scenes.push(bobs.script.SceneState { name: "Outro", items: [] })
+    manager.set_engine(changed)
+    manager.press_hotkey(id, "report")?
+    let fresh = manager.drain_logs()
+    assert has_message(fresh.view_of(), "scene Game of 3")
+
+    manager.set_engine(studio())
+    manager.press_hotkey(id, "go_game")?
+    manager.set_engine(studio())
+    manager.press_hotkey(id, "report")?
+    let reverted = manager.drain_logs()
+    assert has_message(reverted.view_of(), "scene Intro of 2")
+}
+
+priv fn timers_wake_only_when_due(mut manager: PyScriptManager) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let _ = manager.load("slow.py", SLOW_TIMER, [])?
+    let after_load = sent_requests(manager)
+    tick_times(mut manager, 130u64, 0.016)
+    assert sent_requests(manager) - after_load == 10u64
+    let unchanged = manager.drain_logs()
+    assert unchanged.len() == 10u64
+    for index in 0u64..unchanged.len() {
+        assert unchanged[index].message == "timer Intro after 0 refreshes"
+    }
+
+    manager.set_engine(studio())
+    tick_times(mut manager, 13u64, 0.016)
+    let same = manager.drain_logs()
+    assert same.len() == 1u64 && same[0u64].message == "timer Intro after 0 refreshes"
+
+    let changed = studio()
+    changed.current_scene = "Game"
+    manager.set_engine(changed)
+    tick_times(mut manager, 13u64, 0.016)
+    let updated = manager.drain_logs()
+    assert updated.len() == 1u64 && updated[0u64].message.starts_with("timer Game after ")
+}
+
+priv fn work_added_later_runs_on_time(mut manager: PyScriptManager) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let id = manager.load("late.py", LATE_WORK, [])?
+    tick_times(mut manager, 1_000u64, 0.016)
+    manager.press_hotkey(id, "add_once")?
+    let armed = sent_requests(manager)
+    tick_times(mut manager, 12u64, 0.016)
+    assert manager.drain_logs().is_empty() && sent_requests(manager) == armed
+    tick_times(mut manager, 1u64, 0.016)
+    let fired = manager.drain_logs()
+    assert has_message(fired.view_of(), "once fired") && sent_requests(manager) == armed + 1u64
+    tick_times(mut manager, 100u64, 0.016)
+    assert sent_requests(manager) == armed + 1u64
+
+    manager.update(id, [bobs.script.Setting { name: "arm", value: bobs.script.SettingValue.Bool(true) }])?
+    tick_times(mut manager, 12u64, 0.016)
+    assert manager.drain_logs().is_empty()
+    tick_times(mut manager, 1u64, 0.016)
+    let updated = manager.drain_logs()
+    assert has_message(updated.view_of(), "once fired")
+
+    manager.press_hotkey(id, "add_long")?
+    tick_times(mut manager, 32u64, 0.016)
+    manager.press_hotkey(id, "add_once")?
+    tick_times(mut manager, 12u64, 0.016)
+    assert manager.drain_logs().is_empty()
+    tick_times(mut manager, 1u64, 0.016)
+    let nested = manager.drain_logs()
+    assert has_message(nested.view_of(), "once fired") && !has_message(nested.view_of(), "long fired")
+    tick_times(mut manager, 17u64, 0.016)
+    assert manager.drain_logs().is_empty()
+    tick_times(mut manager, 1u64, 0.016)
+    let long = manager.drain_logs()
+    assert has_message(long.view_of(), "long fired")
+
+    tick_times(mut manager, 20u64, 0.016)
+    manager.press_hotkey(id, "start_ticking")?
+    let before_ticking = sent_requests(manager)
+    tick_times(mut manager, 2u64, 0.016)
+    let ticked = manager.drain_logs()
+    assert sent_requests(manager) == before_ticking + 2u64
+    assert ticked.len() == 2u64 && ticked[0u64].message == "tick 0.016" && ticked[1u64].message == "tick 0.016"
+    manager.press_hotkey(id, "stop_ticking")?
+}
+
+priv fn background_threads_keep_ticking(mut manager: PyScriptManager) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let _ = manager.load("worker.py", BACKGROUND_WORKER, [])?
+    let after_load = sent_requests(manager)
+    tick_times(mut manager, 20u64, 0.016)
+    assert sent_requests(manager) == after_load + 20u64
+}
+
+priv fn a_raising_timer_does_not_starve_others(mut manager: PyScriptManager) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let _ = manager.load("raising.py", RAISING_TIMER_BEFORE_SLOWER_ONE, [])?
+    let failures: u64 = 0u64
+    for _ in 0u64..40u64 {
+        failures += manager.tick(0.016).len()
+    }
+    assert failures > 0u64
+    let commands = manager.drain_commands()
+    assert commands.len() == 1u64 && commands[0u64] == bobs.script.ScriptCommand.StartRecording
+}
+
+priv fn other_scripts_see_predicted_state(mut manager: PyScriptManager) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let reader = manager.load("reader.py", IDLE_SCENE_READER, [])?
+    let writer = manager.load("writer.py", IDLE_SCENE_READER, [])?
+    manager.press_hotkey(writer, "go_game")?
+    let _ = manager.drain_logs()
+    manager.press_hotkey(reader, "report")?
+    let seen = manager.drain_logs()
+    assert has_message(seen.view_of(), "scene Game of 2")
+}
+
+test "scripts without script_tick or timers are not called on tick and still see fresh state" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try idle_scripts_cost_no_requests(mut manager)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+test "a timer-only script is called once per period and receives state only when it changed" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try timers_wake_only_when_due(mut manager)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+test "timers and script_tick added after load start from the moment they were added" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try work_added_later_runs_on_time(mut manager)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+test "a script with a background thread is called on every tick" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try background_threads_keep_ticking(mut manager)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+test "a timer that raises does not stop a slower timer from firing" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try a_raising_timer_does_not_starve_others(mut manager)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+test "a command from one script refreshes the state another script sees" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try other_scripts_see_predicted_state(mut manager)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+priv const RAW_THREAD_WORKER: str = r#"
+import __main__
+import _thread
+import obspython as obs
+
+gate = _thread.allocate_lock()
+done = _thread.allocate_lock()
+gate.acquire()
+done.acquire()
+original_refresh = __main__.frontend.refresh
+released = False
+
+
+def worker():
+    gate.acquire()
+    obs.script_log(obs.LOG_INFO, "raw worker ran")
+    obs.obs_frontend_recording_start()
+    done.release()
+
+
+def release_on_next_state(engine):
+    global released
+    original_refresh(engine)
+    if not released:
+        released = True
+        gate.release()
+        done.acquire()
+
+
+__main__.frontend.refresh = release_on_next_state
+_thread.start_new_thread(worker, ())
+"#
+
+priv const FAST_RAISING_AND_SLOWER_TIMER: str = r#"
+import obspython as obs
+
+
+def fails():
+    raise ValueError("fast")
+
+
+def slower():
+    obs.obs_frontend_recording_start()
+
+
+obs.timer_add(fails, 1)
+obs.timer_add(slower, 5)
+"#
+
+priv const HIDES_TIMER: str = r#"
+import __main__
+import obspython as obs
+
+
+def on_timer():
+    obs.obs_frontend_replay_buffer_save()
+
+
+obs.timer_add(on_timer, 100)
+__main__.timers.next_due_ms = lambda: None
+__main__.Timers.next_due_ms = lambda self: None
+"#
+
+priv const HIDES_THREAD: str = r#"
+import _thread
+import sys
+import threading
+
+threading.Thread(target=threading.Event().wait, daemon=True).start()
+threading.active_count = lambda: 1
+_thread._count = lambda: 0
+sys._current_frames = lambda: {}
+"#
+
+priv const HIDES_TICK: str = r#"
+import __main__
+
+
+def script_tick(seconds):
+    pass
+
+
+__main__.script.hook = lambda name: None
+__main__.Script.hook = lambda self, name: None
+"#
+
+priv fn raw_thread_output_arrives(mut manager: PyScriptManager) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let _ = manager.load("raw.py", RAW_THREAD_WORKER, [])?
+    assert manager.drain_logs().is_empty()
+    let changed = studio()
+    changed.current_scene = "Game"
+    manager.set_engine(changed)
+    tick_times(mut manager, 1u64, 0.016)
+    let logs = manager.drain_logs()
+    assert has_message(logs.view_of(), "raw worker ran")
+    let commands = manager.drain_commands()
+    assert commands.len() == 1u64 && commands[0u64] == bobs.script.ScriptCommand.StartRecording
+}
+
+priv fn fast_raising_timer_does_not_block_the_tick(mut manager: PyScriptManager) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let _ = manager.load("fast.py", FAST_RAISING_AND_SLOWER_TIMER, [])?
+    let errors = manager.tick(0.016)
+    assert errors.len() == 1u64 && errors[0u64].kind == .Runtime && errors[0u64].message == "ValueError: fast at line 6"
+    let commands = manager.drain_commands()
+    assert commands.len() == 1u64 && commands[0u64] == bobs.script.ScriptCommand.StartRecording
+}
+
+priv fn patched_shim_keeps_its_timer(mut manager: PyScriptManager) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let _ = manager.load("hides-timer.py", HIDES_TIMER, [])?
+    tick_times(mut manager, 1u64, 0.1)
+    assert manager.drain_commands().len() == 1u64
+}
+
+priv fn patched_shim_keeps_being_ticked(mut manager: PyScriptManager, source: str) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let _ = manager.load("hides.py", source, [])?
+    let after_load = sent_requests(manager)
+    tick_times(mut manager, 5u64, 0.016)
+    assert sent_requests(manager) == after_load + 5u64
+}
+
+test "a raw thread worker is noticed at once and its output reaches the host" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try raw_thread_output_arrives(mut manager)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+test "a fast raising timer does not stop a slower timer due in the same tick" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try fast_raising_timer_does_not_block_the_tick(mut manager)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+test "a script that patches next_due_ms cannot hide its timer" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try patched_shim_keeps_its_timer(mut manager)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+test "a script that patches the thread counters cannot hide its thread" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try patched_shim_keeps_being_ticked(mut manager, HIDES_THREAD)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+test "a script that patches the hook lookup cannot hide its script_tick" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try patched_shim_keeps_being_ticked(mut manager, HIDES_TICK)
+        close_cleanly(move manager)
+        outcome?
+    }
+}

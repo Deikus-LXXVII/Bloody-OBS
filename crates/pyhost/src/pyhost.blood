@@ -12,14 +12,17 @@ priv const WINDOW_RECEIPT: str = "+"
 priv const EXIT_GRACE_NS: u64 = 500_000_000u64
 priv const WATCHDOG_MARGIN_MS: u64 = 2_000u64
 priv const MAX_TICK_SECONDS: f64 = 3_600.0
+priv const TIMER_SLACK_MS: f64 = 0.000_001
 
 priv const OBSPYTHON_SHIM: str = r#"
+import _thread
 import io
 import json
 import math
 import os
 import signal
 import sys
+import threading
 import traceback
 import types
 
@@ -46,6 +49,36 @@ MAX_VOLUME = 20.0
 
 class HostLimit(Exception):
     pass
+
+
+raw_threads = set()
+
+
+def tracking_thread_start(start, live):
+    def tracked_start(function, *args, **options):
+        if not callable(function):
+            return start(function, *args, **options)
+        token = object()
+
+        def tracked_run(*run_args, **run_options):
+            try:
+                return function(*run_args, **run_options)
+            finally:
+                live.discard(token)
+
+        live.add(token)
+        try:
+            return start(tracked_run, *args, **options)
+        except BaseException:
+            live.discard(token)
+            raise
+
+    return tracked_start
+
+
+for starter_name in ("start_new_thread", "start_new", "start_joinable_thread"):
+    if hasattr(_thread, starter_name):
+        setattr(_thread, starter_name, tracking_thread_start(getattr(_thread, starter_name), raw_threads))
 
 
 def clean_text(value, limit=MAX_TEXT_BYTES):
@@ -392,6 +425,7 @@ class Timers:
     def __init__(self):
         self.entries = {}
         self.current = None
+        self.lag_ms = 0.0
 
     def add(self, callback, interval_ms):
         if not callable(callback):
@@ -399,25 +433,36 @@ class Timers:
         if callback not in self.entries and len(self.entries) >= MAX_TIMERS:
             raise HostLimit("too many timers")
         interval = max(1.0, finite(interval_ms, 1.0))
-        self.entries[callback] = [interval, 0.0]
+        self.entries[callback] = [interval, -self.lag_ms]
 
     def remove(self, callback):
         self.entries.pop(callback, None)
 
     def advance(self, seconds):
-        for callback in list(self.entries):
-            entry = self.entries.get(callback)
-            if entry is None:
-                continue
+        failure = None
+        running = list(self.entries.items())
+        for _, entry in running:
             entry[1] += seconds * 1000.0
-            if entry[1] + 1e-6 < entry[0]:
+        for callback, entry in running:
+            if self.entries.get(callback) is not entry or entry[1] + 1e-6 < entry[0]:
                 continue
             entry[1] = min(max(entry[1] - entry[0], 0.0), entry[0])
             self.current = callback
             try:
                 callback()
+            except BaseException as error:
+                if failure is None:
+                    failure = error
             finally:
                 self.current = None
+        if failure is not None:
+            raise failure
+
+    def next_due_ms(self):
+        if not self.entries:
+            return None
+        remaining = min(entry[0] - entry[1] for entry in self.entries.values())
+        return min(max(math.ceil(remaining - 1e-6), 0), 9007199254740991)
 
 
 timers = Timers()
@@ -677,6 +722,7 @@ class Script:
         self.module = None
         self.settings = Data()
         self.properties = None
+        self.tick_skip = 0.0
 
     def hook(self, name):
         if self.module is None:
@@ -766,7 +812,9 @@ script = Script()
 
 def handle(request, reply):
     operation = request["op"]
-    frontend.refresh(request["engine"])
+    engine = request.get("engine")
+    if engine is not None:
+        frontend.refresh(engine)
     if operation == "load":
         code = compile(request["source"], request["name"], "exec")
         script.module = types.ModuleType("bobs_obs_script")
@@ -795,9 +843,12 @@ def handle(request, reply):
         reply["properties"] = script.refresh_properties()
     elif operation == "tick":
         seconds = request["seconds"]
+        skipped, script.tick_skip = script.tick_skip, 0.0
         hook = script.hook("script_tick")
         if hook:
-            hook(seconds)
+            timers.lag_ms = skipped * 1000.0
+            hook(max(seconds - skipped, 0.0))
+            timers.lag_ms = 0.0
         timers.advance(seconds)
     elif operation == "hotkey":
         hotkeys.press(request["key"])
@@ -845,6 +896,9 @@ def encode_reply(reply):
             "error_kind": "limit",
             "error": "script reply is larger than 2 MiB",
             "hotkeys": reply["hotkeys"],
+            "wants_tick": reply["wants_tick"],
+            "background": reply["background"],
+            "next_timer_ms": reply["next_timer_ms"],
         })
     return data
 
@@ -882,6 +936,12 @@ def serve():
         signal.signal(signal.SIGALRM, signal.SIG_DFL)
     sys.stdout = LineLogger(300)
     sys.stderr = LineLogger(200)
+    hook_of = script.hook
+    next_due_ms = timers.next_due_ms
+    live_raw_threads = raw_threads
+    current_frames = sys._current_frames
+    active_threads = threading.active_count
+    low_level_threads = _thread._count
     while True:
         line = read_request(protocol_in, protocol_out)
         if line is None:
@@ -890,6 +950,9 @@ def serve():
         if signal_supported:
             signal.setitimer(signal.ITIMER_REAL, request["budget_ms"] / 1000.0)
         reply = {"id": request["id"], "ok": True}
+        lag = 0.0 if request["op"] == "tick" else request["seconds"]
+        timers.lag_ms = lag * 1000.0
+        had_tick_hook = hook_of("script_tick") is not None
         try:
             handle(request, reply)
         except SyntaxError as error:
@@ -898,6 +961,12 @@ def serve():
             reply.update(ok=False, error_kind="limit", error=describe_failure(error))
         except BaseException as error:
             reply.update(ok=False, error_kind="runtime", error=describe_failure(error))
+        timers.lag_ms = 0.0
+        reply["wants_tick"] = hook_of("script_tick") is not None
+        reply["background"] = bool(live_raw_threads) or active_threads() > 1 or low_level_threads() > 0 or len(current_frames()) > 1
+        reply["next_timer_ms"] = next_due_ms()
+        if reply["wants_tick"] and not had_tick_hook:
+            script.tick_skip = lag
         reply["logs"] = outbox.logs
         reply["commands"] = outbox.commands
         reply["hotkeys"] = [{"name": entry["name"], "description": entry["description"]} for entry in hotkeys.entries.values()]
@@ -955,7 +1024,7 @@ priv struct WireRequest {
     seconds: f64
     budget_ms: u64
     settings: Vec<WireSetting>
-    engine: WireEngine
+    engine: Option<WireEngine>
 }
 
 @derive(std.Json)
@@ -1012,6 +1081,9 @@ priv struct WireReply {
     properties: Option<Vec<WireProperty>>
     hotkeys: Vec<WireHotkey> = []
     settings: Vec<WireSetting> = []
+    wants_tick: bool = false
+    background: bool = false
+    next_timer_ms: Option<u64>
 }
 
 pub fn default_python() -> str {
@@ -1046,6 +1118,11 @@ priv struct PyScript {
     properties: Vec<bobs.script.ScriptProperty>
     hotkeys: Vec<PyHotkey>
     next_request: u64
+    wants_tick: bool
+    background: bool
+    next_timer_ms: Option<u64>
+    pending_seconds: f64
+    seen_engine_revision: u64
 }
 
 pub linear struct PyScriptManager {
@@ -1055,6 +1132,8 @@ pub linear struct PyScriptManager {
     priv commands: Vec<bobs.script.ScriptCommand>
     priv logs: Vec<PyLogLine>
     priv next_id: u64
+    priv engine_wire: str
+    priv engine_revision: u64
 }
 
 priv struct Call {
@@ -1297,7 +1376,7 @@ priv fn receive_line(mut child: std.sys.IoChild, mut inbound: std.bytes.Bytes, d
     }
 }
 
-priv fn exchange(mut script: PyScript, move engine: WireEngine, move call: Call) -> WireReply needs { std.sys.Clock } fails { Severed } {
+priv fn exchange(mut script: PyScript, move engine: Option<WireEngine>, move call: Call) -> WireReply needs { std.sys.Clock } fails { Severed } {
     let request_id = script.next_request
     script.next_request += 1u64
     let Call { op, source, key, seconds, settings, timeout_ms } = move call
@@ -1488,6 +1567,32 @@ priv fn push_log(mut logs: Vec<PyLogLine>, line: PyLogLine) {
     logs.push(line.clone())
 }
 
+priv fn is_time_tracked(script: PyScript) -> bool {
+    script.wants_tick || script.background || script.next_timer_ms.is_some()
+}
+
+priv fn accrue_tick_time(mut manager: PyScriptManager, at: u64, seconds: f64) -> bool {
+    if !is_time_tracked(manager.scripts[at]) {
+        return false
+    }
+    manager.scripts[at].pending_seconds += seconds
+    if manager.scripts[at].wants_tick || manager.scripts[at].background {
+        return true
+    }
+    if manager.scripts[at].next_timer_ms is .Some(due_ms) {
+        return manager.scripts[at].pending_seconds * 1_000.0 + TIMER_SLACK_MS >= due_ms.to_f64()
+    }
+    false
+}
+
+priv fn note_engine(mut manager: PyScriptManager) {
+    let encoded = std.json.encode(wire_engine(manager.engine))
+    if encoded != manager.engine_wire {
+        manager.engine_wire = encoded
+        manager.engine_revision += 1u64
+    }
+}
+
 priv fn absorb(mut script: PyScript, reply: WireReply, mut engine: bobs.script.EngineState, mut commands: Vec<bobs.script.ScriptCommand>, mut logs: Vec<PyLogLine>) {
     for index in 0u64..std.num.min(reply.logs.len(), bobs.script.MAX_LOG_LINES) {
         push_log(mut logs, PyLogLine {
@@ -1503,6 +1608,12 @@ priv fn absorb(mut script: PyScript, reply: WireReply, mut engine: bobs.script.E
                 commands.push(command.clone())
             }
         }
+    }
+    script.wants_tick = reply.wants_tick
+    script.background = reply.background
+    script.next_timer_ms = reply.next_timer_ms
+    if !is_time_tracked(script) {
+        script.pending_seconds = 0.0
     }
     script.hotkeys.clear()
     for index in 0u64..std.num.min(reply.hotkeys.len(), bobs.script.MAX_HOTKEYS_PER_SCRIPT) {
@@ -1531,7 +1642,7 @@ priv fn launch(config: PyHostConfig) -> std.sys.IoChild needs { std.sys.Process 
 }
 
 priv fn kill_script(move script: PyScript) needs { std.sys.Process } {
-    let PyScript { id: _, name: _, child, inbound: _, description: _, properties: _, hotkeys: _, next_request: _ } = move script
+    let PyScript { id: _, name: _, child, inbound: _, description: _, properties: _, hotkeys: _, next_request: _, wants_tick: _, background: _, next_timer_ms: _, pending_seconds: _, seen_engine_revision: _ } = move script
     std.sys.IoChild.abort(move child)
 }
 
@@ -1560,11 +1671,20 @@ priv fn call_script(mut manager: PyScriptManager, id: u64, move call: Call) -> W
     let at = index_of(manager, id)?
     let name = manager.scripts[at].name.clone()
     let timeout_ms = call.timeout_ms
-    let engine = wire_engine(manager.engine)
+    let revision = manager.engine_revision
+    let engine: Option<WireEngine> = if manager.scripts[at].seen_engine_revision == revision { .None } else { .Some(wire_engine(manager.engine)) }
+    call.seconds = manager.scripts[at].pending_seconds
+    if call.op == "tick" {
+        manager.scripts[at].pending_seconds = 0.0
+    }
     let outcome = try exchange(mut manager.scripts[at], move engine, move call)
     match move outcome {
         .Ok(reply) => {
             absorb(mut manager.scripts[at], reply, mut manager.engine, mut manager.commands, mut manager.logs)
+            manager.scripts[at].seen_engine_revision = if reply.ok && reply.commands.is_empty() { revision } else { 0u64 }
+            if !reply.commands.is_empty() {
+                note_engine(mut manager)
+            }
             if !reply.ok {
                 fail reply_error(reply, name)
             }
@@ -1591,11 +1711,14 @@ pub fn PyScriptManager.new(config: PyHostConfig) -> PyScriptManager fails { bobs
         commands: [],
         logs: [],
         next_id: 1u64,
+        engine_wire: "",
+        engine_revision: 1u64,
     }
 }
 
 pub fn PyScriptManager.set_engine(mut manager: PyScriptManager, move engine: bobs.script.EngineState) {
     manager.engine = engine
+    note_engine(mut manager)
 }
 
 pub fn PyScriptManager.current_scene(manager: PyScriptManager) -> str {
@@ -1630,6 +1753,11 @@ pub fn PyScriptManager.load(mut manager: PyScriptManager, name: str, source: str
         properties: [],
         hotkeys: [],
         next_request: 1u64,
+        wants_tick: false,
+        background: false,
+        next_timer_ms: .None,
+        pending_seconds: 0.0,
+        seen_engine_revision: 0u64,
     })
     let loaded = try call_script(mut manager, id, move call)
     match move loaded {
@@ -1718,13 +1846,14 @@ pub fn PyScriptManager.tick(mut manager: PyScriptManager, seconds: f64) -> Vec<b
         errors.push(refusal(.Limit, "", "tick seconds must be 0 to 3600"))
         return errors
     }
-    let ids: Vec<u64> = []
+    let due: Vec<u64> = []
     for index in 0u64..manager.scripts.len() {
-        ids.push(manager.scripts[index].id)
+        if accrue_tick_time(mut manager, index, seconds) {
+            due.push(manager.scripts[index].id)
+        }
     }
-    for id in ids {
+    for id in due {
         let call = call_of("tick", manager.config.call_timeout_ms)
-        call.seconds = seconds
         let ticked = try call_script(mut manager, id, move call)
         if ticked is .Err(error) {
             errors.push(refusal(error.kind, error.script, error.message))
@@ -1769,7 +1898,7 @@ pub fn PyScriptManager.unload_all(mut manager: PyScriptManager) -> Vec<bobs.scri
 pub fn PyScriptManager.close(move manager: PyScriptManager) -> Vec<bobs.script.ScriptError> needs { std.sys.Process, std.sys.Clock } {
     let closing = manager
     let errors = closing.unload_all()
-    let PyScriptManager { config: _, engine: _, scripts, commands: _, logs: _, next_id: _ } = move closing
+    let PyScriptManager { config: _, engine: _, scripts, commands: _, logs: _, next_id: _, engine_wire: _, engine_revision: _ } = move closing
     for script in move scripts {
         kill_script(move script)
     }

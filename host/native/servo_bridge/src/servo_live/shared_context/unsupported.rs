@@ -32,13 +32,26 @@ impl Presenter {
         match *surface {}
     }
 
-    pub fn settle(_: &GlContext, completion: Completion, _: &SharedSurface, _: Instant) {
+    pub fn await_completion(
+        _: &GlContext,
+        completion: &Completion,
+        _: &SharedSurface,
+        _: Instant,
+    ) -> CompletionStatus {
+        match *completion {}
+    }
+
+    pub fn dispose(_: &GlContext, completion: Completion) {
         match completion {}
+    }
+
+    pub fn discard_target(&mut self, _: &GlContext, surface: &SharedSurface) {
+        match *surface {}
     }
 
     pub fn read_rgba(&self, _: &GlContext, surface: &SharedSurface) -> Option<Vec<u8>> {
         match *surface {}
     }
 
-    pub fn release(&mut self, _: &GlContext) {}
+    pub fn release(&mut self, _: &GlContext, _: &[u64]) {}
 }

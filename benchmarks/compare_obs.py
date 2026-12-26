@@ -7,6 +7,7 @@ import os
 import platform
 import plistlib
 import shutil
+import socket
 import statistics
 import subprocess
 import sys
@@ -30,6 +31,7 @@ IDLE_SETTLE_S = 6.0
 WINDOW_TIMEOUT_S = 60.0
 WINDOW_MIN_SIDE = 200.0
 TERMINATE_TIMEOUT_S = 15
+WEBSOCKET_PROBE_TIMEOUT_S = 2.0
 RUSAGE_INFO_V4 = 4
 RUSAGE_V4_COUNTERS = (
     "user_time", "system_time", "pkg_idle_wkups", "interrupt_wkups", "pageins", "wired_size", "resident_size", "phys_footprint",
@@ -73,6 +75,17 @@ NOT_MEASURED_REASONS = {
     "windows_base_mb_max": "no Windows package yet",
     "browser_handoff_p99_ms_max": "not measured by this script",
 }
+
+IDLE_ROWS = (
+    ("Resident size (MB)", "resident_bytes", 1 / BYTES_PER_MB),
+    ("phys_footprint (MB)", "footprint_bytes", 1 / BYTES_PER_MB),
+    ("Idle CPU (% of one core)", "cpu_pct_one_core", 1.0),
+    ("Wakeups per second", "wakeups_per_sec", 1.0),
+    ("Instructions per second", "instructions_per_sec", 1.0),
+    ("Cycles per second", "cycles_per_sec", 1.0),
+    ("Launch to first window (ms, warm cache)", "launch_to_window_ms", 1.0),
+    ("Processes", "processes", 1.0),
+)
 
 
 def walk_files(root):
@@ -221,7 +234,7 @@ def directory_bytes(path):
 def summarize_idle_runs(samples):
     errors = [sample["error"] for sample in samples if "error" in sample]
     valid = [sample for sample in samples if "error" not in sample]
-    keys = ("launch_to_window_ms", "seconds", "processes", "resident_bytes", "footprint_bytes", "cpu_pct_one_core", "wakeups_per_sec")
+    keys = ("launch_to_window_ms", "seconds", "processes", "resident_bytes", "footprint_bytes", "cpu_pct_one_core", "wakeups_per_sec", "instructions_per_sec", "cycles_per_sec")
     result = {"runs": len(samples), "samples": samples}
     version = next((sample["version"] for sample in samples if "version" in sample), None)
     if version is not None:
@@ -242,7 +255,7 @@ def summarize_idle_runs(samples):
     return result
 
 
-def measure_app_idle(app_bin, seconds):
+def measure_app_idle(app_bin, seconds, ws_port=None):
     owner_state = Path.home() / ".bloody-obs"
     stamps = file_stamps(owner_state)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
@@ -255,10 +268,21 @@ def measure_app_idle(app_bin, seconds):
             "LOCALAPPDATA": str(home),
             "APPDATA": str(home),
         }
-        result = measure_idle([str(app_bin)], seconds, environment)
+        ws_arguments = [] if ws_port is None else ["--ws-port", str(ws_port)]
+        result = measure_idle([str(app_bin), *ws_arguments], seconds, environment, ws_port)
     if file_stamps(owner_state) != stamps:
         result["error"] = "the owner's Bloody-OBS state folder changed during the run"
     return result
+
+
+def free_local_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def measure_ws_idle_series(app_bin, seconds, count):
+    return summarize_idle_runs([measure_app_idle(app_bin, seconds, free_local_port()) for _ in range(count)])
 
 
 def measure_idle_series(app_bin, obs, seconds, count, compare_obs):
@@ -427,6 +451,8 @@ def mac_usage(pid):
         "wakeups": info.pkg_idle_wkups + info.interrupt_wkups,
         "resident_bytes": info.resident_size,
         "footprint_bytes": info.phys_footprint,
+        "instructions": info.instructions,
+        "cycles": info.cycles,
     }
 
 
@@ -453,7 +479,7 @@ def windows_usage(process):
     if not ctypes.windll.kernel32.GetProcessTimes(handle, *[ctypes.byref(value) for value in times]):
         raise ctypes.WinError()
     kernel, user = (((value.dwHighDateTime << 32) | value.dwLowDateTime) * 100 for value in times[2:])
-    return {"cpu_ns": kernel + user, "wakeups": None, "resident_bytes": counters.WorkingSetSize, "footprint_bytes": counters.PrivateUsage}
+    return {"cpu_ns": kernel + user, "wakeups": None, "resident_bytes": counters.WorkingSetSize, "footprint_bytes": counters.PrivateUsage, "instructions": None, "cycles": None}
 
 
 def process_tree(root_pid):
@@ -543,7 +569,13 @@ def stop_spawned(process):
         process.wait()
 
 
-def measure_idle(command, seconds, environment=None):
+def counter_rate(before, after, counter, elapsed):
+    if any(usage[counter] is None for usage in after.values()):
+        return None
+    return sum(usage[counter] - (before[pid][counter] if pid in before else 0) for pid, usage in after.items()) / elapsed
+
+
+def measure_idle(command, seconds, environment=None, ws_port=None):
     with tempfile.TemporaryFile() as log:
         started = time.perf_counter()
         process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=environment)
@@ -557,6 +589,8 @@ def measure_idle(command, seconds, environment=None):
             if process.poll() is not None:
                 raise RuntimeError(f"process exited with code {process.returncode} during the idle window")
             after, after_at = tree_usage(process), time.perf_counter()
+            if ws_port is not None:
+                socket.create_connection(("127.0.0.1", ws_port), WEBSOCKET_PROBE_TIMEOUT_S).close()
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             log.seek(0)
             return {"error": f"{error}; output: {log.read().decode('utf-8', errors='replace')[-400:]!r}"}
@@ -579,6 +613,8 @@ def measure_idle(command, seconds, environment=None):
         "footprint_bytes": sum(usage["footprint_bytes"] for usage in after.values()),
         "cpu_pct_one_core": cpu_ns / 1e9 / elapsed * 100.0,
         "wakeups_per_sec": wakeups,
+        "instructions_per_sec": counter_rate(before, after, "instructions", elapsed),
+        "cycles_per_sec": counter_rate(before, after, "cycles", elapsed),
     }
 
 
@@ -632,18 +668,10 @@ def format_idle_cell(idle, key, scale):
 
 
 def comparison_table(obs_idle, app_idle):
-    rows = [
-        ("Resident size (MB)", "resident_bytes", 1 / BYTES_PER_MB),
-        ("phys_footprint (MB)", "footprint_bytes", 1 / BYTES_PER_MB),
-        ("Idle CPU (% of one core)", "cpu_pct_one_core", 1.0),
-        ("Wakeups per second", "wakeups_per_sec", 1.0),
-        ("Launch to first window (ms, warm cache)", "launch_to_window_ms", 1.0),
-        ("Processes", "processes", 1.0),
-    ]
     idle_runs = int(app_idle.get("runs", 1))
     header_suffix = f" ({idle_runs} alternating runs)" if idle_runs > 1 else " (1 run)"
     lines = [f"| Idle window{header_suffix} | OBS Studio {obs_idle.get('version', '')} | Bloody-OBS | Bloody-OBS / OBS |", "|---|---:|---:|---:|"]
-    for label, key, scale in rows:
+    for label, key, scale in IDLE_ROWS:
         theirs, ours = obs_idle.get(key), app_idle.get(key)
         cells = [format_idle_cell(obs_idle, key, scale), format_idle_cell(app_idle, key, scale)]
         ratio = "-" if not theirs or ours is None else format_number(ours / theirs)
@@ -651,6 +679,14 @@ def comparison_table(obs_idle, app_idle):
     for name, result in (("OBS Studio", obs_idle), ("Bloody-OBS", app_idle)):
         if "error" in result:
             lines.append(f"\n{name}: {result['error']}")
+    return "\n".join(lines)
+
+
+def idle_table(columns):
+    lines = [f"| Idle window | {' | '.join(f'{name} ({idle.get('runs', 1)} runs)' for name, idle in columns)} |", f"|---|{'---:|' * len(columns)}"]
+    for label, key, scale in IDLE_ROWS:
+        lines.append(f"| {label} | {' | '.join(format_idle_cell(idle, key, scale) for _, idle in columns)} |")
+    lines.extend(f"\n{name}: {idle['error']}" for name, idle in columns if "error" in idle)
     return "\n".join(lines)
 
 
@@ -701,6 +737,7 @@ def parse_arguments():
     parser.add_argument("--app-idle-seconds", type=float, default=0.0, help="measure the idle --app-bin window for this many seconds")
     parser.add_argument("--idle-runs", type=int, default=None, help="number of alternating idle comparison runs (defaults to --runs)")
     parser.add_argument("--compare-obs", action="store_true", help="also measure an idle OBS window with an isolated profile")
+    parser.add_argument("--ws-idle", action="store_true", help="also measure the idle --app-bin window while its websocket server listens on a free port")
     arguments = parser.parse_args()
     if arguments.runs < 1:
         parser.error("--runs must be at least 1")
@@ -712,6 +749,8 @@ def parse_arguments():
         parser.error("--record-check, --app-idle-seconds and --compare-obs need --app-bin")
     if arguments.compare_obs and arguments.app_idle_seconds <= 0:
         parser.error("--compare-obs needs --app-idle-seconds above 0")
+    if arguments.ws_idle and (arguments.app_bin is None or arguments.app_idle_seconds <= 0):
+        parser.error("--ws-idle needs --app-bin and --app-idle-seconds above 0")
     if not arguments.gate_bin.is_file():
         parser.error(f"gate binary not found: {arguments.gate_bin}")
     if arguments.app_bin is not None and not arguments.app_bin.is_file():
@@ -742,9 +781,10 @@ def main():
         app_idle, obs_idle = measure_idle_series(app_bin, obs, arguments.app_idle_seconds, idle_runs, arguments.compare_obs)
     else:
         app_idle, obs_idle = None, None
+    app_ws_idle = measure_ws_idle_series(app_bin, arguments.app_idle_seconds, idle_runs) if arguments.ws_idle else None
     rows = evaluate_budgets(budgets, runs, gate_bytes, app_bytes, app_measurements(app_idle, record, app_bundle_bytes, windows_bundle_bytes), ticks)
     passed = all(run["exit_code"] == 0 and run["report"].get("all_gates_passed") is True for run in runs) and not any(row["status"] == "fail" for row in rows)
-    passed = passed and "error" not in (obs_idle or {})
+    passed = passed and "error" not in (obs_idle or {}) and "error" not in (app_ws_idle or {})
     report = {
         "platform": {"system": platform.system(), "machine": platform.machine(), "logical_cpus": os.cpu_count()},
         "load_average": list(os.getloadavg()) if hasattr(os, "getloadavg") else None,
@@ -766,6 +806,8 @@ def main():
         "budgets": rows,
         "all_passed": passed,
     }
+    if app_ws_idle is not None:
+        report["app_ws_idle"] = app_ws_idle
     print(json.dumps(report, indent=2), flush=True)
     print(disk_table(obs, gate_bytes, app_bytes), file=sys.stderr)
     print(file=sys.stderr)
@@ -773,6 +815,10 @@ def main():
     if obs_idle is not None:
         print(file=sys.stderr)
         print(comparison_table(obs_idle, app_idle), file=sys.stderr)
+    app_columns = [(name, idle) for name, idle in (("Bloody-OBS", app_idle), ("Bloody-OBS, websocket on", app_ws_idle)) if idle is not None]
+    if app_ws_idle is not None or (app_idle is not None and obs_idle is None):
+        print(file=sys.stderr)
+        print(idle_table(app_columns), file=sys.stderr)
     return 0 if passed else 1
 
 

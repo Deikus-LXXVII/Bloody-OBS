@@ -1,5 +1,6 @@
 use crate::abi::*;
-use crate::image::{alpha_counts, compose_bgra, decode_base64, decode_png, AlphaEncoding};
+use crate::cdp::{self, Message};
+use crate::image::{decode_base64, AlphaEncoding, FrameDecoder};
 use crate::input::{translate, HeldButtons, InputKind};
 use crate::view::Request;
 use crate::websocket::{client_frame, Endpoint, Incoming, MessageReader};
@@ -114,15 +115,7 @@ fn framing_violations_are_rejected() {
 #[test]
 fn devtools_paths_and_ports_are_strictly_validated() {
     for path in [
-        "a b",
-        "a\tb",
-        "a\rb",
-        "a\nb",
-        "a\0b",
-        "a\u{1}b",
-        "a\u{7f}b",
-        "a\u{80}b",
-        "café",
+        "a b", "a\tb", "a\rb", "a\nb", "a\0b", "a\u{1}b", "a\u{7f}b", "a\u{80}b", "café",
     ] {
         let line = format!("DevTools listening on ws://127.0.0.1:1/{path}");
         assert_eq!(Endpoint::parse(&line), None, "{path:?}");
@@ -148,11 +141,7 @@ fn discovery_skips_files_that_cannot_be_executed() {
     let other_only = file("other-only-candidate", 0o001);
     let runnable = file("runnable-candidate", 0o700);
     assert_eq!(
-        crate::discovery::first_launchable([
-            plain.clone(),
-            other_only.clone(),
-            runnable.clone(),
-        ]),
+        crate::discovery::first_launchable([plain.clone(), other_only.clone(), runnable.clone(),]),
         Some(runnable.clone())
     );
     assert_eq!(
@@ -198,10 +187,38 @@ fn base64_decodes_every_padding_length() {
         ("Zm9vYmE=", "fooba"),
         ("Zm9vYmFy", "foobar"),
     ] {
-        assert_eq!(decode_base64(encoded).as_deref(), Some(decoded.as_bytes()));
+        assert_eq!(base64_bytes(encoded).as_deref(), Some(decoded.as_bytes()));
     }
-    assert_eq!(decode_base64("Z"), None);
-    assert_eq!(decode_base64("Zm9v!A=="), None);
+    assert_eq!(base64_bytes("Z"), None);
+    assert_eq!(base64_bytes("Zm9v!A=="), None);
+}
+
+fn base64_bytes(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = vec![0xAA; 9];
+    decode_base64(text.as_bytes(), &mut bytes).then_some(bytes)
+}
+
+#[test]
+fn base64_accepts_exactly_its_alphabet_in_every_position() {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for length in 2..=4 {
+        for position in 0..length {
+            for symbol in 0..=u8::MAX {
+                let mut text = vec![b'A'; length];
+                text[position] = symbol;
+                if symbol == b'=' && position + 1 == length {
+                    continue;
+                }
+                let expected = ALPHABET.iter().position(|entry| *entry == symbol);
+                let mut bytes = Vec::new();
+                assert_eq!(decode_base64(&text, &mut bytes), expected.is_some());
+                if let Some(value) = expected {
+                    let bits = (value as u32) << (6 * (3 - position) + 8);
+                    assert_eq!(bytes, bits.to_be_bytes()[..length - 1]);
+                }
+            }
+        }
+    }
 }
 
 fn encoded_png(width: u32, color: png::ColorType, pixels: &[u8]) -> Vec<u8> {
@@ -216,25 +233,127 @@ fn encoded_png(width: u32, color: png::ColorType, pixels: &[u8]) -> Vec<u8> {
     bytes
 }
 
+fn decoded(bytes: &[u8]) -> FrameDecoder {
+    let mut decoder = FrameDecoder::default();
+    assert!(decoder.decode_png(bytes));
+    decoder
+}
+
+fn composed(
+    decoder: &FrameDecoder,
+    encoding: AlphaEncoding,
+    width: usize,
+    height: usize,
+) -> Vec<u8> {
+    let mut target = vec![0xAA; width * height * 4];
+    decoder.compose_bgra(encoding, width, &mut target, width * 4);
+    target
+}
+
 #[test]
 fn png_pixels_become_premultiplied_bgra_for_both_source_encodings() {
     let bytes = encoded_png(2, png::ColorType::Rgba, &[200, 100, 50, 64, 9, 9, 9, 0]);
-    let image = decode_png(&bytes).expect("decode");
-    let mut composed = Vec::new();
-    compose_bgra(&image, AlphaEncoding::Straight, 2, 1, &mut composed);
-    assert_eq!(composed, [13, 25, 50, 64, 0, 0, 0, 0]);
-    compose_bgra(&image, AlphaEncoding::Premultiplied, 2, 1, &mut composed);
-    assert_eq!(composed, [50, 64, 64, 64, 0, 0, 0, 0]);
-    let opaque = decode_png(&encoded_png(1, png::ColorType::Rgb, &[1, 2, 3])).expect("rgb");
-    compose_bgra(&opaque, AlphaEncoding::Premultiplied, 2, 2, &mut composed);
-    assert_eq!(composed, [3, 2, 1, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    assert!(decode_png(b"not a png").is_none());
+    let image = decoded(&bytes);
+    assert_eq!(
+        composed(&image, AlphaEncoding::Straight, 2, 1),
+        [13, 25, 50, 64, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        composed(&image, AlphaEncoding::Premultiplied, 2, 1),
+        [50, 64, 64, 64, 0, 0, 0, 0]
+    );
+    let opaque = decoded(&encoded_png(1, png::ColorType::Rgb, &[1, 2, 3]));
+    assert_eq!(
+        composed(&opaque, AlphaEncoding::Premultiplied, 2, 2),
+        [3, 2, 1, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+    let gray = decoded(&encoded_png(1, png::ColorType::Grayscale, &[7]));
+    assert_eq!(
+        composed(&gray, AlphaEncoding::Straight, 1, 1),
+        [7, 7, 7, 255]
+    );
+    let translucent = decoded(&encoded_png(1, png::ColorType::GrayscaleAlpha, &[255, 128]));
+    assert_eq!(
+        composed(&translucent, AlphaEncoding::Straight, 1, 1),
+        [128; 4]
+    );
+    assert!(!FrameDecoder::default().decode_png(b"not a png"));
+}
+
+#[test]
+fn composing_respects_the_row_stride_of_the_target() {
+    let image = decoded(&encoded_png(1, png::ColorType::Rgb, &[1, 2, 3]));
+    let mut target = [0xAA; 24];
+    image.compose_bgra(AlphaEncoding::Premultiplied, 2, &mut target, 12);
+    let mut expected = [0xAA; 24];
+    expected[..8].copy_from_slice(&[3, 2, 1, 255, 0, 0, 0, 0]);
+    expected[12..20].fill(0);
+    assert_eq!(target, expected);
+}
+
+#[test]
+fn a_reused_decoder_keeps_the_last_frame_when_the_next_is_not_an_image() {
+    let mut decoder = decoded(&encoded_png(2, png::ColorType::Rgb, &[1, 2, 3, 4, 5, 6]));
+    assert!(!decoder.decode_png(b"not a png"));
+    assert!(!decoder.decode_frame(b"!!!!"));
+    assert_eq!(
+        composed(&decoder, AlphaEncoding::Premultiplied, 2, 1),
+        [3, 2, 1, 255, 6, 5, 4, 255]
+    );
+    assert!(decoder.decode_png(&encoded_png(1, png::ColorType::Rgb, &[9, 8, 7])));
+    assert_eq!(
+        composed(&decoder, AlphaEncoding::Premultiplied, 2, 1),
+        [7, 8, 9, 255, 0, 0, 0, 0]
+    );
+}
+
+#[test]
+fn png_checksums_are_not_verified() {
+    let mut bytes = encoded_png(1, png::ColorType::Rgb, &[1, 2, 3]);
+    let data = bytes
+        .windows(4)
+        .position(|window| window == b"IDAT")
+        .expect("image data");
+    let length = u32::from_be_bytes(bytes[data - 4..data].try_into().expect("length")) as usize;
+    let checksums = data + 4 + length - 4..data + 4 + length + 4;
+    for byte in &mut bytes[checksums] {
+        *byte ^= 0xFF;
+    }
+    assert_eq!(
+        composed(&decoded(&bytes), AlphaEncoding::Premultiplied, 1, 1),
+        [3, 2, 1, 255]
+    );
 }
 
 #[test]
 fn alpha_counts_separate_transparent_from_translucent() {
-    let counts = alpha_counts(&[0, 0, 0, 0, 1, 1, 1, 128, 2, 2, 2, 255, 0, 0, 0, 0]);
-    assert_eq!(counts, [2u64.to_ne_bytes(), 1u64.to_ne_bytes()].concat());
+    let pixels = [0, 0, 0, 0, 1, 1, 1, 128, 2, 2, 2, 255, 0, 0, 0, 0];
+    let image = decoded(&encoded_png(4, png::ColorType::Rgba, &pixels));
+    let counts = |transparent: u64, translucent: u64| {
+        Some([transparent.to_ne_bytes(), translucent.to_ne_bytes()].concat())
+    };
+    assert_eq!(image.alpha_counts(4, 1), counts(2, 1));
+    assert_eq!(image.alpha_counts(5, 2), counts(8, 1));
+    assert_eq!(image.alpha_counts(3, 1), counts(1, 1));
+    assert_eq!(FrameDecoder::default().alpha_counts(4, 1), None);
+}
+
+#[test]
+fn screencast_frames_are_read_from_the_original_message() {
+    let frame = |payload: &str| match cdp::parse(payload.as_bytes().to_vec()) {
+        Some(cdp::Addressed {
+            session,
+            message: Message::Frame(frame),
+        }) => (session, frame.sequence, frame.base64().to_vec()),
+        _ => panic!("not a frame: {payload}"),
+    };
+    let expected = (Some("page".to_owned()), 7, b"ab/+".to_vec());
+    let plain = r#"{"method":"Page.screencastFrame","params":{"data":"ab/+","metadata":{"timestamp":1.5},"sessionId":7},"sessionId":"page"}"#;
+    assert_eq!(frame(plain), expected);
+    assert_eq!(frame(&plain.replace("ab/+", r"ab\/+")), expected);
+    let without_data = r#"{"method":"Page.screencastFrame","params":{"sessionId":7}}"#;
+    assert!(cdp::parse(without_data.as_bytes().to_vec()).is_none());
+    assert!(cdp::parse(b"not json".to_vec()).is_none());
 }
 
 #[test]

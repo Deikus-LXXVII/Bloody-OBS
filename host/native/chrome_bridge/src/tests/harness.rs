@@ -258,6 +258,16 @@ impl Harness {
         unsafe { self.engine.close.expect("close")(view) }
     }
 
+    pub fn close_and_reap(&self, view: u64) {
+        self.close(view);
+        let hub = crate::engine_slot()
+            .as_ref()
+            .map(|engine| std::sync::Arc::clone(&engine.hub));
+        if let Some(hub) = hub {
+            hub.await_reaped();
+        }
+    }
+
     pub fn shutdown(&self) {
         unsafe { self.engine.shutdown.expect("shutdown")() }
     }

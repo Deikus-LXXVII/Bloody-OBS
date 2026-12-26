@@ -4,7 +4,7 @@ use super::devtools::{
 };
 use super::harness::{read_surface, ENGINE_IN_USE};
 use crate::abi::*;
-use crate::surface::{copy_rows, SharedSurface};
+use crate::surface::{mapped_rows, SharedSurface};
 use crate::view::{Request, State};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -221,7 +221,7 @@ fn resuming_reports_the_real_load_state() {
             command,
             json!({ "frameId": PAGE_TARGET, "loaderId": "loader" }),
         );
-        peer.finish_loading(&command["params"]["url"]);
+        peer.finish_loading(command);
     };
     for (navigate, expected) in [
         (
@@ -311,11 +311,23 @@ fn malformed_protocol_replies_fail_try_call() {
 
 #[test]
 fn shared_surface_upload_validates_size_and_unlocks() {
+    const ROW_BYTES: usize = 8;
     let surface = SharedSurface::create(2, 2).expect("surface");
     let pixels: Vec<u8> = (0u8..16).collect();
-    assert!(surface.upload(&pixels));
+    assert!(surface.paint(|target, stride| {
+        assert!(stride >= ROW_BYTES);
+        assert_eq!(target.len(), stride * 2);
+        for (row, source) in target.chunks_mut(stride).zip(pixels.chunks(ROW_BYTES)) {
+            row[..ROW_BYTES].copy_from_slice(source);
+        }
+    }));
     assert_eq!(read_surface(&surface.descriptor()), pixels);
-    assert!(!surface.upload(&pixels[..12]));
+    assert!(!surface.is_in_use());
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        surface.paint(|_, _| panic!("an expected failure while painting"));
+    }));
+    assert!(interrupted.is_err());
+    assert_eq!(read_surface(&surface.descriptor()), pixels);
     assert!(!surface.is_in_use());
 }
 
@@ -338,20 +350,17 @@ fn a_request_to_an_exited_worker_leaves_the_view_dead() {
 #[test]
 fn surface_rows_are_copied_only_into_a_usable_layout() {
     const ROW_BYTES: usize = 8;
-    let source = [7u8; 2 * ROW_BYTES];
     let mut target = [0u8; 4 * ROW_BYTES];
     let base = target.as_mut_ptr();
     unsafe {
-        assert!(!copy_rows(
-            &source,
-            ROW_BYTES,
-            std::ptr::null_mut(),
-            ROW_BYTES
-        ));
-        assert!(!copy_rows(&source, ROW_BYTES, base, ROW_BYTES - 1));
+        assert!(mapped_rows(std::ptr::null_mut(), ROW_BYTES, ROW_BYTES, 2).is_none());
+        assert!(mapped_rows(base, ROW_BYTES - 1, ROW_BYTES, 2).is_none());
+        let rows = mapped_rows(base, 2 * ROW_BYTES, ROW_BYTES, 2).expect("usable layout");
+        assert_eq!(rows.len(), 4 * ROW_BYTES);
+        for row in rows.chunks_mut(2 * ROW_BYTES) {
+            row[..ROW_BYTES].fill(7);
+        }
     }
-    assert_eq!(target, [0; 4 * ROW_BYTES]);
-    assert!(unsafe { copy_rows(&source, ROW_BYTES, target.as_mut_ptr(), 2 * ROW_BYTES) });
     assert_eq!(
         target
             .chunks(ROW_BYTES)
