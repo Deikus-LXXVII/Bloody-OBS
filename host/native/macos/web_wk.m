@@ -141,8 +141,15 @@ static id<MTLCommandQueue> bh_mac_web_commands(void) {
     if (deliveries.count == 0u) {
         return;
     }
-    NSArray<BhMacWebDelivery> *finished = deliveries;
+    NSArray<BhMacWebDelivery> *finished = [deliveries copy];
+    [deliveries removeAllObjects];
     id<MTLCommandBuffer> after = [bh_mac_web_commands() commandBuffer];
+    if (after == nil) {
+        for (BhMacWebDelivery deliver in finished) {
+            deliver(NO);
+        }
+        return;
+    }
     [after addCompletedHandler:^(id<MTLCommandBuffer> completed) {
         BOOL rendered = completed.status == MTLCommandBufferStatusCompleted;
         for (BhMacWebDelivery deliver in finished) {
@@ -409,8 +416,13 @@ static uint64_t bh_mac_engine_open(const BhWebDesc *desc, const uint8_t *url, si
             bh_mac_web_keep_rendering_offscreen(view);
             [view->window orderFrontRegardless];
 
+            id<MTLCommandQueue> commands = bh_mac_web_commands();
+            if (commands == nil) {
+                [view close];
+                return;
+            }
             view->renderer = [CARenderer rendererWithMTLTexture:view->targets[0]
-                                                        options:@{kCARendererMetalCommandQueue: bh_mac_web_commands()}];
+                                                        options:@{kCARendererMetalCommandQueue: commands}];
             view->renderer.bounds = frame;
 
             if (!bh_mac_web_load(view, url, url_len)) {
@@ -853,6 +865,20 @@ static void bh_mac_web_refresh_due_views(void) {
     }
 }
 
+static uint64_t bh_mac_web_next_delay_ns(uint64_t now, uint64_t interval) {
+    uint64_t delay = interval;
+    for (BhMacWebBinding *binding in g_refreshing) {
+        if (binding->nextTickNs == 0u || binding->nextTickNs <= now) {
+            return 0u;
+        }
+        uint64_t remaining = binding->nextTickNs - now;
+        if (remaining < delay) {
+            delay = remaining;
+        }
+    }
+    return delay;
+}
+
 static void bh_mac_web_reschedule_refresh(void) {
     uint64_t interval = 0u;
     for (BhMacWebBinding *binding in g_refreshing) {
@@ -863,21 +889,25 @@ static void bh_mac_web_reschedule_refresh(void) {
     }
     g_refresh_interval_ns = interval;
     if (interval == 0u) {
-        dispatch_source_cancel(g_refresh_timer);
-        g_refresh_timer = nil;
+        if (g_refresh_timer != nil) {
+            dispatch_source_cancel(g_refresh_timer);
+            g_refresh_timer = nil;
+        }
         return;
-    }
-    for (BhMacWebBinding *binding in g_refreshing) {
-        binding->nextTickNs = 0u;
     }
     BOOL created = g_refresh_timer == nil;
     if (created) {
         g_refresh_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        if (g_refresh_timer == nil) {
+            g_refresh_interval_ns = 0u;
+            return;
+        }
         dispatch_source_set_event_handler(g_refresh_timer, ^{
             bh_mac_web_refresh_due_views();
         });
     }
-    dispatch_source_set_timer(g_refresh_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval), interval, NSEC_PER_MSEC);
+    uint64_t delay = bh_mac_web_next_delay_ns(bh_now_ns(), interval);
+    dispatch_source_set_timer(g_refresh_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay), interval, NSEC_PER_MSEC);
     if (created) {
         dispatch_resume(g_refresh_timer);
     }
@@ -887,7 +917,10 @@ static void bh_mac_web_start_refresh(BhMacWebBinding *binding) {
     if (g_refreshing == nil) {
         g_refreshing = [NSMutableArray array];
     }
-    binding->nextTickNs = 0u;
+    if ([g_refreshing containsObject:binding]) {
+        return;
+    }
+    binding->nextTickNs = bh_now_ns() + binding->refreshIntervalNs;
     [g_refreshing addObject:binding];
     bh_mac_web_reschedule_refresh();
 }
@@ -964,7 +997,6 @@ static uint64_t bh_mac_web_open_on_main(const BhWebDesc *desc, uint32_t engine, 
     binding->refreshIntervalNs = BH_MAC_NS_PER_SECOND / MIN(fps, BH_MAC_WEB_MAX_FPS);
     __block BOOL running = YES;
     bh_mac_activity_retain();
-    bh_mac_web_start_refresh(binding);
     bool installed = bh_mac_source_install(source, ^(BOOL active) {
         bh_mac_on_main(^{
             if (binding->closing || active == running) {
@@ -989,6 +1021,9 @@ static uint64_t bh_mac_web_open_on_main(const BhWebDesc *desc, uint32_t engine, 
             bh_mac_activity_release();
         });
     }, nil);
+    if (installed && running && !binding->closing) {
+        bh_mac_web_start_refresh(binding);
+    }
     return installed ? source->handle : 0u;
 }
 
