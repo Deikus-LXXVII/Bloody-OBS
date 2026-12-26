@@ -735,7 +735,7 @@ priv fn link_awaits_first_send(link: SrtLink, sequence: u32) -> bool {
     sequence_offset(link.unsent, sequence) < sequence_offset(link.unsent, link.send.next_sequence())
 }
 
-priv fn link_peek_outbound(mut link: SrtLink, now_us: u64, paced: bool) -> Option<u32> {
+priv fn link_peek_outbound(mut link: SrtLink, now_us: u64) -> Option<u32> {
     pacer_refill(mut link.pacer, now_us)
     let chosen: Option<u32> = .None
     while chosen.is_none() && !link.resend_queue.is_empty() {
@@ -752,7 +752,7 @@ priv fn link_peek_outbound(mut link: SrtLink, now_us: u64, paced: bool) -> Optio
         chosen = .Some(link.unsent)
     }
     if chosen is .Some(sequence) {
-        if paced && link.send.datagram_length(sequence) > link.pacer.tokens {
+        if link.send.datagram_length(sequence) > link.pacer.tokens {
             return .None
         }
     }
@@ -766,6 +766,10 @@ priv fn link_commit_outbound(mut link: SrtLink) {
     }
     pacer_spend(mut link.pacer, link.send.datagram_length(link.unsent))
     link.unsent = sequence_add(link.unsent, 1u32)
+}
+
+priv fn link_backlog(link: SrtLink) -> u64 {
+    sequence_offset(link.unsent, link.send.next_sequence()).to_u64() + link.resend_queue.len()
 }
 
 priv fn link_materialize_resends(mut link: SrtLink, mut replies: Vec<Vec<u8>>) {
@@ -1615,8 +1619,8 @@ priv fn send_datagrams(fd: std.os.Fd, address: std.sys.SocketAddr, datagrams: Ve
     }
 }
 
-priv fn pump_link(fd: std.os.Fd, address: std.sys.SocketAddr, mut link: SrtLink, now_us: u64, paced: bool) needs { std.sys.Net } fails { NetError } {
-    while link_peek_outbound(mut link, now_us, paced) is .Some(sequence) {
+priv fn pump_link(fd: std.os.Fd, address: std.sys.SocketAddr, mut link: SrtLink, now_us: u64) needs { std.sys.Net } fails { NetError } {
+    while link_peek_outbound(mut link, now_us) is .Some(sequence) {
         if !try_send(fd, address, srt_buffer_datagram(link.send, sequence))? {
             break
         }
@@ -1624,14 +1628,37 @@ priv fn pump_link(fd: std.os.Fd, address: std.sys.SocketAddr, mut link: SrtLink,
     }
 }
 
-priv fn pump_socket(mut socket: SrtSocket, paced: bool) needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+priv fn pump_socket(mut socket: SrtSocket) needs { std.sys.Net, std.sys.Clock } fails { NetError } {
     let .Some(remote) = socket.remote else { return }
     for caller in mut socket.callers {
-        pump_link(socket.fd, remote, mut caller.link, now_micros(), paced)?
+        pump_link(socket.fd, remote, mut caller.link, now_micros())?
     }
     for listener in mut socket.listeners {
-        pump_link(socket.fd, remote, mut listener.link, now_micros(), paced)?
+        pump_link(socket.fd, remote, mut listener.link, now_micros())?
     }
+}
+
+priv fn flush_round(mut socket: SrtSocket) -> bool needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    pump_socket(mut socket)?
+    let backlog: u64 = 0u64
+    for caller in socket.callers {
+        backlog += link_backlog(caller.link)
+    }
+    for listener in socket.listeners {
+        backlog += link_backlog(listener.link)
+    }
+    backlog == 0u64
+}
+
+priv fn flush_socket(mut socket: SrtSocket, budget_us: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    let started_us = now_micros()
+    while !flush_round(mut socket)? {
+        if std.u64.saturating_sub(now_micros(), started_us) >= budget_us {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(CLOSE_FLUSH_WAIT_MS))
+    }
+    true
 }
 
 priv fn address_bytes(address: std.sys.SocketAddr) -> std.bytes.Bytes {
@@ -1767,7 +1794,7 @@ priv fn drive_socket(mut socket: SrtSocket) needs { std.sys.Net, std.sys.Clock }
     if socket.remote is .Some(remote) {
         send_datagrams(socket.fd, remote, replies)?
     }
-    pump_socket(mut socket, true)?
+    pump_socket(mut socket)?
 }
 
 pub fn SrtSocket.poll_once(mut socket: SrtSocket) -> SrtPhase needs { std.sys.Net, std.sys.Clock } fails { NetError } {
@@ -1795,13 +1822,13 @@ pub fn SrtSocket.publish(mut socket: SrtSocket, ts_stream: [u8]) -> u64 needs { 
         chunks += 1u64
         at = end
     }
-    pump_socket(mut socket, true)?
+    pump_socket(mut socket)?
     chunks
 }
 
 pub fn SrtSocket.close(move socket: SrtSocket) -> bool needs { std.sys.Net, std.sys.Clock } {
     let draining = socket
-    let flushed = try pump_socket(mut draining, false)
+    let flushed = try flush_socket(mut draining, CLOSE_FLUSH_BUDGET_US)
     let SrtSocket { fd, callers, listeners, remote, inbound: _ } = move draining
     let replies: Vec<Vec<u8>> = []
     for caller in move callers {
@@ -1819,5 +1846,5 @@ pub fn SrtSocket.close(move socket: SrtSocket) -> bool needs { std.sys.Net, std.
         false
     }
     std.sys.Net.close_quiet(move fd)
-    announced && flushed.is_ok()
+    announced && flushed is .Ok(true)
 }

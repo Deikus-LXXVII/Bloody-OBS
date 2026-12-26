@@ -617,7 +617,7 @@ priv fn RistSender.awaits_first_send(sender: RistSender, sequence: u16) -> bool 
     std.u16.wrapping_sub(sequence, sender.unsent) < std.u16.wrapping_sub(sender.next_sequence, sender.unsent)
 }
 
-priv fn sender_peek_outbound(mut sender: RistSender, now_us: u64, paced: bool) -> Option<u16> {
+priv fn sender_peek_outbound(mut sender: RistSender, now_us: u64) -> Option<u16> {
     pacer_refill(mut sender.pacer, now_us)
     let chosen: Option<u16> = .None
     while chosen.is_none() && !sender.resend_queue.is_empty() {
@@ -634,7 +634,7 @@ priv fn sender_peek_outbound(mut sender: RistSender, now_us: u64, paced: bool) -
         chosen = .Some(sender.unsent)
     }
     if chosen is .Some(sequence) {
-        if paced && sender.buffer.datagram_length(sequence) > sender.pacer.tokens {
+        if sender.buffer.datagram_length(sequence) > sender.pacer.tokens {
             return .None
         }
     }
@@ -648,6 +648,10 @@ priv fn sender_commit_outbound(mut sender: RistSender) {
     }
     pacer_spend(mut sender.pacer, sender.buffer.datagram_length(sender.unsent))
     sender.unsent = std.u16.wrapping_add(sender.unsent, 1u16)
+}
+
+priv fn sender_backlog(sender: RistSender) -> u64 {
+    std.u16.wrapping_sub(sender.next_sequence, sender.unsent).to_u64() + sender.resend_queue.len()
 }
 
 priv fn sender_materialize_resends(mut sender: RistSender, mut media: Vec<Vec<u8>>) {
@@ -1098,10 +1102,10 @@ priv fn next_gre_sequence(mut socket: RistSocket) -> u32 {
     sequence
 }
 
-priv fn pump_media(mut socket: RistSocket, now_us: u64, paced: bool) needs { std.sys.Net } fails { NetError } {
+priv fn pump_media(mut socket: RistSocket, now_us: u64) needs { std.sys.Net } fails { NetError } {
     let .Some(remote) = socket.media_remote else { return }
     for sender in mut socket.senders {
-        while sender_peek_outbound(mut sender, now_us, paced) is .Some(sequence) {
+        while sender_peek_outbound(mut sender, now_us) is .Some(sequence) {
             let delivered = if socket.profile == RistProfile.Main {
                 socket.scratch.clear()
                 push_reduced_gre(mut socket.scratch, socket.gre_sequence, GRE_DATA_SOURCE_PORT, RIST_DATA_VIRTUAL_PORT, sender.buffer.datagram(sequence))
@@ -1118,6 +1122,26 @@ priv fn pump_media(mut socket: RistSocket, now_us: u64, paced: bool) needs { std
             sender_commit_outbound(mut sender)
         }
     }
+}
+
+priv fn flush_media_round(mut socket: RistSocket) -> bool needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    pump_media(mut socket, now_micros())?
+    let backlog: u64 = 0u64
+    for sender in socket.senders {
+        backlog += sender_backlog(sender)
+    }
+    backlog == 0u64
+}
+
+priv fn flush_media(mut socket: RistSocket, budget_us: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    let started_us = now_micros()
+    while !flush_media_round(mut socket)? {
+        if std.u64.saturating_sub(now_micros(), started_us) >= budget_us {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(CLOSE_FLUSH_WAIT_MS))
+    }
+    true
 }
 
 priv fn transmit_control(mut socket: RistSocket, packet: [u8]) needs { std.sys.Net } fails { NetError } {
@@ -1138,7 +1162,7 @@ priv fn deliver_control(mut socket: RistSocket, packets: [RistRtcp], now_us: u64
     for receiver in mut socket.receivers {
         receiver.apply_rtcp(packets)
     }
-    pump_media(mut socket, now_us, true)?
+    pump_media(mut socket, now_us)?
     for index in 0u64..replies.len() {
         transmit_control(mut socket, replies[index].view_of())?
     }
@@ -1342,7 +1366,7 @@ pub fn RistSocket.poll_once(mut socket: RistSocket) needs { std.sys.Net, std.sys
         drain_descriptor(mut socket, true)?
     }
     send_periodic(mut socket, now_micros())?
-    pump_media(mut socket, now_micros(), true)?
+    pump_media(mut socket, now_micros())?
 }
 
 pub fn RistSocket.publish(mut socket: RistSocket, ts_stream: [u8]) -> u64 needs { std.sys.Net, std.sys.Clock } fails { NetError } {
@@ -1360,13 +1384,13 @@ pub fn RistSocket.publish(mut socket: RistSocket, ts_stream: [u8]) -> u64 needs 
         chunks += 1u64
         at = end
     }
-    pump_media(mut socket, now_micros(), true)?
+    pump_media(mut socket, now_micros())?
     chunks
 }
 
-pub fn RistSocket.close(move socket: RistSocket) needs { std.sys.Net } {
+pub fn RistSocket.close(move socket: RistSocket) needs { std.sys.Net, std.sys.Clock } {
     let draining = socket
-    match try pump_media(mut draining, 0u64, false) {
+    match try flush_media(mut draining, CLOSE_FLUSH_BUDGET_US) {
         .Ok(_) => {}
         .Err(_) => {}
     }

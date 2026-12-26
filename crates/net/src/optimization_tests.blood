@@ -246,7 +246,7 @@ test "rist ring slots match the rtp encoder across the sequence wrap" {
 
 priv fn drain_link(mut link: SrtLink, now_us: u64) -> Vec<u32> {
     let released: Vec<u32> = []
-    while link_peek_outbound(mut link, now_us, true) is .Some(sequence) {
+    while link_peek_outbound(mut link, now_us) is .Some(sequence) {
         released.push(sequence)
         link_commit_outbound(mut link)
     }
@@ -255,7 +255,7 @@ priv fn drain_link(mut link: SrtLink, now_us: u64) -> Vec<u32> {
 
 priv fn pass_link(mut link: SrtLink, now_us: u64) -> u64 {
     let released: u64 = 0u64
-    while link_peek_outbound(mut link, now_us, true) is .Some(_) {
+    while link_peek_outbound(mut link, now_us) is .Some(_) {
         link_commit_outbound(mut link)
         released += 1u64
     }
@@ -286,8 +286,8 @@ test "pacing caps one burst and congestion keeps datagrams queued in order" {
     for _ in 0u64..100u64 {
         let _ = link_queue(mut caller.link, payload.view_of(), SEND_AT_US)?
     }
-    let held = link_peek_outbound(mut caller.link, SEND_AT_US, true)
-    let again = link_peek_outbound(mut caller.link, SEND_AT_US, true)
+    let held = link_peek_outbound(mut caller.link, SEND_AT_US)
+    let again = link_peek_outbound(mut caller.link, SEND_AT_US)
     assert held == .Some(0x7FFF_FFD0u32) && again == held
     let released = drain_link(mut caller.link, SEND_AT_US)
     assert released.len() == 48u64
@@ -310,14 +310,14 @@ test "a queue that outruns the ring drops the oldest datagrams and counts them" 
         let _ = link_queue(mut caller.link, payload.view_of(), SEND_AT_US)?
     }
     assert caller.stats().dropped == 8u64
-    assert link_peek_outbound(mut caller.link, SEND_AT_US, true) == .Some(108u32)
+    assert link_peek_outbound(mut caller.link, SEND_AT_US) == .Some(108u32)
 
     let sender = RistSender.new(RistUrl.parse("rist://h:5000")?, 0x0000_0100u32, 65_000u16)
     for _ in 0u64..8_200u64 {
         let _ = sender_queue(mut sender, payload.view_of(), 1_000_000u64)?
     }
     assert sender.stats().dropped == 8u64
-    assert sender_peek_outbound(mut sender, 1_000_000u64, true) == .Some(65_008u16)
+    assert sender_peek_outbound(mut sender, 1_000_000u64) == .Some(65_008u16)
 }
 
 test "a retransmit leaves the ring marked, otherwise unchanged and only after its first send" {
@@ -329,12 +329,12 @@ test "a retransmit leaves the ring marked, otherwise unchanged and only after it
     let _ = link_queue(mut caller.link, filler(500u64, 4u64).view_of(), SEND_AT_US)?
     assert !link_retransmit(mut caller.link, 2u32, SEND_AT_US)
     assert link_retransmit(mut caller.link, 0u32, SEND_AT_US)
-    assert link_peek_outbound(mut caller.link, SEND_AT_US, true) == .Some(0u32)
+    assert link_peek_outbound(mut caller.link, SEND_AT_US) == .Some(0u32)
     let marked = originals[2u64].clone()
     marked[4u64] = marked[4u64] | 0x04u8
     assert bytes_match(srt_buffer_datagram(caller.link.send, 0u32), marked.view_of())
     link_commit_outbound(mut caller.link)
-    assert link_peek_outbound(mut caller.link, SEND_AT_US, true) == .Some(2u32)
+    assert link_peek_outbound(mut caller.link, SEND_AT_US) == .Some(2u32)
 }
 
 priv fn cycle_link(mut link: SrtLink, payload: [u8], from_us: u64, count: u64) -> u64 fails { NetError } {
@@ -359,7 +359,7 @@ priv fn cycle_sender(mut sender: RistSender, payload: [u8], from_us: u64, count:
     for step in 0u64..count {
         let now = from_us + step * 1_000u64
         let _ = sender_queue(mut sender, payload, now)?
-        while sender_peek_outbound(mut sender, now, true) is .Some(_) {
+        while sender_peek_outbound(mut sender, now) is .Some(_) {
             sender_commit_outbound(mut sender)
             released += 1u64
         }
@@ -488,8 +488,9 @@ priv fn receive_srt_until(mut receiver: SrtSocket, mut joined: Vec<u8>, expected
 priv fn flushed_srt_close(move sender: SrtSocket, mut receiver: SrtSocket, stream: [u8]) needs { std.sys.Net, std.sys.Clock, std.test.Asserts } fails { NetError } {
     let publisher = sender
     let outcome = try publish_and_drain_once(mut publisher, mut receiver, stream)
-    let _ = publisher.close()
+    let closed = publisher.close()
     let joined = outcome?
+    assert closed
     receive_srt_until(mut receiver, mut joined, stream.len())?
     assert bytes_match(joined.view_of(), stream)
 }
@@ -529,7 +530,7 @@ priv fn paced_rist_publish(mut sender: RistSocket, mut receiver: RistSocket, str
     assert bytes_match(joined.view_of(), stream)
 }
 
-priv fn open_rist_loopback(profile: str) -> (RistSocket, RistSocket) needs { std.sys.Net, std.sys.Dns, std.sys.Random } fails { NetError } {
+priv fn open_rist_loopback(profile: str) -> (RistSocket, RistSocket) needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock } fails { NetError } {
     let (receiver, port) = open_rist_listener(profile, .Range)?
     let opened = try {
         RistSocket.open(RistUrl.parse("rist://127.0.0.1:$port?profile=$profile")?)?
@@ -588,4 +589,116 @@ test "rist paces a large publish over loopback and flushes the queue on close" {
         paced_rist_loopback("main")?
         paced_rist_loopback("simple")?
     }
+}
+
+priv fn drain_srt_in_rounds(mut sender: SrtSocket, mut receiver: SrtSocket, stream: [u8]) needs { std.sys.Net, std.sys.Clock, std.test.Asserts } fails { NetError } {
+    connect_srt(mut sender, mut receiver)?
+    let _ = sender.publish(stream)?
+    let joined: Vec<u8> = []
+    let drained = false
+    let started = std.sys.Clock.now()
+    while joined.len() < stream.len() {
+        drained = flush_round(mut sender)?
+        let _ = receiver.poll_once()?
+        append_payloads(mut joined, receiver.take_payloads())
+        if std.sys.Clock.now() - started > LIVE_PATIENCE_NS {
+            fail .TimedOut
+        }
+    }
+    assert drained && bytes_match(joined.view_of(), stream)
+}
+
+test "srt flush rounds hand a large backlog to a polling peer without overrunning it" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        let (sender, receiver) = open_srt_loopback()?
+        let outcome = try drain_srt_in_rounds(mut sender, mut receiver, filler(2_000u64 * TS_DATAGRAM_BYTES, 7u64).view_of())
+        let closed = sender.close()
+        let _ = receiver.close()
+        outcome?
+        assert closed
+    }
+}
+
+priv fn overfill_srt(mut sender: SrtSocket, mut receiver: SrtSocket, stream: [u8]) needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    connect_srt(mut sender, mut receiver)?
+    let _ = sender.publish(stream)?
+}
+
+priv fn timed_srt_close(move sender: SrtSocket, mut receiver: SrtSocket, stream: [u8], drains: bool, at_least_ns: u64) needs { std.sys.Net, std.sys.Clock, std.test.Asserts } fails { NetError } {
+    let publisher = sender
+    let outcome = try overfill_srt(mut publisher, mut receiver, stream)
+    let started = std.sys.Clock.now()
+    let closed = publisher.close()
+    let spent_ns = std.sys.Clock.now() - started
+    outcome?
+    assert closed == drains
+    assert spent_ns >= at_least_ns && spent_ns < LIVE_PATIENCE_NS
+}
+
+priv fn close_with_backlog(chunks: u64, drains: bool, at_least_ns: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.test.Asserts } fails { NetError } {
+    let (sender, receiver) = open_srt_loopback()?
+    let outcome = try timed_srt_close(move sender, mut receiver, filler(chunks * TS_DATAGRAM_BYTES, 9u64).view_of(), drains, at_least_ns)
+    let _ = receiver.close()
+    outcome?
+}
+
+test "srt close paces its backlog and reports whether it drained before the deadline" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        close_with_backlog(400u64, true, 25_000_000u64)?
+        close_with_backlog(7_000u64, false, CLOSE_FLUSH_BUDGET_US * 1_000u64)?
+    }
+}
+
+priv fn overfill_rist(mut sender: RistSocket, stream: [u8]) needs { std.sys.Net, std.sys.Clock, std.test.Asserts } fails { NetError } {
+    let _ = sender.publish(stream)?
+    let started = std.sys.Clock.now()
+    assert !flush_media(mut sender, CLOSE_FLUSH_BUDGET_US)?
+    assert std.sys.Clock.now() - started >= CLOSE_FLUSH_BUDGET_US * 1_000u64
+    assert sender_backlog(sender.senders[0u64]) > 0u64
+}
+
+test "rist close stops at its deadline while the configured bandwidth still holds datagrams back" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        let (receiver, port) = open_rist_listener("main", .Range)?
+        let opened = try {
+            RistSocket.open(RistUrl.parse("rist://127.0.0.1:$port?profile=main&bandwidth=1000")?)?
+        }
+        match move opened {
+            .Ok(socket) => {
+                let sender = socket
+                let outcome = try overfill_rist(mut sender, filler(400u64 * TS_DATAGRAM_BYTES, 11u64).view_of())
+                let started = std.sys.Clock.now()
+                sender.close()
+                let spent_ns = std.sys.Clock.now() - started
+                receiver.close()
+                outcome?
+                assert spent_ns >= CLOSE_FLUSH_BUDGET_US * 1_000u64 && spent_ns < LIVE_PATIENCE_NS
+            }
+            .Err(error) => {
+                receiver.close()
+                fail error
+            }
+        }
+    }
+}
+
+test "send rings take their datagram storage on first use instead of at construction" {
+    let url = SrtUrl.parse("srt://h:9000")?
+    let before_construction = std.perf.heap_bytes()
+    let listener = SrtListener.new(url, 0x2222u32, cookie_key())?
+    let buffer = SrtSendBuffer.new(5u32)
+    let relay = RistSendBuffer.new()
+    assert std.perf.heap_bytes() - before_construction < 1_000_000u64
+    assert listener.link.send.ring.bytes.len() == 0u64 && relay.ring.bytes.len() == 0u64
+    let payload = filler(SRT_PAYLOAD_BYTES, 1u64)
+    let before_growth = std.perf.heap_bytes()
+    for _ in 0u64..SRT_SEND_CAPACITY {
+        let _ = srt_buffer_stage(mut buffer, 1u32, 0u32, 0u32, payload.view_of())
+    }
+    assert std.perf.heap_bytes() - before_growth < 40_000_000u64
+    let before_reuse = std.perf.heap_allocs()
+    for _ in 0u64..SRT_SEND_CAPACITY {
+        let _ = srt_buffer_stage(mut buffer, 1u32, 0u32, 0u32, payload.view_of())
+    }
+    assert std.perf.heap_allocs() == before_reuse
 }
