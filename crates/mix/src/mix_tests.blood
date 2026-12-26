@@ -1021,38 +1021,46 @@ test "fixed positive and negative offsets are bit exact against the undelayed si
     }
 }
 
-priv fn follow_offsets(mut twin: DelayTwin, mut applied: Vec<u64>, offsets: [i64], quanta: u64) fails { MixError } {
+priv fn follow_offsets(mut twin: DelayTwin, mut held: Vec<i64>, offsets: [i64], quanta: u64) fails { MixError } {
     twin.set_offsets(offsets)?
     let targets = expected_delays(offsets)
     for quantum in 0u64..quanta {
         twin.step()?
+        let advance = twin.delayed.applied_advance_frames.to_i64()
+        let earliest = 0i64
         for strip in 0u64..DELAY_STRIPS {
-            if twin.plays_delayed_by(strip, targets[strip]) {
-                applied[strip] = targets[strip]
-            }
-            assert twin.plays_delayed_by(strip, applied[strip])
+            let delay = twin.delayed.latency_frames(strip)? - QUANTUM_FRAMES
+            assert twin.plays_delayed_by(strip, delay)
+            let offset = delay.to_i64() - advance
+            assert offset == held[strip] || offset == offsets[strip]
+            earliest = std.num.min(earliest, offset)
             if quantum * QUANTUM_FRAMES >= targets[strip] {
-                assert applied[strip] == targets[strip]
+                assert delay == targets[strip]
             }
         }
+        assert advance == -earliest
+    }
+    for strip in 0u64..DELAY_STRIPS {
+        held[strip] = twin.delayed.latency_frames(strip)?.to_i64() - QUANTUM_FRAMES.to_i64() - twin.delayed.applied_advance_frames.to_i64()
     }
 }
 
-test "live offset changes only ever play real audio at the previous or the new delay" {
+test "live offset changes only ever play real audio at the previous or the new offset" {
     let twin = delay_twin()?
-    let applied: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
-    follow_offsets(mut twin, mut applied, [0i64, 0i64, 0i64, 0i64], 20u64)?
-    follow_offsets(mut twin, mut applied, [30_000i64, 0i64, 0i64, 0i64], 120u64)?
-    follow_offsets(mut twin, mut applied, [40_000i64, 0i64, 0i64, 0i64], 1u64)?
-    assert applied[0u64] == 40_000u64
-    follow_offsets(mut twin, mut applied, [2_400i64, 0i64, 0i64, 0i64], 1u64)?
-    assert applied[0u64] == 2_400u64
-    follow_offsets(mut twin, mut applied, [100_000i64, 0i64, 0i64, 0i64], 60u64)?
-    follow_offsets(mut twin, mut applied, [120_000i64, 0i64, 0i64, 0i64], 260u64)?
-    follow_offsets(mut twin, mut applied, [0i64, -48_000i64, 0i64, 0i64], 120u64)?
-    follow_offsets(mut twin, mut applied, [0i64, 0i64, 0i64, 0i64], 1u64)?
+    let held: Vec<i64> = [0i64, 0i64, 0i64, 0i64]
+    follow_offsets(mut twin, mut held, [0i64, 0i64, 0i64, 0i64], 20u64)?
+    follow_offsets(mut twin, mut held, [30_000i64, 0i64, 0i64, 0i64], 120u64)?
+    follow_offsets(mut twin, mut held, [40_000i64, 0i64, 0i64, 0i64], 1u64)?
+    assert held[0u64] == 40_000i64
+    follow_offsets(mut twin, mut held, [2_400i64, 0i64, 0i64, 0i64], 1u64)?
+    assert held[0u64] == 2_400i64
+    follow_offsets(mut twin, mut held, [100_000i64, 0i64, 0i64, 0i64], 60u64)?
+    follow_offsets(mut twin, mut held, [120_000i64, 0i64, 0i64, 0i64], 260u64)?
+    follow_offsets(mut twin, mut held, [0i64, -48_000i64, 0i64, 0i64], 120u64)?
+    follow_offsets(mut twin, mut held, [0i64, 0i64, 0i64, 0i64], 1u64)?
     for strip in 0u64..DELAY_STRIPS {
-        assert applied[strip] == 0u64
+        assert held[strip] == 0i64
+        assert twin.delayed.latency_frames(strip)? == QUANTUM_FRAMES
     }
 }
 
@@ -1184,4 +1192,48 @@ test "a long pending offset does not hold back an unrelated change on another st
     assert strips.delay_of(0u64) == 0u64
     assert strips.delay_of(1u64) == 0u64
     assert strips.delay_of(2u64) == 2_400u64
+}
+
+test "each sync edit waits only for the audio that the edit itself needs" {
+    let strips = trio()?
+    strips.run(120u64)?
+    strips.offset(1u64, 480_000i64)?
+    strips.offset(2u64, -480i64)?
+    strips.run(3u64)?
+    assert strips.delay_of(0u64) == 480u64
+    assert strips.delay_of(1u64) == 480u64
+    assert strips.delay_of(2u64) == 0u64
+    strips.offset(0u64, 2_400i64)?
+    strips.run(8u64)?
+    assert strips.delay_of(0u64) == 2_880u64
+    assert strips.delay_of(1u64) == 480u64
+    assert strips.delay_of(2u64) == 0u64
+    strips.run(1_000u64)?
+    assert strips.delay_of(0u64) == 2_880u64
+    assert strips.delay_of(1u64) == 480_480u64
+    assert strips.delay_of(2u64) == 0u64
+}
+
+test "latency reports the delay in use while a longer delay is waiting" {
+    let strips = trio()?
+    strips.run(10u64)?
+    strips.offset(1u64, 96_000i64)?
+    assert strips.mixer.latency_frames(1u64)? == QUANTUM_FRAMES
+    strips.run(100u64)?
+    assert strips.mixer.latency_frames(1u64)? == QUANTUM_FRAMES
+    strips.run(150u64)?
+    assert strips.mixer.latency_frames(1u64)? == QUANTUM_FRAMES + 96_000u64
+}
+
+test "delay rings go back to one quantum when the offsets return to zero" {
+    let strips = trio()?
+    strips.offset(0u64, 960_000i64)?
+    strips.offset(1u64, -960_000i64)?
+    strips.run(10u64)?
+    strips.offset(0u64, 0i64)?
+    strips.offset(1u64, 0i64)?
+    for strip in 0u64..TRIO_STRIPS {
+        assert strips.mixer.strips[strip].delay.capacity_frames == QUANTUM_FRAMES
+        assert strips.mixer.strips[strip].delay.ring.len() == QUANTUM_SAMPLES
+    }
 }
