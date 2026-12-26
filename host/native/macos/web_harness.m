@@ -27,6 +27,10 @@ typedef struct HarnessPicture {
 static NSString *const HARNESS_PAGE = @"data:text/html,<html><body style='margin:0;background:rgb(0,64,0)'><script>"
     "function f(){requestAnimationFrame(f)}f()</script></body></html>";
 
+static NSString *const HARNESS_SOUND_PAGE = @"data:text/html,<html><body style='margin:0;background:rgb(0,64,0)'><script>"
+    "let c=new AudioContext(),o=c.createOscillator(),g=c.createGain();g.gain.value=0.0005;o.connect(g);g.connect(c.destination);"
+    "o.start();c.resume();function f(){requestAnimationFrame(f)}f()</script></body></html>";
+
 static HarnessPicture harness_picture(uint64_t source) {
     BhSourceFrame frames[8];
     uint64_t count = bh_sources_latch(frames, 8u);
@@ -166,6 +170,32 @@ static void harness_check_hidden_work_limit(void) {
     EXPECT(rested && slow.loading);
 }
 
+static BOOL harness_plays_audio(WKWebView *web) {
+    SEL playing = NSSelectorFromString(@"_isPlayingAudio");
+    return ((BOOL (*)(id, SEL))[web methodForSelector:playing])(web, playing);
+}
+
+static void harness_check_muted_sound(void) {
+    WKWebView *web = nil;
+    uint64_t source = harness_open(HARNESS_SOUND_PAGE, &web);
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return harness_picture(source).sequence != 0u && harness_plays_audio(web);
+    }));
+    for (uint32_t round = 0u; round < 2u; ++round) {
+        EXPECT(bh_web_command(source, BH_WEB_CMD_SET_MUTED, (const uint8_t *)"1", 1u) == 1u);
+        EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+            return !harness_plays_audio(web);
+        }));
+        harness_run(0.3);
+        EXPECT(!harness_plays_audio(web) && harness_picture(source).sequence != 0u);
+        EXPECT(bh_web_command(source, BH_WEB_CMD_SET_MUTED, (const uint8_t *)"0", 1u) == 1u);
+        EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+            return harness_plays_audio(web);
+        }));
+    }
+    bh_source_close(source);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         BhInit init = {.abi = BH_ABI_VERSION};
@@ -174,6 +204,8 @@ int main(int argc, char **argv) {
             harness_check_death_during_wake();
         } else if (strcmp(argv[1], "hidden-work-limit") == 0) {
             harness_check_hidden_work_limit();
+        } else if (strcmp(argv[1], "muted-sound") == 0) {
+            harness_check_muted_sound();
         } else {
             return 2;
         }

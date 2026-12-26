@@ -462,6 +462,7 @@ void bh_mac_source_close_all(void) {
     for (BhMacSource *source in bh_mac_objects(BhMacSource.class)) {
         bh_source_close(source->handle);
     }
+    bh_mac_captures_wait_closed();
 }
 
 static bool bh_mac_attach_device(BhMacSource *source, const BhSourceDesc *desc, const uint8_t *config, size_t config_len) {

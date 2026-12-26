@@ -415,13 +415,35 @@ test "studio and transition canvases exist only once the document needs them" {
 shareable service CaptureStarts {
     fn set_pending(pending: bool);
     fn is_pending() -> bool;
+    fn finish(source: u64);
+    fn is_finished(source: u64) -> bool;
     fn note_closed();
     fn closed() -> u64;
+    fn note_muted(page: u64);
+    fn muted() -> u64;
 }
 
 layer CaptureStarts.Switched: CaptureStarts {
     let pending_flag: Atomic<bool> = Atomic.new(false)
+    let finished: Atomic<u64> = Atomic.new(0u64)
     let closed_count: Atomic<u64> = Atomic.new(0u64)
+    let muted_page: Atomic<u64> = Atomic.new(0u64)
+
+    fn finish(source: u64) {
+        let _ = finished.fetch_or(1u64 << (source % 64u64).to_u32(), .AcqRel)
+    }
+
+    fn is_finished(source: u64) -> bool {
+        finished.load(.Acquire) >> (source % 64u64).to_u32() & 1u64 == 1u64
+    }
+
+    fn note_muted(page: u64) {
+        muted_page.store(page, .Release)
+    }
+
+    fn muted() -> u64 {
+        muted_page.load(.Acquire)
+    }
 
     fn set_pending(pending: bool) {
         pending_flag.store(pending, .Release)
@@ -442,12 +464,43 @@ layer CaptureStarts.Switched: CaptureStarts {
 
 layer bobs.port.Sources.SlowStart: bobs.port.Sources needs { bobs.port.Sources, CaptureStarts } {
     fn is_starting(source: bobs.port.Handle) -> bool {
-        source.raw != 0u64 && CaptureStarts.is_pending()
+        source.raw != 0u64 && CaptureStarts.is_pending() && !CaptureStarts.is_finished(source.raw)
     }
 
     fn close(source: bobs.port.Handle) {
         CaptureStarts.note_closed()
         bobs.port.Sources.close(source)
+    }
+    ..
+}
+
+layer bobs.port.Sources.StartsAfter(started_ns: u64): bobs.port.Sources needs { bobs.port.Sources, std.sys.Clock } {
+    fn is_starting(source: bobs.port.Handle) -> bool {
+        source.raw != 0u64 && std.sys.Clock.now() < started_ns
+    }
+    ..
+}
+
+layer bobs.port.Web.Muting: bobs.port.Web needs { bobs.port.Web, CaptureStarts } {
+    fn command(view: bobs.port.Handle, op: u32, arg: [u8]) -> bool {
+        if op == bobs.hostabi.WEB_CMD_SET_MUTED {
+            CaptureStarts.note_muted(if arg == std.bytes.of_str("1") { view.raw } else { 0u64 })
+        }
+        bobs.port.Web.command(view, op, arg)
+    }
+    ..
+}
+
+layer std.sys.Clock.Stepped: std.sys.Clock needs { std.sys.Clock } {
+    let time_ns: Atomic<u64> = Atomic.new(0u64)
+
+    fn now() -> u64 {
+        time_ns.load(.Acquire)
+    }
+
+    fn sleep(duration: std.time.Duration) {
+        let _ = duration
+        let _ = time_ns.fetch_add(1_000_000u64, .AcqRel)
     }
     ..
 }
@@ -541,17 +594,13 @@ test "a scene stays off the program until its captures have started" {
             let _ = state.doc.apply(bobs.doc.Cmd.SetProgram { scene: empty_scene, kind: bobs.doc.TransitionKind.Cut, dur_ns: 0u64 })?
             synced_snapshot(mut stage, mut state, link, control_loop, current.rev, mut current)
 
-            let published = 0u64
-            for _ in 0u64..60u64 {
+            for index in 0u64..60u64 {
                 let _ = state.doc.apply(bobs.doc.Cmd.SetProgram { scene: empty_scene, kind: bobs.doc.TransitionKind.Cut, dur_ns: 0u64 })?
                 let _ = state.doc.apply(bobs.doc.Cmd.SetProgram { scene: screens, kind: bobs.doc.TransitionKind.Cut, dur_ns: 0u64 })?
                 let _ = sync_stage(mut stage, mut state, link, control_loop, current.rev, ui.Size { w: WINDOW_W, h: WINDOW_H }, 2.0f32, 0u64, .MacOs, false)
-                if bobs.engine.latest_snapshot(link, mut current) {
-                    published += 1u64
-                }
+                assert bobs.engine.latest_snapshot(link, mut current) == (index >= 15u64)
                 let _ = bobs.port.Clock.wait(clock)
             }
-            assert published >= 2u64 && published <= 4u64
             stage.release_all()
         }
     }
@@ -665,10 +714,9 @@ test "a retired device closes early only when its replacement can be the same de
             assert closes_on_device_change(camera_named, "Desk camera", "usb-desk", .MacOs)?
             assert closes_on_device_change(camera_named, "Desk camera", "", .MacOs)?
             assert closes_on_device_change(camera_named, "default", "Desk camera", .MacOs)?
-            assert !closes_on_device_change(display_named, "Main", "Side", .Windows)?
-            assert closes_on_device_change(display_named, "Main", "11", .Windows)?
-            assert closes_on_device_change(display_named, "Main", "primary", .Windows)?
             assert !closes_on_device_change(display_named, "Main", "primary", .MacOs)?
+            assert closes_on_device_change(camera_named, "Desk camera", "Plain camera", .Windows)?
+            assert closes_on_device_change(display_named, "Main", "Side", .Windows)?
         }
     }
 }
@@ -689,15 +737,191 @@ test "a renderer that never answers does not keep the window loop on its short w
             let _ = state.doc.apply(bobs.doc.Cmd.RemoveSource { source: clip })?
             synced_snapshot(mut stage, mut state, link, control_loop, seen_rev, mut current)
             let published_ns = bobs.port.Clock.now_ns()
-            assert stage.handover_wait_ms(published_ns).is_some() && CaptureStarts.closed() == 0u64
-            assert stage.handover_wait_ms(published_ns + TEST_SECOND_NS).is_none() && CaptureStarts.closed() == 1u64
+            assert stage.handover_wait_ms(published_ns).is_some()
+            assert stage.handover_wait_ms(published_ns + TEST_SECOND_NS).is_none()
+            let clock = bobs.port.Clock.open(bobs.base.Rational { num: 60u32, den: 1u32 })?
+            while bobs.port.Clock.now_ns() < published_ns + TEST_SECOND_NS {
+                let _ = bobs.port.Clock.wait(clock)
+            }
+            control_loop.clock.store(clock.raw, .Release)
+            turn(mut stage, mut state, link, control_loop, seen_rev)
+            assert CaptureStarts.closed() == 0u64
+            control_loop.clock.store(0u64, .Release)
+            turn(mut stage, mut state, link, control_loop, seen_rev)
+            assert CaptureStarts.closed() == 1u64
 
             CaptureStarts.set_pending(true)
             let _ = add_placed(mut state.doc, scene, "Screen", bobs.doc.SourceKind.Display { display: "primary", cursor: true })?
             turn(mut stage, mut state, link, control_loop, seen_rev)
-            assert stage.held.is_some() && stage.handover_wait_ms(published_ns + TEST_SECOND_NS).is_some()
-            assert stage.handover_wait_ms(published_ns + 5u64 * TEST_SECOND_NS).is_none()
+            let held_ns = bobs.port.Clock.now_ns()
+            assert stage.held.is_some() && stage.handover_wait_ms(held_ns).is_some()
+            assert stage.handover_wait_ms(held_ns + 5u64 * TEST_SECOND_NS).is_none()
             stage.release_all()
+        }
+    }
+}
+
+test "a page that a switch closes falls silent at once and sounds again when its scene returns" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.Sim, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
+        provide { CaptureStarts.Switched, bobs.port.Sources.SlowStart, bobs.port.Web.Muting } {
+            let state = bobs.shell.ShellState.new()
+            let pages = state.doc.program_scene
+            let page = add_placed(mut state.doc, pages, "Page", bobs.doc.SourceKind.Browser { url: "https://example.test/", w: 800u32, h: 600u32, fps: 30u32, css: "", engine: .WebKit, stop_when_hidden: true })?
+            let _ = state.doc.apply(bobs.doc.Cmd.AddScene { name: "Screens" })?
+            let screens = bobs.base.SceneId { raw: state.doc.last_created }
+            let _ = add_placed(mut state.doc, screens, "Screen", bobs.doc.SourceKind.Display { display: "primary", cursor: true })?
+            let stage = Stage.open(state.doc)?
+            let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+            defer bobs.engine.SnapshotLink.close(move link)
+            let control_loop = bobs.engine.LoopControl.new()
+            let current = link.reader_buffer()
+            synced_snapshot(mut stage, mut state, link, control_loop, 0u64, mut current)
+            let playing = live_handle(stage, page)
+            CaptureStarts.set_pending(true)
+            cut_to(mut state.doc, screens)?
+            turn(mut stage, mut state, link, control_loop, current.rev)
+            assert stage.held.is_some() && CaptureStarts.closed() == 0u64 && CaptureStarts.muted() == playing
+            cut_to(mut state.doc, pages)?
+            turn(mut stage, mut state, link, control_loop, current.rev)
+            assert live_handle(stage, page) == playing && CaptureStarts.muted() == 0u64
+            stage.release_all()
+        }
+    }
+}
+
+test "a hold ends when each capture has started or failed, for a camera and for an unplugged display" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Workspace, bobs.port.Sources.Sim, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
+        provide { CaptureStarts.Switched, bobs.port.Sources.SlowStart, bobs.port.Web.Muting } {
+            let state = bobs.shell.ShellState.new()
+            let _ = state.doc.apply(bobs.doc.Cmd.AddScene { name: "Devices" })?
+            let devices = bobs.base.SceneId { raw: state.doc.last_created }
+            let camera = add_placed(mut state.doc, devices, "Camera", camera_named("Desk camera"))?
+            let screen = add_placed(mut state.doc, devices, "Screen", display_named("Side"))?
+            let stage = Stage.open(state.doc)?
+            let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+            defer bobs.engine.SnapshotLink.close(move link)
+            let control_loop = bobs.engine.LoopControl.new()
+            let current = link.reader_buffer()
+            synced_snapshot(mut stage, mut state, link, control_loop, 0u64, mut current)
+            CaptureStarts.set_pending(true)
+            cut_to(mut state.doc, devices)?
+            turn(mut stage, mut state, link, control_loop, current.rev)
+            assert stage.held.is_some()
+            CaptureStarts.finish(live_handle(stage, screen))
+            turn(mut stage, mut state, link, control_loop, current.rev)
+            assert stage.held.is_some() && !bobs.engine.latest_snapshot(link, mut current)
+            CaptureStarts.finish(live_handle(stage, camera))
+            synced_snapshot(mut stage, mut state, link, control_loop, current.rev, mut current)
+            assert stage.held.is_none() && current.bindings.len() == 2u64
+            stage.release_all()
+        }
+    }
+}
+
+test "a stuck capture holds the program once, for at most five seconds" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.Sim, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
+        provide { CaptureStarts.Switched, bobs.port.Sources.SlowStart, bobs.port.Web.Muting } {
+            let state = bobs.shell.ShellState.new()
+            let _ = state.doc.apply(bobs.doc.Cmd.AddScene { name: "Screens" })?
+            let screens = bobs.base.SceneId { raw: state.doc.last_created }
+            let _ = add_placed(mut state.doc, screens, "Screen", bobs.doc.SourceKind.Display { display: "primary", cursor: true })?
+            let stage = Stage.open(state.doc)?
+            let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+            defer bobs.engine.SnapshotLink.close(move link)
+            let control_loop = bobs.engine.LoopControl.new()
+            let current = link.reader_buffer()
+            synced_snapshot(mut stage, mut state, link, control_loop, 0u64, mut current)
+            CaptureStarts.set_pending(true)
+            cut_to(mut state.doc, screens)?
+            let clock = bobs.port.Clock.open(bobs.base.Rational { num: 60u32, den: 1u32 })?
+            let began_ns = bobs.port.Clock.now_ns()
+            for _ in 0u64..400u64 {
+                turn(mut stage, mut state, link, control_loop, current.rev)
+                if stage.held.is_none() {
+                    break
+                }
+                let _ = bobs.port.Clock.wait(clock)
+            }
+            let held_ns = bobs.port.Clock.now_ns() - began_ns
+            assert bobs.engine.latest_snapshot(link, mut current)
+            assert held_ns >= 5u64 * TEST_SECOND_NS && held_ns < 5u64 * TEST_SECOND_NS + 50_000_000u64
+            stage.stale = true
+            turn(mut stage, mut state, link, control_loop, current.rev)
+            assert bobs.engine.latest_snapshot(link, mut current)
+            assert stage.held.is_none()
+            stage.release_all()
+        }
+    }
+}
+
+test "a refused publish after a hold does not start a second hold" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.Sim, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
+        provide { CaptureStarts.Switched, bobs.port.Sources.SlowStart, bobs.port.Web.Muting } {
+            let state = bobs.shell.ShellState.new()
+            let _ = state.doc.apply(bobs.doc.Cmd.AddScene { name: "Screens" })?
+            let screens = bobs.base.SceneId { raw: state.doc.last_created }
+            let _ = add_placed(mut state.doc, screens, "Screen", bobs.doc.SourceKind.Display { display: "primary", cursor: true })?
+            let stage = Stage.open(state.doc)?
+            let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+            defer bobs.engine.SnapshotLink.close(move link)
+            let control_loop = bobs.engine.LoopControl.new()
+            let current = link.reader_buffer()
+            synced_snapshot(mut stage, mut state, link, control_loop, 0u64, mut current)
+            for _ in 1u64..bobs.engine.SNAPSHOT_BUFFERS {
+                stage.stale = true
+                turn(mut stage, mut state, link, control_loop, current.rev)
+                assert !stage.stale
+            }
+            CaptureStarts.set_pending(true)
+            cut_to(mut state.doc, screens)?
+            turn(mut stage, mut state, link, control_loop, current.rev)
+            assert stage.held.is_some()
+            state.doc.rev += 1u64
+            let clock = bobs.port.Clock.open(bobs.base.Rational { num: 60u32, den: 1u32 })?
+            let began_ns = bobs.port.Clock.now_ns()
+            while bobs.port.Clock.now_ns() < began_ns + 250_000_000u64 {
+                let _ = bobs.port.Clock.wait(clock)
+            }
+            turn(mut stage, mut state, link, control_loop, current.rev)
+            assert stage.stale && stage.held.is_none()
+            assert bobs.engine.latest_snapshot(link, mut current)
+            turn(mut stage, mut state, link, control_loop, current.rev)
+            assert bobs.engine.latest_snapshot(link, mut current)
+            assert current.program_scene == screens
+            stage.release_all()
+        }
+    }
+}
+
+test "a publish keeps its full second after a hold" {
+    provide { std.sys.Host, std.sys.Clock.Stepped } {
+        provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.Sim, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
+            provide { CaptureStarts.Switched, bobs.port.Sources.SlowStart, bobs.port.Web.Muting } {
+                let state = bobs.shell.ShellState.new()
+                let _ = state.doc.apply(bobs.doc.Cmd.AddScene { name: "Screens" })?
+                let screens = bobs.base.SceneId { raw: state.doc.last_created }
+                let _ = add_placed(mut state.doc, screens, "Screen", bobs.doc.SourceKind.Display { display: "primary", cursor: true })?
+                let stage = Stage.open(state.doc)?
+                let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+                defer bobs.engine.SnapshotLink.close(move link)
+                let control_loop = bobs.engine.LoopControl.new()
+                let current = link.reader_buffer()
+                synced_snapshot(mut stage, mut state, link, control_loop, 0u64, mut current)
+                for _ in 1u64..bobs.engine.SNAPSHOT_BUFFERS {
+                    stage.stale = true
+                    turn(mut stage, mut state, link, control_loop, current.rev)
+                }
+                CaptureStarts.set_pending(true)
+                cut_to(mut state.doc, screens)?
+                let desk = CaptureDesk.open()
+                defer Shared.release(move desk)
+                let refused = provide { bobs.port.Sources.StartsAfter(1_500_000_000u64), bobs.port.Snapshots.Sim } {
+                    try stage.capture(mut state, ShotRequest { view: .Program }, link, control_loop, desk, .MacOs, false)
+                }
+                assert refused is .Err(_)
+                assert std.sys.Clock.now() >= 2_499_000_000u64
+                stage.release_all()
+            }
         }
     }
 }

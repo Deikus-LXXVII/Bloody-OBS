@@ -651,6 +651,9 @@ static uint32_t bh_mac_engine_command(uint64_t view_id, uint32_t op, const uint8
                 case BH_WEB_CMD_EVAL_JS:
                     [view->web evaluateJavaScript:text ?: @"" completionHandler:bh_mac_redraw_after_script(view)];
                     break;
+                case BH_WEB_CMD_SET_MUTED:
+                    [view->web setAllMediaPlaybackSuspended:[text isEqualToString:@"1"] completionHandler:nil];
+                    break;
                 case BH_WEB_CMD_PROBE_ALPHA:
                     bh_mac_web_probe_alpha(view);
                     break;

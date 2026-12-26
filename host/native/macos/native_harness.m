@@ -512,8 +512,8 @@ typedef struct HarnessCapture {
     useconds_t change_us;
 } HarnessCapture;
 
-static uint64_t harness_open_capture(HarnessCapture *capture) {
-    BhMacSource *source = bh_mac_source_create(BH_SRC_DISPLAY);
+static uint64_t harness_open_capture_of(HarnessCapture *capture, uint32_t kind) {
+    BhMacSource *source = bh_mac_source_create(kind);
     EXPECT(source != nil);
     atomic_store(&capture->running, 1u);
     EXPECT(bh_mac_install_switch(source, ^(BOOL active, void (^finished)(NSError *)) {
@@ -534,6 +534,10 @@ static uint64_t harness_open_capture(HarnessCapture *capture) {
         });
     }));
     return source->handle;
+}
+
+static uint64_t harness_open_capture(HarnessCapture *capture) {
+    return harness_open_capture_of(capture, BH_SRC_DISPLAY);
 }
 
 static void harness_wait_until_settled(uint64_t source) {
@@ -576,12 +580,14 @@ static void harness_check_capture_switch(void) {
     }
     for (uint32_t index = 0; index < SOURCES; ++index) {
         bh_source_close(sources[index]);
-        EXPECT(atomic_load(&captures[index].running) == 0u && atomic_load(&captures[index].changing) == 0u);
-        EXPECT(atomic_load(&captures[index].overlaps) == 0u);
-        EXPECT(atomic_load(&captures[index].starts) + 1u == atomic_load(&captures[index].stops));
         EXPECT(bh_source_active(sources[index], 1u) == 0u && bh_source_starting(sources[index]) == 0u);
     }
     bh_shutdown();
+    for (uint32_t index = 0; index < SOURCES; ++index) {
+        EXPECT(atomic_load(&captures[index].running) == 0u && atomic_load(&captures[index].changing) == 0u);
+        EXPECT(atomic_load(&captures[index].overlaps) == 0u);
+        EXPECT(atomic_load(&captures[index].starts) + 1u == atomic_load(&captures[index].stops));
+    }
 }
 
 static uint32_t harness_source_failures(uint64_t source) {
@@ -613,8 +619,25 @@ static void harness_check_capture_switch_failure(void) {
     EXPECT(atomic_load(&capture.starts) == 2u && atomic_load(&capture.running) == 1u);
     EXPECT(harness_source_failures(source) == 0u);
     bh_source_close(source);
-    EXPECT(atomic_load(&capture.running) == 0u);
     bh_shutdown();
+    EXPECT(atomic_load(&capture.running) == 0u);
+}
+
+static void harness_check_capture_close(void) {
+    enum { CHANGE_US = 300000 };
+    static HarnessCapture captures[2] = {{.change_us = CHANGE_US}, {.change_us = CHANGE_US}};
+    harness_start();
+    for (uint32_t index = 0; index < 2u; ++index) {
+        uint64_t source = harness_open_capture_of(&captures[index], index == 0u ? BH_SRC_DISPLAY : BH_SRC_CAMERA);
+        uint64_t began = bh_now_ns();
+        bh_source_close(source);
+        EXPECT(bh_now_ns() - began < CHANGE_US * 500ull);
+        EXPECT(atomic_load(&captures[index].running) == 1u);
+    }
+    dispatch_group_wait(bh_mac_closing_captures(BH_SRC_CAMERA), DISPATCH_TIME_FOREVER);
+    EXPECT(atomic_load(&captures[1].running) == 0u && atomic_load(&captures[1].stops) == 1u);
+    bh_shutdown();
+    EXPECT(atomic_load(&captures[0].running) == 0u && atomic_load(&captures[0].stops) == 1u);
 }
 
 static void harness_check_capture_switch_stuck(void) {
@@ -654,6 +677,7 @@ int main(int argc, char **argv) {
         {"png-alpha", harness_check_png_alpha},
         {"capture-switch", harness_check_capture_switch},
         {"capture-switch-failure", harness_check_capture_switch_failure},
+        {"capture-close", harness_check_capture_close},
         {"capture-switch-stuck", harness_check_capture_switch_stuck}
     };
     @autoreleasepool {
