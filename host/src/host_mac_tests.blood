@@ -1774,6 +1774,13 @@ extern service MacRawSource {
     fn open(desc: bobs.hostabi.BhSourceDesc, @ptr config: Option<[u8]>, length: std.ffi.CSize) -> u64 = "bh_source_open";
 }
 
+extern service MacImage {
+    fn live_frames() -> u64 = "bh_mac_image_live_frames";
+    fn decoded_frames() -> u64 = "bh_mac_image_decoded_frames";
+    fn refuse_frame(index: u64) = "bh_mac_image_refuse_frame";
+    fn hold_decoding(held: u32) = "bh_mac_image_hold_decoding";
+}
+
 extern service MacFx {
     fn open_unit(kind: u32, subtype: u32, manufacturer: u32, rate: u32, channels: u32) -> u64 = "bh_mac_fx_open_unit";
     fn list_units(mut out: [bobs.hostabi.BhDevice]) -> u64 = "bh_mac_fx_list_units";
@@ -2748,6 +2755,766 @@ test "mac image source refuses a gif whose single frame exceeds the memory cap" 
     }
 }
 
+const LAYERED_GIF_WIDTH: u64 = 9u64
+const LAYERED_GIF_HEIGHT: u64 = 7u64
+const LAYERED_GIF_FRAMES: u64 = 24u64
+const LAYERED_GIF_BLOCK: u64 = 4u64
+const LAYERED_GIF_CODE_BITS: u64 = 2u64
+const LAYERED_GIF_SEE_THROUGH: u8 = 3u8
+const LAYERED_GIF_LOOPS: u64 = 3u64
+const DECODED_FRAMES_PER_GIF: u64 = 6u64
+const LONG_GIF_FRAMES: u64 = 40u64
+const CROWD_GIFS: u64 = 16u64
+const NOISE_GIF_EDGE: u64 = 16u64
+const NOISE_GIF_FRAMES: u64 = 64u64
+const RESIZED_GIF_FRAMES: u64 = 48u64
+const REFUSED_FRAME: u64 = 5u64
+const NO_REFUSED_FRAME: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+struct LayeredGif {
+    bytes: Vec<u8>,
+    frame_ends: Vec<u64>,
+    shown: Vec<Vec<u32>>
+}
+
+fn next_random(mut state: u64, limit: u64) -> u64 {
+    state = (state * 1_103_515_245u64 + 12_345u64) % 2_147_483_648u64
+    (state / 65_536u64) % limit
+}
+
+fn push_u16_pair(mut bytes: Vec<u8>, value: u64) {
+    bytes.push((value % 256u64).to_u8())
+    bytes.push((value / 256u64).to_u8())
+}
+
+fn push_lzw(mut bytes: Vec<u8>, pixels: [u8], code_bits: u64) {
+    let clear_code = 1u64 << code_bits.to_u32()
+    let packed: Vec<u8> = []
+    let pending = 0u64
+    let pending_bits = 0u64
+    let codes: Vec<u64> = []
+    for index in 0u64..pixels.len() {
+        if index % (clear_code - 2u64) == 0u64 {
+            codes.push(clear_code)
+        }
+        codes.push(pixels[index].to_u64())
+    }
+    codes.push(clear_code + 1u64)
+    for code in codes {
+        let scale = 1u64
+        for _ in 0u64..pending_bits {
+            scale = scale * 2u64
+        }
+        pending = pending + code * scale
+        pending_bits += code_bits + 1u64
+        while pending_bits >= 8u64 {
+            packed.push((pending % 256u64).to_u8())
+            pending = pending / 256u64
+            pending_bits = pending_bits - 8u64
+        }
+    }
+    if pending_bits > 0u64 {
+        packed.push(pending.to_u8())
+    }
+    bytes.push(code_bits.to_u8())
+    for index in 0u64..packed.len() {
+        if index % 255u64 == 0u64 {
+            bytes.push(std.num.min(packed.len() - index, 255u64).to_u8())
+        }
+        bytes.push(packed[index])
+    }
+    bytes.push(0u8)
+}
+
+fn palette_texel(index: u8) -> u32 {
+    if index == 0u8 {
+        0xFFFF0000u32
+    } else if index == 1u8 {
+        0xFF0000FFu32
+    } else {
+        0xFF00FF00u32
+    }
+}
+
+fn push_gif_screen(mut bytes: Vec<u8>, width: u64, height: u64, table_flags: u8) {
+    for byte in [71u8, 73u8, 70u8, 56u8, 57u8, 97u8] {
+        bytes.push(byte)
+    }
+    push_u16_pair(mut bytes, width)
+    push_u16_pair(mut bytes, height)
+    for byte in [table_flags, 0u8, 0u8] {
+        bytes.push(byte)
+    }
+}
+
+fn push_primary_colors(mut bytes: Vec<u8>) {
+    for byte in [255u8, 0u8, 0u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 255u8, 255u8] {
+        bytes.push(byte)
+    }
+}
+
+fn push_endless_loop(mut bytes: Vec<u8>) {
+    for byte in [33u8, 255u8, 11u8, 78u8, 69u8, 84u8, 83u8, 67u8, 65u8, 80u8, 69u8, 50u8, 46u8, 48u8, 3u8, 1u8, 0u8, 0u8, 0u8] {
+        bytes.push(byte)
+    }
+}
+
+fn push_gif_frame(mut bytes: Vec<u8>, flags: u8, delay_centiseconds: u64, left: u64, top: u64, width: u64, height: u64, pixels: [u8], code_bits: u64) {
+    for byte in [33u8, 249u8, 4u8, flags] {
+        bytes.push(byte)
+    }
+    push_u16_pair(mut bytes, delay_centiseconds)
+    bytes.push(LAYERED_GIF_SEE_THROUGH)
+    bytes.push(0u8)
+    bytes.push(44u8)
+    push_u16_pair(mut bytes, left)
+    push_u16_pair(mut bytes, top)
+    push_u16_pair(mut bytes, width)
+    push_u16_pair(mut bytes, height)
+    bytes.push(0u8)
+    push_lzw(mut bytes, pixels, code_bits)
+}
+
+fn solid_pixels(count: u64, index: u8) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    for _ in 0u64..count {
+        pixels.push(index)
+    }
+    pixels
+}
+
+fn layered_gif(frames: u64, delay_centiseconds: u64, seed: u64) -> LayeredGif {
+    let bytes: Vec<u8> = []
+    push_gif_screen(mut bytes, LAYERED_GIF_WIDTH * LAYERED_GIF_BLOCK, LAYERED_GIF_HEIGHT * LAYERED_GIF_BLOCK, 145u8)
+    push_primary_colors(mut bytes)
+    push_endless_loop(mut bytes)
+    let frame_ends: Vec<u64> = []
+    let shown: Vec<Vec<u32>> = []
+    let canvas: Vec<u32> = []
+    for _ in 0u64..LAYERED_GIF_WIDTH * LAYERED_GIF_HEIGHT {
+        canvas.push(0u32)
+    }
+    let state = seed
+    for index in 0u64..frames {
+        let full = index == 0u64
+        let width = if full { LAYERED_GIF_WIDTH } else { 1u64 + next_random(mut state, LAYERED_GIF_WIDTH) }
+        let height = if full { LAYERED_GIF_HEIGHT } else { 1u64 + next_random(mut state, LAYERED_GIF_HEIGHT) }
+        let left = next_random(mut state, LAYERED_GIF_WIDTH - width + 1u64)
+        let top = next_random(mut state, LAYERED_GIF_HEIGHT - height + 1u64)
+        let disposal = if full { 1u64 } else { 1u64 + next_random(mut state, 3u64) }
+        let pixels: Vec<u8> = []
+        for _ in 0u64..width * height {
+            pixels.push(next_random(mut state, 4u64).to_u8())
+        }
+        let blocks: Vec<u8> = []
+        for y in 0u64..height * LAYERED_GIF_BLOCK {
+            for x in 0u64..width * LAYERED_GIF_BLOCK {
+                blocks.push(pixels[y / LAYERED_GIF_BLOCK * width + x / LAYERED_GIF_BLOCK])
+            }
+        }
+        push_gif_frame(mut bytes, (disposal * 4u64 + 1u64).to_u8(), delay_centiseconds, left * LAYERED_GIF_BLOCK, top * LAYERED_GIF_BLOCK, width * LAYERED_GIF_BLOCK, height * LAYERED_GIF_BLOCK, blocks, LAYERED_GIF_CODE_BITS)
+        frame_ends.push(bytes.len())
+        let before = canvas.clone()
+        for y in 0u64..height {
+            for x in 0u64..width {
+                let pixel = pixels[y * width + x]
+                if pixel != LAYERED_GIF_SEE_THROUGH {
+                    canvas[(top + y) * LAYERED_GIF_WIDTH + left + x] = palette_texel(pixel)
+                }
+            }
+        }
+        shown.push(canvas.clone())
+        if disposal == 2u64 {
+            for y in 0u64..height {
+                for x in 0u64..width {
+                    canvas[(top + y) * LAYERED_GIF_WIDTH + left + x] = 0u32
+                }
+            }
+        } else if disposal == 3u64 {
+            canvas = before
+        }
+    }
+    bytes.push(59u8)
+    LayeredGif { bytes: bytes, frame_ends: frame_ends, shown: shown }
+}
+
+fn canvas_texels(texture: u64) -> Vec<u32> needs { Sys } {
+    let texels: Vec<u32> = []
+    for y in 0u64..LAYERED_GIF_HEIGHT {
+        for x in 0u64..LAYERED_GIF_WIDTH {
+            texels.push(texel_at(texture, (x * LAYERED_GIF_BLOCK + 1u64).to_u32(), (y * LAYERED_GIF_BLOCK + 1u64).to_u32()))
+        }
+    }
+    texels
+}
+
+fn same_texels(actual: [u32], expected: [u32]) -> bool {
+    for index in 0u64..expected.len() {
+        let wanted = expected[index]
+        let red = ((wanted >> 16u32) % 256u32).to_u8()
+        let green = ((wanted >> 8u32) % 256u32).to_u8()
+        let blue = (wanted % 256u32).to_u8()
+        if alpha_of(actual[index]) != alpha_of(wanted) || !texel_near(actual[index], red, green, blue) {
+            return false
+        }
+    }
+    true
+}
+
+fn every_texel_is_opaque(texels: [u32]) -> bool {
+    for texel in texels {
+        if alpha_of(texel) != 255u32 {
+            return false
+        }
+    }
+    true
+}
+
+fn holed_gif(frames: u64, delay_centiseconds: u64) -> LayeredGif {
+    let bytes: Vec<u8> = []
+    push_gif_screen(mut bytes, LAYERED_GIF_WIDTH * LAYERED_GIF_BLOCK, LAYERED_GIF_HEIGHT * LAYERED_GIF_BLOCK, 145u8)
+    push_primary_colors(mut bytes)
+    push_endless_loop(mut bytes)
+    let frame_ends: Vec<u64> = []
+    let shown: Vec<Vec<u32>> = []
+    for index in 0u64..frames {
+        let has_hole = index % 5u64 == 1u64 || index % 5u64 == 2u64
+        let blocks: Vec<u8> = []
+        let texels: Vec<u32> = []
+        let remaining = index
+        for position in 0u64..LAYERED_GIF_WIDTH * LAYERED_GIF_HEIGHT {
+            let color = if has_hole && position == index { LAYERED_GIF_SEE_THROUGH } else { (remaining % 3u64).to_u8() }
+            remaining = remaining / 3u64
+            blocks.push(color)
+            texels.push(if color == LAYERED_GIF_SEE_THROUGH { 0u32 } else { palette_texel(color) })
+        }
+        let pixels: Vec<u8> = []
+        for y in 0u64..LAYERED_GIF_HEIGHT * LAYERED_GIF_BLOCK {
+            for x in 0u64..LAYERED_GIF_WIDTH * LAYERED_GIF_BLOCK {
+                pixels.push(blocks[y / LAYERED_GIF_BLOCK * LAYERED_GIF_WIDTH + x / LAYERED_GIF_BLOCK])
+            }
+        }
+        push_gif_frame(mut bytes, 9u8, delay_centiseconds, 0u64, 0u64, LAYERED_GIF_WIDTH * LAYERED_GIF_BLOCK, LAYERED_GIF_HEIGHT * LAYERED_GIF_BLOCK, pixels, LAYERED_GIF_CODE_BITS)
+        frame_ends.push(bytes.len())
+        shown.push(texels)
+    }
+    bytes.push(59u8)
+    LayeredGif { bytes, frame_ends, shown }
+}
+
+fn assert_frames_follow(clock: u64, source: u64, opened_ns: u64, delay_ns: u64, shown: [Vec<u32>]) needs { Sys } {
+    let count = shown.len()
+    let seen: Vec<bool> = []
+    for _ in 0u64..count {
+        seen.push(false)
+    }
+    let previous = 0u64
+    let resumed_ns = opened_ns
+    let frame = empty_frame()
+    wait_for_newer(clock, source, 0u64, mut frame)
+    for _ in 0u64..LAYERED_GIF_LOOPS * count {
+        assert Sys.source_active(source, 0u32) == 1u32
+        let furthest = (Sys.now_ns() - resumed_ns) / delay_ns + 2u64
+        wait_for_newer(clock, source, 0u64, mut frame)
+        let actual = canvas_texels(frame.texture)
+        let step = loop (candidate: u64 = 0u64) {
+            if candidate == count || same_texels(actual, shown[(previous + candidate) % count]) {
+                break candidate
+            }
+            continue(candidate + 1u64)
+        }
+        assert frame.flags == if every_texel_is_opaque(shown[(previous + step) % count]) { bobs.hostabi.FRAME_PREMULTIPLIED | bobs.hostabi.FRAME_OPAQUE } else { bobs.hostabi.FRAME_PREMULTIPLIED }
+        assert step <= furthest
+        previous = (previous + step) % count
+        seen[previous] = true
+        resumed_ns = Sys.now_ns()
+        assert Sys.source_active(source, 1u32) == 1u32
+        wait_for_newer(clock, source, frame.seq, mut frame)
+    }
+    for index in 0u64..count {
+        assert seen[index]
+    }
+}
+
+test "mac image source shows every gif frame as composited on each loop after its file is gone" {
+    provide { Sys, MacImage, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let animation = "${workspace.path()}/layered.gif"
+            let gif = layered_gif(LAYERED_GIF_FRAMES, 10u64, 7u64)
+            for index in 1u64..LAYERED_GIF_FRAMES {
+                assert !same_texels(gif.shown[index], gif.shown[index - 1u64])
+            }
+            let clock = Sys.clock_open(120u32, 1u32)
+            write_bytes(animation, gif.bytes)
+            let decoded = MacImage.decoded_frames()
+            let opened_ns = Sys.now_ns()
+            let source = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$animation")
+            assert source != 0u64
+            assert MacImage.decoded_frames() - decoded < LAYERED_GIF_FRAMES
+            let overwritten = try std.sys.Fs.write(animation, std.bytes.of_str("not a gif any more"))
+            assert overwritten.is_ok()
+            let removed = try std.sys.Fs.remove(animation)
+            assert removed.is_ok()
+            assert_frames_follow(clock, source, opened_ns, 100_000_000u64, gif.shown)
+            Sys.source_close(source)
+
+            let cut = gif.bytes.slice(0u64, gif.frame_ends[5u64] + 8u64)
+            write_bytes(animation, cut)
+            let cut_opened_ns = Sys.now_ns()
+            let ended_early = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$animation")
+            assert ended_early != 0u64
+            assert_frames_follow(clock, ended_early, cut_opened_ns, 100_000_000u64, gif.shown.slice(0u64, 6u64))
+            Sys.source_close(ended_early)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+test "mac streamed gif frames keep their own opaque flag on every loop" {
+    provide { Sys, MacImage, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let animation = "${workspace.path()}/holed.gif"
+            let gif = holed_gif(LAYERED_GIF_FRAMES, 10u64)
+            let opaque_frames: u64 = 0u64
+            for texels in gif.shown {
+                opaque_frames += if every_texel_is_opaque(texels) { 1u64 } else { 0u64 }
+            }
+            assert opaque_frames == 14u64
+            write_bytes(animation, gif.bytes)
+            let clock = Sys.clock_open(120u32, 1u32)
+            let decoded = MacImage.decoded_frames()
+            let opened_ns = Sys.now_ns()
+            let source = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$animation")
+            assert source != 0u64
+            assert MacImage.decoded_frames() - decoded < LAYERED_GIF_FRAMES
+            assert_frames_follow(clock, source, opened_ns, 100_000_000u64, gif.shown)
+            assert MacImage.decoded_frames() - decoded == LAYERED_GIF_FRAMES
+            Sys.source_close(source)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+fn wait_for_live_frames(clock: u64, most: u64) -> bool needs { Sys, MacImage } {
+    let deadline = Sys.now_ns() + 5u64 * NS_PER_SECOND
+    loop (settled: bool = false) {
+        if settled || Sys.now_ns() > deadline {
+            break settled
+        }
+        latch_every_tick(clock, 1u64)
+        continue(MacImage.live_frames() <= most)
+    }
+}
+
+test "mac image source keeps only a few decoded frames of a long gif" {
+    provide { Sys, MacImage, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let animation = "${workspace.path()}/long.gif"
+            write_bytes(animation, layered_gif(LONG_GIF_FRAMES, 2u64, 11u64).bytes)
+            let clock = Sys.clock_open(120u32, 1u32)
+            let resting = MacImage.live_frames()
+            let source = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$animation")
+            assert source != 0u64
+            assert MacImage.live_frames() - resting <= DECODED_FRAMES_PER_GIF
+            let most = 0u64
+            for _ in 0u64..240u64 {
+                latch_every_tick(clock, 1u64)
+                most = std.num.max(most, MacImage.live_frames() - resting)
+            }
+            assert most >= 1u64 && most <= DECODED_FRAMES_PER_GIF
+            Sys.source_close(source)
+            assert wait_for_live_frames(clock, resting)
+            let short = "${workspace.path()}/short.gif"
+            write_bytes(short, layered_gif(12u64, 10u64, 11u64).bytes)
+            let padded = "${workspace.path()}/padded.gif"
+            write_bytes(padded, padded_gif(layered_gif(LONG_GIF_FRAMES, 10u64, 11u64).bytes))
+            let kept_whole: Vec<str> = [short, padded]
+            let lengths: Vec<u64> = [12u64, LONG_GIF_FRAMES]
+            for index in 0u64..kept_whole.len() {
+                let decoded = MacImage.decoded_frames()
+                let whole = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=${kept_whole[index]}")
+                assert whole != 0u64
+                assert MacImage.decoded_frames() - decoded == lengths[index]
+                Sys.source_close(whole)
+            }
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+fn padded_gif(plain: [u8]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for index in 0u64..plain.len() - 1u64 {
+        bytes.push(plain[index])
+    }
+    bytes.push(33u8)
+    bytes.push(254u8)
+    for _ in 0u64..SPARSE_GIF_COMMENT_BLOCKS {
+        bytes.push(255u8)
+        for _ in 0u64..255u64 {
+            bytes.push(65u8)
+        }
+    }
+    bytes.push(0u8)
+    bytes.push(59u8)
+    bytes
+}
+
+fn latched_seqs(clock: u64, sources: [u64]) -> Vec<u64> needs { Sys } {
+    let frames = source_frames(CROWD_GIFS * 2u64)
+    pause(clock, 1u64)
+    let count = Sys.sources_latch(mut frames)
+    let seqs: Vec<u64> = []
+    for source in sources {
+        let found = 0u64
+        for index in 0u64..count {
+            if frames[index].source == source {
+                found = frames[index].seq
+            }
+        }
+        seqs.push(found)
+    }
+    seqs
+}
+
+fn assert_each_publishes(clock: u64, sources: [u64]) needs { Sys } {
+    let before = latched_seqs(clock, sources)
+    let deadline = Sys.now_ns() + 5u64 * NS_PER_SECOND
+    loop (published: bool = false) {
+        if published || Sys.now_ns() > deadline {
+            assert published
+            break
+        }
+        let after = latched_seqs(clock, sources)
+        let every = true
+        for index in 0u64..after.len() {
+            every = every && after[index] > before[index]
+        }
+        continue(every)
+    }
+}
+
+fn latch_for(clock: u64, duration_ns: u64) needs { Sys } {
+    let until = Sys.now_ns() + duration_ns
+    loop (done: bool = false) {
+        if done {
+            break
+        }
+        latch_every_tick(clock, 1u64)
+        continue(Sys.now_ns() >= until)
+    }
+}
+
+test "mac image source plays past a frame that cannot be decoded and does not try it again" {
+    provide { Sys, MacImage, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let animation = "${workspace.path()}/refused.gif"
+            let gif = layered_gif(LAYERED_GIF_FRAMES, 10u64, 7u64)
+            write_bytes(animation, gif.bytes)
+            let playable: Vec<Vec<u32>> = []
+            for index in 0u64..LAYERED_GIF_FRAMES {
+                if index != REFUSED_FRAME {
+                    playable.push(gif.shown[index].clone())
+                }
+            }
+            let clock = Sys.clock_open(120u32, 1u32)
+            MacImage.refuse_frame(REFUSED_FRAME)
+            let decoded = MacImage.decoded_frames()
+            let opened_ns = Sys.now_ns()
+            let source = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$animation")
+            assert source != 0u64
+            assert_frames_follow(clock, source, opened_ns, 100_000_000u64, playable)
+            assert MacImage.decoded_frames() - decoded == LAYERED_GIF_FRAMES
+            MacImage.refuse_frame(NO_REFUSED_FRAME)
+            Sys.source_close(source)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+struct NoiseGif {
+    bytes: Vec<u8>,
+    shown: Vec<Vec<u32>>
+}
+
+fn noise_gif(solid_first: bool) -> NoiseGif {
+    let bytes: Vec<u8> = []
+    push_gif_screen(mut bytes, NOISE_GIF_EDGE, NOISE_GIF_EDGE, 247u8)
+    for index in 0u64..256u64 {
+        bytes.push(index.to_u8())
+        bytes.push((index * 7u64 % 256u64).to_u8())
+        bytes.push((255u64 - index).to_u8())
+    }
+    push_endless_loop(mut bytes)
+    let shown: Vec<Vec<u32>> = []
+    for frame in 0u64..NOISE_GIF_FRAMES {
+        let pixels: Vec<u8> = []
+        let texels: Vec<u32> = []
+        for position in 0u64..NOISE_GIF_EDGE * NOISE_GIF_EDGE {
+            let index = if solid_first && frame == 0u64 { 0u64 } else { (position + frame) % 256u64 }
+            pixels.push(index.to_u8())
+            texels.push(0xFF00_0000u32 + (index * 65_536u64 + index * 7u64 % 256u64 * 256u64 + 255u64 - index).to_u32())
+        }
+        push_gif_frame(mut bytes, 4u8, 2u64, 0u64, 0u64, NOISE_GIF_EDGE, NOISE_GIF_EDGE, pixels, 8u64)
+        shown.push(texels)
+    }
+    bytes.push(59u8)
+    NoiseGif { bytes: bytes, shown: shown }
+}
+
+fn region_texels(texture: u64, width: u64, height: u64) -> Vec<u32> needs { Sys } {
+    let texels: Vec<u32> = []
+    for y in 0u64..height {
+        for x in 0u64..width {
+            texels.push(texel_at(texture, x.to_u32(), y.to_u32()))
+        }
+    }
+    texels
+}
+
+fn matches_any(actual: [u32], shown: [Vec<u32>]) -> bool {
+    loop (index: u64 = 0u64) {
+        if index == shown.len() {
+            break false
+        }
+        if same_texels(actual, shown[index]) {
+            break true
+        }
+        continue(index + 1u64)
+    }
+}
+
+test "mac image source decodes each frame of a gif that does not compress only once" {
+    provide { Sys, MacImage, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
+            let clock = Sys.clock_open(120u32, 1u32)
+            let solid_starts: Vec<bool> = [false, true]
+            for solid_first in solid_starts {
+                let animation = "$directory/noise.gif"
+                let gif = noise_gif(solid_first)
+                write_bytes(animation, gif.bytes)
+                let decoded = MacImage.decoded_frames()
+                let source = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$animation")
+                assert source != 0u64
+                latch_for(clock, 3u64 * NS_PER_SECOND)
+                assert MacImage.decoded_frames() - decoded == NOISE_GIF_FRAMES
+                assert Sys.source_active(source, 0u32) == 1u32
+                let frame = empty_frame()
+                wait_for_newer(clock, source, 0u64, mut frame)
+                assert matches_any(region_texels(frame.texture, NOISE_GIF_EDGE, NOISE_GIF_EDGE), gif.shown)
+                Sys.source_close(source)
+            }
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+fn resized_gif() -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    push_gif_screen(mut bytes, LAYERED_GIF_WIDTH, LAYERED_GIF_HEIGHT, 145u8)
+    push_primary_colors(mut bytes)
+    push_endless_loop(mut bytes)
+    push_gif_frame(mut bytes, 4u8, 10u64, 0u64, 0u64, 3u64, 3u64, solid_pixels(9u64, 0u8), LAYERED_GIF_CODE_BITS)
+    for index in 1u64..RESIZED_GIF_FRAMES {
+        let turn = index % 3u64
+        if turn == 1u64 {
+            push_gif_frame(mut bytes, 4u8, 10u64, 0u64, 0u64, 13u64, 11u64, solid_pixels(143u64, 1u8), LAYERED_GIF_CODE_BITS)
+        } else if turn == 2u64 {
+            push_gif_frame(mut bytes, 4u8, 10u64, 0u64, 0u64, LAYERED_GIF_WIDTH, LAYERED_GIF_HEIGHT, solid_pixels(LAYERED_GIF_WIDTH * LAYERED_GIF_HEIGHT, 2u8), LAYERED_GIF_CODE_BITS)
+        } else {
+            push_gif_frame(mut bytes, 4u8, 10u64, 2u64, 2u64, 3u64, 3u64, solid_pixels(9u64, 0u8), LAYERED_GIF_CODE_BITS)
+        }
+    }
+    bytes.push(59u8)
+    bytes
+}
+
+fn resized_canvas(turn: u64) -> Vec<u32> {
+    let texels: Vec<u32> = []
+    for y in 0u64..LAYERED_GIF_HEIGHT {
+        for x in 0u64..LAYERED_GIF_WIDTH {
+            let patched = turn == 0u64 && x >= 2u64 && x < 5u64 && y >= 2u64 && y < 5u64
+            let under = if turn == 1u64 { 0xFF00_00FFu32 } else { 0xFF00_FF00u32 }
+            texels.push(if patched { 0xFFFF_0000u32 } else { under })
+        }
+    }
+    texels
+}
+
+test "mac image source keeps the canvas size for gif frames of other sizes" {
+    provide { Sys, MacImage, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let animation = "${workspace.path()}/resized.gif"
+            write_bytes(animation, resized_gif())
+            let clock = Sys.clock_open(120u32, 1u32)
+            let decoded = MacImage.decoded_frames()
+            let source = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$animation")
+            assert source != 0u64
+            assert MacImage.decoded_frames() - decoded < RESIZED_GIF_FRAMES
+            let canvases: Vec<Vec<u32>> = [resized_canvas(0u64), resized_canvas(1u64), resized_canvas(2u64)]
+            let seen: Vec<bool> = [false, false, false]
+            let deadline = Sys.now_ns() + 20u64 * NS_PER_SECOND
+            let frame = empty_frame()
+            loop (complete: bool = false) {
+                if complete || Sys.now_ns() > deadline {
+                    assert complete
+                    break
+                }
+                assert Sys.source_active(source, 1u32) == 1u32
+                wait_for_newer(clock, source, frame.seq, mut frame)
+                assert Sys.source_active(source, 0u32) == 1u32
+                assert frame.width.to_u64() == LAYERED_GIF_WIDTH && frame.height.to_u64() == LAYERED_GIF_HEIGHT
+                let actual = region_texels(frame.texture, LAYERED_GIF_WIDTH, LAYERED_GIF_HEIGHT)
+                let opening = alpha_of(actual[10u64]) == 255u32 && texel_near(actual[10u64], 255u8, 0u8, 0u8) && !same_texels(actual, canvases[0u64])
+                let matched = false
+                for index in 0u64..canvases.len() {
+                    if same_texels(actual, canvases[index]) {
+                        seen[index] = true
+                        matched = true
+                    }
+                }
+                assert matched || opening
+                continue(seen[0u64] && seen[1u64] && seen[2u64])
+            }
+            Sys.source_close(source)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+test "mac image source jumps to the due frame after a late decoder" {
+    provide { Sys, MacImage, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let animation = "${workspace.path()}/late.gif"
+            let gif = layered_gif(LONG_GIF_FRAMES, 5u64, 13u64)
+            write_bytes(animation, gif.bytes)
+            let delay_ns = 50_000_000u64
+            let clock = Sys.clock_open(120u32, 1u32)
+            let decoded = MacImage.decoded_frames()
+            let before_open = Sys.now_ns()
+            let source = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$animation")
+            let after_open = Sys.now_ns()
+            assert source != 0u64
+            let deadline = Sys.now_ns() + 10u64 * NS_PER_SECOND
+            loop (cached: bool = false) {
+                if cached || Sys.now_ns() > deadline {
+                    assert cached
+                    break
+                }
+                latch_every_tick(clock, 1u64)
+                continue(MacImage.decoded_frames() - decoded == LONG_GIF_FRAMES)
+            }
+            MacImage.hold_decoding(1u32)
+            latch_for(clock, 600_000_000u64)
+            let held = latest_seq(clock, source)
+            let released = Sys.now_ns()
+            MacImage.hold_decoding(0u32)
+            let frame = empty_frame()
+            wait_for_newer(clock, source, held, mut frame)
+            assert Sys.source_active(source, 0u32) == 1u32
+            let last_due = (Sys.now_ns() - before_open) / delay_ns
+            let first_due = (released - after_open) / delay_ns - 2u64
+            let actual = canvas_texels(frame.texture)
+            let due = loop (number: u64 = first_due) {
+                if number > last_due {
+                    break false
+                }
+                if same_texels(actual, gif.shown[number % LONG_GIF_FRAMES]) {
+                    break true
+                }
+                continue(number + 1u64)
+            }
+            assert due
+            Sys.source_close(source)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+test "mac image source survives a crowd of gifs, fast switches and closes while decoding" {
+    provide { Sys, MacImage, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
+            let long = "$directory/long.gif"
+            write_bytes(long, layered_gif(LONG_GIF_FRAMES, 2u64, 3u64).bytes)
+            let too_fast = "$directory/fast.gif"
+            write_bytes(too_fast, layered_gif(LAYERED_GIF_FRAMES, 1u64, 5u64).bytes)
+            let single = "$directory/single.gif"
+            write_bytes(single, layered_gif(1u64, 2u64, 9u64).bytes)
+            let clock = Sys.clock_open(120u32, 1u32)
+            let resting = MacImage.live_frames()
+            let sources: Vec<u64> = []
+            for _ in 0u64..CROWD_GIFS / 2u64 {
+                sources.push(open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$long"))
+                sources.push(open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$too_fast"))
+            }
+            for source in sources {
+                assert source != 0u64
+            }
+            for switch in 0u64..100u64 {
+                for source in sources {
+                    assert Sys.source_active(source, (switch % 2u64).to_u32()) == 1u32
+                }
+                latch_every_tick(clock, 1u64)
+            }
+            assert_each_publishes(clock, sources)
+            assert MacImage.live_frames() - resting <= CROWD_GIFS * DECODED_FRAMES_PER_GIF
+            let began = Sys.now_ns()
+            let too_fast_one = sources.slice(1u64, 2u64)
+            let paced = latched_seqs(clock, too_fast_one)
+            latch_every_tick(clock, 60u64)
+            assert latched_seqs(clock, too_fast_one)[0u64] - paced[0u64] <= (Sys.now_ns() - began) / 100_000_000u64 + 2u64
+            for source in sources {
+                Sys.source_close(source)
+            }
+            for _ in 0u64..50u64 {
+                let source = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$long")
+                assert source != 0u64
+                latch_every_tick(clock, 1u64)
+                Sys.source_close(source)
+            }
+            assert wait_for_live_frames(clock, resting)
+
+            let still = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$single")
+            assert still != 0u64
+            let only = latest_seq(clock, still)
+            latch_every_tick(clock, 30u64)
+            assert latest_seq(clock, still) == only
+            assert source_update_with(still, "path=$long") == 1u32
+            assert_each_publishes(clock, [still])
+            assert source_update_with(still, "path=$single") == 1u32
+            assert wait_for_live_frames(clock, resting + 1u64)
+            Sys.source_close(still)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
 fn big_endian_u32(bytes: [u8], at: u64) -> u64 {
     bytes[at].to_u64() * 16_777_216u64 + bytes[at + 1u64].to_u64() * 65_536u64 + bytes[at + 2u64].to_u64() * 256u64 + bytes[at + 3u64].to_u64()
 }
@@ -3125,6 +3892,7 @@ fn build_harness(harness: str, directory: str, output: str) needs { std.sys.Proc
     for framework in ["Foundation", "AppKit", "Metal", "QuartzCore", "IOSurface", "CoreVideo", "CoreMedia", "CoreGraphics", "ScreenCaptureKit", "AVFoundation", "CoreAudio", "AudioToolbox", "VideoToolbox", "WebKit", "CoreText", "ImageIO", "Carbon"] {
         push_all(mut arguments, ["-framework", framework.clone()])
     }
+    arguments.push("-lcompression")
     run_clean("clang", arguments)
 }
 
@@ -3140,10 +3908,10 @@ fn run_native_harness(checks: [str]) needs { Sys, std.sys.Fs, std.sys.Process, s
     discard_workspace(workspace)?
 }
 
-test "mac native harness delivers hotkey events, declines unknown hotkeys, checks render buffers, counts lost frames and presents each preview drawable once" {
+test "mac native harness delivers hotkey events, declines unknown hotkeys, checks render buffers, counts lost frames and presents each preview drawable once while its window is seen" {
     provide { Sys, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
-            run_native_harness(["hotkey-events", "hotkey-handler", "render-callback", "preview-drawables", "stats-sorts", "shared-conversion", "stalled-drawable", "preview-order", "lost-frames", "text-timer", "png-alpha", "paced-speed", "paced-hold", "paced-overflow", "unpaced-overflow", "paced-seek", "loop-tail", "encoder-target-release", "preview-place-release"])?
+            run_native_harness(["hotkey-events", "hotkey-handler", "render-callback", "preview-drawables", "stats-sorts", "shared-conversion", "stalled-drawable", "preview-order", "unseen-preview", "missed-drawable", "preview-return-shutdown", "lost-frames", "text-timer", "png-alpha", "paced-speed", "paced-hold", "paced-overflow", "unpaced-overflow", "paced-seek", "loop-tail", "encoder-target-release", "preview-place-release"])?
         }
     }
 }

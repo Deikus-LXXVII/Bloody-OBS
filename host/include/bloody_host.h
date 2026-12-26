@@ -189,6 +189,8 @@ uint32_t bh_img_encode_png(const uint8_t *rgba, size_t rgba_len, uint32_t width,
 uint64_t bh_preview_open(uint64_t ui_host, const BhRect *rect_px);
 uint32_t bh_preview_place(uint64_t preview, const BhRect *rect_px, uint32_t visible);
 void bh_preview_close(uint64_t preview);
+uint32_t bh_preview_seen(uint64_t preview);
+uint32_t bh_gfx_take_preview_return(void);
 
 uint64_t bh_audio_open(const BhAudioDesc *desc, const uint8_t *device_uid, size_t uid_len);
 uint64_t bh_audio_read(uint64_t port, float *pcm, size_t cap_samples, BhAudioStamp *stamp);

@@ -114,8 +114,12 @@ enum {
     NSView *view;
     NSWindow *window;
     _Atomic uint32_t visible;
+    _Atomic uint32_t unseen;
+    id occlusionObserver;
 }
 @end
+
+void bh_mac_announce_preview_return(void);
 
 @interface BhMacVirtualCam : NSObject {
 @public

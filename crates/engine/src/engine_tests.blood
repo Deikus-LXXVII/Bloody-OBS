@@ -142,9 +142,37 @@ priv layer bobs.port.Gfx.FilterLedger: bobs.port.Gfx, FilterTextureLedger needs 
         bobs.port.Gfx.stats()
     }
 
+    fn take_preview_return() -> bool {
+        bobs.port.Gfx.take_preview_return()
+    }
+
     fn lost_frames() -> u64 {
         bobs.port.Gfx.lost_frames()
     }
+}
+
+priv shareable service PreviewReturn {
+    fn announce();
+    fn take() -> bool;
+}
+
+priv layer PreviewReturn.Once: PreviewReturn {
+    let pending: Atomic<bool> = Atomic.new(false)
+
+    fn announce() {
+        pending.store(true, .Release)
+    }
+
+    fn take() -> bool {
+        pending.swap(false, .AcqRel)
+    }
+}
+
+priv layer bobs.port.Gfx.Returning: bobs.port.Gfx needs { bobs.port.Gfx, PreviewReturn } {
+    fn take_preview_return() -> bool {
+        PreviewReturn.take()
+    }
+    ..
 }
 
 priv struct Show {
@@ -516,6 +544,33 @@ test "a warm render tick allocates nothing through transition, studio and encode
         renderer.planner.invalidate()
         assert render_tick(current, mut renderer, tick_at(332u64))? == bobs.compose.PlanOutcome.Render
         assert renderer.plan.head.pass_count == 4u32
+    }
+}
+
+test "a preview that returns is drawn once although the scene is still" {
+    provide { bobs.port.Sources.Sim, bobs.port.Gfx.Sim, PreviewReturn.Once, bobs.port.Sources.SmallStill, bobs.port.Gfx.Returning } {
+        let setup = show()?
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        assert publish(link, setup)
+        assert latest_snapshot(link, mut current)
+        let renderer = Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        assert render_tick(current, mut renderer, tick_at(0u64))? == bobs.compose.PlanOutcome.Render
+        assert render_tick(current, mut renderer, tick_at(1u64))? == bobs.compose.PlanOutcome.SkipUnchanged
+        let submitted = bobs.port.GfxTape.submits()
+        PreviewReturn.announce()
+        assert render_tick(current, mut renderer, tick_at(2u64))? == bobs.compose.PlanOutcome.Render
+        assert bobs.port.GfxTape.submits() == submitted + 1u64
+        let preview_passes: u64 = 0u64
+        for pass in renderer.plan.passes {
+            if pass.target == setup.targets.preview {
+                preview_passes += 1u64
+            }
+        }
+        assert preview_passes == 1u64
+        assert render_tick(current, mut renderer, tick_at(3u64))? == bobs.compose.PlanOutcome.SkipUnchanged
+        assert bobs.port.GfxTape.submits() == submitted + 1u64
     }
 }
 
@@ -1049,6 +1104,10 @@ priv layer bobs.port.Gfx.Gated: bobs.port.Gfx, GfxGate needs { bobs.port.Gfx } {
         bobs.port.Gfx.stats()
     }
 
+    fn take_preview_return() -> bool {
+        bobs.port.Gfx.take_preview_return()
+    }
+
     fn lost_frames() -> u64 {
         bobs.port.Gfx.lost_frames()
     }
@@ -1190,5 +1249,77 @@ test "render_loop reports settled_rev only after the transition ends and its fin
         assert fade_rev == original_rev + 10u64
         assert finished
         assert control.exited.load(.Acquire)
+    }
+}
+
+priv shareable service HiddenVideo {
+    fn play(playing: bool);
+    fn next_seq() -> u64;
+}
+
+priv layer HiddenVideo.Endless: HiddenVideo {
+    let is_playing: Atomic<bool> = Atomic.new(true)
+    let sequence: Atomic<u64> = Atomic.new(1u64)
+
+    fn play(playing: bool) {
+        is_playing.store(playing, .Release)
+    }
+
+    fn next_seq() -> u64 {
+        if is_playing.load(.Acquire) {
+            let _ = sequence.fetch_add(1u64, .AcqRel)
+        }
+        sequence.load(.Acquire)
+    }
+}
+
+priv layer bobs.port.Sources.Curtained: bobs.port.Sources needs { bobs.port.Sources, HiddenVideo } {
+    fn latch(mut frames: [bobs.hostabi.BhSourceFrame]) -> u64 {
+        let seq = HiddenVideo.next_seq()
+        frames[0] = bobs.hostabi.BhSourceFrame { source: 100u64, texture: 1100u64, pts_ns: seq, seq, width: 1920u32, height: 1080u32, format: 0u32, color: 0u32, flags: 0u32, rotation: 0u32 }
+        frames[1] = bobs.hostabi.BhSourceFrame { source: 101u64, texture: 1101u64, pts_ns: 1u64, seq: 1u64, width: 1920u32, height: 1080u32, format: 0u32, color: 0u32, flags: bobs.hostabi.FRAME_OPAQUE, rotation: 0u32 }
+        2u64
+    }
+    ..
+}
+
+priv fn curtained_show() -> Show fails { bobs.doc.Rejected } {
+    let show = show()?
+    let _ = show.doc.apply(bobs.doc.Cmd.AddSource { name: "Curtain", kind: bobs.doc.SourceKind.Image { path: "" } })?
+    let curtain = bobs.base.SourceId { raw: show.doc.last_created }
+    let _ = show.doc.apply(bobs.doc.Cmd.AddItem { scene: show.main, source: curtain })?
+    show.bindings.push(bobs.compose.SourceBinding { source: curtain, handle: 101u64, animated: false })
+    show
+}
+
+test "a preview that returns is redrawn once while a cover hides a playing source" {
+    provide { bobs.port.Sources.Sim, bobs.port.Gfx.Sim, PreviewReturn.Once, HiddenVideo.Endless, bobs.port.Sources.Curtained, bobs.port.Gfx.Returning } {
+        let setup = curtained_show()?
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        assert publish(link, setup)
+        assert latest_snapshot(link, mut current)
+        let renderer = Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        assert render_tick(current, mut renderer, tick_at(0u64))? == bobs.compose.PlanOutcome.Render
+        for index in 1u64..40u64 {
+            assert render_tick(current, mut renderer, tick_at(index))? == bobs.compose.PlanOutcome.SkipUnchanged
+        }
+        PreviewReturn.announce()
+        assert render_tick(current, mut renderer, tick_at(40u64))? == bobs.compose.PlanOutcome.Render
+        let canvas = renderer.plan.passes[0u64]
+        assert canvas.target == setup.targets.canvas && canvas.item_count == 1u32
+        assert renderer.plan.items[canvas.first_item.to_u64()].texture == 1101u64
+        let preview_passes: u64 = 0u64
+        for pass in renderer.plan.passes {
+            if pass.target == setup.targets.preview {
+                preview_passes += 1u64
+            }
+        }
+        assert preview_passes == 1u64
+        for index in 41u64..80u64 {
+            assert render_tick(current, mut renderer, tick_at(index))? == bobs.compose.PlanOutcome.SkipUnchanged
+        }
+        assert bobs.port.GfxTape.submits() == 2u64
     }
 }
