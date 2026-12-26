@@ -168,8 +168,10 @@ typedef void (^BhMacStop)(void);
 
 uint64_t bh_mac_enum_windows(BhDevice *out, size_t cap);
 uint64_t bh_mac_enum_apps(BhDevice *out, size_t cap);
+uint64_t bh_mac_enum_all_apps(BhDevice *out, size_t cap);
 uint64_t bh_mac_enum_cameras(BhDevice *out, size_t cap);
 uint64_t bh_mac_enum_audio(uint32_t kind, BhDevice *out, size_t cap);
+void bh_mac_captures_wait_closed(void);
 bool bh_mac_capture_attach(BhMacSource *source, const BhSourceDesc *desc, NSString *identifier);
 bool bh_mac_camera_attach(BhMacSource *source, const BhSourceDesc *desc, NSString *identifier);
 BhMacStop bh_mac_capture_audio(uint64_t port, pid_t application, uint32_t rate, uint32_t channels, BhMacPcmSink sink);

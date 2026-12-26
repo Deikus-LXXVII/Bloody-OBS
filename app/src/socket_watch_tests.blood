@@ -173,7 +173,7 @@ test "read requests wake window turns that answer without a single redraw" {
                 while change_turns < 50u64 && draws == settled_draws && all_watched {
                     let before = desktop.mark()
                     poll_desktop(mut control, mut desktop, mut store)
-                    if needs_redraw(control, before, desktop) {
+                    if needs_redraw(control, before, desktop, .MacOs) {
                         runner.invalidate(ui.app.MAIN)
                     }
                     all_watched = watches.follow(runner.window_handle(ui.app.MAIN), control.websocket_fds())
@@ -226,28 +226,164 @@ test "back to back socket turns are held to a share of the window thread and pac
         let flood = replay_turns(turn_ns, 0u64, TEST_SECOND_NS)
         assert flood.served_ns < TEST_SECOND_NS / 6u64 && flood.served_ns > TEST_SECOND_NS / 10u64 && flood.longest_rest_ms == 6u64
     }
-    let heavy = replay_turns(50_000_000u64, 0u64, TEST_SECOND_NS)
-    assert heavy.longest_rest_ms == 6u64
+    for turn_ns in [3_000_000u64, 50_000_000u64] {
+        let heavy = replay_turns(turn_ns, 0u64, 10u64 * TEST_SECOND_NS)
+        assert heavy.served_ns <= 5u64 * TEST_SECOND_NS + turn_ns && heavy.longest_rest_ms == std.num.max(turn_ns / NANOS_PER_MILLI + 1u64, 6u64)
+    }
     for gap_ns in [2_000_000u64, 10_000_000u64] {
         assert replay_turns(100_000u64, gap_ns, TEST_SECOND_NS).rests == 0u64
     }
 }
 
-priv fn asks_for_redraw(mut control: ControlRuntime, mut desktop: Desktop, mut store: SettingsStore, socket: std.os.Fd, mut client: SocketClient, text: str, marker: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.test.Asserts } {
+test "a clock that steps back ends a rest instead of stretching it" {
+    let watches = SocketWatches {}
+    watches.charge(9u64 * TEST_SECOND_NS, 9u64 * TEST_SECOND_NS + 2_000_000u64)
+    assert watches.rest_ms(9u64 * TEST_SECOND_NS + 2_000_000u64) == 6u64
+    assert watches.rest_ms(9u64 * TEST_SECOND_NS + 7_500_000u64) == 1u64
+    assert watches.rest_ms(9u64 * TEST_SECOND_NS + 8_000_000u64) == 0u64
+    assert watches.rest_ms(4u64 * TEST_SECOND_NS) == 0u64
+}
+
+test "a clock that steps back starts a new budget window" {
+    let watches = SocketWatches {}
+    watches.charge(9u64 * TEST_SECOND_NS, 9u64 * TEST_SECOND_NS + 900_000u64)
+    watches.charge(4u64 * TEST_SECOND_NS, 4u64 * TEST_SECOND_NS + 100_000u64)
+    assert watches.served_ns == 100_000u64 + TURN_OVERHEAD_NS && watches.rest_ms(4u64 * TEST_SECOND_NS + 100_000u64) == 0u64
+    watches.charge(5u64 * TEST_SECOND_NS, 5u64 * TEST_SECOND_NS + 2_000_000u64)
+    for step in 0u64..50u64 {
+        let began_ns = 3u64 * TEST_SECOND_NS + step * 10_000_000u64
+        watches.charge(began_ns, began_ns + 100_000u64)
+        assert watches.rest_ms(began_ns + 100_000u64) == 0u64
+    }
+}
+
+test "one very long poll is followed by a rest of at most a tenth of a second" {
+    let watches = SocketWatches {}
+    watches.charge(9u64 * TEST_SECOND_NS, 11u64 * TEST_SECOND_NS)
+    assert watches.rest_ms(11u64 * TEST_SECOND_NS) == 100u64
+    assert watches.rest_ms(11u64 * TEST_SECOND_NS + 100_000_000u64) == 0u64
+}
+
+test "the work of a script is not charged to the sockets" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-slow-script-")?
+        defer folder.close_quiet()
+        let path = folder.join("slow.lua")?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("function script_tick(dt)\n  local total = 0\n  for i = 1, 3000 do\n    total = total + i\n  end\nend\n"))?
+        let desktop = Desktop.new(bobs.shell.ShellState.new())
+        let store = SettingsStore.open("", false)
+        let control = ControlRuntime.new(desktop.shell.doc, bobs.studio.SafeModePolicy.normal())
+        assert (try control.load_script(path)).is_ok() && (try control.listen(0u16, .None)).is_ok()
+        let charges_little = false
+        for _ in 0u64..10u64 {
+            let began_ns = std.sys.Clock.now()
+            poll_desktop(mut control, mut desktop, mut store)
+            let whole_ns = std.sys.Clock.now() - began_ns
+            let serve_ns = control.socket_poll().serve_ns
+            charges_little = charges_little || (serve_ns > 0u64 && serve_ns < whole_ns / 2u64)
+        }
+        assert control.take_notices().is_empty()
+        assert charges_little
+        control.close()
+    }
+}
+
+test "floods and resumed batches leave the window thread at least half of the time" {
+    provide { std.sys.Host } {
+        if !has_live_watches() {
+            return
+        }
+        let desktop = Desktop.new(bobs.shell.ShellState.new())
+        let store = SettingsStore.open("", false)
+        let control = ControlRuntime.new(desktop.shell.doc, bobs.studio.SafeModePolicy.normal())
+        assert (try control.listen(0u16, .None)).is_ok()
+        let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(control.ws_port() ?? 0u16), Option<std.os.Timespec>.Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))
+        match move dialed {
+            .Ok(socket) => {
+                let _ = try std.sys.Net.set_nonblocking(socket, true)
+                let _ = try std.sys.Net.send(socket, std.bytes.of_str(UPGRADE_REQUEST))
+                let client = SocketClient { inbound: std.bytes.Bytes.new(), requests: [] }
+                assert answer_from(mut control, mut desktop, mut store, socket, mut client, "101")
+                send_text(socket, "{\"op\":1,\"d\":{\"rpcVersion\":1}}")
+                assert answer_from(mut control, mut desktop, mut store, socket, mut client, "\"op\":2")
+                let napping = "{\"requestType\":\"Sleep\",\"requestData\":{\"sleepMillis\":1}}"
+                for _ in 0u64..255u64 {
+                    napping = "$napping,{\"requestType\":\"GetVersion\"}"
+                }
+                for (text, count, marker) in [(request_text("GetVersion", "{}"), 500u64, "\"op\":7"), (batch_text(false, napping), 16u64, "\"op\":9")] {
+                    for _ in 0u64..count {
+                        send_text(socket, text)
+                    }
+                    let watches = SocketWatches {}
+                    let answers: u64 = 0u64
+                    let served_ns: u64 = 0u64
+                    let working_polls: u64 = 0u64
+                    let started = std.sys.Clock.now()
+                    let ended_ns = started
+                    while answers < count && ended_ns - started < 10u64 * TEST_SECOND_NS {
+                        let began_ns = std.sys.Clock.now()
+                        if watches.rest_ms(began_ns) != 0u64 {
+                            assert watches.wakes_of(control, true, began_ns).is_none()
+                            continue
+                        }
+                        assert watches.wakes_of(control, true, began_ns).is_some()
+                        poll_desktop(mut control, mut desktop, mut store)
+                        ended_ns = std.sys.Clock.now()
+                        let socket_poll = control.socket_poll()
+                        if socket_poll.did_work {
+                            served_ns += std.num.min(socket_poll.serve_ns, LONGEST_REST_NS)
+                            working_polls += 1u64
+                        }
+                        let _ = watches.finish_turn(.MacOs, socket_poll, ended_ns)
+                        let _ = try std.sys.Net.recv_upto(socket, mut client.inbound, 1_048_576u64)
+                        while take_frame(mut client) is .Some(frame) {
+                            answers += if frame.contains(marker) { 1u64 } else { 0u64 }
+                        }
+                    }
+                    std.test.assert_eq("answers to $marker", answers, count)
+                    assert marker == "\"op\":7" || working_polls >= count
+                    let last_rest_ns = watches.rest_ns
+                    assert served_ns > 0u64 && last_rest_ns >= SERVE_REST_NS && served_ns < (ended_ns - started + last_rest_ns) / 2u64 + SERVE_BUDGET_NS
+                }
+                std.sys.Net.close_quiet(move socket)
+            }
+            .Err(_) => assert false
+        }
+        control.close()
+    }
+}
+
+test "a new status notice is noted once and asks for a redraw" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-notice-")?
+        defer folder.close_quiet()
+        let safety = SafetySession.open(folder.join("marker")?, false)
+        let noted = ""
+        assert !notes_status(mut noted, mut safety, "", .MacOs)
+        assert notes_status(mut noted, mut safety, "Disk is full", .MacOs) && noted == "Disk is full"
+        assert !notes_status(mut noted, mut safety, "Disk is full", .MacOs)
+        assert notes_status(mut noted, mut safety, "", .MacOs) && noted.is_empty()
+        assert !notes_status(mut noted, mut safety, "Disk is full", .Windows) && noted == "Disk is full"
+        let entries = safety.journal.len()
+        assert safety.close_clean() && entries == 1u64
+    }
+}
+
+priv fn asks_for_redraw(os: bobs.base.Os, flags: OutputFlags, mut control: ControlRuntime, mut desktop: Desktop, mut store: SettingsStore, socket: std.os.Fd, mut client: SocketClient, text: str, marker: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.test.Asserts } {
     send_text(socket, text)
     let redraw = false
     let answered = false
     let started = std.sys.Clock.now()
     while !answered && std.sys.Clock.now() - started < SOCKET_WAIT_NS {
         let before = desktop.mark()
-        poll_desktop(mut control, mut desktop, mut store)
-        redraw = needs_redraw(control, before, desktop) || redraw
+        poll_desktop_with(flags, mut control, mut desktop, mut store)
+        redraw = needs_redraw(control, before, desktop, os) || redraw
         let _ = try std.sys.Net.recv_upto(socket, mut client.inbound, 65_536u64)
         while take_frame(mut client) is .Some(frame) {
             answered = frame.contains(marker) || answered
         }
     }
-    assert answered
+    std.test.assert_eq(text, answered, true)
     redraw
 }
 
@@ -266,6 +402,7 @@ test "every request that acts asks for a redraw and no reading request does" {
         let second = bobs.base.SceneId { raw: desktop.shell.doc.last_created }
         let store = SettingsStore.open("", false)
         let control = ControlRuntime.new(desktop.shell.doc, bobs.studio.SafeModePolicy.normal())
+        control.virtual_cam_driver = true
         assert (try control.listen(0u16, .None)).is_ok()
         let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(control.ws_port() ?? 0u16), Option<std.os.Timespec>.Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))
         match move dialed {
@@ -274,27 +411,41 @@ test "every request that acts asks for a redraw and no reading request does" {
                 let _ = try std.sys.Net.send(socket, std.bytes.of_str(UPGRADE_REQUEST))
                 let client = SocketClient { inbound: std.bytes.Bytes.new(), requests: [] }
                 assert answer_from(mut control, mut desktop, mut store, socket, mut client, "101")
-                assert !asks_for_redraw(mut control, mut desktop, mut store, socket, mut client, "{\"op\":1,\"d\":{\"rpcVersion\":1}}", "\"op\":2")
-                assert !asks_for_redraw(mut control, mut desktop, mut store, socket, mut client, "{\"op\":3,\"d\":{\"eventSubscriptions\":0}}", "\"op\":2")
-                let before = desktop.mark()
+                assert !asks_for_redraw(.MacOs, OutputFlags {}, mut control, mut desktop, mut store, socket, mut client, "{\"op\":1,\"d\":{\"rpcVersion\":1}}", "\"op\":2")
+                assert !asks_for_redraw(.MacOs, OutputFlags {}, mut control, mut desktop, mut store, socket, mut client, "{\"op\":3,\"d\":{\"eventSubscriptions\":0}}", "\"op\":2")
+                let ready = [
+                    request_text("CreateInput", "{\"sceneName\":\"Second\",\"inputName\":\"Mic\",\"inputKind\":\"coreaudio_input_capture\"}")
+                    request_text("CreateSourceFilter", "{\"sourceName\":\"Mic\",\"filterName\":\"Gate\",\"filterKind\":\"noise_gate_filter\"}")
+                    request_text("SetPersistentData", "{\"realm\":\"OBS_WEBSOCKET_DATA_REALM_PROFILE\",\"slotName\":\"layout\",\"slotValue\":1}")
+                    request_text("SetStudioModeEnabled", "{\"studioModeEnabled\":true}")
+                ]
+                for request in ready {
+                    assert asks_for_redraw(.MacOs, OutputFlags {}, mut control, mut desktop, mut store, socket, mut client, request, "\"code\":100")
+                }
+                let existing = "{\"sceneName\":\"Second\",\"inputName\":\"Mic\",\"sourceName\":\"Mic\",\"filterName\":\"Gate\",\"sceneItemId\":${desktop.shell.doc.items[0u64].id.raw},\"realm\":\"OBS_WEBSOCKET_DATA_REALM_PROFILE\",\"slotName\":\"layout\"}"
+                let reading = desktop.mark()
                 for name in bobs.ctl.request_types() {
                     if name.starts_with("Get") && name != "GetSourceScreenshot" {
-                        std.test.assert_eq(name, asks_for_redraw(mut control, mut desktop, mut store, socket, mut client, request_text(name, "{\"sceneName\":\"Second\"}"), "\"op\":7"), false)
+                        std.test.assert_eq(name, asks_for_redraw(.MacOs, OutputFlags { replaying: true }, mut control, mut desktop, mut store, socket, mut client, request_text(name, existing), "\"code\":100"), false)
                     }
                 }
+                assert desktop.mark() == reading
+                assert asks_for_redraw(.Windows, OutputFlags {}, mut control, mut desktop, mut store, socket, mut client, request_text("SetStudioModeEnabled", "{\"studioModeEnabled\":false}"), "\"code\":100")
+                let before = desktop.mark()
                 let reads = "{\"requestType\":\"GetSceneList\"},{\"requestType\":\"GetStats\"}"
                 let missing = "{\"requestType\":\"SetCurrentProgramScene\",\"requestData\":{\"sceneName\":\"Nowhere\"}}"
                 let studio = "{\"requestType\":\"ToggleStudioMode\"}"
                 let nap = "{\"requestType\":\"Sleep\",\"requestData\":{\"sleepMillis\":1}}"
-                assert !asks_for_redraw(mut control, mut desktop, mut store, socket, mut client, batch_text(false, reads), "\"op\":9")
-                assert !asks_for_redraw(mut control, mut desktop, mut store, socket, mut client, batch_text(true, "$missing,$studio"), "\"op\":9")
-                assert !asks_for_redraw(mut control, mut desktop, mut store, socket, mut client, request_text("CallVendorRequest", "{\"vendorName\":\"a\",\"requestType\":\"b\"}"), "\"code\":204")
+                assert !asks_for_redraw(.MacOs, OutputFlags {}, mut control, mut desktop, mut store, socket, mut client, batch_text(false, reads), "\"op\":9")
+                assert !asks_for_redraw(.MacOs, OutputFlags {}, mut control, mut desktop, mut store, socket, mut client, batch_text(true, "$missing,$studio"), "\"op\":9")
+                assert !asks_for_redraw(.MacOs, OutputFlags {}, mut control, mut desktop, mut store, socket, mut client, request_text("CallVendorRequest", "{\"vendorName\":\"a\",\"requestType\":\"b\"}"), "\"code\":204")
                 assert desktop.mark() == before && !desktop.shell.studio_mode
-                assert asks_for_redraw(mut control, mut desktop, mut store, socket, mut client, request_text("OpenVideoMixProjector", "{\"videoMixType\":\"OBS_WEBSOCKET_VIDEO_MIX_TYPE_PROGRAM\"}"), "\"code\":703")
+                assert asks_for_redraw(.MacOs, OutputFlags {}, mut control, mut desktop, mut store, socket, mut client, request_text("OpenVideoMixProjector", "{\"videoMixType\":\"OBS_WEBSOCKET_VIDEO_MIX_TYPE_PROGRAM\"}"), "\"code\":703")
+                assert !asks_for_redraw(.Windows, OutputFlags {}, mut control, mut desktop, mut store, socket, mut client, request_text("OpenVideoMixProjector", "{\"videoMixType\":\"OBS_WEBSOCKET_VIDEO_MIX_TYPE_PROGRAM\"}"), "\"code\":703")
                 assert desktop.mark() == before
-                assert asks_for_redraw(mut control, mut desktop, mut store, socket, mut client, batch_text(false, "$reads,$missing,$studio"), "\"op\":9") && desktop.shell.studio_mode
-                assert asks_for_redraw(mut control, mut desktop, mut store, socket, mut client, batch_text(true, "$studio,$missing,$reads"), "\"op\":9") && !desktop.shell.studio_mode
-                assert asks_for_redraw(mut control, mut desktop, mut store, socket, mut client, batch_text(false, "$nap,$studio"), "\"op\":9") && desktop.shell.studio_mode
+                assert asks_for_redraw(.MacOs, OutputFlags {}, mut control, mut desktop, mut store, socket, mut client, batch_text(false, "$reads,$missing,$studio"), "\"op\":9") && desktop.shell.studio_mode
+                assert asks_for_redraw(.MacOs, OutputFlags {}, mut control, mut desktop, mut store, socket, mut client, batch_text(true, "$studio,$missing,$reads"), "\"op\":9") && !desktop.shell.studio_mode
+                assert asks_for_redraw(.MacOs, OutputFlags {}, mut control, mut desktop, mut store, socket, mut client, batch_text(false, "$nap,$studio"), "\"op\":9") && desktop.shell.studio_mode
                 let quiet = desktop.mark()
                 let pattern = bobs.ctl.TitlePattern.Substring("")
                 control.switcher.add_rule(move pattern, second)
@@ -303,7 +454,8 @@ test "every request that acts asks for a redraw and no reading request does" {
                 for _ in 0u64..5_000u64 {
                     let earlier = desktop.mark()
                     poll_desktop(mut control, mut desktop, mut store)
-                    switched = needs_redraw(control, earlier, desktop) || switched
+                    switched = needs_redraw(control, earlier, desktop, .MacOs) || switched
+                    assert !needs_redraw(control, earlier, desktop, .Windows)
                 }
                 assert switched && desktop.edits == quiet.edits && desktop.shell.doc.program_scene == second
                 std.sys.Net.close_quiet(move socket)
@@ -317,22 +469,21 @@ test "every request that acts asks for a redraw and no reading request does" {
 test "frames left unserved on Windows wake the window at once without a rest" {
     let watches = SocketWatches {}
     for _ in 0u64..100u64 {
-        let turn = watches.finish_turn(.Windows, SocketPoll { did_work: true, has_unserved_requests: true }, TEST_SECOND_NS, TEST_SECOND_NS + SERVE_BUDGET_NS)
+        let turn = watches.finish_turn(.Windows, SocketPoll { did_work: true, has_unserved_requests: true, serve_ns: SERVE_BUDGET_NS }, TEST_SECOND_NS)
         assert turn.wake_now && turn.wait_ms == 0u64 && !turn.follow
     }
-    let drained = watches.finish_turn(.Windows, SocketPoll { did_work: true, has_unserved_requests: false }, TEST_SECOND_NS, TEST_SECOND_NS + SERVE_BUDGET_NS)
+    let drained = watches.finish_turn(.Windows, SocketPoll { did_work: true, has_unserved_requests: false, serve_ns: SERVE_BUDGET_NS }, TEST_SECOND_NS)
     assert !drained.wake_now && drained.wait_ms == ui.app.DEFAULT_IDLE_WAIT_MS && !drained.follow
-    assert watches.served_ns == 0u64 && watches.rest_until_ns == 0u64
+    assert watches.served_ns == 0u64 && watches.rest_ns == 0u64
 }
 
 test "a macOS turn wakes for unserved frames and follows sockets only outside a rest" {
     let watches = SocketWatches {}
-    let began_ns = TEST_SECOND_NS
-    let brief = watches.finish_turn(.MacOs, SocketPoll { did_work: true, has_unserved_requests: true }, began_ns, began_ns + 1_000u64)
+    let brief = watches.finish_turn(.MacOs, SocketPoll { did_work: true, has_unserved_requests: true, serve_ns: 1_000u64 }, TEST_SECOND_NS)
     assert brief.wake_now && brief.follow && brief.wait_ms == ui.app.DEFAULT_IDLE_WAIT_MS
-    let idle = watches.finish_turn(.MacOs, SocketPoll { did_work: false, has_unserved_requests: false }, began_ns, began_ns + SERVE_BUDGET_NS)
+    let idle = watches.finish_turn(.MacOs, SocketPoll { did_work: false, has_unserved_requests: false, serve_ns: SERVE_BUDGET_NS }, TEST_SECOND_NS)
     assert !idle.wake_now && idle.follow && idle.wait_ms == ui.app.DEFAULT_IDLE_WAIT_MS
-    let spent = watches.finish_turn(.MacOs, SocketPoll { did_work: true, has_unserved_requests: true }, began_ns, began_ns + SERVE_BUDGET_NS)
+    let spent = watches.finish_turn(.MacOs, SocketPoll { did_work: true, has_unserved_requests: true, serve_ns: SERVE_BUDGET_NS }, TEST_SECOND_NS)
     assert !spent.wake_now && !spent.follow && spent.wait_ms == SERVE_REST_NS / NANOS_PER_MILLI
 }
 
@@ -354,14 +505,15 @@ test "socket turns that redraw are charged to the serving budget" {
                 send_text(socket, request_text("ToggleStudioMode", "{}"))
                 let watches = SocketWatches {}
                 let redraws_charged = false
-                let began_ns = TEST_SECOND_NS
                 let started = std.sys.Clock.now()
                 while !redraws_charged && std.sys.Clock.now() - started < SOCKET_WAIT_NS {
                     let before = desktop.mark()
                     poll_desktop(mut control, mut desktop, mut store)
-                    if needs_redraw(control, before, desktop) {
-                        let socket_poll = SocketPoll { did_work: control.had_socket_work(), has_unserved_requests: control.has_unserved_requests() }
-                        let turn = watches.finish_turn(.MacOs, socket_poll, began_ns, began_ns + SERVE_BUDGET_NS)
+                    if needs_redraw(control, before, desktop, .MacOs) {
+                        let socket_poll = control.socket_poll()
+                        assert socket_poll.serve_ns > 0u64
+                        socket_poll.serve_ns = SERVE_BUDGET_NS
+                        let turn = watches.finish_turn(.MacOs, socket_poll, TEST_SECOND_NS)
                         redraws_charged = !turn.follow && turn.wait_ms == SERVE_REST_NS / NANOS_PER_MILLI
                     }
                 }

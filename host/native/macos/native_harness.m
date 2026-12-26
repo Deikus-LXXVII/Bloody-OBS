@@ -35,6 +35,10 @@ static _Atomic uint32_t g_compute_passes;
 static _Atomic uint32_t g_packets_during_stall;
 static IMP g_compute_encoder;
 static id<CAMetalDrawable> g_last_drawable;
+static _Atomic bool g_fails_commands;
+static _Atomic bool g_fails_textures;
+static IMP g_command_status;
+static IMP g_new_texture;
 
 void qsort(void *base, size_t count, size_t width, int (*compare)(const void *, const void *)) {
     atomic_fetch_add(&g_sorts, 1u);
@@ -447,6 +451,60 @@ static void harness_check_preview_order(void) {
     bh_shutdown();
 }
 
+static MTLCommandBufferStatus harness_command_status(id commands, SEL selector) {
+    return atomic_load(&g_fails_commands) ? MTLCommandBufferStatusError
+                                          : ((MTLCommandBufferStatus (*)(id, SEL))g_command_status)(commands, selector);
+}
+
+static void *harness_new_texture(id device, SEL selector, MTLTextureDescriptor *descriptor) {
+    return atomic_load(&g_fails_textures) ? NULL : ((void *(*)(id, SEL, id))g_new_texture)(device, selector, descriptor);
+}
+
+static uint64_t harness_try_submit(const BhTargetPass *pass, const BhDrawItem *item) {
+    BhFramePlanHead head = {.abi = BH_ABI_VERSION, .pass_count = 1u, .item_count = 1u};
+    uint64_t frame = bh_gfx_submit(&head, pass, 1u, item, 1u, NULL, 0u);
+    bh_mac_sleep_until(bh_now_ns() + 50000000u);
+    return frame;
+}
+
+static void harness_check_lost_frames(void) {
+    static const char source[] =
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "fragment float4 effect_fs(float4 at [[position]], texture2d<float> shown [[texture(0)]]) {\n"
+        "    return shown.read(uint2(at.xy));\n"
+        "}\n";
+    harness_start();
+    id<MTLCommandBuffer> sample = [[bh_mac_device() newCommandQueue] commandBuffer];
+    Method status = class_getInstanceMethod(object_getClass(sample), @selector(status));
+    Method create = class_getInstanceMethod(object_getClass(bh_mac_device()), @selector(newTextureWithDescriptor:));
+    EXPECT(status != NULL && create != NULL);
+    g_command_status = method_setImplementation(status, (IMP)harness_command_status);
+    g_new_texture = method_setImplementation(create, (IMP)harness_new_texture);
+    BhEffectDesc desc = {.textures = 1u};
+    uint64_t effect = bh_gfx_effect(&desc, (const uint8_t *)source, sizeof(source) - 1u);
+    EXPECT(effect != 0u && effect <= UINT32_MAX);
+    BhTargetDesc canvas = {.kind = BH_TARGET_CANVAS, .w = HARNESS_EDGE * 2u, .h = HARNESS_EDGE * 2u};
+    BhDrawItem item = harness_quad(harness_image(9u, 9u, 9u), 1.0f);
+    item.effect = (uint32_t)effect;
+    BhTargetPass pass = {.target = bh_gfx_target(&canvas), .item_count = 1u, .load = 1u};
+    BhDrawItem unknown = item;
+    unknown.effect = 0x7fffffffu;
+
+    uint64_t lost = bh_gfx_lost_frames();
+    atomic_store(&g_fails_textures, true);
+    EXPECT(harness_try_submit(&pass, &item) != 0u && bh_gfx_lost_frames() == lost + 1u);
+    EXPECT(harness_try_submit(&pass, &unknown) != 0u && bh_gfx_lost_frames() == lost + 1u);
+    atomic_store(&g_fails_textures, false);
+    EXPECT(harness_try_submit(&pass, &item) != 0u && bh_gfx_lost_frames() == lost + 1u);
+
+    atomic_store(&g_fails_commands, true);
+    EXPECT(harness_try_submit(&pass, &item) != 0u && bh_gfx_lost_frames() == lost + 2u);
+    atomic_store(&g_fails_commands, false);
+    EXPECT(harness_try_submit(&pass, &item) != 0u && bh_gfx_lost_frames() == lost + 2u);
+    bh_shutdown();
+}
+
 static uint64_t harness_open_text(const char *config) {
     BhSourceDesc desc = {.kind = BH_SRC_TEXT};
     uint64_t source = bh_source_open(&desc, (const uint8_t *)config, strlen(config));
@@ -501,6 +559,8 @@ static void harness_check_png_alpha(void) {
     CGImageRelease(image);
     CFRelease(source);
 }
+
+#define HARNESS_PROMPT_NS 150000000ull
 
 #define HARNESS_RATE 48000u
 #define HARNESS_RING_FRAMES 65536u
@@ -715,11 +775,8 @@ typedef struct HarnessCapture {
     useconds_t change_us;
 } HarnessCapture;
 
-static uint64_t harness_open_capture(HarnessCapture *capture) {
-    BhMacSource *source = bh_mac_source_create(BH_SRC_DISPLAY);
-    EXPECT(source != nil);
-    atomic_store(&capture->running, 1u);
-    EXPECT(bh_mac_install_switch(source, ^(BOOL active, void (^finished)(NSError *)) {
+static BhMacCaptureChange harness_change(HarnessCapture *capture) {
+    return ^(BOOL active, void (^finished)(NSError *)) {
         atomic_fetch_add(active ? &capture->starts : &capture->stops, 1u);
         atomic_fetch_add(&capture->overlaps, atomic_exchange(&capture->changing, 1u));
         if (atomic_load(&capture->stuck) != 0u) {
@@ -735,8 +792,33 @@ static uint64_t harness_open_capture(HarnessCapture *capture) {
             atomic_store(&capture->changing, 0u);
             finished(refused ? [NSError errorWithDomain:SCStreamErrorDomain code:SCStreamErrorFailedToStart userInfo:nil] : nil);
         });
-    }));
+    };
+}
+
+static uint64_t harness_open_capture(HarnessCapture *capture) {
+    BhMacSource *source = bh_mac_source_create(BH_SRC_DISPLAY);
+    EXPECT(source != nil);
+    atomic_store(&capture->running, 1u);
+    EXPECT(bh_mac_install_switch(source, dispatch_group_create(), nil, harness_change(capture)));
     return source->handle;
+}
+
+static uint64_t harness_open_camera(HarnessCapture *capture, NSString *camera) {
+    uint64_t began = bh_now_ns();
+    BhMacSource *source = bh_mac_source_create(BH_SRC_CAMERA);
+    EXPECT(source != nil);
+    dispatch_group_t predecessor = bh_mac_stopping_camera(camera);
+    atomic_store(&capture->running, predecessor == nil ? 1u : 0u);
+    EXPECT(bh_mac_install_camera(source, camera, predecessor, harness_change(capture)));
+    EXPECT(bh_source_starting(source->handle) == (predecessor == nil ? 0u : 1u));
+    EXPECT(bh_now_ns() - began < HARNESS_PROMPT_NS);
+    return source->handle;
+}
+
+static void harness_close_promptly(uint64_t source) {
+    uint64_t began = bh_now_ns();
+    bh_source_close(source);
+    EXPECT(bh_now_ns() - began < HARNESS_PROMPT_NS);
 }
 
 static void harness_wait_until_settled(uint64_t source) {
@@ -779,12 +861,14 @@ static void harness_check_capture_switch(void) {
     }
     for (uint32_t index = 0; index < SOURCES; ++index) {
         bh_source_close(sources[index]);
-        EXPECT(atomic_load(&captures[index].running) == 0u && atomic_load(&captures[index].changing) == 0u);
-        EXPECT(atomic_load(&captures[index].overlaps) == 0u);
-        EXPECT(atomic_load(&captures[index].starts) + 1u == atomic_load(&captures[index].stops));
         EXPECT(bh_source_active(sources[index], 1u) == 0u && bh_source_starting(sources[index]) == 0u);
     }
     bh_shutdown();
+    for (uint32_t index = 0; index < SOURCES; ++index) {
+        EXPECT(atomic_load(&captures[index].running) == 0u && atomic_load(&captures[index].changing) == 0u);
+        EXPECT(atomic_load(&captures[index].overlaps) == 0u);
+        EXPECT(atomic_load(&captures[index].starts) + 1u == atomic_load(&captures[index].stops));
+    }
 }
 
 static uint32_t harness_source_failures(uint64_t source) {
@@ -816,7 +900,108 @@ static void harness_check_capture_switch_failure(void) {
     EXPECT(atomic_load(&capture.starts) == 2u && atomic_load(&capture.running) == 1u);
     EXPECT(harness_source_failures(source) == 0u);
     bh_source_close(source);
+    bh_shutdown();
     EXPECT(atomic_load(&capture.running) == 0u);
+}
+
+static void harness_check_capture_close(void) {
+    enum { CHANGE_US = 300000 };
+    static HarnessCapture captures[2] = {{.change_us = CHANGE_US}, {.change_us = CHANGE_US}};
+    harness_start();
+    for (uint32_t index = 0; index < 2u; ++index) {
+        harness_close_promptly(index == 0u ? harness_open_capture(&captures[index]) : harness_open_camera(&captures[index], @"close"));
+        EXPECT(atomic_load(&captures[index].running) == 1u);
+    }
+    bh_shutdown();
+    for (uint32_t index = 0; index < 2u; ++index) {
+        EXPECT(atomic_load(&captures[index].running) == 0u && atomic_load(&captures[index].stops) == 1u);
+    }
+}
+
+static void harness_check_camera_reopen(void) {
+    static HarnessCapture stopping = {.change_us = 200000u};
+    static HarnessCapture dropped = {.change_us = 1000u};
+    static HarnessCapture reopened = {.change_us = 1000u};
+    harness_start();
+    harness_close_promptly(harness_open_camera(&stopping, @"first"));
+    harness_close_promptly(harness_open_camera(&dropped, @"first"));
+    uint64_t source = harness_open_camera(&reopened, @"first");
+    EXPECT(bh_mac_stopping_camera(@"second") == nil);
+    while (atomic_load(&reopened.starts) == 0u) {
+        EXPECT(bh_source_starting(source) == 1u);
+        usleep(500);
+    }
+    EXPECT(atomic_load(&stopping.running) == 0u && atomic_load(&dropped.starts) == 0u);
+    harness_wait_until_settled(source);
+    EXPECT(atomic_load(&reopened.running) == 1u);
+    bh_shutdown();
+    EXPECT(atomic_load(&reopened.running) == 0u);
+}
+
+static void harness_check_camera_stuck(void) {
+    static HarnessCapture stuck = {.change_us = 1000u, .stuck = 1u};
+    static HarnessCapture other = {.change_us = 1000u};
+    static HarnessCapture reopened[2] = {{.change_us = 1000u}, {.change_us = 1000u}};
+    harness_start();
+    harness_close_promptly(harness_open_camera(&stuck, @"first"));
+    harness_open_camera(&other, @"second");
+    EXPECT(atomic_load(&other.running) == 1u);
+    uint64_t began = bh_now_ns();
+    uint64_t source = harness_open_camera(&reopened[0], @"first");
+    while (atomic_load(&reopened[0].running) == 0u) {
+        EXPECT(bh_now_ns() - began < BH_MAC_CAPTURE_TIMEOUT_NS * 3u / 2u);
+        usleep(1000);
+    }
+    EXPECT(bh_now_ns() - began > BH_MAC_CAPTURE_TIMEOUT_NS / 2u);
+    harness_close_promptly(source);
+    while (atomic_load(&reopened[0].running) != 0u || bh_mac_stopping_camera(@"first") != nil) {
+        EXPECT(bh_now_ns() - began < BH_MAC_CAPTURE_TIMEOUT_NS * 3u / 2u);
+        usleep(1000);
+    }
+    harness_open_camera(&reopened[1], @"first");
+    EXPECT(atomic_load(&reopened[1].running) == 1u);
+}
+
+static CMSampleBufferRef harness_screen_sample(void) {
+    CVPixelBufferRef pixels = NULL;
+    NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}};
+    EXPECT(CVPixelBufferCreate(NULL, 16u, 16u, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attributes, &pixels) == kCVReturnSuccess);
+    CMVideoFormatDescriptionRef format = NULL;
+    EXPECT(CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixels, &format) == noErr);
+    CMSampleTimingInfo timing = {kCMTimeInvalid, CMTimeMake(1, 1), kCMTimeInvalid};
+    CMSampleBufferRef sample = NULL;
+    EXPECT(CMSampleBufferCreateReadyWithImageBuffer(NULL, pixels, format, &timing, &sample) == noErr);
+    NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, true);
+    ((NSMutableDictionary *)attachments.firstObject)[SCStreamFrameInfoStatus] = @(SCFrameStatusComplete);
+    CFRelease(format);
+    CVPixelBufferRelease(pixels);
+    return sample;
+}
+
+static void harness_check_capture_reopen(void) {
+    static HarnessCapture captures[2] = {{.change_us = 200000u}, {.change_us = 1000u}};
+    harness_start();
+    BhMacScreenStream *screens[2];
+    BhMacSource *sources[2];
+    for (uint32_t index = 0; index < 2u; ++index) {
+        uint64_t handle = harness_open_capture(&captures[index]);
+        sources[index] = bh_mac_source_find(handle);
+        screens[index] = [[BhMacScreenStream alloc] init];
+        screens[index]->source = sources[index];
+        if (index == 0u) {
+            harness_close_promptly(handle);
+        }
+    }
+    EXPECT(atomic_load(&captures[0].running) == 1u && atomic_load(&captures[1].running) == 1u);
+    EXPECT(sources[0]->slot == sources[1]->slot);
+    CMSampleBufferRef sample = harness_screen_sample();
+    BhSourceFrame frames[BH_MAX_SOURCES];
+    SCStream *stream = nil;
+    [screens[0] stream:stream didOutputSampleBuffer:sample ofType:SCStreamOutputTypeScreen];
+    EXPECT(bh_sources_latch(frames, BH_MAX_SOURCES) == 0u);
+    [screens[1] stream:stream didOutputSampleBuffer:sample ofType:SCStreamOutputTypeScreen];
+    EXPECT(bh_sources_latch(frames, BH_MAX_SOURCES) == 1u && frames[0].source == sources[1]->handle);
+    CFRelease(sample);
     bh_shutdown();
 }
 
@@ -849,23 +1034,34 @@ typedef struct HarnessScreen {
 enum { HARNESS_SCREEN_WIDTH = 253, HARNESS_SCREEN_HEIGHT = 131 };
 
 static double g_shipped_compare_seconds;
+static dispatch_group_t g_stops_allowed;
 
-static HarnessScreen harness_open_screen(void) {
-    harness_start();
-    g_shipped_compare_seconds = g_compare_timeout_seconds;
+static HarnessScreen harness_add_screen(void) {
     BhMacSource *source = bh_mac_source_create(BH_SRC_DISPLAY);
     EXPECT(source != nil);
     BhMacScreenStream *stream = [[BhMacScreenStream alloc] init];
     stream->source = source;
     stream->sourceHandle = source->handle;
     stream->repeats = [[BhMacRepeatFilter alloc] init];
-    EXPECT(bh_mac_compare_start());
-    g_compare_timeout_seconds = HARNESS_EVENT_TIMEOUT_NS / 1e9;
-    EXPECT(bh_mac_install_switch(source, ^(BOOL active, void (^finished)(NSError *)) {
+    EXPECT(bh_mac_install_switch(source, dispatch_group_create(), nil, ^(BOOL active, void (^finished)(NSError *)) {
         [stream changeCapture:active finished:finished];
-        finished(nil);
+        if (active || g_stops_allowed == nil) {
+            finished(nil);
+            return;
+        }
+        dispatch_group_notify(g_stops_allowed, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            finished(nil);
+        });
     }));
     return (HarnessScreen){.stream = stream, .source = source->handle};
+}
+
+static HarnessScreen harness_open_screen(void) {
+    harness_start();
+    EXPECT(bh_mac_compare_start());
+    g_shipped_compare_seconds = g_compare_timeout_seconds;
+    g_compare_timeout_seconds = HARNESS_EVENT_TIMEOUT_NS / 1e9;
+    return harness_add_screen();
 }
 
 static CVPixelBufferRef harness_picture(size_t width, size_t height, OSType format) CF_RETURNS_RETAINED {
@@ -1249,6 +1445,62 @@ static void harness_check_captured_close(void) {
     bh_shutdown();
 }
 
+static void harness_check_captured_reopen(void) {
+    HarnessScreen old = harness_open_screen();
+    HarnessScreen reopened = {0};
+    HarnessScreen *closed = &old;
+    HarnessScreen *opened = &reopened;
+    harness_intercept_commands();
+    g_stops_allowed = dispatch_group_create();
+    dispatch_group_enter(g_stops_allowed);
+    CVPixelBufferRef shown = harness_screen_picture();
+    CVPixelBufferRef compared = harness_changed_picture(9u, 9u, 0u, 1u);
+    CVPixelBufferRef late = harness_changed_picture(10u, 9u, 0u, 1u);
+    CVPixelBufferRef fresh = harness_screen_picture();
+    EXPECT(harness_feed_screen(&old, shown));
+    BhMacSource *closing = nil;
+    @autoreleasepool {
+        closing = bh_mac_source_find(old.source);
+    }
+    g_before_commit = ^{
+        harness_close_promptly(closed->source);
+        *opened = harness_add_screen();
+        harness_wait_until_running(closed, 1u);
+    };
+    @autoreleasepool {
+        harness_deliver(old.stream, compared, 2000000u);
+        EXPECT(reopened.source != 0u && closing->slot == bh_mac_source_find(reopened.source)->slot);
+    }
+    uint64_t pts_ns = 0u;
+    EXPECT(harness_published(reopened.source, &pts_ns) == 0u);
+    harness_wait_until_released(compared);
+    @autoreleasepool {
+        harness_deliver(old.stream, late, 3000000u);
+    }
+    EXPECT(harness_published(reopened.source, &pts_ns) == 0u);
+    EXPECT(harness_feed_screen(&reopened, fresh));
+    EXPECT(!harness_feed_screen(&reopened, fresh));
+    @autoreleasepool {
+        harness_deliver(old.stream, late, 4000000u);
+    }
+    EXPECT(harness_published(reopened.source, &pts_ns) == 1u && pts_ns == 1000000u);
+    EXPECT(atomic_load(&reopened.stream->captureRun) == 0u);
+    __weak BhMacScreenStream *stopping = old.stream;
+    old.stream = nil;
+    closing = nil;
+    harness_wait_until_released(shown);
+    EXPECT(stopping != nil);
+    dispatch_group_leave(g_stops_allowed);
+    harness_wait_until_released(late);
+    EXPECT(stopping == nil);
+    harness_close_screen(&reopened);
+    harness_wait_until_released(fresh);
+    CVPixelBufferRelease(shown);
+    CVPixelBufferRelease(compared);
+    CVPixelBufferRelease(late);
+    CVPixelBufferRelease(fresh);
+}
+
 static void harness_check_unproven_compares(void) {
     HarnessScreen screen = harness_open_screen();
     harness_intercept_commands();
@@ -1325,6 +1577,7 @@ int main(int argc, char **argv) {
         {"shared-conversion", harness_check_shared_conversion},
         {"stalled-drawable", harness_check_stalled_drawable},
         {"preview-order", harness_check_preview_order},
+        {"lost-frames", harness_check_lost_frames},
         {"text-timer", harness_check_text_timer},
         {"png-alpha", harness_check_png_alpha},
         {"paced-speed", harness_check_paced_speed},
@@ -1335,6 +1588,10 @@ int main(int argc, char **argv) {
         {"loop-tail", harness_check_loop_tail},
         {"capture-switch", harness_check_capture_switch},
         {"capture-switch-failure", harness_check_capture_switch_failure},
+        {"capture-close", harness_check_capture_close},
+        {"capture-reopen", harness_check_capture_reopen},
+        {"camera-reopen", harness_check_camera_reopen},
+        {"camera-stuck", harness_check_camera_stuck},
         {"capture-switch-stuck", harness_check_capture_switch_stuck},
         {"repeated-captures", harness_check_repeated_captures},
         {"captured-changes", harness_check_captured_changes},
@@ -1342,6 +1599,7 @@ int main(int argc, char **argv) {
         {"captured-layouts", harness_check_captured_layouts},
         {"capture-restart", harness_check_capture_restart},
         {"captured-close", harness_check_captured_close},
+        {"captured-reopen", harness_check_captured_reopen},
         {"unproven-compares", harness_check_unproven_compares},
         {"late-compare", harness_check_late_compare},
         {"compare-steps", harness_check_compare_steps},

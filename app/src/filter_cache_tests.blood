@@ -1,0 +1,524 @@
+namespace bobs.app;
+
+priv const FEEDS: u64 = 4u64
+priv const EDIT_KINDS: u64 = 23u64
+priv const PREMULTIPLIED_EDIT: u64 = 8u64
+priv const ANIMATED_EDIT: u64 = 19u64
+priv const EFFECT_RELOAD_EDIT: u64 = 20u64
+priv const REUSED_SURFACE: u64 = 15u64
+priv const RANDOM_STEPS: u64 = 260u64
+
+priv layer bobs.port.Sources.LiveFeeds(shown: [bobs.hostabi.BhSourceFrame; 4], count: u64): bobs.port.Sources needs { bobs.port.Sources } {
+    fn latch(mut frames: [bobs.hostabi.BhSourceFrame]) -> u64 {
+        for index in 0u64..count {
+            frames[index] = shown[index]
+        }
+        count
+    }
+    ..
+}
+
+@derive(Copy)
+priv struct CachePicture {
+    handle: u64
+    w: u32
+    h: u32
+}
+
+@derive(Copy)
+priv struct Feed {
+    source: bobs.base.SourceId
+    handle: u64
+    picture: u64
+    seq: u64
+    running: bool
+    animated: bool
+    flags: u32
+    color: u32
+}
+
+@derive(Copy)
+priv struct AuxChoice {
+    filter: bobs.base.FilterId
+    texture: u64
+}
+
+priv struct CacheWorld {
+    doc: bobs.doc.Document
+    main: bobs.base.SceneId
+    other: bobs.base.SceneId
+    solid: bobs.base.SourceId
+    feeds: Vec<Feed>
+    pictures: Vec<CachePicture>
+    aux: Vec<AuxChoice>
+    canvas: u64
+    studio: u64
+    next_handle: u64
+    now_ns: u64
+    cache: FxCache
+    snap: bobs.compose.SceneSnapshot
+}
+
+priv fn noise_picture(w: u64, h: u64, variant: u64) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            pixels.push(((x * 7u64 + y * 3u64 + variant * 61u64) % 256u64).to_u8())
+            pixels.push(((x * 2u64 + y * 11u64 + variant * 97u64) % 256u64).to_u8())
+            pixels.push(((x / 4u64 * 29u64 + y / 4u64 * 17u64 + variant * 151u64) % 256u64).to_u8())
+            pixels.push(if variant % 2u64 == 0u64 { 255u8 } else { (128u64 + (x + y) % 128u64).to_u8() })
+        }
+    }
+    pixels
+}
+
+priv fn cache_pictures() -> Vec<CachePicture> needs { bobs.port.Gfx } fails { bobs.port.HostError } {
+    let sizes: [(u32, u32); 5] = [(60u32, 36u32), (160u32, 90u32), (200u32, 150u32), (33u32, 71u32), (80u32, 45u32)]
+    let pictures: Vec<CachePicture> = []
+    for variant in 0u64..15u64 {
+        let size = sizes[variant / 3u64]
+        let flags = if variant % 3u64 == 2u64 && variant % 2u64 == 0u64 { bobs.hostabi.FRAME_PREMULTIPLIED } else { 0u32 }
+        let image = bobs.port.Gfx.create_image(bobs.hostabi.BhImageDesc { w: size.0, h: size.1, format: 0u32, flags }, noise_picture(size.0.to_u64(), size.1.to_u64(), variant))?
+        pictures.push(CachePicture { handle: image.raw, w: size.0, h: size.1 })
+    }
+    let surface = bobs.port.Gfx.create_target(canvas_description(bobs.hostabi.TARGET_CANVAS, 60u32, 36u32))?
+    pictures.push(CachePicture { handle: surface.raw, w: 60u32, h: 36u32 })
+    pictures
+}
+
+priv fn fill_surface(target: u64, color: [f32; 4]) needs { bobs.port.Gfx } fails { bobs.port.HostError } {
+    let head = bobs.hostabi.BhFramePlanHead { abi: bobs.hostabi.ABI_VERSION, pass_count: 1u32, item_count: 0u32, uniform_bytes: 0u32, tick_index: 0u64, deadline_ns: 0u64 }
+    let filled = bobs.hostabi.BhTargetPass { target, clear: color, pts_ns: 0u64, first_item: 0u32, item_count: 0u32, load: 1u32, convert: bobs.hostabi.CONVERT_NONE, flags: 0u32, reserved: 0u32 }
+    let _ = bobs.port.Gfx.submit(head, [filled], [], [])?
+}
+
+priv fn add_cached_source(mut doc: bobs.doc.Document, name: str, kind: bobs.doc.SourceKind, scene: bobs.base.SceneId, effects: [bobs.fx.EffectKind]) -> bobs.base.SourceId fails { bobs.doc.Rejected } {
+    let _ = doc.apply(bobs.doc.Cmd.AddSource { name: name.clone(), kind: kind.clone() })?
+    let source = bobs.base.SourceId { raw: doc.last_created }
+    let _ = doc.apply(bobs.doc.Cmd.AddItem { scene, source })?
+    for effect in effects {
+        let _ = doc.apply(bobs.doc.Cmd.AddFilter { source, effect: effect.id() })?
+    }
+    source
+}
+
+priv fn cache_world() -> CacheWorld needs { bobs.host.Sys, bobs.port.Gfx } fails { bobs.port.HostError, bobs.doc.Rejected } {
+    let doc = bobs.doc.Document.new(160u32, 90u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+    let main = doc.program_scene
+    let _ = doc.apply(bobs.doc.Cmd.AddScene { name: "Other" })?
+    let other = bobs.base.SceneId { raw: doc.last_created }
+    let backdrop = add_cached_source(mut doc, "Backdrop", bobs.doc.SourceKind.Image { path: "" }, main, [.ColorCorrection, .Sharpen])?
+    let camera = add_cached_source(mut doc, "Camera", bobs.doc.SourceKind.Image { path: "" }, main, [.ChromaKey, .CropPad, .ColorCorrection])?
+    let shared = add_cached_source(mut doc, "Shared", bobs.doc.SourceKind.Image { path: "" }, other, [.LumaKey, .Scroll])?
+    let single = add_cached_source(mut doc, "Single", bobs.doc.SourceKind.Image { path: "" }, other, [.ScalingAspect])?
+    let solid = add_cached_source(mut doc, "Solid", bobs.doc.SourceKind.Color { rgba: 0x40a0e0c0u32 }, main, [.ColorCorrection, .HdrToneMap])?
+    let _ = add_cached_source(mut doc, "Nested", bobs.doc.SourceKind.Nested { scene: other }, main, [])?
+    let _ = doc.apply(bobs.doc.Cmd.AddItem { scene: main, source: camera })?
+    let _ = doc.apply(bobs.doc.Cmd.AddItem { scene: other, source: camera })?
+    let feeds: Vec<Feed> = []
+    for source in [backdrop, camera, shared, single] {
+        let index = feeds.len()
+        feeds.push(Feed { source, handle: 700u64 + index, picture: [3u64, 0u64, 9u64, 12u64][index], seq: 1u64, running: true, animated: false, flags: 0u32, color: 0u32 })
+    }
+    let places: [(f32, f32, f32); 8] = [(0.0f32, 0.0f32, 1.0f32), (10.0f32, 5.0f32, 1.0f32), (90.0f32, 8.0f32, 1.0f32), (70.0f32, 30.0f32, 0.7f32), (50.0f32, 40.0f32, 0.2f32), (0.0f32, 0.0f32, 1.0f32), (60.0f32, 40.0f32, 1.6f32), (3.5f32, 45.0f32, 0.9f32)]
+    for index in 0u64..doc.items.len() {
+        let place = places[index % 8u64]
+        let _ = doc.apply(bobs.doc.Cmd.SetItemXform { item: doc.items[index].id, xform: bobs.base.Affine { a: place.2, b: 0.0f32, c: 0.0f32, d: place.2, tx: place.0, ty: place.1 } })?
+    }
+    CacheWorld {
+        doc
+        main
+        other
+        solid
+        feeds
+        pictures: cache_pictures()?
+        aux: []
+        canvas: create_canvas(160u32, 90u32)?
+        studio: create_canvas(160u32, 90u32)?
+        next_handle: 800u64
+        now_ns: 0u64
+        cache: FxCache.new(host_os())
+        snap: bobs.compose.SceneSnapshot.with_capacity(bobs.compose.SnapshotCapacity {})
+    }
+}
+
+priv fn CacheWorld.release(mut world: CacheWorld) needs { bobs.port.Gfx } {
+    for picture in world.pictures {
+        bobs.port.Gfx.release(bobs.port.Handle { raw: picture.handle })
+    }
+    release_if_nonzero(world.canvas)
+    release_if_nonzero(world.studio)
+    world.cache.release_all()
+}
+
+priv fn CacheWorld.aux_of(world: CacheWorld, filter: bobs.base.FilterId) -> u64 {
+    for choice in world.aux {
+        if choice.filter == filter {
+            return choice.texture
+        }
+    }
+    world.pictures[4u64].handle
+}
+
+priv fn CacheWorld.refresh(mut world: CacheWorld) needs { bobs.port.Gfx } {
+    let _ = world.cache.load_active(world.doc)
+    bobs.compose.build_snapshot(world.doc, mut world.snap)
+    world.snap.targets.canvas = world.canvas
+    world.snap.targets.studio_canvas = world.studio
+    world.snap.targets.preview = if world.doc.preview_scene.is_some() { 1u64 } else { 0u64 }
+    world.snap.targets.preview_w = 80u32
+    world.snap.targets.preview_h = 45u32
+    world.snap.targets.effect_handles = world.cache.effect_bindings()
+    world.snap.bindings.clear()
+    for feed in world.feeds {
+        world.snap.bindings.push(bobs.compose.SourceBinding { source: feed.source, handle: feed.handle, animated: feed.animated })
+    }
+    for index in 0u64..world.snap.filters.len() {
+        world.snap.filters[index].aux_texture = world.aux_of(world.snap.filters[index].filter)
+    }
+}
+
+priv fn CacheWorld.pictures_shown(world: CacheWorld, mut renderer: bobs.engine.Renderer) -> Vec<u8> needs { bobs.port.Gfx, bobs.port.Sources, bobs.port.Snapshots } fails { bobs.port.HostError } {
+    let shown: [bobs.hostabi.BhSourceFrame; 4] = [still_frame(0u64, 0u64, 0u64), still_frame(0u64, 0u64, 0u64), still_frame(0u64, 0u64, 0u64), still_frame(0u64, 0u64, 0u64)]
+    let count: u64 = 0u64
+    for feed in world.feeds {
+        if feed.running {
+            let picture = world.pictures[feed.picture]
+            shown[count] = bobs.hostabi.BhSourceFrame { source: feed.handle, texture: picture.handle, pts_ns: world.now_ns, seq: feed.seq, width: picture.w, height: picture.h, format: feed.color, color: feed.color, flags: feed.flags, rotation: 0u32 }
+            count += 1u64
+        }
+    }
+    provide { bobs.port.Sources.LiveFeeds(shown, count) } {
+        let _ = bobs.engine.render_tick(world.snap, mut renderer, bobs.hostabi.BhTick { index: world.now_ns / 16_666_667u64, target_ns: world.now_ns, woke_ns: world.now_ns, missed: 0u32, flags: 0u32 })?
+    }
+    let pixels = bobs.port.Snapshots.readback_rgba(bobs.port.Handle { raw: world.canvas }, world.doc.canvas_w, world.doc.canvas_h)?
+    if world.doc.preview_scene.is_some() {
+        for byte in bobs.port.Snapshots.readback_rgba(bobs.port.Handle { raw: world.studio }, world.doc.canvas_w, world.doc.canvas_h)? {
+            pixels.push(byte)
+        }
+    }
+    pixels
+}
+
+priv fn CacheWorld.freshly_painted(world: CacheWorld) -> Vec<u8> needs { bobs.port.Gfx, bobs.port.Sources, bobs.port.Snapshots } fails { bobs.port.HostError } {
+    let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity {})
+    defer renderer.release_filter_textures()
+    world.pictures_shown(mut renderer)?
+}
+
+priv fn random_value(mut rng: std.rand.Rng, spec: bobs.fx.ParamSpec) -> str {
+    if spec.kind == bobs.fx.ParamType.Color {
+        return "${rng.below(4_294_967_296u64)}"
+    }
+    let reach = std.num.min(spec.max - spec.min, 120.0f32)
+    let low = std.num.max(spec.min, 0.0f32 - 60.0f32)
+    let value = low + reach * rng.below(101u64).to_f32() / 100.0f32
+    if spec.step == 1.0f32 { "${std.f32.floor(value)}" } else { "$value" }
+}
+
+priv fn CacheWorld.apply(mut world: CacheWorld, move command: bobs.doc.Cmd) -> bool {
+    let applied: Option<u64> = try {
+        let _ = world.doc.apply(move command)?
+        1u64
+    }
+    applied.is_some()
+}
+
+priv fn CacheWorld.mask_filter(world: CacheWorld) -> Option<bobs.base.FilterId> {
+    for filter in world.doc.filters {
+        if filter.enabled && filter_kind(filter.effect) == Option<bobs.fx.EffectKind>.Some(bobs.fx.EffectKind.ImageMaskBlend) {
+            return .Some(filter.id)
+        }
+    }
+    .None
+}
+
+priv fn CacheWorld.edit(mut world: CacheWorld, mut rng: std.rand.Rng, kind: u64) -> bool needs { bobs.host.Sys, bobs.port.Gfx } fails { bobs.port.HostError } {
+    let feed = rng.below(FEEDS)
+    let item = world.doc.items[rng.below(world.doc.items.len())].id
+    let source = if rng.below(5u64) == 0u64 { world.solid } else { world.feeds[feed].source }
+    if kind < 4u64 && world.doc.filters.is_empty() {
+        return false
+    }
+    let filter_at = if world.doc.filters.is_empty() { 0u64 } else { rng.below(world.doc.filters.len()) }
+    match kind {
+        0u64 | 1u64 => {
+            let filter = world.doc.filters[filter_at].id
+            let .Some(effect) = filter_kind(world.doc.filters[filter_at].effect) else {
+                return false
+            }
+            let specs = effect.parameters()
+            let at = rng.below(specs.len())
+            if specs[at].source == bobs.fx.ParamSource.Host && effect != bobs.fx.EffectKind.Scroll {
+                return false
+            }
+            world.apply(bobs.doc.Cmd.SetFilterParam { filter, name: specs[at].name.clone(), value: random_value(mut rng, specs[at]) })
+        }
+        2u64 => world.apply(bobs.doc.Cmd.SetFilterEnabled { filter: world.doc.filters[filter_at].id, enabled: !world.doc.filters[filter_at].enabled })
+        3u64 => world.doc.filters.len() > 5u64 && world.apply(bobs.doc.Cmd.RemoveFilter { filter: world.doc.filters[filter_at].id })
+        4u64 => world.doc.filters.len() < 16u64 && world.apply(bobs.doc.Cmd.AddFilter { source, effect: bobs.fx.EffectKind.all()[rng.below(12u64)].id() })
+        5u64 => {
+            for at in filter_at + 1u64..world.doc.filters.len() {
+                if world.doc.filters[at].source == world.doc.filters[filter_at].source {
+                    let moved = world.doc.filters[at].clone()
+                    world.doc.filters[at] = world.doc.filters[filter_at].clone()
+                    world.doc.filters[filter_at] = move moved
+                    world.doc.rev += 1u64
+                    return true
+                }
+            }
+            false
+        }
+        6u64 => {
+            if world.feeds[feed].picture == REUSED_SURFACE {
+                return false
+            }
+            world.feeds[feed].picture = world.feeds[feed].picture / 3u64 * 3u64 + (world.feeds[feed].picture + 1u64) % 3u64
+            world.feeds[feed].seq += 1u64
+            true
+        }
+        7u64 => {
+            world.feeds[feed].picture = rng.below(world.pictures.len())
+            world.feeds[feed].seq += 1u64
+            true
+        }
+        8u64 => {
+            world.feeds[feed].flags ^= bobs.hostabi.FRAME_PREMULTIPLIED
+            true
+        }
+        9u64 => {
+            if world.feeds[feed].picture == REUSED_SURFACE {
+                return false
+            }
+            world.feeds[feed].color = rng.below(4u64).to_u32()
+            world.feeds[feed].picture = world.feeds[feed].picture / 3u64 * 3u64 + rng.below(3u64)
+            world.feeds[feed].seq += 1u64
+            true
+        }
+        10u64 => {
+            world.feeds[feed].running = !world.feeds[feed].running
+            if world.feeds[feed].running {
+                world.next_handle += 1u64
+                world.feeds[feed].handle = world.next_handle
+                world.feeds[feed].seq = 1u64
+                world.feeds[feed].picture = rng.below(world.pictures.len())
+                world.doc.rev += 1u64
+            }
+            true
+        }
+        11u64 => {
+            let left = rng.below(4u64).to_f32() * 0.1f32
+            let top = rng.below(3u64).to_f32() * 0.15f32
+            world.apply(bobs.doc.Cmd.SetItemCrop { item, crop: bobs.doc.Crop { left, top, right: top, bottom: left } })
+        }
+        12u64 => world.apply(bobs.doc.Cmd.SetItemScale { item, scale: if rng.below(2u64) == 0u64 { bobs.base.ScaleFilter.Point } else { bobs.base.ScaleFilter.Bilinear } })
+        13u64 => {
+            let scale = 0.4f32 + rng.below(12u64).to_f32() * 0.1f32
+            world.apply(bobs.doc.Cmd.SetItemXform { item, xform: bobs.base.Affine { a: scale, b: 0.0f32, c: 0.0f32, d: scale, tx: rng.below(90u64).to_f32(), ty: rng.below(50u64).to_f32() } })
+        }
+        14u64 => {
+            let .Some(filter) = world.mask_filter() else {
+                return world.apply(bobs.doc.Cmd.AddFilter { source, effect: bobs.fx.EffectKind.ImageMaskBlend.id() })
+            }
+            world.aux.retain { choice => choice.filter != filter }
+            world.aux.push(AuxChoice { filter, texture: world.pictures[rng.below(world.pictures.len())].handle })
+            world.doc.rev += 1u64
+            true
+        }
+        15u64 => {
+            let wide = rng.below(2u64) == 0u64
+            release_if_nonzero(world.canvas)
+            release_if_nonzero(world.studio)
+            world.doc.canvas_w = if wide { 160u32 } else { 120u32 }
+            world.doc.canvas_h = if wide { 90u32 } else { 100u32 }
+            world.canvas = create_canvas(world.doc.canvas_w, world.doc.canvas_h)?
+            world.studio = create_canvas(world.doc.canvas_w, world.doc.canvas_h)?
+            world.doc.rev += 1u64
+            true
+        }
+        16u64 => world.apply(bobs.doc.Cmd.SetPreview { scene: if world.doc.preview_scene.is_some() { .None } else { .Some(world.other) } })
+        17u64 => world.apply(bobs.doc.Cmd.SetSourceKind { source: world.solid, kind: bobs.doc.SourceKind.Color { rgba: rng.below(4_294_967_296u64).to_u32() } })
+        18u64 => world.apply(bobs.doc.Cmd.SetProgram { scene: if world.doc.program_scene == world.main { world.other } else { world.main }, kind: .Cut, dur_ns: 0u64 })
+        19u64 => {
+            world.feeds[feed].animated = !world.feeds[feed].animated
+            world.doc.rev += 1u64
+            true
+        }
+        20u64 => {
+            world.cache.release_all()
+            world.cache = FxCache.new(host_os())
+            world.doc.rev += 1u64
+            true
+        }
+        21u64 => {
+            fill_surface(world.pictures[REUSED_SURFACE].handle, [rng.below(256u64).to_f32() / 255.0f32, rng.below(256u64).to_f32() / 255.0f32, 0.5f32, 1.0f32])?
+            world.feeds[feed].picture = REUSED_SURFACE
+            for at in 0u64..FEEDS {
+                world.feeds[at].seq += if world.feeds[at].picture == REUSED_SURFACE { 1u64 } else { 0u64 }
+            }
+            true
+        }
+        _ => world.apply(bobs.doc.Cmd.SetItemVisible { item, visible: rng.below(4u64) != 0u64 })
+    }
+}
+
+priv fn random_edits_match(seed: u64) -> [u64; 23] needs { bobs.host.Sys, bobs.port.Gfx, bobs.port.Sources, bobs.port.Snapshots } fails { bobs.port.HostError, bobs.doc.Rejected } {
+    let rng = std.rand.seeded(seed)
+    let world = cache_world()?
+    defer world.release()
+    let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity {})
+    defer renderer.release_filter_textures()
+    let visible: [u64; 23] = [0u64; 23]
+    world.refresh()
+    let before = world.pictures_shown(mut renderer)?
+    for step in 0u64..RANDOM_STEPS {
+        let kind = rng.below(EDIT_KINDS)
+        if !world.edit(mut rng, kind)? {
+            continue
+        }
+        world.refresh()
+        for rest in 0u64..=rng.below(3u64) {
+            world.now_ns += 16_666_667u64
+            world.snap.rev = step * 4u64 + rest + 1u64
+            let held = world.pictures_shown(mut renderer)?
+            assert same_bytes(held.view_of(), world.freshly_painted()?.view_of())
+            if rest == 0u64 && !same_bytes(held.view_of(), before.view_of()) {
+                visible[kind] += 1u64
+            }
+            before = move held
+        }
+    }
+    visible
+}
+
+test "random edits show the picture a new renderer paints after every step" {
+    provide { bobs.host.Sys } {
+        assert bobs.host.Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        defer bobs.host.Sys.shutdown()
+        provide { bobs.host.Live } {
+            let visible: [u64; 23] = [0u64; 23]
+            for seed in 1u64..=6u64 {
+                let seen = random_edits_match(seed)?
+                for kind in 0u64..EDIT_KINDS {
+                    visible[kind] += seen[kind]
+                }
+            }
+            for kind in 0u64..EDIT_KINDS {
+                assert visible[kind] > 0u64 || kind == PREMULTIPLIED_EDIT || kind == ANIMATED_EDIT || kind == EFFECT_RELOAD_EDIT
+            }
+        }
+    }
+}
+
+priv fn CacheWorld.only_filters(mut world: CacheWorld, source: bobs.base.SourceId, effects: [bobs.fx.EffectKind]) fails { bobs.doc.Rejected } {
+    world.doc.filters.clear()
+    for effect in effects {
+        let _ = world.doc.apply(bobs.doc.Cmd.AddFilter { source, effect: effect.id() })?
+    }
+}
+
+priv fn CacheWorld.next_frame(mut world: CacheWorld, mut renderer: bobs.engine.Renderer) -> Vec<u8> needs { bobs.host.Sys, bobs.port.Gfx, bobs.port.Sources, bobs.port.Snapshots } fails { bobs.port.HostError } {
+    world.refresh()
+    world.now_ns += 16_666_667u64
+    world.snap.rev = world.now_ns
+    let held = world.pictures_shown(mut renderer)?
+    assert same_bytes(held.view_of(), world.freshly_painted()?.view_of())
+    held
+}
+
+priv fn revealing_values(kind: bobs.fx.EffectKind) -> Vec<(str, str)> {
+    match kind {
+        .Scroll => [("speed_x", "7"), ("speed_y", "5"), ("elapsed_s", "1")]
+        .ScalingAspect => [("mode", "3"), ("scale_x", "0.4"), ("scale_y", "0.4")]
+        _ => []
+    }
+}
+
+priv fn is_measured_by_planner(name: str) -> bool {
+    name.starts_with("source_") || name == "texel_y"
+}
+
+test "every parameter of every filter kind refreshes a resting picture" {
+    provide { bobs.host.Sys } {
+        assert bobs.host.Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        defer bobs.host.Sys.shutdown()
+        provide { bobs.host.Live } {
+            let world = cache_world()?
+            defer world.release()
+            let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity {})
+            defer renderer.release_filter_textures()
+            for feed in [0u64, 1u64] {
+                for kind in bobs.fx.EffectKind.all() {
+                    for spec in kind.parameters() {
+                        world.only_filters(world.feeds[feed].source, [.ColorCorrection, kind, .ColorCorrection])?
+                        let filter = world.doc.filters[1u64].id
+                        for preset in revealing_values(kind) {
+                            assert world.apply(bobs.doc.Cmd.SetFilterParam { filter, name: preset.0.clone(), value: preset.1.clone() })
+                        }
+                        let resting: Vec<u8> = []
+                        for _ in 0u64..3u64 {
+                            resting = world.next_frame(mut renderer)?
+                        }
+                        let visible = false
+                        let values: [str; 3] = if spec.kind == bobs.fx.ParamType.Color { ["#8090a0", "#102030", "#f0e0d0"] } else { ["${std.num.max(spec.min, -20.0f32)}", "${std.num.min(spec.max, 20.0f32)}", "${std.num.max(spec.min, -20.0f32) * 0.5f32 + std.num.min(spec.max, 20.0f32) * 0.5f32}"] }
+                        for value in values {
+                            assert world.apply(bobs.doc.Cmd.SetFilterParam { filter, name: spec.name.clone(), value: value.clone() })
+                            visible = visible || !same_bytes(world.next_frame(mut renderer)?.view_of(), resting.view_of())
+                        }
+                        assert visible || kind == bobs.fx.EffectKind.Lut3d || is_measured_by_planner(spec.name)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a last crop filter moves between the held picture and the scene when its item is cropped" {
+    provide { bobs.host.Sys } {
+        assert bobs.host.Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        defer bobs.host.Sys.shutdown()
+        provide { bobs.host.Live } {
+            let world = cache_world()?
+            defer world.release()
+            let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity {})
+            defer renderer.release_filter_textures()
+            world.only_filters(world.feeds[0u64].source, [.ColorCorrection, .ColorCorrection, .CropPad])?
+            assert world.apply(bobs.doc.Cmd.SetFilterParam { filter: world.doc.filters[1u64].id, name: "brightness", value: "0.2" })
+            assert world.apply(bobs.doc.Cmd.SetFilterParam { filter: world.doc.filters[2u64].id, name: "left", value: "40" })
+            let item = world.doc.items[0u64].id
+            for left in [0.0f32, 0.3f32, 0.0f32, 0.1f32] {
+                let resting = world.next_frame(mut renderer)?
+                for _ in 0u64..3u64 {
+                    assert same_bytes(world.next_frame(mut renderer)?.view_of(), resting.view_of())
+                }
+                assert world.apply(bobs.doc.Cmd.SetItemCrop { item, crop: bobs.doc.Crop { left, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 } })
+                assert left == 0.0f32 || !same_bytes(world.next_frame(mut renderer)?.view_of(), resting.view_of())
+            }
+        }
+    }
+}
+
+test "a changed mask picture refreshes a resting picture" {
+    provide { bobs.host.Sys } {
+        assert bobs.host.Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        defer bobs.host.Sys.shutdown()
+        provide { bobs.host.Live } {
+            let world = cache_world()?
+            defer world.release()
+            let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity {})
+            defer renderer.release_filter_textures()
+            world.only_filters(world.feeds[0u64].source, [.ImageMaskBlend, .ColorCorrection])?
+            let filter = world.doc.filters[0u64].id
+            let shown: Vec<Vec<u8>> = []
+            for picture in 0u64..3u64 {
+                world.aux = [AuxChoice { filter, texture: world.pictures[picture].handle }]
+                world.doc.rev += 1u64
+                shown.push(world.next_frame(mut renderer)?)
+                for _ in 0u64..3u64 {
+                    assert same_bytes(world.next_frame(mut renderer)?.view_of(), shown[picture].view_of())
+                }
+            }
+            assert !same_bytes(shown[0u64].view_of(), shown[1u64].view_of()) && !same_bytes(shown[1u64].view_of(), shown[2u64].view_of())
+        }
+    }
+}
