@@ -197,8 +197,16 @@ impl MessageWriter {
         self.send(OPCODE_PONG, payload)
     }
 
+    pub fn disconnector(&self) -> io::Result<Disconnector> {
+        self.stream.try_clone().map(Disconnector)
+    }
+}
+
+pub struct Disconnector(TcpStream);
+
+impl Disconnector {
     pub fn disconnect(&self) {
-        let _already_closed = self.stream.shutdown(Shutdown::Both);
+        let _already_closed = self.0.shutdown(Shutdown::Both);
     }
 }
 

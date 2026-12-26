@@ -1,12 +1,13 @@
+use crate::browser::BrowserHub;
 use crate::view::{State, View, ViewSpec};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub const PAGE_TARGET: &str = "target-2";
@@ -137,21 +138,27 @@ impl Peer {
         );
     }
 
-    pub fn event(&self, method: &str, params: Value) {
-        self.send(&json!({ "method": method, "sessionId": PAGE_SESSION, "params": params }));
+    pub fn event(&self, session: &str, method: &str, params: Value) {
+        self.send(&json!({ "method": method, "sessionId": session, "params": params }));
     }
 
-    pub fn finish_loading(&self, url: &Value) {
+    pub fn finish_loading(&self, command: &Value) {
+        let session = command["sessionId"].as_str().unwrap_or_default();
         self.event(
+            session,
             "Page.frameNavigated",
-            json!({ "frame": { "id": PAGE_TARGET, "url": url } }),
+            json!({ "frame": { "id": target_of(session), "url": command["params"]["url"] } }),
         );
-        self.event("Page.loadEventFired", json!({}));
+        self.event(session, "Page.loadEventFired", json!({}));
     }
 
-    fn hang_up(&self) {
+    pub fn hang_up(&self) {
         let _already_closed = self.stream().shutdown(Shutdown::Both);
     }
+}
+
+fn target_of(session: &str) -> &str {
+    session.strip_prefix("session-").unwrap_or_default()
 }
 
 pub fn is_real_navigation(command: &Value) -> bool {
@@ -161,13 +168,25 @@ pub fn is_real_navigation(command: &Value) -> bool {
             .is_some_and(|url| !url.starts_with("data:"))
 }
 
-fn behave_like_a_browser(peer: &Peer, command: &Value, targets: &mut u32) {
+#[derive(Default)]
+struct Created {
+    targets: u32,
+    contexts: u32,
+}
+
+fn behave_like_a_browser(peer: &Peer, command: &Value, created: &mut Created) {
     let params = &command["params"];
     match command["method"].as_str().unwrap_or_default() {
         "Target.getTargets" => peer.reply(command, json!({ "targetInfos": [] })),
         "Target.createTarget" => {
-            *targets += 1;
-            peer.reply(command, json!({ "targetId": format!("target-{targets}") }));
+            created.targets += 1;
+            let target = format!("target-{}", created.targets);
+            peer.reply(command, json!({ "targetId": target }));
+        }
+        "Target.createBrowserContext" => {
+            created.contexts += 1;
+            let context = format!("context-{}", created.contexts);
+            peer.reply(command, json!({ "browserContextId": context }));
         }
         "Target.attachToTarget" => {
             let target = params["targetId"].as_str().unwrap_or_default();
@@ -179,9 +198,12 @@ fn behave_like_a_browser(peer: &Peer, command: &Value, targets: &mut u32) {
         "Page.navigate" if is_real_navigation(command) => {
             peer.reply(
                 command,
-                json!({ "frameId": PAGE_TARGET, "loaderId": "loader" }),
+                json!({
+                    "frameId": target_of(command["sessionId"].as_str().unwrap_or_default()),
+                    "loaderId": "loader",
+                }),
             );
-            peer.finish_loading(&params["url"]);
+            peer.finish_loading(command);
         }
         "Page.navigate" => {
             peer.reply(command, json!({ "frameId": "calibration" }));
@@ -230,7 +252,10 @@ pub struct FakeBrowser {
     executable: PathBuf,
     log: Arc<Log>,
     peer: Arc<Mutex<Option<Peer>>>,
-    pings: AtomicU64,
+    port: u16,
+    stopping: Arc<AtomicBool>,
+    server: Option<JoinHandle<()>>,
+    pub hub: Arc<BrowserHub>,
 }
 
 impl FakeBrowser {
@@ -251,8 +276,9 @@ impl FakeBrowser {
         let log = Arc::new(Log::default());
         let peer = Arc::new(Mutex::new(None));
         let (server_log, server_peer) = (Arc::clone(&log), Arc::clone(&peer));
-        thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept");
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopping);
+        let mut serve = move |stream: TcpStream| {
             stream
                 .set_write_timeout(Some(WAIT_LIMIT))
                 .expect("write timeout");
@@ -267,7 +293,7 @@ impl FakeBrowser {
             }
             writer.write(b"HTTP/1.1 101 Switching Protocols\r\n\r\n");
             *server_peer.lock().unwrap_or_else(PoisonError::into_inner) = Some(writer.clone());
-            let mut targets = 0;
+            let mut created = Created::default();
             while let Ok((opcode, payload)) = read_client_frame(&mut source) {
                 let received = match opcode {
                     OPCODE_TEXT => Received::Command(
@@ -278,7 +304,7 @@ impl FakeBrowser {
                 };
                 if !behave(&writer, &received) {
                     if let Received::Command(command) = &received {
-                        behave_like_a_browser(&writer, command, &mut targets);
+                        behave_like_a_browser(&writer, command, &mut created);
                     }
                 }
                 server_log
@@ -288,24 +314,39 @@ impl FakeBrowser {
                     .push(received);
                 server_log.grew.notify_all();
             }
+        };
+        let server = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                serve(stream.expect("accept"));
+            }
         });
         Self {
             executable,
             log,
             peer,
-            pings: AtomicU64::new(0),
+            port,
+            stopping,
+            server: Some(server),
+            hub: Arc::default(),
         }
     }
 
     pub fn open_view(&self) -> View {
-        View::open(ViewSpec {
+        self.open_paced_view(60)
+    }
+
+    pub fn open_paced_view(&self, frames_per_second: u32) -> View {
+        let spec = ViewSpec {
             executable: self.executable.clone(),
             width: SIDE,
             height: SIDE,
-            frames_per_second: 60,
+            frames_per_second,
             url: "http://fake.invalid/".to_owned(),
-        })
-        .expect("view")
+        };
+        View::open(spec, &self.hub).expect("view")
     }
 
     pub fn peer(&self) -> Peer {
@@ -357,9 +398,19 @@ impl FakeBrowser {
     }
 
     pub fn sync(&self) {
-        let marker = format!("sync-{}", self.pings.fetch_add(1, Ordering::Relaxed));
-        self.peer().ping(marker.as_bytes());
-        self.wait_for_pong(marker.as_bytes());
+        self.sync_page(PAGE_SESSION);
+    }
+
+    pub fn sync_page(&self, session: &str) {
+        let answers = |received: &Received| {
+            received
+                .command("Page.handleJavaScriptDialog")
+                .is_some_and(|command| command["sessionId"] == session)
+        };
+        let answered = self.count(answers);
+        self.peer()
+            .event(session, "Page.javascriptDialogOpening", json!({}));
+        self.wait_for("an answer from the view", answered + 1, answers);
     }
 }
 
@@ -372,6 +423,12 @@ impl Drop for FakeBrowser {
             .take()
         {
             peer.hang_up();
+        }
+        self.hub.shutdown();
+        self.stopping.store(true, Ordering::Release);
+        let _wake = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(server) = self.server.take() {
+            let _test_already_failed = server.join();
         }
         let _already_removed = std::fs::remove_file(&self.executable);
     }

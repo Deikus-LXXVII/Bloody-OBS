@@ -6,7 +6,7 @@ use crate::backend::SurfaceRing;
 use crate::servo_live::shared_context::CompletionStatus;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::Interface;
+use windows::core::{IUnknown, Interface};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_TEXTURE2D_DESC,
 };
@@ -137,6 +137,29 @@ fn keyed_texture(gpu: &Gpu) -> GlTexture {
         );
     }));
     source
+}
+
+fn reference_count(texture: &IUnknown) -> u32 {
+    unsafe {
+        (Interface::vtable(texture).AddRef)(texture.as_raw());
+        (Interface::vtable(texture).Release)(texture.as_raw())
+    }
+}
+
+#[test]
+fn a_surface_dropped_during_its_upload_keeps_its_texture() {
+    for busy in [true, false] {
+        let surface = SharedSurface::create(WIDTH, HEIGHT).expect("surface");
+        assert!(record_without_submitting(&surface));
+        if !busy {
+            submit();
+            await_idle(&surface);
+        }
+        let texture: IUnknown = surface.texture.cast().expect("texture identity");
+        let held = reference_count(&texture);
+        drop(surface);
+        assert_eq!(reference_count(&texture) == held, busy);
+    }
 }
 
 #[test]

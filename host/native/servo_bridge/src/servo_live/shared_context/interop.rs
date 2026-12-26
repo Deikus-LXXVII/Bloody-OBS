@@ -101,22 +101,30 @@ impl Presenter {
         surface.upload_status()
     }
 
-    pub fn settle(
+    pub fn await_completion(
         _gl: &GlContext,
-        _completion: Completion,
+        _completion: &Completion,
         surface: &SharedSurface,
         deadline: Instant,
-    ) {
-        while surface.upload_status() == CompletionStatus::Pending && Instant::now() < deadline {
+    ) -> CompletionStatus {
+        loop {
+            let status = surface.upload_status();
+            if status != CompletionStatus::Pending || Instant::now() >= deadline {
+                return status;
+            }
             std::thread::sleep(COMPLETION_POLL_INTERVAL);
         }
     }
+
+    pub fn dispose(_gl: &GlContext, _completion: Completion) {}
+
+    pub fn discard_target(&mut self, _gl: &GlContext, _surface: &SharedSurface) {}
 
     pub fn read_rgba(&self, _gl: &GlContext, surface: &SharedSurface) -> Option<Vec<u8>> {
         surface.read_rgba()
     }
 
-    pub fn release(&mut self, gl: &GlContext) {
+    pub fn release(&mut self, gl: &GlContext, _withheld: &[u64]) {
         self.gl_texture = None;
         if gl.bound_framebuffer().is_none() || gl.make_current().is_err() {
             return;
