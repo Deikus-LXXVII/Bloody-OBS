@@ -1,0 +1,416 @@
+namespace bobs.mix;
+
+priv const DIFFERENTIAL_TOLERANCE: f32 = 0.00001
+
+priv fn pseudo_random(seed: u64) -> f32 {
+    let mixed = (seed * 2_654_435_761u64 + 12_345u64) % 65_521u64
+    (mixed.to_f32() / 32_760.0) - 1.0
+}
+
+priv fn source_sample(frame: u64, channel: u64) -> f32 {
+    if frame % 97u64 == 0u64 {
+        return 0.0f32 * -1.0f32
+    }
+    pseudo_random(frame * CHANNEL_COUNT + channel)
+}
+
+priv fn source_block(first_frame: u64, frames: u64) -> Vec<f32> {
+    let pcm: Vec<f32> = Vec.with_capacity(frames * CHANNEL_COUNT)
+    for frame in 0u64..frames {
+        for channel in 0u64..CHANNEL_COUNT {
+            pcm.push(source_sample(first_frame + frame, channel))
+        }
+    }
+    pcm
+}
+
+priv fn empty_jitter(start_frame: u64) -> JitterBuffer {
+    JitterBuffer { ring: zeroed_samples(RING_CAPACITY_FRAMES * CHANNEL_COUNT), target_frames: 960u64, read_frame: start_frame, written_frames: start_frame }
+}
+
+priv fn differing_bits(left: [f32], right: [f32]) -> u64 {
+    let count = 0u64
+    for index in 0u64..left.len() {
+        if std.f32.to_bits(left[index]) != std.f32.to_bits(right[index]) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+test "unity ratio copy matches hermite interpolation bit for bit across starts and depths" {
+    for start in [0u64, 1u64, RING_CAPACITY_FRAMES - 481u64, RING_CAPACITY_FRAMES - 480u64, RING_CAPACITY_FRAMES - 100u64, RING_CAPACITY_FRAMES - 1u64] {
+        for depth in [1u64, 100u64, 479u64, 480u64, 481u64, 1_500u64] {
+            let jitter = empty_jitter(start)
+            push_frames(mut jitter, source_block(start, depth).view_of())
+            let interpolated: Vec<f32> = Vec.filled(QUANTUM_SAMPLES, 0.0f32)
+            let copied: Vec<f32> = Vec.filled(QUANTUM_SAMPLES, 0.0f32)
+            let starved = interpolate_quantum(mut jitter, 1.0f64, depth, mut interpolated.items.slice_mut(0u64, QUANTUM_SAMPLES))
+            copy_from_ring(jitter.ring.view_of(), start % RING_CAPACITY_FRAMES, mut copied.items.slice_mut(0u64, QUANTUM_SAMPLES), std.num.min(depth, QUANTUM_FRAMES))
+            assert starved == (depth < QUANTUM_FRAMES)
+            assert differing_bits(interpolated.view_of(), copied.view_of()) == 0u64
+        }
+    }
+}
+
+test "a steady unity source stays bit exact through three ring wraps without allocating" {
+    let jitter = empty_jitter(0u64)
+    let block: Vec<f32> = Vec.filled(QUANTUM_SAMPLES, 0.0f32)
+    let policy = JitterPolicy {}
+    let pushed = 0u64
+    for _ in 0u64..2u64 {
+        push_frames(mut jitter, source_block(pushed, QUANTUM_FRAMES).view_of())
+        pushed += QUANTUM_FRAMES
+    }
+    pull_quantum(mut jitter, policy, mut block.items.slice_mut(0u64, QUANTUM_SAMPLES))
+    let mismatched = 0u64
+    let allocations = 0u64
+    for _ in 0u64..320u64 {
+        let pcm = source_block(pushed, QUANTUM_FRAMES)
+        push_frames(mut jitter, pcm.view_of())
+        pushed += QUANTUM_FRAMES
+        let first = jitter.read_frame
+        let before = std.perf.heap_allocs()
+        pull_quantum(mut jitter, policy, mut block.items.slice_mut(0u64, QUANTUM_SAMPLES))
+        allocations += std.perf.heap_allocs() - before
+        for frame in 0u64..QUANTUM_FRAMES {
+            for channel in 0u64..CHANNEL_COUNT {
+                let expected = source_sample(first + frame, channel) + 0.0f32
+                if std.f32.to_bits(block[frame * CHANNEL_COUNT + channel]) != std.f32.to_bits(expected) {
+                    mismatched += 1u64
+                }
+            }
+        }
+    }
+    assert jitter.written_frames > 3u64 * RING_CAPACITY_FRAMES
+    assert jitter.read_fraction == 0.0f64
+    assert jitter.stats.underruns == 0u64
+    assert mismatched == 0u64
+    assert allocations == 0u64
+}
+
+priv fn reference_delay(mut ring: Vec<f32>, capacity: u64, write_frame: u64, offset_frames: u64, mut block: [f32]) {
+    for frame in 0u64..QUANTUM_FRAMES {
+        let slot = ((write_frame + frame) % capacity) * CHANNEL_COUNT
+        ring[slot] = block[frame * CHANNEL_COUNT]
+        ring[slot + 1u64] = block[frame * CHANNEL_COUNT + 1u64]
+    }
+    for frame in 0u64..QUANTUM_FRAMES {
+        let slot = ((write_frame + frame + capacity - offset_frames) % capacity) * CHANNEL_COUNT
+        block[frame * CHANNEL_COUNT] = ring[slot]
+        block[frame * CHANNEL_COUNT + 1u64] = ring[slot + 1u64]
+    }
+}
+
+test "segmented delay line matches the per sample reference while the offset switches" {
+    for capacity in [480u64, 481u64, 1_201u64, 2_400u64] {
+        let delay = DelayLine { ring: zeroed_samples(capacity * CHANNEL_COUNT), capacity_frames: capacity }
+        let reference = zeroed_samples(capacity * CHANNEL_COUNT)
+        let write_frame = 0u64
+        let mismatched = 0u64
+        for quantum in 0u64..60u64 {
+            let span = capacity - QUANTUM_FRAMES
+            let offset = if quantum % 3u64 == 0u64 { 0u64 } else { (quantum * 131u64) % (span + 1u64) }
+            let actual = source_block(quantum * QUANTUM_FRAMES, QUANTUM_FRAMES)
+            let expected = source_block(quantum * QUANTUM_FRAMES, QUANTUM_FRAMES)
+            delay_block(mut delay, offset, mut actual.items.slice_mut(0u64, QUANTUM_SAMPLES))
+            reference_delay(mut reference, capacity, write_frame, offset, mut expected.items.slice_mut(0u64, QUANTUM_SAMPLES))
+            write_frame = (write_frame + QUANTUM_FRAMES) % capacity
+            mismatched += differing_bits(actual.view_of(), expected.view_of())
+        }
+        assert mismatched == 0u64
+        assert differing_bits(delay.ring.view_of(), reference.view_of()) == 0u64
+    }
+}
+
+test "constant and ramped faders match the per sample ramp" {
+    let mixer = Mixer.new(1u64, 0u64, JitterPolicy {})?
+    for from_db in [0.0f32, -6.0f32, 3.0f32, -200.0f32] {
+        for to_db in [0.0f32, -6.0f32, 3.0f32, -200.0f32] {
+            let controls = StripControls { gain_db: to_db }
+            let from = db_to_linear(from_db)
+            let to = db_to_linear(to_db)
+            mixer.strips[0u64].applied_left = from
+            mixer.strips[0u64].applied_right = from
+            let actual = source_block(7u64, QUANTUM_FRAMES)
+            let expected = source_block(7u64, QUANTUM_FRAMES)
+            apply_fader(mut mixer.strips[0u64], controls, mut actual.items.slice_mut(0u64, QUANTUM_SAMPLES))
+            for frame in 0u64..QUANTUM_FRAMES {
+                expected[frame * CHANNEL_COUNT] *= ramped_gain(from, to, frame)
+                expected[frame * CHANNEL_COUNT + 1u64] *= ramped_gain(from, to, frame)
+            }
+            assert differing_bits(actual.view_of(), expected.view_of()) == 0u64
+            assert mixer.strips[0u64].applied_left == to
+        }
+    }
+}
+
+test "loudness meters cost no memory until metering is enabled" {
+    let before_mixer = std.perf.heap_bytes()
+    let mixer = Mixer.new(1u64, 0u64, JitterPolicy {})?
+    assert std.perf.heap_bytes() - before_mixer < 600_000u64
+    assert mixer.strips[0u64].loudness.is_none()
+    for track in 0u64..TRACK_COUNT {
+        assert mixer.track_taps[track].is_none()
+    }
+
+    let meters = MeterBank.new(1u64)
+    let pcm = source_block(0u64, QUANTUM_FRAMES)
+    for _ in 0u64..20u64 {
+        mixer.push(0u64, pcm.view_of())?
+        mixer.mix_quantum(meters)
+    }
+    let before_idle = std.perf.heap_bytes()
+    for _ in 0u64..100u64 {
+        mixer.push(0u64, pcm.view_of())?
+        mixer.mix_quantum(meters)
+    }
+    assert std.perf.heap_bytes() - before_idle == 0u64
+
+    let before_enable = std.perf.heap_bytes()
+    mixer.set_strip_loudness(0u64, true)?
+    assert std.perf.heap_bytes() - before_enable >= 160_000u64
+    let before_repeat = std.perf.heap_allocs()
+    mixer.set_strip_loudness(0u64, true)?
+    mixer.mix_quantum(meters)
+    assert std.perf.heap_allocs() - before_repeat == 0u64
+    mixer.set_strip_loudness(0u64, false)?
+    assert mixer.strips[0u64].loudness.is_none()
+}
+
+priv fn naive_oversampled_peak(line: [f32], newest: u64) -> f32 {
+    let peak = 0.0f32
+    for phase in 0u64..TRUE_PEAK_PHASES {
+        let value = 0.0f32
+        for tap in 0u64..TRUE_PEAK_TAPS {
+            let sample = if newest >= tap { line[newest - tap] } else { 0.0f32 }
+            value += TRUE_PEAK_FILTER[phase * TRUE_PEAK_TAPS + tap] * sample
+        }
+        peak = std.f32.max(peak, std.f32.abs(value))
+    }
+    peak
+}
+
+priv fn true_peak_probe(kind: u64, index: u64) -> f32 {
+    let position = index.to_f32()
+    match kind {
+        0u64 => std.f32.sin(position * std.f32.HALF_PI + std.f32.PI / 4.0)
+        1u64 => 0.5 * std.f32.sin(position * 0.1309)
+        2u64 => if index % 701u64 == 350u64 { 0.9 } else { 0.0 }
+        3u64 => if index % 2u64 == 0u64 { 1.0 } else { -1.0 }
+        4u64 => if index < 600u64 { pseudo_random(index) } else { 0.01 * pseudo_random(index) }
+        5u64 => (position / 4_000.0) * pseudo_random(index)
+        _ => {
+            let phase = (index / 480u64) % TRUE_PEAK_PHASES
+            let tap = TRUE_PEAK_TAPS - 1u64 - index % TRUE_PEAK_TAPS
+            let amplitude = 0.3 + position / 10_000.0
+            if TRUE_PEAK_FILTER[phase * TRUE_PEAK_TAPS + tap] < 0.0 { -amplitude } else { amplitude }
+        }
+    }
+}
+
+test "contiguous true peak matches the naive filter on every quantum" {
+    for kind in 0u64..7u64 {
+        let meter = LoudnessMeter.new(SpeakerLayout.Stereo)
+        let left: Vec<f32> = Vec.with_capacity(4_800u64)
+        let right: Vec<f32> = Vec.with_capacity(4_800u64)
+        let expected = 0.0f32
+        let block: Vec<f32> = Vec.filled(QUANTUM_SAMPLES, 0.0f32)
+        for quantum in 0u64..10u64 {
+            for frame in 0u64..QUANTUM_FRAMES {
+                let index = quantum * QUANTUM_FRAMES + frame
+                block[frame * CHANNEL_COUNT] = true_peak_probe(kind, index)
+                block[frame * CHANNEL_COUNT + 1u64] = 0.8 * true_peak_probe(kind, index + 3u64)
+                left.push(block[frame * CHANNEL_COUNT])
+                right.push(block[frame * CHANNEL_COUNT + 1u64])
+                expected = std.f32.max(expected, std.f32.max(std.f32.abs(left[index]), naive_oversampled_peak(left.view_of(), index)))
+                expected = std.f32.max(expected, std.f32.max(std.f32.abs(right[index]), naive_oversampled_peak(right.view_of(), index)))
+            }
+            meter.process(block.view_of())
+            assert std.f32.to_bits(meter.true_peak) == std.f32.to_bits(expected)
+        }
+        assert meter.reading().true_peak_dbtp == linear_to_db(expected)
+    }
+}
+
+test "true peak phase norms equal the summed filter magnitudes" {
+    for phase in 0u64..TRUE_PEAK_PHASES {
+        let norm = 0.0f32
+        for tap in 0u64..TRUE_PEAK_TAPS {
+            norm += std.f32.abs(TRUE_PEAK_FILTER[phase * TRUE_PEAK_TAPS + tap])
+        }
+        assert norm == TRUE_PEAK_PHASE_NORMS[phase]
+    }
+}
+
+priv fn full_scan_integrated(meter: LoudnessMeter) -> f32 {
+    let count = 0u64
+    let energy = 0.0f64
+    for bin in 0u64..HISTOGRAM_BINS {
+        count += meter.gated_counts[bin]
+        energy += meter.gated_energy[bin]
+    }
+    if count == 0u64 {
+        return SILENCE_DB
+    }
+    let threshold = LOUDNESS_OFFSET + 10.0f64 * std.f64.log10(energy / count.to_f64()) - RELATIVE_GATE_LU
+    let gated_count = 0u64
+    let gated = 0.0f64
+    for bin in threshold_bin(threshold)..HISTOGRAM_BINS {
+        gated_count += meter.gated_counts[bin]
+        gated += meter.gated_energy[bin]
+    }
+    loudness_of_energy(if gated_count == 0u64 { 0.0f64 } else { gated / gated_count.to_f64() })
+}
+
+test "running gate totals match a full histogram scan while the level wanders" {
+    let meter = LoudnessMeter.new(SpeakerLayout.Mono)
+    let block: Vec<f32> = Vec.filled(BLOCK_FRAMES, 0.0f32)
+    for step in 0u64..120u64 {
+        let amplitude = db_to_linear(-60.0 + ((step * 37u64) % 66u64).to_f32())
+        for frame in 0u64..BLOCK_FRAMES {
+            block[frame] = amplitude * std.f32.sin((frame % 48u64).to_f32() / 48.0 * std.f32.TAU)
+        }
+        meter.process(block.view_of())
+        assert std.f32.abs(meter.reading().integrated_lufs - full_scan_integrated(meter)) <= 0.0001
+    }
+    assert meter.reading().integrated_lufs > SILENCE_DB
+    meter.reset()
+    assert meter.gated_total_count == 0u64 && meter.gated_bin_end == 0u64
+}
+
+priv fn dynamics_block(quantum: u64) -> Vec<f32> {
+    let segment = quantum / 4u64
+    let amplitude: f32 = match segment % 6u64 {
+        0u64 => 0.9
+        1u64 => 0.0
+        2u64 => 0.002
+        3u64 => 0.15
+        4u64 => 0.0000004
+        _ => 1.0
+    }
+    let block: Vec<f32> = Vec.with_capacity(QUANTUM_SAMPLES)
+    for index in 0u64..QUANTUM_SAMPLES {
+        block.push(amplitude * pseudo_random(quantum * QUANTUM_SAMPLES + index))
+    }
+    block
+}
+
+priv fn largest_difference(left: [f32], right: [f32]) -> f32 {
+    let largest = 0.0f32
+    for index in 0u64..left.len() {
+        let scale = std.f32.max(1.0, std.f32.abs(right[index]))
+        largest = std.f32.max(largest, std.f32.abs(left[index] - right[index]) / scale)
+    }
+    largest
+}
+
+priv fn reference_compressor(params: CompressorParams, mut envelope: f32, mut block: [f32]) {
+    let attack = time_coefficient(params.attack_ms)
+    let release = time_coefficient(params.release_ms)
+    let slope = 1.0 - 1.0 / std.f32.max(params.ratio, 1.0)
+    for frame in 0u64..QUANTUM_FRAMES {
+        let level = frame_peak(block, frame)
+        let coefficient = if level > envelope { attack } else { release }
+        envelope = level + coefficient * (envelope - level)
+        let over_db = linear_to_db(envelope) - params.threshold_db
+        let gain = if over_db > 0.0 { db_to_linear(-slope * over_db) } else { 1.0 }
+        scale_frame(mut block, frame, gain * db_to_linear(params.makeup_db))
+    }
+}
+
+test "compressor with the threshold bypass tracks the reference curve" {
+    for threshold_db in [-200.0f32, -120.0f32, -60.0f32, -18.0f32, 0.0f32] {
+        for ratio in [1.0f32, 4.0f32, 1_000.0f32] {
+            let params = CompressorParams { threshold_db, ratio, makeup_db: 6.0 }
+            let state = FilterState {}
+            let envelope = 0.0f32
+            for quantum in 0u64..48u64 {
+                let actual = dynamics_block(quantum)
+                let expected = dynamics_block(quantum)
+                run_compressor(params, mut state, mut actual.items.slice_mut(0u64, QUANTUM_SAMPLES), expected.view_of())
+                reference_compressor(params, mut envelope, mut expected.items.slice_mut(0u64, QUANTUM_SAMPLES))
+                assert largest_difference(actual.view_of(), expected.view_of()) <= DIFFERENTIAL_TOLERANCE
+            }
+        }
+    }
+}
+
+priv fn reference_follower(follower: LevelFollower, mut state: FilterState, mut block: [f32]) {
+    let window = time_coefficient(DETECTOR_WINDOW_MS)
+    for frame in 0u64..QUANTUM_FRAMES {
+        let level = finite_signal(frame_peak(block, frame))
+        let level_db = match follower.detector {
+            .Peak => {
+                state.envelope = std.f32.max(level, state.envelope * window)
+                if state.envelope * state.envelope < SILENT_POWER {
+                    state.envelope = 0.0
+                }
+                linear_to_db(state.envelope)
+            }
+            .Rms => {
+                let power = level * level
+                state.mean_square = power + window * (state.mean_square - power)
+                if state.mean_square < SILENT_POWER {
+                    state.mean_square = 0.0
+                }
+                linear_to_db(std.f32.sqrt(state.mean_square))
+            }
+        }
+        let target = follower_gain_db(follower, level_db)
+        let signal_grew = match follower.response {
+            .Expand => target > state.gain_db
+            .Lift => target < state.gain_db
+        }
+        let coefficient = if signal_grew { follower.attack } else { follower.release }
+        state.gain_db = target + coefficient * (state.gain_db - target)
+        scale_frame(mut block, frame, db_to_linear(state.gain_db + follower.output_gain_db))
+    }
+}
+
+priv fn follower_difference(follower: LevelFollower) -> f32 {
+    let actual_state = FilterState {}
+    let expected_state = FilterState {}
+    let largest = 0.0f32
+    for quantum in 0u64..48u64 {
+        let actual = dynamics_block(quantum)
+        let expected = dynamics_block(quantum)
+        run_follower(follower, mut actual_state, mut actual.items.slice_mut(0u64, QUANTUM_SAMPLES))
+        reference_follower(follower, mut expected_state, mut expected.items.slice_mut(0u64, QUANTUM_SAMPLES))
+        largest = std.f32.max(largest, largest_difference(actual.view_of(), expected.view_of()))
+    }
+    largest
+}
+
+test "expander and upward compressor in the power domain track the reference curves" {
+    for detector in [LevelDetector.Rms, LevelDetector.Peak] {
+        for threshold_db in [-120.0f32, -40.0f32, -12.0f32, 0.0f32] {
+            let params = ExpanderParams { threshold_db, ratio: 4.0, output_gain_db: 6.0, detector }
+            assert follower_difference(expander_follower(params)) <= DIFFERENTIAL_TOLERANCE
+        }
+    }
+    for threshold_db in [-60.0f32, -30.0f32, -10.0f32, 0.0f32] {
+        let params = UpwardCompressorParams { threshold_db, ratio: 8.0, output_gain_db: -3.0 }
+        assert follower_difference(upward_follower(params)) <= DIFFERENTIAL_TOLERANCE
+    }
+}
+
+test "cached surround routes mix every layout pair like a freshly built matrix" {
+    for target_layout in SPEAKER_LAYOUTS {
+        let bus = SurroundBus.new(target_layout)
+        let target_count = target_layout.channel_count()
+        for source_layout in SPEAKER_LAYOUTS {
+            let source: Vec<f32> = Vec.with_capacity(QUANTUM_FRAMES * source_layout.channel_count())
+            for index in 0u64..QUANTUM_FRAMES * source_layout.channel_count() {
+                source.push(pseudo_random(index))
+            }
+            let expected: Vec<f32> = Vec.filled(QUANTUM_FRAMES * target_count, 0.0f32)
+            remix_channels(source_layout, source.view_of(), target_layout, mut expected.items.slice_mut(0u64, expected.len()), QUANTUM_FRAMES)?
+            bus.clear()
+            let before = std.perf.heap_allocs()
+            bus.mix_in(source_layout, source.view_of(), 1.0)?
+            assert std.perf.heap_allocs() - before == 0u64
+            assert differing_bits(bus.output(), expected.view_of()) == 0u64
+        }
+    }
+}
