@@ -1,13 +1,14 @@
 use crate::abi::{
-    BhSurface, BH_IMAGE_RGBA8, BH_SURFACE_DXGI_NT_HANDLE, SURFACE_FLAG_PREMULTIPLIED_ALPHA,
+    BhSurface, BH_IMAGE_RGBA8, BH_SURFACE_DXGI_NT_HANDLE, SURFACE_FLAG_FLIP_Y,
+    SURFACE_FLAG_PREMULTIPLIED_ALPHA,
 };
+use crate::servo_live::shared_context::CompletionStatus;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::ThreadId;
-use std::time::{Duration, Instant};
 use windows::core::{Interface, BOOL, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, LUID, S_OK};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Query, ID3D11Texture2D,
@@ -18,16 +19,73 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIResource1, DXGI_ADAPTER_FLAG_SOFTWARE,
-    DXGI_SHARED_RESOURCE_READ,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIKeyedMutex, IDXGIResource1,
+    DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_SHARED_RESOURCE_READ,
 };
 
 const BYTES_PER_PIXEL: u32 = 4;
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(1);
+const GL_MUTEX_KEY: u64 = 0;
+const GL_MUTEX_TIMEOUT_MS: u32 = 100;
 
+#[derive(Clone)]
 pub struct Gpu {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+}
+
+impl Gpu {
+    pub fn on_host_adapter(device: ID3D11Device) -> Option<Self> {
+        let adapter = unsafe { device.cast::<IDXGIDevice>().ok()?.GetAdapter() }.ok()?;
+        let gl_adapter = unsafe { adapter.GetDesc() }.ok()?.AdapterLuid;
+        let host_adapter = unsafe { primary_adapter()?.GetDesc1() }.ok()?.AdapterLuid;
+        if !same_adapter(gl_adapter, host_adapter) {
+            return None;
+        }
+        let context = unsafe { device.GetImmediateContext() }.ok()?;
+        Some(Self { device, context })
+    }
+
+    pub fn flush(&self) {
+        unsafe { self.context.Flush() };
+    }
+}
+
+fn same_adapter(left: LUID, right: LUID) -> bool {
+    (left.LowPart, left.HighPart) == (right.LowPart, right.HighPart)
+}
+
+pub struct GlTexture {
+    texture: ID3D11Texture2D,
+    mutex: IDXGIKeyedMutex,
+}
+
+impl GlTexture {
+    pub fn open(gpu: &Gpu, share_handle: *mut c_void) -> Option<Self> {
+        let mut opened: Option<ID3D11Texture2D> = None;
+        unsafe {
+            gpu.device
+                .OpenSharedResource(HANDLE(share_handle), &mut opened)
+        }
+        .ok()?;
+        let texture = opened?;
+        let mutex = texture.cast().ok()?;
+        Some(Self { texture, mutex })
+    }
+
+    fn while_acquired(&self, operation: impl FnOnce()) -> bool {
+        let acquired = unsafe {
+            (Interface::vtable(&self.mutex).AcquireSync)(
+                self.mutex.as_raw(),
+                GL_MUTEX_KEY,
+                GL_MUTEX_TIMEOUT_MS,
+            )
+        };
+        if acquired != S_OK {
+            return false;
+        }
+        operation();
+        unsafe { self.mutex.ReleaseSync(GL_MUTEX_KEY) }.is_ok()
+    }
 }
 
 fn primary_adapter() -> Option<IDXGIAdapter1> {
@@ -83,13 +141,6 @@ fn create_event_query(device: &ID3D11Device) -> Option<ID3D11Query> {
     query
 }
 
-#[derive(PartialEq, Eq)]
-enum UploadStatus {
-    Complete,
-    Pending,
-    Lost,
-}
-
 thread_local! {
     static GPU: Option<ManuallyDrop<Gpu>> = create_gpu().map(ManuallyDrop::new);
 }
@@ -117,6 +168,7 @@ fn texture_description(width: u32, height: u32) -> D3D11_TEXTURE2D_DESC {
 }
 
 pub struct SharedSurface {
+    gpu: Gpu,
     texture: ID3D11Texture2D,
     handle: HANDLE,
     uploaded: ID3D11Query,
@@ -131,18 +183,20 @@ unsafe impl Sync for SharedSurface {}
 
 impl SharedSurface {
     pub fn create(width: u32, height: u32) -> Option<Self> {
+        with_producer_gpu(|gpu| Self::create_on(gpu, width, height))?
+    }
+
+    pub fn create_on(gpu: &Gpu, width: u32, height: u32) -> Option<Self> {
         let mut texture = None;
-        let uploaded = with_producer_gpu(|gpu| {
-            unsafe {
-                gpu.device.CreateTexture2D(
-                    &texture_description(width, height),
-                    None,
-                    Some(&mut texture),
-                )
-            }
-            .ok()?;
-            create_event_query(&gpu.device)
-        })??;
+        unsafe {
+            gpu.device.CreateTexture2D(
+                &texture_description(width, height),
+                None,
+                Some(&mut texture),
+            )
+        }
+        .ok()?;
+        let uploaded = create_event_query(&gpu.device)?;
         let texture = texture?;
         let handle = unsafe {
             texture.cast::<IDXGIResource1>().ok()?.CreateSharedHandle(
@@ -153,6 +207,7 @@ impl SharedSurface {
         }
         .ok()?;
         Some(Self {
+            gpu: gpu.clone(),
             texture,
             handle,
             uploaded,
@@ -164,19 +219,19 @@ impl SharedSurface {
     }
 
     pub fn in_use(&self) -> bool {
-        if !self.upload_pending.load(Ordering::Acquire) {
-            return false;
-        }
-        if std::thread::current().id() != self.producer {
-            return true;
-        }
-        with_producer_gpu(|gpu| self.poll_upload(gpu)) == Some(UploadStatus::Pending)
+        self.upload_status() == CompletionStatus::Pending
     }
 
-    fn poll_upload(&self, gpu: &Gpu) -> UploadStatus {
+    pub fn upload_status(&self) -> CompletionStatus {
+        if !self.upload_pending.load(Ordering::Acquire) {
+            return CompletionStatus::Complete;
+        }
+        if std::thread::current().id() != self.producer {
+            return CompletionStatus::Pending;
+        }
         let mut finished = BOOL(0);
         let polled = unsafe {
-            gpu.context.GetData(
+            self.gpu.context.GetData(
                 &self.uploaded,
                 Some(std::ptr::from_mut(&mut finished).cast::<c_void>()),
                 size_of::<BOOL>() as u32,
@@ -184,50 +239,52 @@ impl SharedSurface {
             )
         };
         let status = match polled {
-            Err(_) => UploadStatus::Lost,
-            Ok(()) if finished.as_bool() => UploadStatus::Complete,
-            Ok(()) => return UploadStatus::Pending,
+            Err(_) => CompletionStatus::Lost,
+            Ok(()) if finished.as_bool() => CompletionStatus::Complete,
+            Ok(()) => return CompletionStatus::Pending,
         };
         self.upload_pending.store(false, Ordering::Release);
         status
     }
 
-    fn wait_for_upload(&self, gpu: &Gpu) -> bool {
-        let deadline = Instant::now() + UPLOAD_TIMEOUT;
-        while Instant::now() < deadline {
-            match self.poll_upload(gpu) {
-                UploadStatus::Complete => return true,
-                UploadStatus::Lost => return false,
-                UploadStatus::Pending => std::thread::yield_now(),
-            }
-        }
-        false
+    fn accepts_upload(&self) -> bool {
+        std::thread::current().id() == self.producer && !self.upload_pending.load(Ordering::Acquire)
     }
 
-    pub fn upload_rgba(&self, gpu: &Gpu, pixels: &[u8]) -> bool {
-        if !self.record_upload(gpu, pixels) {
-            return false;
-        }
-        unsafe { gpu.context.Flush() };
-        self.wait_for_upload(gpu)
-    }
-
-    fn record_upload(&self, gpu: &Gpu, pixels: &[u8]) -> bool {
-        if std::thread::current().id() != self.producer
-            || self.upload_pending.load(Ordering::Acquire)
-        {
-            return false;
-        }
-        let stride = self.width * BYTES_PER_PIXEL;
-        if pixels.len() != stride as usize * self.height as usize {
-            return false;
-        }
-        let context = &gpu.context;
-        unsafe {
-            context.UpdateSubresource(&self.texture, 0, None, pixels.as_ptr().cast(), stride, 0);
-            context.End(&self.uploaded);
-        }
+    fn mark_upload(&self) {
+        unsafe { self.gpu.context.End(&self.uploaded) };
         self.upload_pending.store(true, Ordering::Release);
+    }
+
+    pub fn record_copy(&self, source: &GlTexture) -> bool {
+        let copied = self.accepts_upload()
+            && source.while_acquired(|| unsafe {
+                self.gpu
+                    .context
+                    .CopyResource(&self.texture, &source.texture);
+            });
+        if copied {
+            self.mark_upload();
+        }
+        copied
+    }
+
+    pub fn record_upload(&self, pixels: &[u8]) -> bool {
+        let stride = self.width * BYTES_PER_PIXEL;
+        if !self.accepts_upload() || pixels.len() != stride as usize * self.height as usize {
+            return false;
+        }
+        unsafe {
+            self.gpu.context.UpdateSubresource(
+                &self.texture,
+                0,
+                None,
+                pixels.as_ptr().cast(),
+                stride,
+                0,
+            );
+        }
+        self.mark_upload();
         true
     }
 
@@ -238,7 +295,7 @@ impl SharedSurface {
             handle: self.handle.0 as usize as u64,
             w: self.width,
             h: self.height,
-            flags: SURFACE_FLAG_PREMULTIPLIED_ALPHA,
+            flags: SURFACE_FLAG_PREMULTIPLIED_ALPHA | SURFACE_FLAG_FLIP_Y,
             reserved: 0,
         }
     }

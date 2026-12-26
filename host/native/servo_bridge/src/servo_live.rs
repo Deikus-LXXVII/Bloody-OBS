@@ -1,18 +1,14 @@
 use crate::abi::{self, BhInput};
-use crate::backend::{
-    Backend, BrowserView, Command, Emission, FramePacer, InputKind, SurfaceRing, ViewSpec,
-};
+use crate::backend::{Backend, BrowserView, Command, Emission, FramePacer, InputKind, ViewSpec};
 use crate::page_state::{
     advance_pages, contain, lock, quarantine, HostedPage, Mailbox, PageEvents, SpinGuard,
 };
-use crate::surface::SharedSurface;
 use dpi::PhysicalSize;
 use servo::{
-    Code, DeviceIntRect, DeviceIntSize, DevicePoint, EventLoopWaker, InputEvent, Key, KeyState,
-    KeyboardEvent, LoadStatus, Location, Modifiers, MouseButton, MouseButtonAction,
-    MouseButtonEvent, MouseMoveEvent, NamedKey, Opts, Preferences, RefreshDriver, RenderingContext,
-    Servo, ServoBuilder, SoftwareRenderingContext, UserContentManager, UserScript, WebView,
-    WebViewBuilder, WebViewDelegate, WheelDelta, WheelEvent, WheelMode,
+    Code, DevicePoint, EventLoopWaker, InputEvent, Key, KeyState, KeyboardEvent, LoadStatus,
+    Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent,
+    NamedKey, Opts, Preferences, RefreshDriver, Servo, ServoBuilder, UserContentManager,
+    UserScript, WebView, WebViewBuilder, WebViewDelegate, WheelDelta, WheelEvent, WheelMode,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -26,11 +22,15 @@ use url::Url;
 
 #[cfg(target_os = "windows")]
 pub mod dxgi;
+mod shared_context;
+
+use shared_context::{FrameProgress, SharedRenderingContext};
 
 const SERVO_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 const VIEW_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const RESET_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_SPIN_INTERVAL: Duration = Duration::from_millis(100);
+const FRAME_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const REQUESTS_PER_TURN: usize = 64;
 const PAGE_THREAD_PREFIXES: [&str; 3] = ["Script#", "WW:", "SWW:"];
 
@@ -539,6 +539,23 @@ fn route_page_panics_to(servo: &Servo) {
     }));
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageActivity {
+    Parked,
+    Live,
+    AwaitingGpu,
+}
+
+fn turn_patience(activities: impl Iterator<Item = PageActivity>) -> Option<Duration> {
+    activities
+        .filter_map(|activity| match activity {
+            PageActivity::Parked => None,
+            PageActivity::Live => Some(IDLE_SPIN_INTERVAL),
+            PageActivity::AwaitingGpu => Some(FRAME_POLL_INTERVAL),
+        })
+        .min()
+}
+
 struct Embedder {
     pages: HashMap<u64, Page>,
     servo: Servo,
@@ -563,14 +580,9 @@ impl Embedder {
     }
 
     fn turn(&mut self, inbox: &Receiver<Request>) -> ControlFlow<()> {
-        let parked = self
-            .pages
-            .values()
-            .all(|page| page.events.suspended.get() || page.events.crashed.get());
-        let first = if parked {
-            inbox.recv().map_err(|_| RecvTimeoutError::Disconnected)
-        } else {
-            inbox.recv_timeout(IDLE_SPIN_INTERVAL)
+        let first = match turn_patience(self.pages.values().map(Page::activity)) {
+            Some(patience) => inbox.recv_timeout(patience),
+            None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         if matches!(first, Err(RecvTimeoutError::Disconnected)) {
             return ControlFlow::Break(());
@@ -784,21 +796,11 @@ impl AlphaCounts {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn upload(surface: &SharedSurface, rgba: &[u8]) -> bool {
-    dxgi::with_producer_gpu(|gpu| surface.upload_rgba(gpu, rgba)) == Some(true)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn upload(surface: &SharedSurface, rgba: &[u8]) -> bool {
-    surface.upload_rgba(rgba)
-}
-
 struct Page {
     generation: u64,
     webview: WebView,
     content: Rc<UserContentManager>,
-    context: Rc<SoftwareRenderingContext>,
+    context: Rc<SharedRenderingContext>,
     refresh: Rc<HostRefreshDriver>,
     events: Rc<PageEvents>,
     css_script: Option<Rc<UserScript>>,
@@ -806,8 +808,7 @@ struct Page {
     muted: bool,
     pacer: FramePacer,
     granted_ns: Option<u64>,
-    surfaces: SurfaceRing,
-    alpha: Option<AlphaCounts>,
+    alpha_requested: bool,
 }
 
 impl Page {
@@ -820,9 +821,7 @@ impl Page {
         mailbox: Arc<Mutex<Mailbox>>,
     ) -> Option<Self> {
         let refresh = Rc::new(HostRefreshDriver::default());
-        let context =
-            Rc::new(SoftwareRenderingContext::new_with_refresh_driver(size, refresh.clone()).ok()?);
-        context.make_current().ok()?;
+        let context = Rc::new(SharedRenderingContext::new(size, refresh.clone()).ok()?);
         let content = Rc::new(UserContentManager::new(servo));
         content.add_script(Rc::new(UserScript::new(OBS_STUDIO_SHIM.to_owned(), None)));
         let events = Rc::new(PageEvents::new(mailbox, url.to_string()));
@@ -844,8 +843,7 @@ impl Page {
             muted: false,
             pacer: FramePacer::new(frames_per_second),
             granted_ns: None,
-            surfaces: SurfaceRing::new(size.width, size.height),
-            alpha: None,
+            alpha_requested: false,
         })
     }
 
@@ -883,11 +881,7 @@ impl Page {
                 self.run(mute_script(muted));
             }
             PageCommand::SetSuspended(suspended) => self.set_suspended(suspended),
-            PageCommand::ProbeAlpha => {
-                if let Some(counts) = self.alpha {
-                    lock(&self.events.mailbox).push_state(abi::WEB_STATE_ALPHA, counts.payload());
-                }
-            }
+            PageCommand::ProbeAlpha => self.alpha_requested = true,
         }
     }
 
@@ -926,8 +920,7 @@ impl Page {
     }
 
     fn tick(&mut self, target_ns: u64) {
-        let idle = self.events.suspended.get() || self.events.crashed.get();
-        if !idle && self.pacer.is_due(target_ns) {
+        if !self.events.is_idle() && self.pacer.is_due(target_ns) {
             self.granted_ns = Some(target_ns);
             self.refresh.start_frame();
         }
@@ -945,42 +938,70 @@ impl Page {
         }
     }
 
-    fn produce_frame(&mut self) {
-        let idle = self.events.suspended.get() || self.events.crashed.get();
-        if idle || !self.events.frame_ready.get() {
+    fn activity(&self) -> PageActivity {
+        if self.events.is_idle() {
+            PageActivity::Parked
+        } else if self.context.has_frame_in_flight() {
+            PageActivity::AwaitingGpu
+        } else {
+            PageActivity::Live
+        }
+    }
+
+    fn deliver_finished_frame(&self) {
+        match self.context.poll(Instant::now()) {
+            FrameProgress::Finished(surface, pts_ns) => {
+                lock(&self.events.mailbox).frame = Some((surface, pts_ns));
+            }
+            FrameProgress::Lost => self.events.frame_ready.set(true),
+            FrameProgress::Idle | FrameProgress::InFlight => {}
+        }
+    }
+
+    fn render_frame(&mut self) {
+        if self.context.has_frame_in_flight() || !self.events.frame_ready.get() {
             return;
         }
         let Some(pts_ns) = self.granted_ns.take() else {
             return;
         };
-        self.events.frame_ready.set(false);
-        if self.context.make_current().is_err() {
+        if !self.context.claim() {
             return;
         }
+        self.events.frame_ready.set(false);
         self.webview.paint();
-        let size = self.context.size();
-        let bounds =
-            DeviceIntRect::from_size(DeviceIntSize::new(size.width as i32, size.height as i32));
-        let image = self.context.read_to_image(bounds);
-        self.context.present();
-        let Some(image) = image else {
+        if !self.context.submit(pts_ns) {
+            self.events.frame_ready.set(true);
+        }
+    }
+
+    fn answer_alpha_probe(&mut self) {
+        if !self.alpha_requested {
+            return;
+        }
+        let Some(pixels) = self.context.read_latest_rgba() else {
             return;
         };
-        let rgba = image.as_raw();
-        match self.surfaces.publish(|surface| upload(surface, rgba)) {
-            Some(surface) => {
-                lock(&self.events.mailbox).frame = Some((surface, pts_ns));
-                self.alpha = Some(AlphaCounts::of_rgba(rgba));
-            }
-            None => self.events.frame_ready.set(true),
-        }
+        self.alpha_requested = false;
+        let counts = AlphaCounts::of_rgba(&pixels);
+        lock(&self.events.mailbox).push_state(abi::WEB_STATE_ALPHA, counts.payload());
     }
 }
 
 impl HostedPage for Page {
     fn advance(&mut self) {
         self.finish_load();
-        self.produce_frame();
+        if self.events.is_idle() {
+            self.release_surfaces();
+            return;
+        }
+        self.deliver_finished_frame();
+        self.render_frame();
+        self.answer_alpha_probe();
+    }
+
+    fn release_surfaces(&mut self) {
+        self.context.release_surfaces();
     }
 
     fn quarantine(&self) {

@@ -89,6 +89,7 @@ struct FakePage {
     mailbox: Arc<Mutex<Mailbox>>,
     panics: bool,
     advances: u32,
+    releases: u32,
 }
 
 impl FakePage {
@@ -99,6 +100,7 @@ impl FakePage {
             mailbox,
             panics,
             advances: 0,
+            releases: 0,
         }
     }
 }
@@ -112,6 +114,33 @@ impl HostedPage for FakePage {
     fn quarantine(&self) {
         self.events.record_crash();
     }
+
+    fn release_surfaces(&mut self) {
+        self.releases += 1;
+    }
+}
+
+#[test]
+fn a_page_is_idle_while_suspended_or_crashed() {
+    let page = FakePage::new(false);
+    assert!(!page.events.is_idle());
+    page.events.suspend();
+    assert!(page.events.is_idle());
+    page.events.resume();
+    assert!(!page.events.is_idle());
+    page.events.record_crash();
+    assert!(page.events.is_idle());
+    page.events.begin_load();
+    assert!(!page.events.is_idle());
+}
+
+#[test]
+fn a_page_that_panics_releases_its_surfaces_in_the_same_turn() {
+    let mut pages: HashMap<u64, FakePage> = (0..2)
+        .map(|page| (page, FakePage::new(page == 0)))
+        .collect();
+    advance_pages(&mut pages);
+    assert_eq!((pages[&0].releases, pages[&1].releases), (1, 0));
 }
 
 #[test]
