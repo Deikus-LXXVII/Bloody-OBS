@@ -61,6 +61,7 @@ enum {
     BOOL premultiplied;
     BOOL flippedVertically;
     uint64_t ownedBytes;
+    _Atomic uint64_t contentVersion;
     BhMacFrame *backingFrame;
 }
 @end
@@ -90,6 +91,35 @@ enum {
 }
 @end
 
+enum {
+    BH_MAC_CONVERT_PENDING = 0,
+    BH_MAC_CONVERT_READY = 1,
+    BH_MAC_CONVERT_FAILED = 2
+};
+
+@interface BhMacConvertedFrame : NSObject {
+@public
+    CVPixelBufferRef pixelBuffer;
+    __weak BhMacTexture *source;
+    uint64_t sourceHandle;
+    uint64_t sourceVersion;
+    uint64_t backingSequence;
+    uint32_t width;
+    uint32_t height;
+    uint32_t convert;
+    uint32_t pixelFormat;
+    uint32_t sampler;
+    uint32_t itemFlags;
+    float scaleX;
+    float scaleY;
+    BOOL fullRange;
+    BOOL premultiplied;
+    BOOL flipped;
+    _Atomic uint32_t state;
+    dispatch_group_t ready;
+}
+@end
+
 @interface BhMacVideoEncoder : NSObject {
 @public
     uint64_t handle;
@@ -98,12 +128,15 @@ enum {
     BOOL fullRange;
     BOOL lowLatency;
     BhMacTexture *composite;
+    BhMacConvertedFrame *lastConverted;
     NSMutableDictionary<NSNumber *, BhMacPlanes *> *planesBySurface;
     dispatch_group_t gpuWork;
     dispatch_queue_t encodeQueue;
 }
 - (CVPixelBufferRef)beginGpuEncode CF_RETURNS_RETAINED;
 - (CVPixelBufferRef)joinGpuEncode:(CVPixelBufferRef)converted CF_RETURNS_RETAINED;
+- (BhMacConvertedFrame *)copyLastConverted;
+- (void)setLastConverted:(BhMacConvertedFrame *)converted;
 - (void)encodePixelBuffer:(CVPixelBufferRef)buffer ptsNs:(uint64_t)ptsNs keyframe:(BOOL)keyframe;
 - (void)close;
 @end
@@ -138,6 +171,7 @@ void bh_mac_push_event(uint32_t kind, uint32_t code, uint64_t subject, uint64_t 
 BhMacFrame *bh_mac_frame_create(CVPixelBufferRef buffer);
 void bh_mac_texture_set_frame(BhMacTexture *texture, BhMacFrame *frame);
 BhMacFrame *bh_mac_texture_retain_frame(BhMacTexture *texture);
+uint64_t bh_mac_texture_frame_sequence(BhMacTexture *texture);
 bool bh_mac_wait_semaphore(dispatch_semaphore_t semaphore, double seconds);
 void bh_mac_sleep_until(uint64_t deadline_ns);
 void bh_mac_on_main(dispatch_block_t block);

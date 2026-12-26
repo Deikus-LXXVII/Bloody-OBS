@@ -357,13 +357,15 @@ static void harness_check_shared_conversion(void) {
     BhGfxStats before;
     BhGfxStats after;
     EXPECT(bh_gfx_stats(&before) == 1u);
-    EXPECT(harness_conversions(encodes + 1, 1u, items, 2u) == 1u);
+    EXPECT(harness_conversions(encodes + 1, 1u, items, 2u) == 0u);
+    BhTargetPass refreshed[2] = {draw, encodes[1]};
+    EXPECT(harness_conversions(refreshed, 2u, items, 2u) == 1u);
     bh_enc_close(twin);
     bh_enc_close(full_range);
     BhPacket heads[8];
     static uint8_t bytes[4000000];
     EXPECT(bh_packets_read(0u, heads, 8u, bytes, sizeof(bytes)) == 3u);
-    EXPECT(bh_packets_read(1u, heads, 8u, bytes, sizeof(bytes)) == 4u);
+    EXPECT(bh_packets_read(1u, heads, 8u, bytes, sizeof(bytes)) == 5u);
     EXPECT(bh_packets_read(2u, heads, 8u, bytes, sizeof(bytes)) == 1u);
     EXPECT(bh_gfx_stats(&after) == 1u && after.skipped == before.skipped && after.readback_bytes == 0u);
     bh_shutdown();
@@ -1072,6 +1074,232 @@ static void *harness_encoder_target_thread(void *context) {
     return NULL;
 }
 
+static void harness_drain_packets(uint32_t queue, BhPacket *heads, uint8_t *bytes, size_t cap_bytes, uint64_t expected, int64_t base_pts, int64_t step_ns, int64_t forced_kf_index) {
+    uint64_t total = 0u;
+    while (total < expected) {
+        uint64_t got = bh_packets_read(queue, heads, 64u, bytes, cap_bytes);
+        if (got == 0u) {
+            if (bh_packets_wait(queue, bh_now_ns() + 2u * BH_MAC_NS_PER_SECOND) == 0u) {
+                break;
+            }
+            continue;
+        }
+        for (uint64_t index = 0u; index < got; ++index) {
+            uint64_t frame = total + index;
+            EXPECT(heads[index].pts_ns == base_pts + (int64_t)frame * step_ns);
+            if (forced_kf_index >= 0 && (int64_t)frame == forced_kf_index) {
+                EXPECT((heads[index].flags & BH_MAC_PACKET_KEYFRAME) != 0u);
+            }
+        }
+        total += got;
+    }
+    EXPECT(total == expected);
+}
+
+static uint32_t harness_surface_checksum(CVPixelBufferRef buffer) {
+    uint32_t sum = 2166136261u;
+    CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+    for (size_t plane = 0u; plane < CVPixelBufferGetPlaneCount(buffer); ++plane) {
+        const uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(buffer, plane);
+        size_t stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
+        size_t width = CVPixelBufferGetWidthOfPlane(buffer, plane);
+        size_t height = CVPixelBufferGetHeightOfPlane(buffer, plane);
+        for (size_t row = 0u; row < height; ++row) {
+            for (size_t col = 0u; col < width; col += 8u) {
+                sum = (sum ^ base[row * stride + col]) * 16777619u;
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
+    return sum;
+}
+
+static void harness_check_reuse_converted_frame(void) {
+    harness_start();
+    id<MTLCommandBuffer> sample = [[bh_mac_device() newCommandQueue] commandBuffer];
+    Method compute = class_getInstanceMethod(object_getClass(sample), @selector(computeCommandEncoder));
+    EXPECT(compute != NULL);
+    g_compute_encoder = method_setImplementation(compute, (IMP)harness_compute_encoder);
+
+    BhTargetDesc canvas_desc = {.kind = BH_TARGET_CANVAS, .w = 640u, .h = 360u};
+    uint64_t canvas_a = bh_gfx_target(&canvas_desc);
+    uint64_t canvas_b = bh_gfx_target(&canvas_desc);
+    uint64_t red = harness_image(210u, 40u, 30u);
+    uint64_t blue = harness_image(30u, 90u, 220u);
+    BhVideoEncDesc file_desc = {.codec = BH_CODEC_H264, .backend = BH_BACKEND_VIDEOTOOLBOX, .w = 640u, .h = 360u,
+                                .fps_num = 60u, .fps_den = 1u, .bitrate_kbps = 4000u, .keyint_frames = 120u,
+                                .flags = BH_VENC_NO_LOW_LATENCY, .queue = 0u};
+    BhVideoEncDesc live_desc = file_desc;
+    live_desc.flags = 0u;
+    live_desc.queue = 1u;
+    uint64_t encoder = bh_venc_open(&file_desc);
+    EXPECT(encoder != 0u);
+    BhMacVideoEncoder *enc_obj = bh_mac_lookup(encoder, BhMacVideoEncoder.class);
+    EXPECT(enc_obj != nil);
+
+    BhGfxStats before;
+    EXPECT(bh_gfx_stats(&before) == 1u);
+    int64_t base_pts = 1000000000LL;
+    int64_t step_ns = 16666667LL;
+    BhDrawItem initial[2] = {harness_quad(red, 10.0f), harness_quad(canvas_a, 1.0f)};
+    BhTargetPass draw_a = {.target = canvas_a, .item_count = 1u, .load = 1u};
+    BhTargetPass encode_a = {.target = encoder, .pts_ns = (uint64_t)base_pts, .first_item = 1u, .item_count = 1u,
+                             .load = 1u, .convert = BH_CONVERT_NV12, .flags = BH_PASS_ENCODE};
+    BhTargetPass first_passes[2] = {draw_a, encode_a};
+    EXPECT(harness_conversions(first_passes, 2u, initial, 2u) == 1u);
+
+    BhTargetPass encode_only = {.target = encoder, .first_item = 1u, .item_count = 1u, .load = 1u,
+                                .convert = BH_CONVERT_NV12, .flags = BH_PASS_ENCODE};
+    uint32_t saved_surface = 0u;
+    uint32_t saved_checksum = 0u;
+    uint32_t convert_sum = 0u;
+    for (uint32_t frame = 1u; frame <= 90u; ++frame) {
+        encode_only.pts_ns = (uint64_t)(base_pts + (int64_t)frame * step_ns);
+        encode_only.flags = frame == 45u ? (BH_PASS_ENCODE | BH_PASS_KEYFRAME) : BH_PASS_ENCODE;
+        convert_sum += harness_conversions(&encode_only, 1u, initial, 2u);
+        if (frame == 1u) {
+            EXPECT(enc_obj->lastConverted != nil);
+            EXPECT(dispatch_group_wait(enc_obj->lastConverted->ready, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+            CVPixelBufferRef buf = enc_obj->lastConverted->pixelBuffer;
+            saved_surface = IOSurfaceGetID(CVPixelBufferGetIOSurface(buf));
+            saved_checksum = harness_surface_checksum(buf);
+        }
+    }
+    EXPECT(convert_sum == 0u);
+    CVPixelBufferRef after_buf = enc_obj->lastConverted->pixelBuffer;
+    EXPECT(IOSurfaceGetID(CVPixelBufferGetIOSurface(after_buf)) == saved_surface);
+    EXPECT(harness_surface_checksum(after_buf) == saved_checksum);
+
+    uint64_t frame_cursor = 91u;
+    BhDrawItem redraw[2] = {harness_quad(blue, 10.0f), harness_quad(canvas_a, 1.0f)};
+    encode_a.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
+    BhTargetPass redraw_passes[2] = {draw_a, encode_a};
+    EXPECT(harness_conversions(redraw_passes, 2u, redraw, 2u) == 1u);
+    encode_only.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
+    encode_only.flags = BH_PASS_ENCODE;
+    EXPECT(harness_conversions(&encode_only, 1u, redraw, 2u) == 0u);
+
+    BhDrawItem swap_canvas[2] = {harness_quad(red, 10.0f), harness_quad(canvas_b, 1.0f)};
+    BhTargetPass draw_b = {.target = canvas_b, .item_count = 1u, .load = 1u};
+    encode_a.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
+    BhTargetPass swap_passes[2] = {draw_b, encode_a};
+    EXPECT(harness_conversions(swap_passes, 2u, swap_canvas, 2u) == 1u);
+
+    encode_only.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
+    encode_only.convert = BH_CONVERT_I420;
+    EXPECT(harness_conversions(&encode_only, 1u, swap_canvas, 2u) == 1u);
+
+    encode_only.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
+    encode_only.convert = BH_CONVERT_NV12;
+    EXPECT(harness_conversions(&encode_only, 1u, swap_canvas, 2u) == 1u);
+
+    swap_canvas[1].sampler = 0u;
+    encode_only.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
+    EXPECT(harness_conversions(&encode_only, 1u, swap_canvas, 2u) == 1u);
+
+    BhMacTexture *canvas_b_tex = bh_mac_lookup(canvas_b, BhMacTexture.class);
+    canvas_b_tex->flippedVertically = YES;
+    encode_only.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
+    EXPECT(harness_conversions(&encode_only, 1u, swap_canvas, 2u) == 1u);
+    canvas_b_tex->flippedVertically = NO;
+    encode_only.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
+    EXPECT(harness_conversions(&encode_only, 1u, swap_canvas, 2u) == 1u);
+    bh_mac_sleep_until(bh_now_ns() + (uint64_t)step_ns);
+
+    CVPixelBufferRef backing = bh_mac_new_bgra_buffer(64u, 64u);
+    BhMacFrame *frame_a = bh_mac_frame_create(backing);
+    frame_a->sequence = 1u;
+    bh_mac_texture_set_frame(canvas_b_tex, frame_a);
+    encode_only.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
+    EXPECT(harness_conversions(&encode_only, 1u, swap_canvas, 2u) == 1u);
+    BhMacFrame *frame_b = bh_mac_frame_create(backing);
+    frame_b->sequence = 2u;
+    bh_mac_texture_set_frame(canvas_b_tex, frame_b);
+    encode_only.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
+    EXPECT(harness_conversions(&encode_only, 1u, swap_canvas, 2u) == 1u);
+    bh_mac_texture_set_frame(canvas_b_tex, nil);
+    CVPixelBufferRelease(backing);
+    encode_only.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
+    EXPECT(harness_conversions(&encode_only, 1u, swap_canvas, 2u) == 1u);
+
+    canvas_b_tex->premultiplied = NO;
+    encode_only.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
+    EXPECT(harness_conversions(&encode_only, 1u, swap_canvas, 2u) == 1u);
+    EXPECT(enc_obj->lastConverted == nil);
+    canvas_b_tex->premultiplied = YES;
+    encode_only.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
+    EXPECT(harness_conversions(&encode_only, 1u, swap_canvas, 2u) == 1u);
+    bh_mac_sleep_until(bh_now_ns() + (uint64_t)step_ns);
+
+    BhTargetDesc small_desc = {.kind = BH_TARGET_CANVAS, .w = 320u, .h = 180u};
+    uint64_t small_canvas = bh_gfx_target(&small_desc);
+    BhDrawItem small_draw[2] = {harness_quad(red, 5.0f), harness_quad(small_canvas, 2.0f)};
+    BhTargetPass draw_small = {.target = small_canvas, .item_count = 1u, .load = 1u};
+    encode_a.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
+    BhTargetPass small_passes[2] = {draw_small, encode_a};
+    EXPECT(harness_conversions(small_passes, 2u, small_draw, 2u) == 1u);
+
+    EXPECT(dispatch_group_wait(enc_obj->lastConverted->ready, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+    atomic_store_explicit(&enc_obj->lastConverted->state, BH_MAC_CONVERT_FAILED, memory_order_release);
+    encode_only.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
+    encode_only.flags = BH_PASS_ENCODE;
+    EXPECT(harness_conversions(&encode_only, 1u, small_draw, 2u) == 1u);
+
+    swap_canvas[1].sampler = 1u;
+    encode_a.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
+    swap_passes[1] = encode_a;
+    EXPECT(harness_conversions(swap_passes, 2u, swap_canvas, 2u) == 1u);
+
+    uint64_t live = bh_venc_open(&live_desc);
+    EXPECT(live != 0u);
+    BhTargetPass joined[2] = {
+        {.target = encoder, .pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor * step_ns), .first_item = 1u,
+         .item_count = 1u, .load = 1u, .convert = BH_CONVERT_NV12, .flags = BH_PASS_ENCODE},
+        {.target = live, .pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor * step_ns), .first_item = 1u,
+         .item_count = 1u, .load = 1u, .convert = BH_CONVERT_NV12, .flags = BH_PASS_ENCODE}
+    };
+    EXPECT(harness_conversions(joined, 2u, swap_canvas, 2u) == 0u);
+    frame_cursor += 1u;
+
+    for (uint32_t moving = 0u; moving < 60u; ++moving) {
+        BhDrawItem anim[2] = {harness_quad(moving % 2u == 0u ? red : blue, 10.0f), harness_quad(canvas_b, 1.0f)};
+        BhTargetPass move_passes[2] = {
+            draw_b,
+            {.target = encoder, .pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns), .first_item = 1u,
+             .item_count = 1u, .load = 1u, .convert = BH_CONVERT_NV12, .flags = BH_PASS_ENCODE}
+        };
+        EXPECT(harness_conversions(move_passes, 2u, anim, 2u) == 1u);
+        bh_mac_sleep_until(bh_now_ns() + (uint64_t)step_ns);
+    }
+
+    uint32_t final_still = 0u;
+    for (uint32_t settle = 0u; settle < 30u; ++settle) {
+        encode_only.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
+        final_still += harness_conversions(&encode_only, 1u, swap_canvas, 2u);
+    }
+    EXPECT(final_still == 0u);
+
+    EXPECT(bh_venc_control(encoder, BH_MAC_VENC_FLUSH, 0u) == 1u);
+    EXPECT(bh_venc_control(live, BH_MAC_VENC_FLUSH, 0u) == 1u);
+    BhPacket heads[64];
+    static uint8_t bytes[4000000];
+    harness_drain_packets(0u, heads, bytes, sizeof(bytes), frame_cursor, base_pts, step_ns, 45);
+    EXPECT(bh_packets_read(1u, heads, 64u, bytes, sizeof(bytes)) == 1u);
+
+    bh_enc_close(encoder);
+    EXPECT(enc_obj->lastConverted == nil);
+    BhTargetPass live_only = {.target = live, .pts_ns = (uint64_t)(base_pts + 2000LL * step_ns), .first_item = 1u,
+                              .item_count = 1u, .load = 1u, .convert = BH_CONVERT_NV12, .flags = BH_PASS_ENCODE};
+    EXPECT(harness_conversions(&live_only, 1u, swap_canvas, 2u) == 1u);
+    live_only.pts_ns = (uint64_t)(base_pts + 2001LL * step_ns);
+    EXPECT(harness_conversions(&live_only, 1u, swap_canvas, 2u) == 0u);
+    bh_enc_close(live);
+
+    BhGfxStats after;
+    EXPECT(bh_gfx_stats(&after) == 1u && after.skipped == before.skipped && after.readback_bytes == 0u);
+    bh_shutdown();
+}
+
 static void harness_check_encoder_low_latency(void) {
     harness_start();
     BhVideoEncDesc h264_live = {.codec = BH_CODEC_H264, .backend = BH_BACKEND_VIDEOTOOLBOX, .w = 640u, .h = 360u,
@@ -1707,6 +1935,7 @@ int main(int argc, char **argv) {
         {"preview-drawables", harness_check_preview_drawables},
         {"stats-sorts", harness_check_stats_sorts},
         {"shared-conversion", harness_check_shared_conversion},
+        {"reuse-converted-frame", harness_check_reuse_converted_frame},
         {"stalled-drawable", harness_check_stalled_drawable},
         {"preview-order", harness_check_preview_order},
         {"lost-frames", harness_check_lost_frames},

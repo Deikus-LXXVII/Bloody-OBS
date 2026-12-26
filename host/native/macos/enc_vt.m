@@ -262,7 +262,7 @@ static void bh_mac_finish_session(VTCompressionSessionRef session, BhMacPacketRi
         if (pool == NULL) {
             return NULL;
         }
-        NSDictionary *limit = @{(__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: @12};
+        NSDictionary *limit = @{(__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: lowLatency ? @13 : @16};
         if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool, (__bridge CFDictionaryRef)limit,
                                                                 &buffer) != kCVReturnSuccess) {
             return NULL;
@@ -279,6 +279,20 @@ static void bh_mac_finish_session(VTCompressionSessionRef session, BhMacPacketRi
         }
         dispatch_group_enter(gpuWork);
         return CVPixelBufferRetain(converted);
+    }
+}
+
+- (BhMacConvertedFrame *)copyLastConverted {
+    @synchronized(self) {
+        return _closed ? nil : lastConverted;
+    }
+}
+
+- (void)setLastConverted:(BhMacConvertedFrame *)converted {
+    @synchronized(self) {
+        if (!_closed) {
+            lastConverted = converted;
+        }
     }
 }
 
@@ -328,6 +342,7 @@ static void bh_mac_finish_session(VTCompressionSessionRef session, BhMacPacketRi
             return;
         }
         _closed = YES;
+        lastConverted = nil;
     }
     BhMacPacketRing *ring = _ring;
     dispatch_group_t pending = gpuWork;
