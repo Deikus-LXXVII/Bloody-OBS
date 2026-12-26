@@ -1780,6 +1780,7 @@ extern service MacFx {
 }
 
 const SAMPLER_POINT: u32 = 0u32
+const HARNESS_FRAMEWORKS: str = "Foundation AppKit Metal QuartzCore IOSurface CoreVideo CoreMedia CoreGraphics ScreenCaptureKit AVFoundation CoreAudio AudioToolbox VideoToolbox WebKit CoreText ImageIO Carbon"
 const TOOL_TIMEOUT_NS: u64 = 60_000_000_000u64
 const CLIP_FPS: u32 = 30u32
 
@@ -2959,9 +2960,27 @@ fn harness_object(directory: str, unit: str) -> str {
     "$directory/${parts[parts.len() - 1u64]}.o"
 }
 
+fn frameworks_header(directory: str) -> str {
+    "$directory/frameworks.h"
+}
+
+fn precompile_frameworks(directory: str) needs { std.sys.Fs, std.sys.Process } {
+    let imports = ""
+    for framework in HARNESS_FRAMEWORKS.split(" ") {
+        imports.push("#import <$framework/$framework.h>\n")
+    }
+    let header = frameworks_header(directory)
+    make_file(header, imports)
+    run_clean("clang", ["-fobjc-arc", "-x", "objective-c-header", header.clone(), "-o", "$header.pch"])
+}
+
 fn compile_harness_units(units: [str], directory: str) -> bool needs { std.sys.Process } {
     for unit in units {
-        let arguments: Vec<str> = ["-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-I", "host/include", "-I", "host/native/common", "-c", unit.clone(), "-o", harness_object(directory, unit)]
+        let arguments: Vec<str> = ["-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-I", "host/include", "-I", "host/native/common"]
+        if unit.ends_with(".m") {
+            push_all(mut arguments, ["-include-pch", "${frameworks_header(directory)}.pch"])
+        }
+        push_all(mut arguments, ["-c", unit.clone(), "-o", harness_object(directory, unit)])
         let output = run_tool("clang", arguments)
         if exit_code(output) != 0u32 {
             let _ = dbg("clang failed: ${output.stderr}")
@@ -2971,7 +2990,7 @@ fn compile_harness_units(units: [str], directory: str) -> bool needs { std.sys.P
     true
 }
 
-fn build_harness(harness: str, directory: str, output: str) needs { std.sys.Process, std.tasks.Tasks, std.r#test.Asserts } {
+fn build_harness(harness: str, directory: str, output: str) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.r#test.Asserts } {
     let groups: Vec<Vec<str>> = [[], [], [], []]
     let units: Vec<str> = ["host/native/common/rings.c"]
     for unit in "host_mac gfx_metal audio_coreaudio enc_vt web_wk preview_mac source_support_mac media_mac text_mac vcam_mac $harness".split(" ") {
@@ -2980,6 +2999,7 @@ fn build_harness(harness: str, directory: str, output: str) needs { std.sys.Proc
     for index in 0u64..units.len() {
         groups[index % 4u64].push(units[index].clone())
     }
+    precompile_frameworks(directory)
     let compiled = scope {
         let first = fork { compile_harness_units(groups[0u64], directory) }
         let second = fork { compile_harness_units(groups[1u64], directory) }
@@ -2992,28 +3012,37 @@ fn build_harness(harness: str, directory: str, output: str) needs { std.sys.Proc
     for unit in units {
         arguments.push(harness_object(directory, unit))
     }
-    for framework in ["Foundation", "AppKit", "Metal", "QuartzCore", "IOSurface", "CoreVideo", "CoreMedia", "CoreGraphics", "ScreenCaptureKit", "AVFoundation", "CoreAudio", "AudioToolbox", "VideoToolbox", "WebKit", "CoreText", "ImageIO", "Carbon"] {
+    for framework in HARNESS_FRAMEWORKS.split(" ") {
         push_all(mut arguments, ["-framework", framework.clone()])
     }
     run_clean("clang", arguments)
 }
 
-fn run_native_harness(checks: [str]) needs { Sys, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.r#test.Asserts } fails { std.sys.IoError } {
+fn harness_passes(harness: str, checks: [str]) -> bool needs { std.sys.Process } {
+    for check in checks {
+        let output = run_tool(harness, [check.clone()])
+        if exit_code(output) != 0u32 {
+            let _ = dbg("$check failed: ${output.stderr}")
+            return false
+        }
+    }
+    true
+}
+
+fn run_native_harness(lanes: Vec<Vec<str>>) needs { Sys, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.r#test.Asserts } fails { std.sys.IoError } {
     Sys.shutdown()
     let workspace = mac_workspace()?
     let harness = "${workspace.path()}/native_harness"
     build_harness("native_harness", workspace.path(), harness)
-    for check in checks {
-        let arguments: Vec<str> = [check.clone()]
-        run_clean(harness, arguments)
-    }
+    let passed = std.tasks.par_map(lanes) { checks => harness_passes(harness, checks) }
+    assert !passed.contains(false)
     discard_workspace(workspace)?
 }
 
 test "mac native harness delivers hotkey events, declines unknown hotkeys, checks render buffers, counts lost frames and presents each preview drawable once" {
     provide { Sys, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
-            run_native_harness(["hotkey-events", "hotkey-handler", "render-callback", "preview-drawables", "stats-sorts", "shared-conversion", "stalled-drawable", "preview-order", "lost-frames", "text-timer", "png-alpha", "paced-speed", "paced-hold", "paced-overflow", "unpaced-overflow", "paced-seek", "loop-tail"])?
+            run_native_harness([["hotkey-events", "hotkey-handler", "render-callback", "preview-drawables", "stats-sorts", "shared-conversion", "stalled-drawable", "preview-order", "lost-frames", "text-timer", "png-alpha", "paced-speed", "paced-hold", "paced-overflow", "unpaced-overflow", "paced-seek", "loop-tail"]])?
         }
     }
 }
@@ -3021,7 +3050,7 @@ test "mac native harness delivers hotkey events, declines unknown hotkeys, check
 test "mac native harness drops repeated captures and switches, closes and reopens each capture without a mix of streams" {
     provide { Sys, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
-            run_native_harness(["capture-switch", "capture-switch-failure", "capture-close", "capture-reopen", "camera-reopen", "camera-stuck", "capture-switch-stuck", "repeated-captures", "captured-changes", "captured-motion", "captured-layouts", "capture-restart", "captured-close", "captured-reopen", "unproven-compares", "late-compare", "compare-steps", "captured-padding", "captured-sizes", "missing-pipeline"])?
+            run_native_harness([["capture-switch", "capture-switch-failure", "capture-close", "capture-reopen", "camera-reopen", "repeated-captures", "captured-changes", "captured-motion", "captured-layouts", "capture-restart", "captured-close", "captured-reopen", "unproven-compares", "late-compare", "compare-steps", "captured-padding", "captured-sizes", "missing-pipeline"], ["camera-stuck"], ["capture-switch-stuck"]])?
         }
     }
 }
