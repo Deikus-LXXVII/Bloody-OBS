@@ -466,7 +466,7 @@ static uint64_t harness_try_submit(const BhTargetPass *pass, const BhDrawItem *i
     return frame;
 }
 
-static void harness_check_lost_pixels(void) {
+static void harness_check_lost_frames(void) {
     static const char source[] =
         "#include <metal_stdlib>\n"
         "using namespace metal;\n"
@@ -490,17 +490,17 @@ static void harness_check_lost_pixels(void) {
     BhDrawItem unknown = item;
     unknown.effect = 0x7fffffffu;
 
+    uint64_t lost = bh_gfx_lost_frames();
     atomic_store(&g_fails_textures, true);
-    EXPECT(harness_try_submit(&pass, &item) == 0u);
-    EXPECT(harness_try_submit(&pass, &unknown) != 0u);
+    EXPECT(harness_try_submit(&pass, &item) != 0u && bh_gfx_lost_frames() == lost + 1u);
+    EXPECT(harness_try_submit(&pass, &unknown) != 0u && bh_gfx_lost_frames() == lost + 1u);
     atomic_store(&g_fails_textures, false);
-    EXPECT(harness_try_submit(&pass, &item) != 0u);
+    EXPECT(harness_try_submit(&pass, &item) != 0u && bh_gfx_lost_frames() == lost + 1u);
 
     atomic_store(&g_fails_commands, true);
-    EXPECT(harness_try_submit(&pass, &item) != 0u);
+    EXPECT(harness_try_submit(&pass, &item) != 0u && bh_gfx_lost_frames() == lost + 2u);
     atomic_store(&g_fails_commands, false);
-    EXPECT(harness_try_submit(&pass, &item) == 0u);
-    EXPECT(harness_try_submit(&pass, &item) != 0u);
+    EXPECT(harness_try_submit(&pass, &item) != 0u && bh_gfx_lost_frames() == lost + 2u);
     bh_shutdown();
 }
 
@@ -708,7 +708,7 @@ int main(int argc, char **argv) {
         {"shared-conversion", harness_check_shared_conversion},
         {"stalled-drawable", harness_check_stalled_drawable},
         {"preview-order", harness_check_preview_order},
-        {"lost-pixels", harness_check_lost_pixels},
+        {"lost-frames", harness_check_lost_frames},
         {"text-timer", harness_check_text_timer},
         {"png-alpha", harness_check_png_alpha},
         {"capture-switch", harness_check_capture_switch},

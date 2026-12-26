@@ -48,6 +48,20 @@ priv layer bobs.port.Gfx.FailEvery: bobs.port.Gfx needs { bobs.port.Gfx } {
     ..
 }
 
+priv layer bobs.port.Gfx.LoseEvery: bobs.port.Gfx needs { bobs.port.Gfx } {
+    let lost: Atomic<u64> = Atomic.new(0u64)
+
+    fn submit(head: bobs.hostabi.BhFramePlanHead, passes: [bobs.hostabi.BhTargetPass], items: [bobs.hostabi.BhDrawItem], uniforms: [u8]) -> bobs.port.Fence fails { bobs.port.HostError } {
+        let _ = lost.fetch_add(1u64, .Relaxed)
+        bobs.port.Gfx.submit(head, passes, items, uniforms)?
+    }
+
+    fn lost_frames() -> u64 {
+        lost.load(.Relaxed)
+    }
+    ..
+}
+
 priv layer bobs.port.Sources.Shrinking: bobs.port.Sources needs { bobs.port.Sources } {
     let sequence: Atomic<u64> = Atomic.new(0u64)
 
@@ -126,6 +140,10 @@ priv layer bobs.port.Gfx.FilterLedger: bobs.port.Gfx, FilterTextureLedger needs 
 
     fn stats() -> bobs.hostabi.BhGfxStats {
         bobs.port.Gfx.stats()
+    }
+
+    fn lost_frames() -> u64 {
+        bobs.port.Gfx.lost_frames()
     }
 }
 
@@ -522,6 +540,35 @@ test "a held filter result is painted again after the submit that painted it fai
     }
 }
 
+test "a gpu that loses every frame fails no submit, repaints an idle scene a few times and lets the clock rest" {
+    provide { bobs.port.Sources.Sim, bobs.port.Sources.SmallStill, bobs.port.Gfx.Sim, bobs.port.Gfx.LoseEvery } {
+        let show = filtered_show()?
+        show.targets.preview = 0u64
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let renderer = Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        assert publish(link, show)
+        assert latest_snapshot(link, mut current)
+        let limit = bobs.compose.LOSS_REPAINT_LIMIT.to_u64()
+        for round in 0u64..3u64 {
+            let first = round * 100u64
+            let gate = DemandGate {}
+            for tick in first..first + 1u64 + limit {
+                assert render_tick(current, mut renderer, tick_at(tick))? == bobs.compose.PlanOutcome.Render
+                assert renderer.plan.head.pass_count == 4u32
+                let _ = gate.observe(current.targets, true)
+            }
+            for tick in first + 1u64 + limit..first + 100u64 {
+                assert render_tick(current, mut renderer, tick_at(tick))? == bobs.compose.PlanOutcome.SkipUnchanged
+                let _ = gate.observe(current.targets, false)
+            }
+            assert gate.consumers == 0u32
+            current.rev += 1u64
+        }
+    }
+}
+
 test "a long run of failed submits keeps a bounded number of filter textures" {
     provide { bobs.port.Sources.Sim, bobs.port.Sources.Shrinking, bobs.port.Gfx.Sim, bobs.port.Gfx.FilterLedger, bobs.port.Gfx.FailEvery } {
         let show = filtered_show()?
@@ -591,6 +638,48 @@ test "a refused filter result ends holding and every chain is painted whole in t
             assert renderer.plan.head.pass_count == 6u32 && FilterTextureLedger.unresolved() == 0u64
             assert FilterTextureLedger.live() == 2u64
         }
+    }
+}
+
+test "a scratch texture that could not be made is not asked for after holding ends" {
+    provide { bobs.port.Sources.Sim, bobs.port.Sources.TwoStills, bobs.port.Gfx.Sim, bobs.port.Gfx.FilterLedger } {
+        let show = show()?
+        show.targets.preview = 0u64
+        show.doc.canvas_w = 640u32
+        show.doc.canvas_h = 360u32
+        let _ = show.doc.apply(bobs.doc.Cmd.AddFilter { source: show.bindings[0u64].source, effect: "crop_pad" })?
+        let _ = show.doc.apply(bobs.doc.Cmd.SetItemCrop { item: show.doc.items[0u64].id, crop: bobs.doc.Crop { left: 0.25f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 } })?
+        let _ = show.doc.apply(bobs.doc.Cmd.AddSource { name: "Second", kind: bobs.doc.SourceKind.Display { display: "second", cursor: true } })?
+        let second = bobs.base.SourceId { raw: show.doc.last_created }
+        for effect in ["chroma_key", "color_correction"] {
+            let _ = show.doc.apply(bobs.doc.Cmd.AddFilter { source: second, effect: effect.clone() })?
+        }
+        show.bindings.push(bobs.compose.SourceBinding { source: second, handle: 101u64, animated: false })
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let renderer = Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        assert publish(link, show)
+        assert latest_snapshot(link, mut current)
+        for tick in 0u64..40u64 {
+            renderer.planner.damage.invalidate()
+            assert warm_ticks(current, mut renderer, tick, 1u64)? == 1u64
+        }
+        assert FilterTextureLedger.live() == 1u64
+        FilterTextureLedger.allow(1u64)
+
+        let _ = show.doc.apply(bobs.doc.Cmd.AddItem { scene: show.main, source: second })?
+        assert publish(link, show)
+        assert latest_snapshot(link, mut current)
+        assert warm_ticks(current, mut renderer, 40u64, 1u64)? == 1u64
+        for effect in ["crop_pad", "chroma_key", "color_correction"] {
+            let drawn: u64 = 0u64
+            for item in renderer.plan.items {
+                drawn += if item.effect == bobs.compose.effect_code(effect) { 1u64 } else { 0u64 }
+            }
+            assert drawn == 1u64
+        }
+        assert FilterTextureLedger.unresolved() == 0u64 && FilterTextureLedger.live() == 1u64
     }
 }
 

@@ -130,7 +130,7 @@ static uint64_t g_last_sort_ns;
 static _Atomic uint64_t g_frames;
 static _Atomic uint64_t g_skipped;
 static _Atomic uint64_t g_late;
-static _Atomic bool g_lost_pixels;
+static _Atomic uint64_t g_lost_frames;
 static _Atomic uint64_t g_readback_bytes;
 static _Atomic uint64_t g_texture_bytes;
 
@@ -617,7 +617,7 @@ static NSMutableArray<BhMacTexture *> *bh_mac_replace_scratch(NSMutableArray<BhM
     if (texture != nil) {
         [leased addObject:texture];
     } else {
-        atomic_store_explicit(&g_lost_pixels, true, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_lost_frames, 1u, memory_order_relaxed);
     }
     return texture;
 }
@@ -1247,7 +1247,7 @@ static void bh_mac_commit_work(BhMacFrameWork *work, BhMacFrameTiming *timing, d
     [work->commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
         bh_mac_finish_timing(timing, completed);
         if (completed.status != MTLCommandBufferStatusCompleted) {
-            atomic_store_explicit(&g_lost_pixels, true, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_lost_frames, 1u, memory_order_relaxed);
         }
         for (BhMacEncodeJob *job in jobs) {
             bh_mac_finish_job(job, completed);
@@ -1318,12 +1318,11 @@ uint64_t bh_gfx_submit(
             atomic_fetch_add_explicit(&g_late, 1u, memory_order_relaxed);
         }
     }
-    uint64_t frame = atomic_fetch_add_explicit(&g_frames, 1u, memory_order_relaxed) + 1u;
-    if (atomic_exchange_explicit(&g_lost_pixels, false, memory_order_relaxed)) {
-        bh_common_set_error("the GPU lost pixels of a frame");
-        return 0u;
-    }
-    return frame;
+    return atomic_fetch_add_explicit(&g_frames, 1u, memory_order_relaxed) + 1u;
+}
+
+uint64_t bh_gfx_lost_frames(void) {
+    return atomic_load_explicit(&g_lost_frames, memory_order_relaxed);
 }
 
 static int bh_mac_compare_samples(const void *left, const void *right) {
