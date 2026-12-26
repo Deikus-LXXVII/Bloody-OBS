@@ -50,6 +50,8 @@ enum {
     uint64_t ptsNs;
     uint64_t sequence;
     uint32_t flags;
+    uint32_t logicalWidth;
+    uint32_t logicalHeight;
 }
 @end
 
@@ -59,6 +61,8 @@ enum {
     id<MTLTexture> chroma;
     uint32_t width;
     uint32_t height;
+    uint32_t logicalWidth;
+    uint32_t logicalHeight;
     BOOL premultiplied;
     BOOL flippedVertically;
     uint64_t ownedBytes;
@@ -82,6 +86,11 @@ enum {
     BOOL closed;
 }
 - (void)publishPixelBuffer:(CVPixelBufferRef)buffer ptsNs:(uint64_t)ptsNs flags:(uint32_t)flags;
+- (void)publishPixelBuffer:(CVPixelBufferRef)buffer
+                     ptsNs:(uint64_t)ptsNs
+                     flags:(uint32_t)flags
+              logicalWidth:(uint32_t)logicalWidth
+             logicalHeight:(uint32_t)logicalHeight;
 @end
 
 @interface BhMacPlanes : NSObject {
