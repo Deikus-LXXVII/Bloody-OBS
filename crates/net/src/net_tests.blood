@@ -1603,3 +1603,210 @@ test "websocket port suffixes reject leading zeros" {
         server.close()
     }
 }
+
+priv layer std.sys.Net.PartialFirst: std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, r#from: u64) -> u64 fails { std.sys.IoError } {
+        if from == 0u64 {
+            let step = std.num.min(tx.len(), 200u64)
+            std.sys.Net.send(fd, tx.view_range(0u64, step))?
+            return step
+        }
+        fail std.sys.io_of(std.os.EAGAIN, "")
+    }
+    ..
+}
+
+priv layer std.sys.Net.PartialCompact: std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, r#from: u64) -> u64 fails { std.sys.IoError } {
+        let remaining = tx.len() - from
+        if from == 200u64 && remaining == 800u64 {
+            std.sys.Net.send(fd, tx.view_range(from, from + 300u64))?
+            return 300u64
+        }
+        if from == 0u64 && remaining == 500u64 {
+            std.sys.Net.send(fd, tx.view_range(0u64, 500u64))?
+            return 500u64
+        }
+        fail std.sys.io_of(std.os.EAGAIN, "")
+    }
+    ..
+}
+
+priv fn recv_exact(fd: std.os.Fd, expected: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock } {
+    let received = std.bytes.Bytes.new()
+    let started = std.sys.Clock.now()
+    while received.len() < expected && still_waiting(started) {
+        let _ = try std.sys.Net.recv_upto(fd, mut received, expected - received.len())
+    }
+    received
+}
+
+test "outbox cursor defers compaction below half, compacts at half and resets when drained" {
+    let outbox = Outbox.new()
+    assert outbox.is_empty() && outbox.len() == 0u64
+    let payload = std.bytes.Bytes.new()
+    for index in 0u64..100u64 {
+        payload.push_byte((index % 251u64).to_u8())
+    }
+    outbox.push_bytes(payload.view_of())
+    assert !outbox.is_empty() && outbox.len() == 100u64 && outbox.sent_offset == 0u64
+
+    outbox.advance(30u64)
+    assert outbox.bytes.len() == 100u64 && outbox.sent_offset == 30u64 && outbox.len() == 70u64
+    let slice = outbox.next_chunk(25u64)
+    assert slice.len() == 25u64 && slice[0u64] == 30u8 && slice[24u64] == 54u8
+
+    outbox.advance(19u64)
+    assert outbox.bytes.len() == 100u64 && outbox.sent_offset == 49u64 && outbox.len() == 51u64
+
+    outbox.advance(1u64)
+    assert outbox.bytes.len() == 50u64 && outbox.sent_offset == 0u64 && outbox.len() == 50u64
+    let compacted = outbox.next_chunk(10u64)
+    assert compacted.len() == 10u64 && compacted[0u64] == 50u8 && compacted[9u64] == 59u8
+
+    outbox.advance(50u64)
+    assert outbox.bytes.len() == 0u64 && outbox.sent_offset == 0u64 && outbox.is_empty() && outbox.len() == 0u64
+
+    outbox.push_str("abcd")
+    outbox.advance(99u64)
+    assert outbox.bytes.len() == 0u64 && outbox.sent_offset == 0u64 && outbox.is_empty()
+}
+
+test "write_available passes non-zero sent_offset on partial writes and delivers every byte in order" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let client_fd = dial_socket(port_of(listener))?
+        defer std.sys.Net.close_quiet(move client_fd)
+        let server_fd = accept_within(listener)?
+        defer std.sys.Net.close_quiet(move server_fd)
+
+        let outbox = Outbox.new()
+        for index in 0u64..1_000u64 {
+            outbox.bytes.push_byte((index % 251u64).to_u8())
+        }
+        provide { std.sys.Net.Live, std.sys.Net.PartialFirst } {
+            let sent = write_available(client_fd, mut outbox)?
+            assert sent == 200u64
+        }
+        assert outbox.sent_offset == 200u64 && outbox.bytes.len() == 1_000u64 && outbox.len() == 800u64
+        provide { std.sys.Net.Live, std.sys.Net.PartialCompact } {
+            let sent = write_available(client_fd, mut outbox)?
+            assert sent == 800u64
+        }
+        assert outbox.sent_offset == 0u64 && outbox.bytes.len() == 0u64 && outbox.is_empty()
+        let received = recv_exact(server_fd, 1_000u64)
+        assert received.len() == 1_000u64
+        for index in 0u64..1_000u64 {
+            assert received.byte(index) == (index % 251u64).to_u8()
+        }
+    }
+}
+
+test "backlog cap counts only unsent bytes when sent_offset is non-zero" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 1_024u64 })?
+        let client = identified_client(mut server, mut state)
+        let initial = std.bytes.of_str(repeated_letters(800u64))
+        queue_frame(mut server.peers[0u64], OPCODE_TEXT, initial.view_of())
+        assert server.peers[0u64].outbox.len() == 804u64 && server.peers[0u64].stage == .Open
+
+        server.peers[0u64].outbox.advance(300u64)
+        assert server.peers[0u64].outbox.sent_offset == 300u64
+        assert server.peers[0u64].outbox.bytes.len() == 804u64
+        assert server.peers[0u64].outbox.len() == 504u64
+        assert server.has_pending_writes()
+
+        let fits = std.bytes.of_str(repeated_letters(400u64))
+        queue_frame(mut server.peers[0u64], OPCODE_TEXT, fits.view_of())
+        assert server.peers[0u64].stage == .Open
+        assert server.peers[0u64].outbox.bytes.len() == 1_208u64
+        assert server.peers[0u64].outbox.len() == 908u64
+
+        let too_large = std.bytes.of_str(repeated_letters(120u64))
+        queue_frame(mut server.peers[0u64], OPCODE_TEXT, too_large.view_of())
+        assert server.peers[0u64].stage == .Dead
+        assert server.peers[0u64].outbox.is_empty()
+        assert !server.has_pending_writes()
+        assert server.raw_fds().len() == 1u64
+        assert server.has_peers()
+        let _ = server.poll_once(mut state)
+        assert !server.has_peers()
+        hang_up(move client)
+        server.close()
+    }
+}
+
+test "ws_server inspection methods report raw fds, peers, pending writes and earliest deadline" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { handshake_timeout_ms: 2_000u64, close_timeout_ms: 300u64 })?
+        let listener_raw = server.listener.borrow().raw_fd()
+        assert server.raw_fds() == [listener_raw]
+        assert !server.has_peers() && !server.has_pending_writes() && server.next_deadline_ns().is_none()
+
+        let first = dial_server(server.port())
+        let started = std.sys.Clock.now()
+        while !server.has_peers() && still_waiting(started) {
+            let _ = server.poll_once(mut state)
+        }
+        assert server.has_peers()
+        let first_raw = server.peers[0u64].fd.borrow().raw_fd()
+        assert server.raw_fds() == [listener_raw, first_raw]
+        let upgrade_deadline = server.peers[0u64].deadline_ns
+        assert server.next_deadline_ns() == .Some(upgrade_deadline)
+
+        send_bytes(first, std.bytes.of_str(upgrade_request("Sec-WebSocket-Protocol: obswebsocket.json\r\n")).view_of())
+        let _ = read_response_head(mut server, mut state, mut first)
+        let _ = next_frame(mut server, mut state, mut first)
+        assert server.next_deadline_ns() == .Some(upgrade_deadline)
+        assert !server.has_pending_writes()
+
+        send_json(first, r#"{"op":1,"d":{"rpcVersion":1}}"#)
+        assert next_frame(mut server, mut state, mut first).text.contains("negotiatedRpcVersion")
+        assert server.next_deadline_ns().is_none()
+
+        let second = identified_client(mut server, mut state)
+        let second_raw = server.peers[1u64].fd.borrow().raw_fd()
+        assert server.raw_fds() == [listener_raw, first_raw, second_raw]
+        assert server.next_deadline_ns().is_none()
+
+        server.broadcast(custom_event(64u64))
+        assert server.has_pending_writes()
+        let _ = next_frame(mut server, mut state, mut first)
+        let _ = next_frame(mut server, mut state, mut second)
+        assert !server.has_pending_writes()
+
+        send_json(first, r#"{"op":8,"d":{"requestId":"long","executionType":0,"requests":[{"requestType":"Sleep","requestData":{"sleepMillis":5000}}]}}"#)
+        let waited = std.sys.Clock.now()
+        while server.peers[0u64].pauses.is_empty() && still_waiting(waited) {
+            let _ = server.poll_once(mut state)
+        }
+        let long_due = server.peers[0u64].pauses[0u64].due_ns
+        assert server.next_deadline_ns() == .Some(long_due)
+
+        send_json(second, r#"{"op":8,"d":{"requestId":"short","executionType":0,"requests":[{"requestType":"Sleep","requestData":{"sleepMillis":1500}}]}}"#)
+        let waited_short = std.sys.Clock.now()
+        while server.peers[1u64].pauses.is_empty() && still_waiting(waited_short) {
+            let _ = server.poll_once(mut state)
+        }
+        let short_due = server.peers[1u64].pauses[0u64].due_ns
+        assert short_due < long_due && server.next_deadline_ns() == .Some(short_due)
+
+        send_frame(second, true, 8u8, std.bytes.of_str("").view_of())
+        let waited_close = std.sys.Clock.now()
+        while server.peers[1u64].stage != .Closing && still_waiting(waited_close) {
+            let _ = server.poll_once(mut state)
+        }
+        let close_deadline = server.peers[1u64].deadline_ns
+        assert close_deadline < long_due && server.next_deadline_ns() == .Some(close_deadline)
+
+        condemn(mut server.peers[1u64])
+        assert server.raw_fds() == [listener_raw, first_raw]
+        assert server.next_deadline_ns() == .Some(long_due)
+        hang_up(move first)
+        hang_up(move second)
+        server.close()
+    }
+}

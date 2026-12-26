@@ -301,7 +301,7 @@ priv linear struct WsPeer {
     hello: str
     stage: PeerStage
     inbound: std.bytes.Bytes
-    outbox: std.bytes.Bytes
+    outbox: Outbox
     fragments: std.bytes.Bytes
     fragmented: bool
     peer_closed: bool
@@ -368,6 +368,60 @@ pub fn WsServer.client_count(server: WsServer) -> u64 {
     server.peers.len()
 }
 
+pub fn WsServer.raw_fds(server: WsServer) -> Vec<i32> {
+    let fds: Vec<i32> = Vec.with_capacity(1u64 + server.peers.len())
+    fds.push(server.listener.borrow().raw_fd())
+    for index in 0u64..server.peers.len() {
+        if server.peers[index].stage != .Dead {
+            fds.push(server.peers[index].fd.borrow().raw_fd())
+        }
+    }
+    fds
+}
+
+pub fn WsServer.has_peers(server: WsServer) -> bool {
+    !server.peers.is_empty()
+}
+
+pub fn WsServer.has_pending_writes(server: WsServer) -> bool {
+    for index in 0u64..server.peers.len() {
+        if server.peers[index].stage != .Dead && !server.peers[index].outbox.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn peer_has_deadline(peer: WsPeer) -> bool {
+    peer.stage == .Upgrading || peer.stage == .Closing || (peer.stage == .Open && peer.session.phase == bobs.ctl.Phase.AwaitingIdentify)
+}
+
+priv fn earlier_deadline(current: Option<u64>, candidate: u64) -> Option<u64> {
+    match current {
+        .None => Option<u64>.Some(candidate)
+        .Some(best) => Option<u64>.Some(std.num.min(best, candidate))
+    }
+}
+
+pub fn WsServer.next_deadline_ns(server: WsServer) -> Option<u64> {
+    let earliest: Option<u64> = Option<u64>.None
+    for index in 0u64..server.peers.len() {
+        let stage = server.peers[index].stage
+        if stage == .Dead {
+            continue
+        }
+        if peer_has_deadline(server.peers[index]) {
+            earliest = earlier_deadline(earliest, server.peers[index].deadline_ns)
+        }
+        if stage == .Open {
+            for pause in server.peers[index].pauses {
+                earliest = earlier_deadline(earliest, pause.due_ns)
+            }
+        }
+    }
+    earliest
+}
+
 priv fn random_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
     let entropy = std.sys.Random.bytes(32u64)?
     std.enc.base64_str(entropy.view_of(), .Standard)
@@ -396,7 +450,7 @@ priv fn admit(mut server: WsServer, platform: bobs.ctl.Platform, move fd: std.os
                 hello,
                 stage: .Upgrading,
                 inbound: std.bytes.Bytes.new(),
-                outbox: std.bytes.Bytes.new(),
+                outbox: Outbox.new(),
                 fragments: std.bytes.Bytes.new(),
                 fragmented: false,
                 peer_closed: false,
@@ -460,7 +514,7 @@ priv fn read_peer(mut peer: WsPeer, options: WsServerOptions) needs { std.sys.Ne
 
 priv fn condemn(mut peer: WsPeer) {
     peer.stage = .Dead
-    peer.outbox = std.bytes.Bytes.new()
+    peer.outbox = Outbox.new()
 }
 
 priv fn server_frame_bytes(payload_bytes: u64) -> u64 {
@@ -476,7 +530,7 @@ priv fn queue_frame(mut peer: WsPeer, opcode: u8, payload: [u8]) {
         condemn(mut peer)
         return
     }
-    http.ws_encode_frame_into(mut peer.outbox, true, opcode, payload, Option<[u8; 4]>.None)
+    http.ws_encode_frame_into(mut peer.outbox.bytes, true, opcode, payload, Option<[u8; 4]>.None)
 }
 
 priv fn queue_text(mut peer: WsPeer, text: str) {

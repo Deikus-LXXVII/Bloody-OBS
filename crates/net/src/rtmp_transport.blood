@@ -134,16 +134,69 @@ priv linear enum LinkStage {
     Down,
 }
 
+struct Outbox {
+    bytes: std.bytes.Bytes
+    sent_offset: u64
+}
+
+fn Outbox.new() -> Outbox {
+    Outbox { bytes: std.bytes.Bytes.new(), sent_offset: 0u64 }
+}
+
+fn Outbox.len(outbox: Outbox) -> u64 {
+    let total = outbox.bytes.len()
+    if outbox.sent_offset >= total { 0u64 } else { total - outbox.sent_offset }
+}
+
+fn Outbox.is_empty(outbox: Outbox) -> bool {
+    outbox.sent_offset >= outbox.bytes.len()
+}
+
+fn Outbox.clear(mut outbox: Outbox) {
+    outbox.bytes.clear()
+    outbox.sent_offset = 0u64
+}
+
+fn Outbox.push_str(mut outbox: Outbox, text: str) {
+    outbox.bytes.push_str(text)
+}
+
+fn Outbox.push_bytes(mut outbox: Outbox, data: [u8]) {
+    outbox.bytes.push_bytes(data)
+}
+
+fn Outbox.advance(mut outbox: Outbox, count: u64) {
+    let total = outbox.bytes.len()
+    let next = std.u64.saturating_add(outbox.sent_offset, count)
+    if next >= total {
+        outbox.bytes.clear()
+        outbox.sent_offset = 0u64
+        return
+    }
+    outbox.sent_offset = next
+    if outbox.sent_offset >= total / 2u64 && outbox.sent_offset > 0u64 {
+        outbox.bytes.consume(outbox.sent_offset)
+        outbox.sent_offset = 0u64
+    }
+}
+
+fn Outbox.next_chunk(outbox: Outbox, limit: u64) -> [u8] {
+    let end = outbox.bytes.len()
+    let start = std.num.min(outbox.sent_offset, end)
+    let length = std.num.min(end - start, limit)
+    outbox.bytes.view_range(start, start + length)
+}
+
 priv linear struct ClientLink {
     stage: LinkStage
     security: Option<tls.ClientConfig>
-    outbox: std.bytes.Bytes
+    outbox: Outbox
     bytes_sent: u64
     peer_closed: bool
 }
 
 priv fn link_idle() -> ClientLink {
-    ClientLink { stage: LinkStage.Down, security: Option<tls.ClientConfig>.None, outbox: std.bytes.Bytes.new(), bytes_sent: 0u64, peer_closed: false }
+    ClientLink { stage: LinkStage.Down, security: Option<tls.ClientConfig>.None, outbox: Outbox.new(), bytes_sent: 0u64, peer_closed: false }
 }
 
 priv fn resolve_address(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { NetError } {
@@ -305,17 +358,18 @@ priv fn read_available(fd: std.os.Fd, mut inbound: std.bytes.Bytes) -> bool need
     false
 }
 
-priv fn write_available(fd: std.os.Fd, mut outbox: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { NetError } {
+priv fn write_available(fd: std.os.Fd, mut outbox: Outbox) -> u64 needs { std.sys.Net } fails { NetError } {
     let total: u64 = 0u64
     while !outbox.is_empty() {
-        let sent = try std.sys.Net.send_from(fd, outbox, 0u64)
+        let sent = try std.sys.Net.send_from(fd, outbox.bytes, outbox.sent_offset)
         match sent {
             .Ok(count) => {
                 if count == 0u64 {
                     break
                 }
-                outbox.consume(count)
-                total += count
+                let moved = std.num.min(count, outbox.len())
+                outbox.advance(moved)
+                total += moved
             }
             .Err(error) => {
                 if would_block(error) {
@@ -371,12 +425,12 @@ priv fn pump_encrypted(mut link: ClientLink, move stream: tls.io.Stream, mut inb
         if !sending || link.outbox.is_empty() || reading.wants_write() {
             break
         }
-        let length = std.num.min(link.outbox.len(), LINK_WRITE_CHUNK)
-        let (next, flow) = reading.write(link.outbox.view_of()[0u64..length])
+        let chunk = link.outbox.next_chunk(LINK_WRITE_CHUNK)
+        let (next, flow) = reading.write(chunk)
         reading = move next
         match flow {
             .Moved { n } => {
-                link.outbox.consume(n)
+                link.outbox.advance(n)
                 link.bytes_sent += n
                 continue(true)
             }

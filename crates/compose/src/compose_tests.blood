@@ -158,7 +158,8 @@ test "animated sources and attached encoders never skip" {
     assert plan_frame(snap, frames, tick_at(2u64, 32u64), mut state, mut plan) == PlanOutcome.Render
     assert plan_frame(snap, frames, tick_at(3u64, 48u64), mut state, mut plan) == PlanOutcome.Render
     snap.targets.encoders.clear()
-    assert plan_frame(snap, frames, tick_at(4u64, 64u64), mut state, mut plan) == PlanOutcome.SkipUnchanged
+    assert plan_frame(snap, frames, tick_at(4u64, 64u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan_frame(snap, frames, tick_at(5u64, 80u64), mut state, mut plan) == PlanOutcome.SkipUnchanged
 }
 
 test "an unpublished snapshot is never drawn" {
@@ -1596,6 +1597,126 @@ test "a raw affine is drawn untouched at any live frame size" {
     assert draw.xform[3] == 0.75f32 && draw.xform[4] == 11.0f32 && draw.xform[5] == 13.0f32
     let loaded = bobs.doc.Document.from_json(doc.to_json())?
     assert capture_draw(loaded, 5120u32, 1440u32).xform[2] == 0.25f32
+}
+
+priv fn same_pass_geometry(full: bobs.hostabi.BhTargetPass, fast: bobs.hostabi.BhTargetPass, expected_pts: u64) -> bool {
+    fast.target == full.target && fast.pts_ns == expected_pts && fast.item_count == full.item_count && fast.load == full.load && fast.convert == full.convert && fast.flags == full.flags && fast.reserved == full.reserved && fast.clear[0] == full.clear[0] && fast.clear[1] == full.clear[1] && fast.clear[2] == full.clear[2] && fast.clear[3] == full.clear[3]
+}
+
+priv fn same_draw_item(full: bobs.hostabi.BhDrawItem, fast: bobs.hostabi.BhDrawItem) -> bool {
+    let same_xform = full.xform[0] == fast.xform[0] && full.xform[1] == fast.xform[1] && full.xform[2] == fast.xform[2] && full.xform[3] == fast.xform[3] && full.xform[4] == fast.xform[4] && full.xform[5] == fast.xform[5]
+    let same_uv = full.uv[0] == fast.uv[0] && full.uv[1] == fast.uv[1] && full.uv[2] == fast.uv[2] && full.uv[3] == fast.uv[3]
+    let same_scissor = full.scissor[0] == fast.scissor[0] && full.scissor[1] == fast.scissor[1] && full.scissor[2] == fast.scissor[2] && full.scissor[3] == fast.scissor[3]
+    full.texture == fast.texture && full.aux_texture == fast.aux_texture && full.effect == fast.effect && full.uniform_off == fast.uniform_off && full.uniform_len == fast.uniform_len && full.blend == fast.blend && full.sampler == fast.sampler && full.flags == fast.flags && full.opacity == fast.opacity && same_xform && same_uv && same_scissor
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plan_unchanged_encode(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], first_tick: u64, ticks: u64, mut state: PlannerState, mut plan: FramePlan) -> u64 {
+    let encode_only: u64 = 0u64
+    for index in first_tick..first_tick + ticks {
+        if plan_frame(snap, frames, tick_at(index, index * 16u64), mut state, mut plan) == PlanOutcome.Render {
+            if plan.passes.len() == snap.targets.encoders.len() && plan.head.uniform_bytes == 0u32 {
+                encode_only += 1u64
+            }
+        }
+    }
+    encode_only
+}
+
+test "unchanged ticks with active encoders emit only matching encode passes without allocating" {
+    let stage = stage()?
+    let _ = add_filter(mut stage, "chroma_key")?
+    let _ = add_filter(mut stage, "color_correction")?
+    let _ = apply(mut stage.doc, bobs.doc.Cmd.SetPreview { scene: .Some(stage.other) })?
+    let snap = snapshot_of(stage)
+    scratch_targets(mut snap)
+    snap.targets.projectors.push(EncodeTarget { target: 30u64, w: 960u32, h: 540u32 })
+    snap.targets.multiview = .Some(EncodeTarget { target: 20u64, w: 960u32, h: 540u32 })
+    snap.targets.encoders.push(EncodeTarget { target: 9u64, w: 1280u32, h: 720u32 })
+    snap.targets.encoders.push(EncodeTarget { target: 10u64, w: 1920u32, h: 1080u32 })
+    let state = planner()
+    let plan = empty_plan()
+    let frames = screen_frames()
+
+    assert plan_frame(snap, frames, tick_at(0u64, 100u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.passes.len() == 8u64
+    let full_pass_0 = plan.passes[6]
+    let full_pass_1 = plan.passes[7]
+    let full_item_0 = plan.items[full_pass_0.first_item.to_u64()]
+    let full_item_1 = plan.items[full_pass_1.first_item.to_u64()]
+    assert full_pass_0.flags == bobs.hostabi.PASS_ENCODE && full_pass_1.flags == bobs.hostabi.PASS_ENCODE
+
+    assert plan_frame(snap, frames, tick_at(1u64, 200u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.head.pass_count == 2u32 && plan.head.item_count == 2u32 && plan.head.uniform_bytes == 0u32
+    assert plan.head.tick_index == 1u64 && plan.head.deadline_ns == 200u64 + snap.rate.frame_ns(1u64)
+    assert same_pass_geometry(full_pass_0, plan.passes[0], 200u64)
+    assert same_pass_geometry(full_pass_1, plan.passes[1], 200u64)
+    assert same_draw_item(full_item_0, plan.items[plan.passes[0].first_item.to_u64()])
+    assert same_draw_item(full_item_1, plan.items[plan.passes[1].first_item.to_u64()])
+    assert plan.items[0].texture == snap.targets.canvas && plan.items[1].texture == snap.targets.canvas
+
+    let before = std.perf.heap_allocs()
+    let count = plan_unchanged_encode(snap, frames, 2u64, 60u64, mut state, mut plan)
+    assert std.perf.heap_allocs() - before == 0u64
+    assert count == 60u64
+}
+
+test "attaching, replacing, removing encoders, changing render targets or invalidate forces a full render" {
+    let stage = stage()?
+    let _ = apply(mut stage.doc, bobs.doc.Cmd.SetPreview { scene: .Some(stage.other) })?
+    let snap = snapshot_of(stage)
+    let state = planner()
+    let plan = empty_plan()
+    let frames = screen_frames()
+
+    assert plan_frame(snap, frames, tick_at(0u64, 0u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.passes.len() == 3u64
+    assert plan_frame(snap, frames, tick_at(1u64, 16u64), mut state, mut plan) == PlanOutcome.SkipUnchanged
+
+    snap.targets.encoders.push(EncodeTarget { target: 9u64, w: 1280u32, h: 720u32 })
+    assert plan_frame(snap, frames, tick_at(2u64, 32u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.passes.len() == 4u64 && plan.passes[0].target == snap.targets.canvas && plan.passes[3].target == 9u64
+    assert plan_frame(snap, frames, tick_at(3u64, 48u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.passes.len() == 1u64 && plan.passes[0].flags == bobs.hostabi.PASS_ENCODE
+
+    snap.targets.encoders[0].target = 11u64
+    assert plan_frame(snap, frames, tick_at(4u64, 64u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.passes.len() == 4u64 && plan.passes[3].target == 11u64
+    assert plan_frame(snap, frames, tick_at(5u64, 80u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.passes.len() == 1u64 && plan.passes[0].target == 11u64
+
+    snap.targets.encoders[0].w = 1920u32
+    assert plan_frame(snap, frames, tick_at(6u64, 96u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.passes.len() == 4u64
+    assert plan_frame(snap, frames, tick_at(7u64, 112u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.passes.len() == 1u64
+
+    snap.targets.encoders.push(EncodeTarget { target: 12u64, w: 1280u32, h: 720u32 })
+    assert plan_frame(snap, frames, tick_at(8u64, 128u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.passes.len() == 5u64
+    assert plan_frame(snap, frames, tick_at(9u64, 144u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.passes.len() == 2u64
+
+    state.invalidate()
+    assert plan_frame(snap, frames, tick_at(10u64, 160u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.passes.len() == 5u64
+    assert plan_frame(snap, frames, tick_at(11u64, 176u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.passes.len() == 2u64
+
+    snap.targets.canvas = 51u64
+    assert plan_frame(snap, frames, tick_at(12u64, 192u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.passes.len() == 5u64 && plan.passes[0].target == 51u64
+    snap.targets.studio_canvas = 52u64
+    assert plan_frame(snap, frames, tick_at(13u64, 208u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.passes.len() == 5u64 && plan.passes[1].target == 52u64
+    snap.targets.preview = 55u64
+    assert plan_frame(snap, frames, tick_at(14u64, 224u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.passes.len() == 5u64 && plan.passes[2].target == 55u64
+
+    snap.targets.encoders.clear()
+    assert plan_frame(snap, frames, tick_at(15u64, 240u64), mut state, mut plan) == PlanOutcome.Render
+    assert plan.passes.len() == 3u64
+    assert plan_frame(snap, frames, tick_at(16u64, 256u64), mut state, mut plan) == PlanOutcome.SkipUnchanged
 }
 
 test "a fraction crop on a capture of unknown size is laid out at the live size" {
