@@ -21,10 +21,27 @@ use surfman::{
 )]
 mod presenter;
 
+#[cfg(target_os = "windows")]
+use presenter::open_device;
 use presenter::{Completion, Presenter};
 
 const BYTES_PER_PIXEL: usize = 4;
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn context_attributes() -> ContextAttributes {
+    ContextAttributes {
+        flags: ContextAttributeFlags::ALPHA
+            | ContextAttributeFlags::DEPTH
+            | ContextAttributeFlags::STENCIL,
+        version: GLVersion::new(3, 2),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_device() -> Result<Device, Error> {
+    let connection = Connection::new()?;
+    connection.create_device(&connection.create_adapter()?)
+}
 
 pub struct GlContext {
     device: Device,
@@ -36,14 +53,8 @@ pub struct GlContext {
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 impl GlContext {
     fn new() -> Result<Self, Error> {
-        let connection = Connection::new()?;
-        let device = connection.create_device(&connection.create_adapter()?)?;
-        let descriptor = device.create_context_descriptor(&ContextAttributes {
-            flags: ContextAttributeFlags::ALPHA
-                | ContextAttributeFlags::DEPTH
-                | ContextAttributeFlags::STENCIL,
-            version: GLVersion::new(3, 2),
-        })?;
+        let device = open_device()?;
+        let descriptor = device.create_context_descriptor(&context_attributes())?;
         let mut context = device.create_context(&descriptor, None)?;
         if let Err(error) = device.make_context_current(&context) {
             let _ = device.destroy_context(&mut context);
@@ -351,6 +362,7 @@ impl SharedRenderingContext {
                 frames.in_flight = Some(frame);
                 return FrameProgress::InFlight;
             }
+            log::warn!("The GPU did not finish a frame in time; the frame is dropped");
             frames.stalled.push(frame);
             return FrameProgress::Lost;
         }

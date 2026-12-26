@@ -53,7 +53,8 @@ priv const METER_STEP_DB: f32 = 0.5f32
 priv const LOUDNESS_STEP: f32 = 0.1f32
 priv const NANOS_PER_MILLI: u64 = 1_000_000u64
 priv const MAX_COLLECTION_BYTES: u64 = 16_777_216u64
-priv const MAX_REMUX_BYTES: u64 = 2_147_483_648u64
+priv const REMUX_COPY_BYTES: u64 = 1_048_576u64
+priv const REMUX_COPY_GAP_BYTES: u64 = 32_768u64
 priv const MIN_RECORD_SIDE: u32 = 64u32
 priv const MAX_RECORD_SIDE: u32 = 7_680u32
 priv const KNOWN_OPTIONS: [str; 17] = ["--safe-mode", "--ws-port", "--ws-password", "--ws-password-env", "--import-obs", "--script", "--py-script", "--autoconfig", "--screenshot", "--record-test", "--frames", "--width", "--height", "--record-format", "--codec", "--remux", "--headless-ui-check"]
@@ -2093,6 +2094,68 @@ fn window_wait_ms(os: bobs.base.Os, activity: WindowActivity, now_ns: u64) -> u6
     if activity.websocket is .Some(websocket) { std.num.min(with_targets, websocket_wait_ms(os, websocket, now_ns)) } else { with_targets }
 }
 
+priv const TRANSITION_SETTLE_SLACK_NS: u64 = 33_000_000u64
+priv const TRANSITION_RETRY_BASE_MS: u64 = 33u64
+priv const TRANSITION_RETRY_MAX_MS: u64 = 2_000u64
+
+@derive(Copy)
+struct TransitionWatch {
+    serial: u64 = 0u64
+    deadline_ns: u64 = 0u64
+    retries: u32 = 0u32
+}
+
+fn TransitionWatch.wait_ms(mut watch: TransitionWatch, doc: bobs.doc.Document, source_activity: SourceActivity, renderer_exited: bool, now_ns: u64) -> Option<u64> {
+    if renderer_exited || !source_activity.outgoing_pending(doc) {
+        watch = TransitionWatch {}
+        return .None
+    }
+    if source_activity.switch_serial != doc.program_switch.serial || source_activity.switch_rev.is_none() {
+        return .None
+    }
+    if watch.serial != doc.program_switch.serial {
+        watch.serial = doc.program_switch.serial
+        watch.retries = 0u32
+        let frame_ns = std.num.min(doc.rate.frame_ns(2u64), TRANSITION_RETRY_MAX_MS * NANOS_PER_MILLI)
+        let slack_ns = std.num.max(frame_ns, TRANSITION_SETTLE_SLACK_NS)
+        watch.deadline_ns = std.u64.saturating_add(now_ns, std.u64.saturating_add(doc.program_switch.dur_ns, slack_ns))
+    }
+    if now_ns < watch.deadline_ns {
+        let remaining_ns = watch.deadline_ns - now_ns
+        return .Some(std.num.max((remaining_ns + NANOS_PER_MILLI - 1u64) / NANOS_PER_MILLI, 1u64))
+    }
+    let shift = std.num.min(watch.retries, 6u32)
+    watch.retries = std.num.min(watch.retries + 1u32, 6u32)
+    .Some(std.num.min(TRANSITION_RETRY_BASE_MS << shift, TRANSITION_RETRY_MAX_MS))
+}
+
+fn needs_transition_wake(doc: bobs.doc.Document, source_activity: SourceActivity, web_settled_rev: u64, live_settled_rev: u64) -> bool {
+    let pending_now = source_activity.outgoing_pending(doc)
+    let web_pending = switch_pending(doc, web_settled_rev, source_activity.switch_serial, source_activity.switch_rev)
+    (pending_now && live_settled_rev != source_activity.settled_rev) || (web_pending && !pending_now)
+}
+
+@derive(Copy)
+struct TransitionWake {
+    wake_now: bool
+    wait_ms: u64
+}
+
+fn finish_transition_wake(mut stage: Stage, doc: bobs.doc.Document, control_loop: bobs.engine.LoopControl, web_settled_rev: u64, os: bobs.base.Os, activity: WindowActivity, desk: Shared<CaptureDesk>, mut watch: TransitionWatch, socket_wait_ms: u64, now_ns: u64) -> TransitionWake needs { bobs.port.Clock, bobs.port.Sources } {
+    let live_settled_rev = control_loop.settled_rev.load(.Acquire)
+    stage.sync_transition_settled(doc, live_settled_rev)
+    let wake_now = needs_transition_wake(doc, stage.sources.activity, web_settled_rev, live_settled_rev)
+    let base_wait_ms = stage.handover_wait_ms(bobs.port.Clock.now_ns()) ?? idle_wait_budget_ms(os, activity, mut stage.sources, desk, doc, mut watch, control_loop.exited.load(.Acquire), now_ns)
+    TransitionWake { wake_now, wait_ms: std.num.min(base_wait_ms, socket_wait_ms) }
+}
+
+fn idle_wait_budget_ms(os: bobs.base.Os, activity: WindowActivity, mut set: SourceSet, desk: Shared<CaptureDesk>, doc: bobs.doc.Document, mut watch: TransitionWatch, renderer_exited: bool, now_ns: u64) -> u64 {
+    let wait_ms = window_wait_ms(os, activity, now_ns)
+    let size_ms = size_watch_ms(mut set, desk, now_ns) ?? wait_ms
+    let transition_ms = watch.wait_ms(doc, set.activity, renderer_exited, now_ns) ?? wait_ms
+    std.num.min(wait_ms, std.num.min(size_ms, transition_ms))
+}
+
 @derive(Copy)
 pub struct RetiredTarget {
     pub handle: u64
@@ -2109,6 +2172,7 @@ pub struct Stage {
     preview: Option<bobs.port.Handle>
     preview_refused: bool
     published_rev: u64
+    published_doc_rev: u64 = 0u64
     stale: bool
     unfit: bool
     targets_published: bool
@@ -2282,9 +2346,20 @@ fn Stage.handover_wait_ms(mut stage: Stage, now_ns: u64) -> Option<u64> needs { 
     if holds || stage.sources.awaits_render() { .Some(STAGE_HANDOVER_WAIT_MS) } else { .None }
 }
 
+priv fn Stage.sync_transition_settled(mut stage: Stage, doc: bobs.doc.Document, settled_rev: u64) {
+    stage.sources.activity.track_switch(doc)
+    let was_pending = stage.sources.activity.outgoing_pending(doc)
+    let _ = stage.sources.activity.set_settled_rev(settled_rev)
+    if was_pending && !stage.sources.activity.outgoing_pending(doc) {
+        stage.rebind_due = true
+    }
+}
+
 fn Stage.refresh_with(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, seen_rev: u64, os: bobs.base.Os, servo_installed: bool, mut targets: TargetList) -> bool needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx } {
+    stage.sync_transition_settled(state.doc, control_loop.settled_rev.load(.Acquire))
     let redraw = false
-    if state.doc.rev != stage.reconciled_rev || stage.rebind_due {
+    let doc_changed = state.doc.rev != stage.reconciled_rev
+    if doc_changed || stage.rebind_due {
         stage.rebind_due = false
         stage.reconciled_rev = state.doc.rev
         let change = stage.sources.reconcile(state.doc, stage.shot_view, os, servo_installed, mut stage.bindings, mut targets)
@@ -2305,19 +2380,18 @@ fn Stage.refresh_with(mut stage: Stage, mut state: bobs.shell.ShellState, link: 
             state.status_notice = "Studio mode or transitions are unavailable"
             redraw = true
         }
-        let publish_due = fitted || !stage.unfit || state.doc.rev != stage.published_rev
+        let publish_due = fitted || !stage.unfit || state.doc.rev != stage.published_doc_rev
         stage.unfit = !fitted
         if publish_due {
             let floor = std.num.max(seen_rev, stage.published_rev)
-            if state.doc.rev <= floor {
-                state.doc.rev = floor + 1u64
-                stage.reconciled_rev = state.doc.rev
-            }
+            let snapshot_rev = if state.doc.rev > floor { state.doc.rev } else { floor + 1u64 }
             state.size_preview_target(mut stage.targets)
-            if control_loop.publish(link, state.doc, stage.bindings, stage.targets) {
-                stage.published_rev = state.doc.rev
+            if control_loop.publish_at(link, state.doc, stage.bindings, stage.targets, snapshot_rev) {
+                stage.sources.activity.mark_switch_published(state.doc.program_switch.serial, snapshot_rev)
+                stage.published_rev = snapshot_rev
+                stage.published_doc_rev = state.doc.rev
                 stage.targets_published = true
-                stage.mark_retired(state.doc.rev)
+                stage.mark_retired(snapshot_rev)
                 stage.stale = !fitted
             }
         }
@@ -2394,6 +2468,7 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
     let watches = SocketWatches {}
     let marks = LoopMarks { last_ns: started_ns, fps_since_ns: started_ns }
     let scanner = TargetScanner.new()
+    let transition_watch = TransitionWatch {}
     let rules = HostRules { os, record_dir: places.record_dir.clone(), catalogs: service_catalog_paths(os, places.state_dir) }
     while runner.next(mut desktop, declare_window, draw_window, update_window) {
         let now_ns = std.sys.Clock.now()
@@ -2440,6 +2515,8 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         for slide in control.take_slide_updates() {
             let _ = stage.sources.update_image_path(slide.source, slide.path)
         }
+        stage.sync_transition_settled(desktop.shell.doc, control_loop.settled_rev.load(.Acquire))
+        let web_settled_rev = stage.sources.activity.settled_rev
         if events.tick(mut desktop, mut stage, flags, now_ns) {
             redraw = true
         }
@@ -2539,9 +2616,11 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             websocket: control.websocket_activity(now_ns < traffic_until_ns)
             deadline_ns: earliest(store.save_due_ns(now_ns), stage.idle_targets_due_ns(now_ns))
         }
-        let base_wait_ms = stage.handover_wait_ms(bobs.port.Clock.now_ns()) ?? window_wait_ms(os, activity, now_ns)
-        let wait_ms = std.num.min(base_wait_ms, socket_wait_ms)
-        runner.set_idle_wait_ms(std.num.min(wait_ms, size_watch_ms(mut stage.sources, desk, now_ns) ?? wait_ms))
+        let wake = finish_transition_wake(mut stage, desktop.shell.doc, control_loop, web_settled_rev, os, activity, desk, mut transition_watch, socket_wait_ms, now_ns)
+        if wake.wake_now {
+            runner.wake_now()
+        }
+        runner.set_idle_wait_ms(wake.wait_ms)
     }
     watches.close()
     if stage.preview is .Some(preview) {
@@ -2878,49 +2957,152 @@ priv fn remux_format_name(format: bobs.mux.RemuxSourceFormat) -> str {
     }
 }
 
-priv fn write_new_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { AppError } {
-    let fd = try {
-        std.sys.Fs.open(path, .ReadWriteCreateNew)?
-    } catch {
-        std.sys.IoError { .. } => fail failed("the output file already exists or cannot be created")
-    }
-    let written = try std.sys.Fs.write_all(fd, bytes)
-    std.sys.Fs.close_quiet(move fd)
-    if written is .Err(_) {
-        remove_if_present(path)
-        fail failed("cannot write the output file")
+layer bobs.mux.RemuxSource.Recording(fd: std.os.Fd): bobs.mux.RemuxSource needs { std.sys.Fs } {
+    fn read_at(at: u64, length: u64, mut into: std.bytes.Bytes) -> u64 fails { bobs.mux.MuxError } {
+        try {
+            std.sys.Fs.read_at(fd, at, length, mut into)?
+        } catch {
+            std.sys.IoError { .. } => fail bobs.mux.MuxError { kind: .SourceUnreadable }
+        }
     }
 }
 
-pub fn remux_file_with_limit(input: str, output: str, max_bytes: u64) -> RemuxSummary needs { std.sys.Fs } fails { AppError } {
-    let data = try {
-        std.sys.Fs.read_regular_bounded_nofollow(input, max_bytes)?
+priv fn open_recording(path: str) -> std.os.Fd needs { std.sys.Fs } fails { AppError } {
+    try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     } catch {
         std.sys.IoError { kind, .. } => {
             if kind is .Invalid || kind is .IsDir {
-                fail failed("the input file must be a regular file of at most 2 GiB")
+                fail failed("the input file must be a regular file")
             }
             fail failed("cannot read the input file")
         }
     }
-    match move bobs.mux.remux_to_mp4(data.view_of(), .Auto) {
-        .Ok(remuxed) => {
-            write_new_file(output, remuxed.bytes.view_of())?
-            RemuxSummary {
-                mode: "remux"
-                format: remux_format_name(remuxed.report.format)
-                video_packets: remuxed.report.video_packets
-                audio_packets: remuxed.report.audio_packets
-                output_bytes: remuxed.report.output_bytes
-                ok: true
-            }
+}
+
+priv fn inspect_recording(recording: std.os.Fd) -> std.sys.Stat needs { std.sys.Fs } fails { AppError } {
+    let stat = try {
+        std.sys.Fs.stat_fd(recording)?
+    } catch {
+        std.sys.IoError { .. } => fail failed("cannot read the input file")
+    }
+    if !(stat.kind is .File) {
+        fail failed("the input file must be a regular file")
+    }
+    stat
+}
+
+priv fn require_unedited(recording: std.os.Fd, opened: std.sys.Stat) needs { std.sys.Fs } fails { AppError } {
+    let copied = inspect_recording(recording)?
+    if copied.len <= opened.len && copied.modified != opened.modified {
+        fail failed("the input file changed during the remux")
+    }
+}
+
+priv fn read_recording(recording: std.os.Fd, at: u64, length: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { AppError } {
+    into.clear()
+    while into.len() < length {
+        let count = std.sys.Fs.read_at(recording, at + into.len(), length - into.len(), mut into) ?? 0u64
+        if count == 0u64 {
+            fail failed("cannot read the input file")
         }
-        .Err(refused) => fail failed("the recording cannot be remuxed: ${refused.kind}")
+    }
+}
+
+priv fn write_output(output: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { AppError } {
+    if (try write_fully_at(output, at, bytes)) is .Err(_) {
+        fail failed("cannot write the output file")
+    }
+}
+
+priv fn write_remuxed(recording: std.os.Fd, opened: std.sys.Stat, output: std.os.Fd, plan: bobs.mux.RemuxPlan) needs { std.sys.Fs } fails { AppError } {
+    let written = plan.head.len()
+    let incoming = std.bytes.Bytes.with_capacity(REMUX_COPY_BYTES)
+    let outgoing = std.bytes.Bytes.with_capacity(2u64 * REMUX_COPY_BYTES)
+    let index: u64 = 0u64
+    let copied: u64 = 0u64
+    while index < plan.media.len() {
+        let start = plan.media[index].offset + copied
+        let end = start + std.num.min(plan.media[index].size - copied, REMUX_COPY_BYTES)
+        let last = index
+        let useful = end - start
+        while last + 1u64 < plan.media.len() && end == plan.media[last].offset + plan.media[last].size {
+            let next = plan.media[last + 1u64]
+            if next.offset < end || next.offset - end > REMUX_COPY_GAP_BYTES {
+                break
+            }
+            useful += next.size
+            if next.offset + next.size - start > std.num.min(REMUX_COPY_BYTES, 2u64 * useful) {
+                break
+            }
+            end = next.offset + next.size
+            last += 1u64
+        }
+        read_recording(recording, start, end - start, mut incoming)?
+        for piece in index..last + 1u64 {
+            let range = plan.media[piece]
+            let from = std.num.max(range.offset, start) - start
+            let to = std.num.min(range.offset + range.size, end) - start
+            outgoing.push_bytes(incoming.view_of()[from..to])
+        }
+        if outgoing.len() >= REMUX_COPY_BYTES {
+            write_output(output, written, outgoing.view_of())?
+            written += outgoing.len()
+            outgoing.clear()
+        }
+        copied = end - plan.media[last].offset
+        index = last
+        if copied == plan.media[last].size {
+            index += 1u64
+            copied = 0u64
+        }
+    }
+    outgoing.push_bytes(plan.tail.view_of())
+    write_output(output, written, outgoing.view_of())?
+    require_unedited(recording, opened)?
+    write_output(output, 0u64, plan.head.view_of())?
+}
+
+priv fn create_remuxed(recording: std.os.Fd, opened: std.sys.Stat, path: str, plan: bobs.mux.RemuxPlan) needs { std.sys.Fs } fails { AppError } {
+    let output = try {
+        std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    } catch {
+        std.sys.IoError { .. } => fail failed("the output file already exists or cannot be created")
+    }
+    let written = try write_remuxed(recording, opened, output, plan)
+    std.sys.Fs.close_quiet(move output)
+    if written is .Err(refused) {
+        remove_if_present(path)
+        fail failed(refused.stage)
     }
 }
 
 pub fn remux_file(input: str, output: str) -> RemuxSummary needs { std.sys.Fs } fails { AppError } {
-    remux_file_with_limit(input, output, MAX_REMUX_BYTES)?
+    let recording = open_recording(input)?
+    defer std.sys.Fs.close_quiet(move recording)
+    let opened = inspect_recording(recording)?
+    let planned = provide { bobs.mux.RemuxSource.Recording(recording) } {
+        bobs.mux.plan_remux(opened.len, .Auto)
+    }
+    match move planned {
+        .Ok(plan) => {
+            create_remuxed(recording, opened, output, plan)?
+            RemuxSummary {
+                mode: "remux"
+                format: remux_format_name(plan.report.format)
+                video_packets: plan.report.video_packets
+                audio_packets: plan.report.audio_packets
+                output_bytes: plan.report.output_bytes
+                ok: true
+            }
+        }
+        .Err(refused) => {
+            if refused.kind == .SourceUnreadable {
+                fail failed("cannot read the input file")
+            }
+            fail failed("the recording cannot be remuxed: ${refused.kind}")
+        }
+    }
 }
 
 priv fn report_remux(input: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
