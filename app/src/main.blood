@@ -40,7 +40,7 @@ priv const OUTPUT_PENDING_WAIT_MS: u64 = 16u64
 priv const OUTPUT_REFRESH_MS: u64 = 250u64
 priv const CONTROL_WAIT_MS: u64 = 16u64
 priv const EVENT_WAIT_MS: u64 = 33u64
-priv const HELD_PUBLISH_WAIT_MS: u64 = 2u64
+priv const STAGE_HANDOVER_WAIT_MS: u64 = 2u64
 priv const EDITED_HOLD_NS: u64 = 250_000_000u64
 priv const METER_WAIT_MS: u64 = 50u64
 const TARGET_RECHECK_NS: u64 = 2_000_000_000u64
@@ -978,6 +978,15 @@ fn open_capture(request: CaptureRequest, os: bobs.base.Os) -> bobs.port.Handle n
 
 pub struct SourceSet {
     pub open: Vec<LiveSource>
+    retired: Vec<RetiredSource> = []
+}
+
+priv struct RetiredSource {
+    source: bobs.base.SourceId
+    handle: bobs.port.Handle
+    kind_tag: u8
+    signature: str
+    retired_at_rev: u64
 }
 
 @derive(Copy)
@@ -1017,16 +1026,20 @@ priv fn source_is_active(doc: bobs.doc.Document, source: bobs.base.SourceId) -> 
     if !placed {
         return true
     }
-    if scene_activates_source(doc, doc.program_scene, source, bobs.compose.MAX_NEST_DEPTH) {
+    if program_shows(doc, source) {
         return true
     }
     if doc.preview_scene is .Some(preview) && scene_activates_source(doc, preview, source, bobs.compose.MAX_NEST_DEPTH) {
         return true
     }
-    if animates(doc.program_switch) && doc.program_switch.from != doc.program_scene && scene_activates_source(doc, doc.program_switch.from, source, bobs.compose.MAX_NEST_DEPTH) {
+    false
+}
+
+priv fn program_shows(doc: bobs.doc.Document, source: bobs.base.SourceId) -> bool {
+    if scene_activates_source(doc, doc.program_scene, source, bobs.compose.MAX_NEST_DEPTH) {
         return true
     }
-    false
+    animates(doc.program_switch) && doc.program_switch.from != doc.program_scene && scene_activates_source(doc, doc.program_switch.from, source, bobs.compose.MAX_NEST_DEPTH)
 }
 
 priv fn source_is_active_for(doc: bobs.doc.Document, source: bobs.base.SourceId, view: Option<bobs.compose.ProjectorView>) -> bool {
@@ -1119,6 +1132,75 @@ pub fn SourceSet.update_image_path(mut set: SourceSet, source: bobs.base.SourceI
     false
 }
 
+priv fn retire_source(mut retired: Vec<RetiredSource>, live: LiveSource) {
+    if live.handle.raw != 0u64 {
+        retired.push(RetiredSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, signature: live.signature.clone(), retired_at_rev: std.u64.MAX })
+    }
+}
+
+priv fn SourceSet.revive(mut set: SourceSet, index: u64) {
+    for at in 0u64..set.retired.len() {
+        let unpublished = set.retired[at].retired_at_rev == std.u64.MAX
+        if unpublished && set.retired[at].source == set.open[index].source && set.retired[at].kind_tag == set.open[index].kind_tag && set.retired[at].signature == set.open[index].signature {
+            let handle = set.retired[at].handle
+            set.open[index].handle = handle
+            set.retired.retain { retired => retired.handle != handle }
+            return
+        }
+    }
+}
+
+priv fn opens_once(kind_tag: u8, os: bobs.base.Os) -> bool {
+    kind_tag == bobs.hostabi.SRC_CAMERA.to_u8() || (os == bobs.base.Os.Windows && kind_tag == bobs.hostabi.SRC_DISPLAY.to_u8())
+}
+
+priv fn SourceSet.free_device(mut set: SourceSet, kind_tag: u8, os: bobs.base.Os) needs { bobs.port.Sources } {
+    if !opens_once(kind_tag, os) {
+        return
+    }
+    for retired in set.retired {
+        if retired.kind_tag == kind_tag {
+            bobs.port.Sources.close(retired.handle)
+        }
+    }
+    set.retired.retain { retired => retired.kind_tag != kind_tag }
+}
+
+priv fn SourceSet.mark_retired(mut set: SourceSet, rev: u64) {
+    for index in 0u64..set.retired.len() {
+        if set.retired[index].retired_at_rev == std.u64.MAX {
+            set.retired[index].retired_at_rev = rev
+        }
+    }
+}
+
+priv fn SourceSet.close_retired(mut set: SourceSet, seen_rev: u64) needs { bobs.port.Sources } {
+    for retired in set.retired {
+        if seen_rev >= retired.retired_at_rev {
+            bobs.port.Sources.close(retired.handle)
+        }
+    }
+    set.retired.retain { retired => seen_rev < retired.retired_at_rev }
+}
+
+fn SourceSet.keeps_retired(set: SourceSet, handle: u64) -> bool {
+    for retired in set.retired {
+        if retired.handle.raw == handle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn SourceSet.awaits_render(set: SourceSet) -> bool {
+    for retired in set.retired {
+        if retired.retired_at_rev != std.u64.MAX {
+            return true
+        }
+    }
+    false
+}
+
 pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Option<bobs.compose.ProjectorView>, os: bobs.base.Os, servo_installed: bool, mut bindings: Vec<bobs.compose.SourceBinding>) -> SourceChange needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
     let change = SourceChange { changed: false, refused: false }
     let kept: Vec<LiveSource> = []
@@ -1137,16 +1219,12 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
                     kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature, frame_wait: live.frame_wait })
                     change.changed = true
                 } else {
-                    if live.handle.raw != 0u64 {
-                        bobs.port.Sources.close(live.handle)
-                    }
+                    retire_source(mut set.retired, live)
                     change.changed = true
                 }
             }
             .None => {
-                if live.handle.raw != 0u64 {
-                    bobs.port.Sources.close(live.handle)
-                }
+                retire_source(mut set.retired, live)
                 change.changed = true
             }
         }
@@ -1161,6 +1239,7 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
         }
         let live = LiveSource { source: source.id, handle: bobs.port.Handle { raw: 0u64 }, kind_tag: kind_tag_of(request), active: false, signature: signature_of(request) }
         if !source_lifecycle(doc, source.id).opens_on_activate || source_is_active_for(doc, source.id, view) {
+            set.free_device(live.kind_tag, os)
             open_live(mut live, request, os, mut change)
         }
         set.open.push(live)
@@ -1170,10 +1249,13 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
         let source = set.open[index].source
         let wanted_active = source_is_active_for(doc, source, view)
         let lifecycle = source_lifecycle(doc, source)
+        if wanted_active && !set.open[index].active && set.open[index].handle.raw == 0u64 {
+            set.revive(index)
+        }
         let is_open = set.open[index].handle.raw != 0u64
         if !wanted_active && (lifecycle.closes_on_deactivate || (lifecycle.opens_on_activate && !is_open)) {
             if is_open {
-                bobs.port.Sources.close(set.open[index].handle)
+                retire_source(mut set.retired, set.open[index])
                 set.open[index].handle = bobs.port.Handle { raw: 0u64 }
                 change.changed = true
             }
@@ -1200,9 +1282,9 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
     change
 }
 
-priv fn SourceSet.is_starting(set: SourceSet) -> bool needs { bobs.port.Sources } {
+priv fn SourceSet.program_is_starting(set: SourceSet, doc: bobs.doc.Document) -> bool needs { bobs.port.Sources } {
     for live in set.open {
-        if live.active && live.handle.raw != 0u64 && bobs.port.Sources.is_starting(live.handle) {
+        if live.active && live.handle.raw != 0u64 && bobs.port.Sources.is_starting(live.handle) && program_shows(doc, live.source) {
             return true
         }
     }
@@ -1216,6 +1298,7 @@ pub fn SourceSet.close_all(mut set: SourceSet) needs { bobs.port.Sources } {
         }
     }
     set.open.clear()
+    set.close_retired(std.u64.MAX)
 }
 
 pub struct Desktop {
@@ -1943,6 +2026,7 @@ pub struct Stage {
     rebind_due: bool
     shot_view: Option<bobs.compose.ProjectorView> = .None
     held: Option<HeldPublish> = .None
+    reconciled_rev: u64 = 0u64
 }
 
 @derive(Copy)
@@ -1990,6 +2074,7 @@ priv fn Stage.mark_retired(mut stage: Stage, rev: u64) {
             stage.retired_targets[index].retired_at_rev = rev
         }
     }
+    stage.sources.mark_retired(rev)
 }
 
 priv fn Stage.fit_targets(mut stage: Stage, doc: bobs.doc.Document) needs { bobs.port.Gfx } fails { bobs.port.HostError } {
@@ -2036,7 +2121,8 @@ priv fn Stage.fit_targets(mut stage: Stage, doc: bobs.doc.Document) needs { bobs
     }
 }
 
-pub fn Stage.reclaim_retired(mut stage: Stage, seen_rev: u64) needs { bobs.port.Gfx } {
+pub fn Stage.reclaim_retired(mut stage: Stage, seen_rev: u64) needs { bobs.port.Gfx, bobs.port.Sources } {
+    stage.sources.close_retired(seen_rev)
     if stage.retired_targets.is_empty() {
         return
     }
@@ -2077,8 +2163,9 @@ fn Stage.release_all(mut stage: Stage) needs { bobs.port.Gfx, bobs.port.Sources 
     stage.targets.filter_scratch_b = 0u64
 }
 
-priv fn Stage.holds_publish(mut stage: Stage, rev: u64) -> bool needs { bobs.port.Clock, bobs.port.Sources } {
-    if !stage.sources.is_starting() {
+priv fn Stage.holds_publish(mut stage: Stage, doc: bobs.doc.Document) -> bool needs { bobs.port.Clock, bobs.port.Sources } {
+    let rev = doc.rev
+    if !stage.sources.program_is_starting(doc) {
         stage.held = .None
         return false
     }
@@ -2091,8 +2178,9 @@ priv fn Stage.holds_publish(mut stage: Stage, rev: u64) -> bool needs { bobs.por
 
 fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, seen_rev: u64, os: bobs.base.Os, servo_installed: bool) -> bool needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx } {
     let redraw = false
-    if state.doc.rev != stage.published_rev || stage.rebind_due {
+    if state.doc.rev != stage.reconciled_rev || stage.rebind_due {
         stage.rebind_due = false
+        stage.reconciled_rev = state.doc.rev
         let change = stage.sources.reconcile(state.doc, stage.shot_view, os, servo_installed, mut stage.bindings)
         if change.refused {
             state.status_notice = "A source could not be opened"
@@ -2100,7 +2188,7 @@ fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.
         }
         stage.stale = true
     }
-    if stage.stale && !stage.holds_publish(state.doc.rev) {
+    if stage.stale && !stage.holds_publish(state.doc) {
         let fitted = try {
             stage.fit_targets(state.doc)?
             true
@@ -2117,6 +2205,7 @@ fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.
             let floor = std.num.max(seen_rev, stage.published_rev)
             if state.doc.rev <= floor {
                 state.doc.rev = floor + 1u64
+                stage.reconciled_rev = state.doc.rev
             }
             state.size_preview_target(mut stage.targets)
             if control_loop.publish(link, state.doc, stage.bindings, stage.targets) {
@@ -2323,7 +2412,7 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             follows_targets: stage.sources.awaits_targets(desktop.shell.doc) || follows_audio_apps(desktop.shell.doc)
             websocket: control.websocket_activity(now_ns < traffic_until_ns)
         }
-        let wait_ms = if stage.held.is_some() { HELD_PUBLISH_WAIT_MS } else { window_wait_ms(os, activity, now_ns) }
+        let wait_ms = if stage.held.is_some() || stage.sources.awaits_render() { STAGE_HANDOVER_WAIT_MS } else { window_wait_ms(os, activity, now_ns) }
         runner.set_idle_wait_ms(std.num.min(wait_ms, size_watch_ms(mut stage.sources, desk, now_ns) ?? wait_ms))
     }
     if stage.preview is .Some(preview) {
