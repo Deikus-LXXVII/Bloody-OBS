@@ -1338,35 +1338,62 @@ static void harness_check_encoder_target_release(void) {
     bh_shutdown();
 }
 
-enum { HARNESS_HELD_FRAMES = 30, HARNESS_FLUSH_ENCODER = 3 };
+enum { HARNESS_HELD_FRAMES = 30, HARNESS_RESTING_SURFACES = 4, HARNESS_FLUSH_ENCODER = 3 };
+
+static uint32_t harness_count_surfaces(NSArray<NSNumber *> *identifiers) {
+    uint32_t count = 0u;
+    for (NSNumber *identifier in identifiers) {
+        IOSurfaceRef surface = IOSurfaceLookup(identifier.unsignedIntValue);
+        if (surface != NULL) {
+            CFRelease(surface);
+            count += 1u;
+        }
+    }
+    return count;
+}
+
+static void harness_encode_frame(uint64_t canvas, uint64_t encoder, uint64_t image, uint64_t frame) {
+    BhDrawItem items[2] = {harness_quad(image, 10.0f), harness_quad(canvas, 1.0f)};
+    BhTargetPass passes[2] = {
+        {.target = canvas, .item_count = 1u, .load = 1u},
+        {.target = encoder, .pts_ns = frame * BH_MAC_NS_PER_SECOND / 60u, .first_item = 1u, .item_count = 1u, .load = 1u,
+         .flags = BH_PASS_ENCODE}
+    };
+    harness_submit(passes, 2u, items, 2u);
+}
 
 static void harness_check_held_encoder(void) {
     harness_start();
     BhTargetDesc desc = {.kind = BH_TARGET_CANVAS, .w = 640u, .h = 640u};
     uint64_t canvas = bh_gfx_target(&desc);
-    uint64_t encoder = harness_encoder(0u, 0u);
-    BhDrawItem items[2] = {harness_quad(harness_image(20u, 200u, 40u), 10.0f), harness_quad(canvas, 1.0f)};
+    uint64_t handle = harness_encoder(0u, 0u);
+    uint64_t image = harness_image(20u, 200u, 40u);
     BhGfxStats before = {0};
     BhGfxStats after = {0};
     bh_gfx_stats(&before);
-    dispatch_queue_t held = ((BhMacVideoEncoder *)bh_mac_lookup(encoder, BhMacVideoEncoder.class))->encodeQueue;
-    dispatch_suspend(held);
-    for (uint64_t frame = 1u; frame <= (uint64_t)HARNESS_HELD_FRAMES; ++frame) {
-        BhTargetPass passes[2] = {
-            {.target = canvas, .item_count = 1u, .load = 1u},
-            {.target = encoder, .pts_ns = frame * BH_MAC_NS_PER_SECOND / 60u, .first_item = 1u, .item_count = 1u, .load = 1u,
-             .flags = BH_PASS_ENCODE}
-        };
-        harness_submit(passes, 2u, items, 2u);
+    BhMacVideoEncoder *encoder = bh_mac_lookup(handle, BhMacVideoEncoder.class);
+    dispatch_suspend(encoder->encodeQueue);
+    uint64_t frame = 0u;
+    while (frame < HARNESS_HELD_FRAMES) {
+        harness_encode_frame(canvas, handle, image, ++frame);
     }
-    dispatch_resume(held);
-    EXPECT(bh_venc_control(encoder, HARNESS_FLUSH_ENCODER, 0u) != 0u);
+    NSArray<NSNumber *> *surfaces = encoder->planesBySurface.allKeys;
+    EXPECT(surfaces.count == HARNESS_HELD_FRAMES);
+    dispatch_resume(encoder->encodeQueue);
+    EXPECT(bh_venc_control(handle, HARNESS_FLUSH_ENCODER, 0u) != 0u);
     bh_gfx_stats(&after);
     EXPECT(after.skipped == before.skipped);
     static BhPacket packets[HARNESS_HELD_FRAMES * 2u];
     static uint8_t bytes[4u * 1024u * 1024u];
     EXPECT(bh_packets_read(0u, packets, HARNESS_HELD_FRAMES * 2u, bytes, sizeof(bytes)) == HARNESS_HELD_FRAMES);
-    bh_enc_close(encoder);
+    uint64_t deadline = bh_now_ns() + HARNESS_EVENT_TIMEOUT_NS;
+    while (harness_count_surfaces(surfaces) > HARNESS_RESTING_SURFACES) {
+        EXPECT(bh_now_ns() < deadline);
+        harness_encode_frame(canvas, handle, image, ++frame);
+        EXPECT(bh_venc_control(handle, HARNESS_FLUSH_ENCODER, 0u) != 0u);
+        usleep(16000);
+    }
+    bh_enc_close(handle);
     bh_shutdown();
 }
 

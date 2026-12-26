@@ -276,6 +276,15 @@ static void bh_mac_finish_session(VTCompressionSessionRef session, BhMacPacketRi
     return buffer;
 }
 
+- (void)releaseSpareBuffers {
+    @synchronized(self) {
+        CVPixelBufferPoolRef pool = _closed || _session == NULL ? NULL : VTCompressionSessionGetPixelBufferPool(_session);
+        if (pool != NULL) {
+            CVPixelBufferPoolFlush(pool, kCVPixelBufferPoolFlushExcessBuffers);
+        }
+    }
+}
+
 - (CVPixelBufferRef)joinGpuEncode:(CVPixelBufferRef)converted {
     @synchronized(self) {
         if (_closed || _session == NULL) {

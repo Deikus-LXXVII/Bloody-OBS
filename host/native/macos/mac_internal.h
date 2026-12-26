@@ -87,6 +87,7 @@ enum {
 @public
     id<MTLTexture> luma;
     id<MTLTexture> chroma;
+    uint64_t usedNs;
 }
 @end
 
@@ -98,10 +99,12 @@ enum {
     BOOL fullRange;
     BhMacTexture *composite;
     NSMutableDictionary<NSNumber *, BhMacPlanes *> *planesBySurface;
+    uint64_t planesSweptNs;
     dispatch_group_t gpuWork;
     dispatch_queue_t encodeQueue;
 }
 - (CVPixelBufferRef)beginGpuEncode CF_RETURNS_RETAINED;
+- (void)releaseSpareBuffers;
 - (CVPixelBufferRef)joinGpuEncode:(CVPixelBufferRef)converted CF_RETURNS_RETAINED;
 - (void)encodePixelBuffer:(CVPixelBufferRef)buffer ptsNs:(uint64_t)ptsNs keyframe:(BOOL)keyframe;
 - (void)close;

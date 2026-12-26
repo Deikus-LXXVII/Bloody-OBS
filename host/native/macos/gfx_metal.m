@@ -3,6 +3,7 @@
 #include <string.h>
 #import "mac_internal.h"
 
+#define BH_MAC_MOST_IDLE_ENCODE_BUFFERS 4u
 #define BH_MAC_BLEND_MODES 7u
 #define BH_MAC_FRAMES_IN_FLIGHT 3
 #define BH_MAC_TIMING_SAMPLES 512u
@@ -891,10 +892,29 @@ static id<MTLTexture> bh_mac_cached_plane(CVPixelBufferRef buffer, MTLPixelForma
     return texture;
 }
 
+static void bh_mac_forget_unused_planes(BhMacVideoEncoder *encoder, uint64_t now) {
+    if (now - encoder->planesSweptNs < BH_MAC_NS_PER_SECOND) {
+        return;
+    }
+    NSUInteger known = encoder->planesBySurface.count;
+    for (NSNumber *key in encoder->planesBySurface.allKeys) {
+        if (encoder->planesBySurface[key]->usedNs < encoder->planesSweptNs) {
+            [encoder->planesBySurface removeObjectForKey:key];
+        }
+    }
+    if (known - encoder->planesBySurface.count > BH_MAC_MOST_IDLE_ENCODE_BUFFERS) {
+        [encoder releaseSpareBuffers];
+    }
+    encoder->planesSweptNs = now;
+}
+
 static BhMacPlanes *bh_mac_encoder_planes(BhMacVideoEncoder *encoder, CVPixelBufferRef buffer) {
+    uint64_t now = bh_now_ns();
+    bh_mac_forget_unused_planes(encoder, now);
     NSNumber *key = @(IOSurfaceGetID(CVPixelBufferGetIOSurface(buffer)));
     BhMacPlanes *planes = encoder->planesBySurface[key];
     if (planes != nil) {
+        planes->usedNs = now;
         return planes;
     }
     planes = [[BhMacPlanes alloc] init];
@@ -903,9 +923,7 @@ static BhMacPlanes *bh_mac_encoder_planes(BhMacVideoEncoder *encoder, CVPixelBuf
     if (planes->luma == nil || planes->chroma == nil) {
         return nil;
     }
-    if (encoder->planesBySurface.count >= 16u) {
-        [encoder->planesBySurface removeAllObjects];
-    }
+    planes->usedNs = now;
     encoder->planesBySurface[key] = planes;
     return planes;
 }
