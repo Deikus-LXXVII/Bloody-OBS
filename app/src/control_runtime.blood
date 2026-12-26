@@ -5,6 +5,7 @@ pub const DEFAULT_WS_PORT: u16 = 4455u16
 priv const DEFAULT_CPU_CORES: u32 = 8u32
 priv const DEFAULT_RAM_MB: u64 = 8_192u64
 priv const SCRIPT_RELOAD_MS: u64 = 1_000u64
+priv const STAMP_SETTLE_NS: i64 = 3_000_000_000i64
 priv const PNG_STORED_LIMIT: u64 = 65_535u64
 priv const PNG_STORED_HEADER_BYTES: u64 = 5u64
 priv const PNG_WRAPPER_BYTES: u64 = 63u64
@@ -555,10 +556,20 @@ priv fn initial_canvas_managers(doc: bobs.doc.Document) -> Vec<bobs.studio.Canva
     canvases
 }
 
+@derive(Copy, Eq)
+priv struct FileStamp {
+    modified_ns: i64
+    changed_ns: i64
+    len: u64
+    inode: u64
+    device: u64
+}
+
 priv struct LoadedScript {
     id: u64
     path: str
     source: str
+    stamp: Option<FileStamp> = .None
 }
 
 pub linear struct ControlRuntime {
@@ -568,6 +579,7 @@ pub linear struct ControlRuntime {
     canvas_rev: u64
     mirror_builds: u64
     traffic: bool
+    performed: bool
     pub progress: OutputProgress
     virtual_cam_driver: bool
     scripts: Vec<bobs.script.ScriptManager>
@@ -629,6 +641,7 @@ pub fn ControlRuntime.new(doc: bobs.doc.Document, policy: bobs.studio.SafeModePo
         canvas_rev: doc.rev
         mirror_builds: 0u64
         traffic: false
+        performed: false
         progress: OutputProgress {}
         virtual_cam_driver: false
         scripts: []
@@ -688,6 +701,14 @@ fn ControlRuntime.had_traffic(control: ControlRuntime) -> bool {
     control.traffic
 }
 
+fn ControlRuntime.acted(control: ControlRuntime) -> bool {
+    control.performed
+}
+
+fn ControlRuntime.had_socket_work(control: ControlRuntime) -> bool {
+    !control.servers.is_empty() && control.servers[0u64].had_socket_work()
+}
+
 fn ControlRuntime.has_unserved_requests(control: ControlRuntime) -> bool {
     !control.servers.is_empty() && control.servers[0u64].has_unserved_frames()
 }
@@ -735,14 +756,30 @@ pub fn ControlRuntime.load_script(mut control: ControlRuntime, path: str) needs 
     control.engine_stale = true
 }
 
-priv fn ControlRuntime.reload_changed(mut control: ControlRuntime) needs { std.sys.Fs } {
+fn settled_stamp(path: str, wall_ns: i64) -> Option<FileStamp> needs { std.sys.Fs } {
+    let inspected: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(found) = inspected else {
+        return .None
+    }
+    if found.kind != std.sys.FileKind.File || found.modified.ns > wall_ns - STAMP_SETTLE_NS || found.changed.ns > wall_ns - STAMP_SETTLE_NS {
+        return .None
+    }
+    .Some(FileStamp { modified_ns: found.modified.ns, changed_ns: found.changed.ns, len: found.len, inode: found.inode, device: found.dev })
+}
+
+fn ControlRuntime.reload_changed(mut control: ControlRuntime) needs { std.sys.Fs, std.sys.Clock } {
     for index in 0u64..control.loaded.len() {
+        let stamp = settled_stamp(control.loaded[index].path, std.time.wall_ns())
+        if stamp.is_some() && stamp == control.loaded[index].stamp {
+            continue
+        }
         let text = try {
             read_bounded_text(control.loaded[index].path, bobs.script.MAX_SOURCE_BYTES)?
         } catch {
-            std.sys.IoError { .. } => control.loaded[index].source.clone()
-            std.Malformed { .. } => control.loaded[index].source.clone()
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => continue
         }
+        control.loaded[index].stamp = stamp
         if text == control.loaded[index].source {
             continue
         }
@@ -949,9 +986,15 @@ pub fn ControlRuntime.poll(mut control: ControlRuntime, mut desktop: Desktop, mu
     }
     control.announce_saved_replay()
     control.traffic = false
+    control.performed = false
     if !control.servers.is_empty() {
         let peers_before = control.servers[0u64].client_count()
-        let actions = control.servers[0u64].poll_with(mut control.mirror, { mut mirror, action => try perform_action(mut mirror, mut desktop, mut store, rules, action, run_output, take_shot) })
+        let performed = false
+        let actions = control.servers[0u64].poll_with(mut control.mirror, { mut mirror, action =>
+            performed = true
+            try perform_action(mut mirror, mut desktop, mut store, rules, action, run_output, take_shot)
+        })
+        control.performed = performed
         if !actions.is_empty() {
             control.mirrored_at = desktop.mark()
             control.mirror_stale = desktop.mirrored_at != Option<DesktopMark>.Some(desktop.mark())

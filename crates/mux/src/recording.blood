@@ -187,33 +187,52 @@ priv fn timeline_audio(timeline: RecordingTimeline, pts_ns: i64) -> AudioPlaceme
     AudioPlacement { decision: AudioDecision.Keep, pts_ns: pts_ns - (timeline.removed_ns - gap) }
 }
 
-priv fn settle_held_audio(mut gate: RecordingGate) {
-    if gate.held.frames.is_empty() {
+priv fn compact_audio(mut queue: AudioQueue) {
+    if queue.frames.is_empty() {
+        queue.data.clear()
         return
     }
-    let waiting = new_audio_queue()
-    for index in 0u64..gate.held.frames.len() {
+    let live = 0u64
+    for queued in queue.frames {
+        live += queued.size
+    }
+    if queue.data.len() <= 2u64 * live {
+        return
+    }
+    let end = 0u64
+    for queued in mut queue.frames {
+        queue.data.copy_within(end, queued.offset, queued.size)
+        queued.offset = end
+        end += queued.size
+    }
+    queue.data.truncate(end)
+}
+
+priv fn settle_held_audio(mut gate: RecordingGate) {
+    let total = gate.held.frames.len()
+    if total == 0u64 {
+        return
+    }
+    let waiting = 0u64
+    for index in 0u64..total {
         let queued = gate.held.frames[index]
-        let frame = gate.held.data.view_of()[queued.offset..queued.offset + queued.size]
         let placement = timeline_audio(gate.timeline, queued.pts_ns)
         if placement.decision == AudioDecision.Drop {
             continue
         }
         if placement.decision == AudioDecision.Keep && gate.origin_ns is .Some(origin) {
             if placement.pts_ns - gate.audio_shift_ns >= origin {
-                queue_audio(mut gate.ready, frame, placement.pts_ns - gate.audio_shift_ns, queued.samples)
+                queue_audio(mut gate.ready, gate.held.data.view_of()[queued.offset..queued.offset + queued.size], placement.pts_ns - gate.audio_shift_ns, queued.samples)
             }
             continue
         }
-        if gate.held.frames.len() - index <= HELD_AUDIO_LIMIT {
-            queue_audio(mut waiting, frame, queued.pts_ns, queued.samples)
+        if total - index <= HELD_AUDIO_LIMIT {
+            gate.held.frames[waiting] = queued
+            waiting += 1u64
         }
     }
-    if waiting.frames.is_empty() {
-        clear_audio(mut gate.held)
-    } else {
-        gate.held = move waiting
-    }
+    gate.held.frames.truncate(waiting)
+    compact_audio(mut gate.held)
 }
 
 priv fn gate_audio(mut gate: RecordingGate, frame: [u8], pts_ns: i64) fails { MuxError } {
@@ -224,15 +243,23 @@ priv fn gate_audio(mut gate: RecordingGate, frame: [u8], pts_ns: i64) fails { Mu
     settle_held_audio(mut gate)
 }
 
-priv fn gate_video(mut gate: RecordingGate, data: [u8], dts_ns: i64, pts_ns: i64) -> Option<AdmittedVideo> fails { MuxError } {
+priv fn require_next_video(gate: RecordingGate, dts_ns: i64) fails { MuxError } {
     if gate.source_dts_ns is .Some(previous) && dts_ns <= previous {
         fail refusal(MuxErrorKind.NonMonotonicTimestamp)
     }
     if gate.audio is .Some(audio) {
         require_audio_config(audio)?
     }
+}
+
+priv fn gate_video(mut gate: RecordingGate, data: [u8], dts_ns: i64, pts_ns: i64) -> Option<AdmittedVideo> fails { MuxError } {
+    require_next_video(gate, dts_ns)?
     gate.access_unit.clear()
     let keyframe = append_access_unit(gate.video.codec, mut gate.sets, mut gate.access_unit, data, gate.frozen)?
+    admit_video(mut gate, keyframe, dts_ns, pts_ns)?
+}
+
+priv fn admit_video(mut gate: RecordingGate, keyframe: bool, dts_ns: i64, pts_ns: i64) -> Option<AdmittedVideo> fails { MuxError } {
     if !gate.frozen {
         if !keyframe {
             fail refusal(MuxErrorKind.AwaitingKeyframe)

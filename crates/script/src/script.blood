@@ -23,6 +23,9 @@ priv const MAX_CALL_DEPTH: u64 = 120u64
 priv const MAX_TABLES: u64 = 16_384u64
 priv const MAX_MEMORY_BYTES: u64 = 8_388_608u64
 priv const HOST_FUNCTION: str = "__bobs_host"
+priv const GC_HEAP_BYTES: u64 = 524_288u64
+priv const GC_CALL_INTERVAL: u64 = 64u64
+priv const HEAP_PROBE_SOURCE: str = "return"
 
 priv const OBSLUA_PRELUDE: str = r#"
 local host = __bobs_host
@@ -889,6 +892,8 @@ pub struct ScriptInstance {
     priv has_tick: bool
     priv suspended: bool
     priv user_values: Vec<Setting>
+    priv calls_since_gc: u64
+    priv heap_probe: lua.Chunk
 }
 
 pub struct ScriptManager {
@@ -1016,6 +1021,23 @@ priv fn settle(mut instance: ScriptInstance, mut outbox: Outbox, move effects: V
     }
 }
 
+priv fn heap_exceeds(mut instance: ScriptInstance, bytes: u64) -> bool {
+    let probe = frame_limits()
+    probe.max_mem_bytes = bytes
+    instance.vm.set_limits(probe)
+    let probed: Result<lua.Value, lua.Error> = try instance.vm.run(instance.heap_probe)
+    instance.vm.set_limits(frame_limits())
+    match probed {
+        .Ok(_) => false,
+        .Err(error) => error.kind == .Limit,
+    }
+}
+
+priv fn collect_heap(mut instance: ScriptInstance) {
+    instance.vm.collect()
+    instance.calls_since_gc = 0
+}
+
 priv fn invoke(
     mut instance: ScriptInstance,
     mut engine: EngineState,
@@ -1023,6 +1045,10 @@ priv fn invoke(
     target: Target,
     limits: lua.Limits,
 ) -> lua.Value fails { ScriptError } {
+    let framed = limits == frame_limits()
+    if !framed && instance.calls_since_gc > 0 {
+        collect_heap(mut instance)
+    }
     instance.vm.set_limits(limits)
     let session = Session {
         script: instance.name.clone(),
@@ -1049,7 +1075,10 @@ priv fn invoke(
         outcome
     }
     let _ = instance.vm.take_output()
-    instance.vm.collect()
+    instance.calls_since_gc += 1
+    if !framed || instance.calls_since_gc >= GC_CALL_INTERVAL || heap_exceeds(mut instance, GC_HEAP_BYTES) {
+        collect_heap(mut instance)
+    }
     match result {
         .Ok(value) => value,
         .Err(error) => {
@@ -1289,6 +1318,7 @@ priv fn remember_settings(mut known: Vec<Setting>, changes: [Setting]) {
 }
 
 priv fn blank_instance(id: u64, name: str, hash_key: Option<std.crypto.SipKey>) -> ScriptInstance fails { ScriptError } {
+    let heap_probe = compile_script(name, HEAP_PROBE_SOURCE)?
     let created: Result<lua.Vm, lua.Error> = try sandbox_vm(hash_key)
     match created {
         .Ok(vm) => ScriptInstance {
@@ -1302,6 +1332,8 @@ priv fn blank_instance(id: u64, name: str, hash_key: Option<std.crypto.SipKey>) 
             has_tick: false,
             suspended: false,
             user_values: [],
+            calls_since_gc: 0,
+            heap_probe: move heap_probe,
         },
         .Err(error) => fail from_lua_error(name, error),
     }

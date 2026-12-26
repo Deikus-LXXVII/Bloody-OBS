@@ -201,12 +201,12 @@ fn replace_fence_with_an_unsubmitted_one(context: &SharedRenderingContext) -> u6
     context.make_current().expect("current context");
     let mut frames = context.frames.borrow_mut();
     let frame = frames.in_flight.as_mut().expect("frame in flight");
-    Presenter::settle(
-        &context.gl,
-        frame.completion,
-        &frame.surface,
-        Instant::now() + PATIENCE,
+    let deadline = Instant::now() + PATIENCE;
+    assert_eq!(
+        Presenter::await_completion(&context.gl, &frame.completion, &frame.surface, deadline),
+        CompletionStatus::Complete
     );
+    Presenter::dispose(&context.gl, frame.completion);
     let glow = context.glow_gl_api();
     frame.completion =
         unsafe { glow.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) }.expect("fence");
@@ -278,6 +278,80 @@ fn releasing_waits_for_submitted_work_even_when_its_fence_was_never_flushed() {
     }
     unsafe { glow.delete_sync(witness) };
     context.release_surfaces();
+    await_freed(&[busy]);
+}
+
+fn lose_the_fence(context: &SharedRenderingContext) -> u64 {
+    context.make_current().expect("current context");
+    let mut frames = context.frames.borrow_mut();
+    let frame = frames.in_flight.as_mut().expect("frame in flight");
+    Presenter::dispose(&context.gl, frame.completion);
+    assert_eq!(
+        Presenter::status(&context.gl, &frame.completion, &frame.surface),
+        CompletionStatus::Lost
+    );
+    frame.surface.descriptor().handle
+}
+
+fn submit_frame(context: &SharedRenderingContext) {
+    assert!(context.claim());
+    paint_bottom_half(context);
+    assert!(context.submit(0));
+}
+
+fn quarantined(context: &SharedRenderingContext) -> Vec<u64> {
+    let frames = context.frames.borrow();
+    let handles = frames
+        .quarantined
+        .iter()
+        .map(|quarantined| quarantined.frame.surface.descriptor().handle);
+    handles.collect()
+}
+
+#[test]
+fn releasing_quarantines_a_surface_the_gpu_never_reports_finished() {
+    let context = context();
+    let idle = render(&context).descriptor().handle;
+    submit_frame(&context);
+    let busy = lose_the_fence(&context);
+    let started = Instant::now();
+    context.release_surfaces();
+    assert!(started.elapsed() < COMPLETION_TIMEOUT * 3);
+    await_freed(&[idle]);
+    assert!(surface_is_alive(busy));
+    assert_eq!(quarantined(&context), [busy]);
+    context.release_surfaces();
+    assert_eq!(quarantined(&context), [busy]);
+    assert!((0..6).all(|_| render(&context).descriptor().handle != busy));
+    assert!(surface_is_alive(busy));
+    drop(context);
+}
+
+#[test]
+fn a_lost_frame_is_quarantined_while_rendering_continues() {
+    let context = context();
+    submit_frame(&context);
+    let busy = lose_the_fence(&context);
+    assert!(matches!(context.poll(Instant::now()), FrameProgress::Lost));
+    assert_eq!(quarantined(&context), [busy]);
+    assert!((0..6).all(|_| render(&context).descriptor().handle != busy));
+}
+
+#[test]
+fn releasing_without_a_current_context_keeps_submitted_surfaces_until_they_finish() {
+    let context = context();
+    submit_frame(&context);
+    let busy = replace_fence_with_an_unsubmitted_one(&context);
+    context.frames.borrow_mut().release(&context.gl, false);
+    assert!(!context.has_frame_in_flight());
+    assert_eq!(quarantined(&context), [busy]);
+    assert!(surface_is_alive(busy));
+    assert_eq!(context.frames.borrow().presenter.unbound_targets.len(), 1);
+    context.make_current().expect("current context");
+    context.gleam_gl_api().finish();
+    assert!(matches!(context.poll(Instant::now()), FrameProgress::Idle));
+    assert!(quarantined(&context).is_empty());
+    assert!(context.frames.borrow().presenter.unbound_targets.is_empty());
     await_freed(&[busy]);
 }
 

@@ -14,4 +14,8 @@ mod helpers;
 #[cfg(target_os = "macos")]
 mod live;
 #[cfg(target_os = "macos")]
+mod pacing;
+#[cfg(target_os = "macos")]
+mod sharing;
+#[cfg(target_os = "macos")]
 mod site;

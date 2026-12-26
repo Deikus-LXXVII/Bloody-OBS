@@ -12,7 +12,7 @@ priv const MAX_PAUSE_NS: u64 = 10_000_000_000_000u64
 priv const LOCAL_ORIGIN_HOSTS: [str; 3] = ["localhost", "127.0.0.1", "[::1]"]
 priv const REG_NAME_PUNCTUATION: str = r"-._~!$&'()*+,;="
 priv const SINGLE_VALUE_HEADERS: [str; 3] = ["Upgrade", "Sec-WebSocket-Key", "Sec-WebSocket-Version"]
-priv const ACCEPT_RETRY_MS: u64 = 100u64
+priv const HANG_UP_PROBE_BYTES: u64 = 4_096u64
 priv const LISTENER_WATCH_ID: u64 = 0u64
 
 priv const FINAL_TEXT_HEADER: u8 = 0x81u8
@@ -322,7 +322,7 @@ pub linear struct WsServer {
     priv peers: Vec<WsPeer>
     priv last_peer_id: u64
     priv frames_left: bool
-    priv accept_retry_ns: Option<u64>
+    priv socket_work: bool
 }
 
 @derive(Copy, Eq)
@@ -362,7 +362,7 @@ pub fn WsServer.listen(port: u16, password: Option<str>, options: WsServerOption
                     peers: Vec.new_linear<WsPeer>(),
                     last_peer_id: LISTENER_WATCH_ID,
                     frames_left: false,
-                    accept_retry_ns: .None,
+                    socket_work: false,
                 }
                 .Err(_) => {
                     std.sys.Net.close_quiet(move listener)
@@ -388,9 +388,7 @@ priv fn reads_socket(peer: WsPeer) -> bool {
 
 pub fn WsServer.watched_fds(server: WsServer) -> Vec<WatchedFd> {
     let watched: Vec<WatchedFd> = Vec.with_capacity(1u64 + server.peers.len())
-    if server.accept_retry_ns.is_none() {
-        watched.push(WatchedFd { fd: server.listener.borrow().raw_fd(), id: LISTENER_WATCH_ID })
-    }
+    watched.push(WatchedFd { fd: server.listener.borrow().raw_fd(), id: LISTENER_WATCH_ID })
     for index in 0u64..server.peers.len() {
         if reads_socket(server.peers[index]) {
             watched.push(WatchedFd { fd: server.peers[index].fd.borrow().raw_fd(), id: server.peers[index].id })
@@ -415,6 +413,10 @@ pub fn WsServer.has_unserved_frames(server: WsServer) -> bool {
     server.frames_left
 }
 
+pub fn WsServer.had_socket_work(server: WsServer) -> bool {
+    server.socket_work
+}
+
 pub fn WsServer.has_pending_writes(server: WsServer) -> bool {
     for index in 0u64..server.peers.len() {
         if server.peers[index].stage != .Dead && !server.peers[index].outbox.is_empty() {
@@ -436,7 +438,7 @@ priv fn earlier_deadline(current: Option<u64>, candidate: u64) -> Option<u64> {
 }
 
 pub fn WsServer.next_deadline_ns(server: WsServer) -> Option<u64> {
-    let earliest = server.accept_retry_ns
+    let earliest: Option<u64> = Option<u64>.None
     for index in 0u64..server.peers.len() {
         let stage = server.peers[index].stage
         if stage == .Dead {
@@ -500,15 +502,15 @@ priv fn admit(mut server: WsServer, platform: bobs.ctl.Platform, move fd: std.os
 }
 
 priv fn accept_pending(mut server: WsServer, platform: bobs.ctl.Platform, now: u64) needs { std.sys.Net, std.sys.Random } {
-    server.accept_retry_ns = .None
     for _ in 0u64..server.options.max_clients {
         let accepted = try std.sys.Net.accept_nonblocking(server.listener)
         match move accepted {
-            .Ok(fd) => admit(mut server, platform, move fd, now)
+            .Ok(fd) => {
+                server.socket_work = true
+                admit(mut server, platform, move fd, now)
+            }
             .Err(error) => {
-                if !would_block(error) {
-                    server.accept_retry_ns = .Some(deadline_after(now, ACCEPT_RETRY_MS))
-                }
+                server.socket_work = server.socket_work || !would_block(error)
                 break
             }
         }
@@ -516,14 +518,14 @@ priv fn accept_pending(mut server: WsServer, platform: bobs.ctl.Platform, now: u
 }
 
 priv fn probe_for_hang_up(mut peer: WsPeer) needs { std.sys.Net } {
-    let discarded = std.bytes.Bytes.new()
-    let drained = try read_available(peer.fd, mut discarded)
-    match drained {
-        .Ok(closed) => {
-            peer.peer_closed = closed
+    let discarded = std.bytes.Bytes.with_capacity(HANG_UP_PROBE_BYTES)
+    let received = try std.sys.Net.recv_upto(peer.fd, mut discarded, HANG_UP_PROBE_BYTES)
+    match received {
+        .Ok(count) => {
+            peer.peer_closed = count == 0u64
         }
-        .Err(_) => {
-            peer.peer_closed = true
+        .Err(error) => {
+            peer.peer_closed = !would_block(error)
         }
     }
 }
@@ -919,10 +921,15 @@ pub fn WsServer.poll_once(mut server: WsServer, mut state: bobs.ctl.State) -> Ve
 pub fn WsServer.poll_with(mut server: WsServer, mut state: bobs.ctl.State, perform: (mut bobs.ctl.State, bobs.ctl.Action) -> Result<bobs.ctl.Performed, bobs.ctl.Rejection>) -> Vec<bobs.ctl.Action> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
     let actions: Vec<bobs.ctl.Action> = []
     let now = std.sys.Clock.now()
-    accept_pending(mut server, state.platform, now)
+    server.socket_work = server.frames_left
     server.frames_left = false
+    accept_pending(mut server, state.platform, now)
     for index in 0u64..server.peers.len() {
+        let buffered = server.peers[index].inbound.len()
         read_peer(mut server.peers[index], server.options)
+        if server.peers[index].inbound.len() != buffered || server.peers[index].stage == .Closing {
+            server.socket_work = true
+        }
         let drained = for _ in 0u64..FRAMES_PER_POLL {
             let served = serve_frame(mut server.peers[index], mut state, mut actions, server.options, now, perform)
             publish_to(mut server.peers, served.events)
@@ -953,7 +960,7 @@ pub fn WsServer.broadcast(mut server: WsServer, event: bobs.ctl.Event) {
 }
 
 pub fn WsServer.close(move server: WsServer) needs { std.sys.Net, std.sys.Clock } {
-    let WsServer { listener, port: _, password: _, options, peers, last_peer_id: _, frames_left: _, accept_retry_ns: _ } = move server
+    let WsServer { listener, port: _, password: _, options, peers, last_peer_id: _, frames_left: _, socket_work: _ } = move server
     let now = std.sys.Clock.now()
     peers.drain_with() { move peer =>
         if peer.stage == .Open {
