@@ -725,6 +725,8 @@ uint64_t bh_enum(uint32_t kind, BhDevice *out, size_t cap) {
                 return bh_mac_enum_windows(out, cap);
             case BH_SRC_APP:
                 return bh_mac_enum_apps(out, cap);
+            case BH_ENUM_APP_ALL:
+                return bh_mac_enum_all_apps(out, cap);
             case BH_SRC_CAMERA:
                 return bh_mac_enum_cameras(out, cap);
             case BH_MAC_ENUM_AUDIO_INPUT:
