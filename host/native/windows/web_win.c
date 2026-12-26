@@ -995,8 +995,8 @@ static void bh_wv2_await_painted_frame(BhWv2View *view) {
     AcquireSRWLockExclusive(&view->capture_lock);
     void *frame = bh_wv2_publish_latest_locked(view);
     ReleaseSRWLockExclusive(&view->capture_lock);
-    atomic_store_explicit(&view->awaited_navigation, view->navigation, memory_order_release);
     bh_wv2_set_opacity(view, BH_WV2_RECOMPOSE_OPACITY);
+    atomic_store_explicit(&view->awaited_navigation, view->navigation, memory_order_release);
     bh_wv2_return_frames(&frame, frame != NULL ? 1u : 0u);
     bh_wv2_expect_paint(view, BH_WV2_PAINT_AWAITS_FRAME, BH_WV2_PAINT_FRAME_TIMEOUT_MS);
 }
