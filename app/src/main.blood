@@ -1065,7 +1065,7 @@ priv fn LiveSource.awaits_target(live: LiveSource, mut activity: SourceActivity,
         return doc.sources[at].kind is .Window { window, .. } && !window.trim().is_empty()
     }
     if live.kind_tag == bobs.hostabi.SRC_APP.to_u8() {
-        return doc.sources[at].kind is .AppCapture { app, .. } && app_target_demand(bobs.base.Os.Windows, app).apps
+        return doc.sources[at].kind is .AppCapture { app, .. } && !app.is_empty()
     }
     false
 }
@@ -1112,6 +1112,9 @@ fn SourceSet.attach_waiting_with(mut set: SourceSet, doc: bobs.doc.Document, os:
             continue
         }
         if doc.source_index(set.open[index].source) is .Some(at) && capture_request(doc, doc.sources[at].kind, os, servo_installed) is .Some(request) {
+            if signature_of(request) != set.open[index].signature || kind_tag_of(request) != set.open[index].kind_tag {
+                continue
+            }
             let needed = request_target_demand(os, request)
             if targets.mode == .CachedOnly && needed.any() && (set.open[index].min_scan_generation > targets.generation || !targets.covers(needed)) {
                 continue
@@ -1787,6 +1790,23 @@ fn push_audio_plan(mut marks: LoopMarks, desktop: Desktop, encoder: u64, link: A
     marks.plan_edits = desktop.edits
 }
 
+priv fn apply_attach_outcome(outcome: AttachOutcome, mut desktop: Desktop, mut stage: Stage) -> bool {
+    if outcome.attached {
+        stage.rebind_due = true
+    }
+    if outcome.refused {
+        desktop.shell.status_notice = "A source could not be opened"
+        return true
+    }
+    false
+}
+
+priv fn note_stage_check(mut marks: LoopMarks, had_waiting: bool, targets: TargetList, mut stage: Stage, doc: bobs.doc.Document, now_ns: u64) {
+    if !had_waiting && (targets.has_windows || targets.has_apps || stage.sources.awaits_targets(doc)) {
+        marks.targets_checked_ns = now_ns
+    }
+}
+
 fn follow_capture_targets_async(target_link: TargetLink, mut scanner: TargetScanner, mut marks: LoopMarks, mut desktop: Desktop, mut stage: Stage, os: bobs.base.Os, servo_installed: bool, now_ns: u64) -> bool needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
     let redraw = false
     if desktop.audio_apps_rev != .Some(desktop.shell.doc.rev) {
@@ -1794,7 +1814,7 @@ fn follow_capture_targets_async(target_link: TargetLink, mut scanner: TargetScan
         let _ = refresh_audio_apps_with(mut desktop, os, false, mut fresh)
         if fresh.has_windows || fresh.has_apps {
             desktop.audio_apps_min_scan = scanner.started_scans + 1u64
-            if marks.targets_checked_ns == 0u64 && fresh.covers(target_demand(mut stage.sources, desktop.shell.doc, os, follows_audio_apps(desktop.shell.doc))) {
+            if marks.targets_checked_ns == 0u64 && !stage.sources.awaits_targets(desktop.shell.doc) && fresh.covers(audio_apps_demand(desktop.shell.doc, os)) {
                 marks.targets_checked_ns = now_ns
             }
         }
@@ -1804,7 +1824,7 @@ fn follow_capture_targets_async(target_link: TargetLink, mut scanner: TargetScan
             return false
         }
         let demand = target_demand(mut stage.sources, desktop.shell.doc, os, follows_audio_apps(desktop.shell.doc))
-        if !demand.any() {
+        if !demand.any() && !stage.sources.awaits_targets(desktop.shell.doc) {
             return false
         }
         let targets = TargetList.fresh()
@@ -1812,11 +1832,7 @@ fn follow_capture_targets_async(target_link: TargetLink, mut scanner: TargetScan
             let _ = refresh_audio_apps_with(mut desktop, os, true, mut targets)
         }
         let outcome = stage.sources.attach_waiting_with(desktop.shell.doc, os, servo_installed, mut targets)
-        if outcome.attached {
-            stage.rebind_due = true
-        }
-        if outcome.refused {
-            desktop.shell.status_notice = "A source could not be opened"
+        if apply_attach_outcome(outcome, mut desktop, mut stage) {
             redraw = true
         }
         marks.targets_checked_ns = now_ns
@@ -1831,22 +1847,26 @@ fn follow_capture_targets_async(target_link: TargetLink, mut scanner: TargetScan
             let _ = refresh_audio_apps_with(mut desktop, os, true, mut delivered)
         }
         let outcome = stage.sources.attach_waiting_with(desktop.shell.doc, os, servo_installed, mut delivered)
-        if outcome.attached {
-            stage.rebind_due = true
-        }
-        if outcome.refused {
-            desktop.shell.status_notice = "A source could not be opened"
+        if apply_attach_outcome(outcome, mut desktop, mut stage) {
             redraw = true
         }
     }
+    stage.next_scan_generation = scanner.started_scans + 1u64
     if marks.targets_checked_ns != 0u64 && now_ns < marks.targets_checked_ns + TARGET_RECHECK_NS {
         return redraw
     }
     let demand = target_demand(mut stage.sources, desktop.shell.doc, os, follows_audio_apps(desktop.shell.doc))
-    if !demand.any() {
+    if !demand.any() && !stage.sources.awaits_targets(desktop.shell.doc) {
         return redraw
     }
-    if scanner.dispatch(target_link, demand, now_ns) {
+    let retried = if demand.any() { scanner.dispatch(target_link, demand, now_ns) } else { true }
+    if retried {
+        let direct = TargetList { mode: .CachedOnly }
+        let outcome = stage.sources.attach_waiting_with(desktop.shell.doc, os, servo_installed, mut direct)
+        if apply_attach_outcome(outcome, mut desktop, mut stage) {
+            redraw = true
+        }
+        stage.next_scan_generation = scanner.started_scans + 1u64
         marks.targets_checked_ns = now_ns
     }
     redraw
@@ -2100,6 +2120,7 @@ pub struct Stage {
     transition_due_ns: Option<u64> = .None
     held: Option<HeldPublish> = .None
     reconciled_rev: u64 = 0u64
+    next_scan_generation: u64 = 1u64
 }
 
 @derive(Copy)
@@ -2305,7 +2326,7 @@ fn Stage.refresh_with(mut stage: Stage, mut state: bobs.shell.ShellState, link: 
 }
 
 fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, seen_rev: u64, os: bobs.base.Os, servo_installed: bool) -> bool needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx } {
-    let targets = TargetList.fresh()
+    let targets = TargetList.fresh_at(stage.next_scan_generation)
     stage.refresh_with(mut state, link, control_loop, seen_rev, os, servo_installed, mut targets)
 }
 
@@ -2468,13 +2489,13 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             stage.retire_idle_targets(desktop.shell.doc, now_ns)
             let size = ui.Size { w: info.w, h: info.h }
             let seen_rev = control_loop.seen_rev.load(.Acquire)
+            let had_waiting = stage.sources.awaits_targets(desktop.shell.doc)
             let stage_targets = TargetList.fresh_at(scanner.started_scans + 1u64)
+            stage.next_scan_generation = scanner.started_scans + 1u64
             if sync_stage(mut stage, mut desktop.shell, link, control_loop, seen_rev, size, info.scale, runner.window_handle(ui.app.MAIN), os, servo_installed, mut stage_targets) {
                 redraw = true
             }
-            if stage_targets.has_windows || stage_targets.has_apps {
-                marks.targets_checked_ns = now_ns
-            }
+            note_stage_check(mut marks, had_waiting, stage_targets, mut stage, desktop.shell.doc, now_ns)
             if sync_live_sizes(stage.sources, desk, mut desktop.shell.doc) {
                 redraw = true
             }
