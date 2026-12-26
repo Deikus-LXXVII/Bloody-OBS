@@ -176,6 +176,63 @@ test "output reconnects with a delay, counts attempts and gives up" {
     assert state.step(.Start, 1500u64, policy) == OutputState.Starting { since_ns: 1500u64 }
 }
 
+priv fn normal_tries_after(state: OutputState, now_ns: u64, policy: RetryPolicy) -> Vec<OutputState> {
+    let seen: Vec<OutputState> = [state]
+    let current = state
+    let clock_ns = now_ns
+    while current is .Reconnecting { .. } {
+        clock_ns += 1000u64
+        current = current.step(.RetryDue, clock_ns, policy)
+        seen.push(current)
+        current = current.step(.Lost { code: 8u32 }, clock_ns + 1u64, policy)
+        seen.push(current)
+    }
+    seen
+}
+
+test "a drop after a healthy session tries at once and then follows the same schedule as without it" {
+    for max_attempts in 1u32..5u32 {
+        let delayed = RetryPolicy { max_attempts, base_delay_ns: 100u64, early_retry_after_live_ns: std.u64.MAX }
+        let eager = RetryPolicy { max_attempts, base_delay_ns: 100u64, early_retry_after_live_ns: 500u64 }
+        let live = OutputState.Live { since_ns: 10u64 }
+        let lost_at = 510u64
+        let expected = live.step(.Lost { code: 5u32 }, lost_at, delayed)
+        let early = live.step(.Lost { code: 5u32 }, lost_at, eager)
+        assert early == OutputState.Reconnecting { attempt: 0u32, retry_at_ns: lost_at, connecting: false }
+        let dialing = early.step(.RetryDue, lost_at, eager)
+        assert dialing == OutputState.Reconnecting { attempt: 0u32, retry_at_ns: lost_at, connecting: true }
+        for failed_after in [0u64, 1u64, 99u64] {
+            let after = dialing.step(.Lost { code: 6u32 }, lost_at + failed_after, eager)
+            assert after == expected
+            assert normal_tries_after(after, lost_at + failed_after, eager) == normal_tries_after(expected, lost_at + failed_after, delayed)
+        }
+        assert dialing.step(.RetryDue, lost_at + 99u64, eager) == dialing
+        assert dialing.step(.RetryDue, lost_at + 100u64, eager) == OutputState.Reconnecting { attempt: 1u32, retry_at_ns: lost_at + 100u64, connecting: true }
+        assert dialing.step(.Lost { code: 6u32 }, lost_at + 250u64, eager) == OutputState.Reconnecting { attempt: 1u32, retry_at_ns: lost_at + 350u64, connecting: false }
+        assert dialing.step(.Stop, lost_at, eager) == OutputState.Idle
+    }
+}
+
+test "an early retry at the end of the clock saturates instead of trapping" {
+    let policy = RetryPolicy { base_delay_ns: 100u64 }
+    let dialing = OutputState.Reconnecting { attempt: 0u32, retry_at_ns: std.u64.MAX - 1u64, connecting: true }
+    assert dialing.step(.RetryDue, std.u64.MAX, policy) == OutputState.Reconnecting { attempt: 1u32, retry_at_ns: std.u64.MAX, connecting: true }
+    assert dialing.step(.Lost { code: 1u32 }, std.u64.MAX, policy) == OutputState.Reconnecting { attempt: 1u32, retry_at_ns: std.u64.MAX, connecting: false }
+}
+
+test "only a session that stayed live long enough is retried at once" {
+    let policy = RetryPolicy { base_delay_ns: 100u64, early_retry_after_live_ns: 500u64 }
+    let live = OutputState.Live { since_ns: 10u64 }
+    assert live.step(.Lost { code: 1u32 }, 509u64, policy) == OutputState.Reconnecting { attempt: 1u32, retry_at_ns: 609u64, connecting: false }
+    let early = live.step(.Lost { code: 1u32 }, 510u64, policy).step(.RetryDue, 510u64, policy)
+    let again = early.step(.Connected, 520u64, policy)
+    assert again == OutputState.Live { since_ns: 520u64 }
+    assert again.step(.Lost { code: 1u32 }, 521u64, policy) == OutputState.Reconnecting { attempt: 1u32, retry_at_ns: 621u64, connecting: false }
+    let never = RetryPolicy { max_attempts: 0u32, early_retry_after_live_ns: 500u64 }
+    assert live.step(.Lost { code: 2u32 }, 10000u64, never) == OutputState.Failed { code: 2u32 }
+    assert RetryPolicy {}.early_retry_after_live_ns == 30000000000u64
+}
+
 test "output fails fast before the first connection and stops cleanly" {
     let policy = RetryPolicy {}
     let starting = OutputState.Starting { since_ns: 0u64 }

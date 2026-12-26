@@ -61,10 +61,13 @@ pub fn SnapshotLink.close(move link: SnapshotLink) {
     std.sync.Channel.release(move spare)
 }
 
+priv const EARLY_ATTEMPT: u32 = 0u32
+
 @derive(Copy)
 pub struct RetryPolicy {
     pub max_attempts: u32 = 20u32
     pub base_delay_ns: u64 = 2000000000u64
+    pub early_retry_after_live_ns: u64 = 30000000000u64
 }
 
 @derive(Copy, Eq)
@@ -101,9 +104,11 @@ pub fn OutputState.step(state: OutputState, event: OutputEvent, now_ns: u64, pol
             .Stop => OutputState.Stopping { since_ns: now_ns }
             _ => state
         }
-        .Live { .. } => match event {
+        .Live { since_ns } => match event {
             .Lost { code } => if policy.max_attempts == 0u32 {
                 OutputState.Failed { code }
+            } else if now_ns >= since_ns && now_ns - since_ns >= policy.early_retry_after_live_ns {
+                OutputState.Reconnecting { attempt: EARLY_ATTEMPT, retry_at_ns: now_ns, connecting: false }
             } else {
                 OutputState.Reconnecting { attempt: 1u32, retry_at_ns: now_ns + policy.base_delay_ns, connecting: false }
             }
@@ -111,10 +116,19 @@ pub fn OutputState.step(state: OutputState, event: OutputEvent, now_ns: u64, pol
             _ => state
         }
         .Reconnecting { attempt, retry_at_ns, connecting } => match event {
-            .RetryDue => if !connecting && now_ns >= retry_at_ns { OutputState.Reconnecting { attempt, retry_at_ns, connecting: true } } else { state }
+            .RetryDue => if !connecting && now_ns >= retry_at_ns {
+                OutputState.Reconnecting { attempt, retry_at_ns, connecting: true }
+            } else if connecting && attempt == EARLY_ATTEMPT && now_ns >= std.u64.saturating_add(retry_at_ns, policy.base_delay_ns) {
+                OutputState.Reconnecting { attempt: 1u32, retry_at_ns: std.u64.saturating_add(retry_at_ns, policy.base_delay_ns), connecting: true }
+            } else {
+                state
+            }
             .Connected => if connecting { OutputState.Live { since_ns: now_ns } } else { state }
             .Lost { code } => if !connecting {
                 state
+            } else if attempt == EARLY_ATTEMPT {
+                let planned_ns = std.u64.saturating_add(retry_at_ns, policy.base_delay_ns)
+                OutputState.Reconnecting { attempt: 1u32, retry_at_ns: if now_ns < planned_ns { planned_ns } else { std.u64.saturating_add(now_ns, policy.base_delay_ns) }, connecting: false }
             } else if attempt >= policy.max_attempts {
                 OutputState.Failed { code }
             } else {
