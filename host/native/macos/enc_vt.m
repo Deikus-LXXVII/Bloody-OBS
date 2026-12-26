@@ -588,7 +588,9 @@ uint64_t bh_mac_encoders_codec_mask(void) {
 }
 
 uint64_t bh_venc_target(uint64_t encoder) {
-    return bh_mac_lookup(encoder, BhMacVideoEncoder.class) != nil ? encoder : 0u;
+    @autoreleasepool {
+        return bh_mac_lookup(encoder, BhMacVideoEncoder.class) != nil ? encoder : 0u;
+    }
 }
 
 static uint32_t bh_mac_control_session(BhMacVideoEncoder *video, VTCompressionSessionRef session, uint32_t op, uint64_t value) {
