@@ -799,6 +799,13 @@ static void bh_wv2_swap_capture(BhWv2View *view, BhWgc *capture) {
     *capture = previous;
 }
 
+static bool bh_wv2_capturing(BhWv2View *view) {
+    AcquireSRWLockShared(&view->capture_lock);
+    bool capturing = view->capture.session != NULL;
+    ReleaseSRWLockShared(&view->capture_lock);
+    return capturing;
+}
+
 static void bh_wv2_stop_capture(BhWv2View *view) {
     BhWgc capture = {0};
     bh_wv2_swap_capture(view, &capture);
@@ -987,9 +994,9 @@ static void bh_wv2_set_opacity(BhWv2View *view, float opacity) {
 static void bh_wv2_await_painted_frame(BhWv2View *view) {
     AcquireSRWLockExclusive(&view->capture_lock);
     void *frame = bh_wv2_publish_latest_locked(view);
-    bh_wv2_set_opacity(view, BH_WV2_RECOMPOSE_OPACITY);
-    atomic_store_explicit(&view->awaited_navigation, view->navigation, memory_order_release);
     ReleaseSRWLockExclusive(&view->capture_lock);
+    atomic_store_explicit(&view->awaited_navigation, view->navigation, memory_order_release);
+    bh_wv2_set_opacity(view, BH_WV2_RECOMPOSE_OPACITY);
     bh_wv2_return_frames(&frame, frame != NULL ? 1u : 0u);
     bh_wv2_expect_paint(view, BH_WV2_PAINT_AWAITS_FRAME, BH_WV2_PAINT_FRAME_TIMEOUT_MS);
 }
@@ -1143,7 +1150,7 @@ static void bh_wv2_apply(BhWv2View *view, BhWv2Command *command) {
                 bh_wv2_stop_capture(view);
                 view->capture_retry = (BhWgcRetry){0};
                 bh_wv2_emit(view, BH_WEB_STATE_SUSPENDED);
-            } else if (view->capture.session == NULL && !bh_wv2_resume_capture(view)) {
+            } else if (!bh_wv2_capturing(view) && !bh_wv2_resume_capture(view)) {
                 bh_wv2_forget_paint(view);
                 bh_wv2_emit(view, BH_WEB_STATE_FAILED);
             } else if (view->paint != BH_WV2_PAINT_SETTLED) {
@@ -1172,7 +1179,7 @@ static void bh_wv2_signal(BhWv2View *view, UINT message, WPARAM value) {
         }
     } else if (value == BH_WV2_PAINT_TIMER) {
         bh_wv2_settle_paint(view);
-    } else if (value == BH_WV2_CAPTURE_TIMER && !view->suspended && view->capture.session == NULL) {
+    } else if (value == BH_WV2_CAPTURE_TIMER && !view->suspended && !bh_wv2_capturing(view)) {
         bh_wv2_resume_capture(view);
     }
 }
@@ -1560,23 +1567,26 @@ static uint32_t bh_webview2_tick(uint64_t id, uint64_t target_ns) {
         return 0u;
     }
     void *frame = NULL;
-    uint64_t presented = 0u;
+    uint64_t awaited = 0u;
     bool unparked = false;
     if (TryAcquireSRWLockExclusive(&view->capture_lock)) {
         if (view->capture.session != NULL) {
+            awaited = atomic_load_explicit(&view->awaited_navigation, memory_order_acquire);
             unparked = bh_wv2_unparked_locked(view, target_ns);
             frame = bh_wv2_frame_due_locked(view, target_ns) ? bh_wv2_publish_latest_locked(view) : NULL;
         }
         if (frame != NULL) {
             bh_wv2_schedule_frame_locked(view, target_ns);
-            presented = atomic_exchange_explicit(&view->awaited_navigation, 0u, memory_order_acq_rel);
         }
         ReleaseSRWLockExclusive(&view->capture_lock);
     }
     if (frame != NULL) {
         bh_wv2_defer_return(frame);
     }
-    if (presented != 0u) {
+    uint64_t presented = awaited;
+    if (frame != NULL && awaited != 0u &&
+        atomic_compare_exchange_strong_explicit(&view->awaited_navigation, &awaited, 0u, memory_order_acq_rel,
+                                                memory_order_acquire)) {
         bh_wv2_notify(view, BH_WV2_PRESENTED_MESSAGE, presented);
     }
     if (unparked) {
@@ -1647,8 +1657,10 @@ static void bh_webview2_shutdown(void) {
     }
     g_wv2_closing_count = 0u;
     ReleaseSRWLockExclusive(&g_wv2_lock);
+    bh_wv2_return_copied_frames();
     bh_wv2_join(views, count);
     bh_wv2_await_workers(BH_WV2_SHUTDOWN_TIMEOUT_MS);
+    bh_wv2_return_copied_frames();
 }
 
 static FARPROC bh_wv2_symbol(const wchar_t *library, const char *name) {

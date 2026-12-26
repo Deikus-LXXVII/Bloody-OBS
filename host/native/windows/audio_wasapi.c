@@ -11,7 +11,8 @@
 #include <string.h>
 #include "win_internal.h"
 
-#define BH_AUDIO_RING_SAMPLES (1u << 17)
+#define BH_AUDIO_RING_FRAMES (1u << 16)
+#define BH_AUDIO_RING_MIN_SAMPLES (1u << 17)
 #define BH_AUDIO_BUFFER_HNS 2000000
 #define BH_AUDIO_POLL_MS 10u
 #define BH_AUDIO_RETRY_MS 500u
@@ -524,6 +525,14 @@ static void bh_audio_destroy(BhAudioPort *port) {
     bh_audio_release(port);
 }
 
+static size_t bh_audio_ring_samples(uint32_t channels) {
+    size_t samples = BH_AUDIO_RING_MIN_SAMPLES;
+    while (samples < (size_t)BH_AUDIO_RING_FRAMES * channels) {
+        samples *= 2u;
+    }
+    return samples;
+}
+
 static BhAudioPort *bh_audio_create(uint32_t kind, uint32_t rate, uint32_t channels) {
     BhAudioPort *port = (BhAudioPort *)calloc(1, sizeof(BhAudioPort));
     if (port == NULL) {
@@ -534,7 +543,7 @@ static BhAudioPort *bh_audio_create(uint32_t kind, uint32_t rate, uint32_t chann
     port->channels = channels;
     atomic_store_explicit(&port->owners, 1, memory_order_relaxed);
     InitializeSRWLock(&port->clock_lock);
-    if (!bh_pcm_ring_init(&port->ring, BH_AUDIO_RING_SAMPLES)) {
+    if (!bh_pcm_ring_init(&port->ring, bh_audio_ring_samples(channels))) {
         free(port);
         return NULL;
     }

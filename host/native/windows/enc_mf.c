@@ -107,22 +107,44 @@ static BhEncoderCaps g_encoder_caps;
 static SRWLOCK g_encoder_caps_lock = SRWLOCK_INIT;
 static _Atomic uint32_t g_encoder_caps_generation = 1u;
 
+static void bh_queues_close_events(void) {
+    for (uint32_t i = 0; i < BH_QUEUE_COUNT; ++i) {
+        if (g_queues[i].ready != NULL) {
+            CloseHandle(g_queues[i].ready);
+            g_queues[i].ready = NULL;
+        }
+    }
+    if (g_packets_wake != NULL) {
+        CloseHandle(g_packets_wake);
+        g_packets_wake = NULL;
+    }
+}
+
 static BOOL CALLBACK bh_queues_init(PINIT_ONCE once, PVOID parameter, PVOID *context) {
     (void)once;
     (void)parameter;
     (void)context;
-    for (uint32_t i = 0; i < BH_QUEUE_COUNT; ++i) {
+    g_packets_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    bool created = g_packets_wake != NULL;
+    for (uint32_t i = 0; i < BH_QUEUE_COUNT && created; ++i) {
         InitializeSRWLock(&g_queues[i].producers);
         g_queues[i].ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+        created = g_queues[i].ready != NULL;
         g_queues[i].byte_cap = i == BH_QUEUE_AUDIO_INDEX ? BH_QUEUE_AUDIO_BYTES : BH_QUEUE_VIDEO_BYTES;
     }
-    g_packets_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
-    return TRUE;
+    if (!created) {
+        bh_win_fail("packet queue events", HRESULT_FROM_WIN32(GetLastError()));
+        bh_queues_close_events();
+    }
+    return created ? TRUE : FALSE;
 }
 
 static BhPacketQueue *bh_queue(uint32_t index) {
-    InitOnceExecuteOnce(&g_queues_once, bh_queues_init, NULL, NULL);
-    return index < BH_QUEUE_COUNT ? &g_queues[index] : NULL;
+    if (index >= BH_QUEUE_COUNT) {
+        bh_common_set_error("packet queue index is out of range");
+        return NULL;
+    }
+    return InitOnceExecuteOnce(&g_queues_once, bh_queues_init, NULL, NULL) ? &g_queues[index] : NULL;
 }
 
 static bool bh_queue_empty(const BhPacketQueue *queue) {
@@ -141,7 +163,6 @@ static void bh_queue_reclaim(BhPacketQueue *queue) {
 static bool bh_encoder_admit(uint32_t queue_index) {
     BhPacketQueue *queue = bh_queue(queue_index);
     if (queue == NULL) {
-        bh_common_set_error("packet queue index is out of range");
         return false;
     }
     AcquireSRWLockExclusive(&queue->producers);
@@ -290,12 +311,14 @@ static bool bh_queues_filled(uint32_t queue_mask) {
 }
 
 uint32_t bh_packets_wait_any(uint32_t queue_mask, uint64_t deadline_ns) {
+    if (bh_queue(0u) == NULL) {
+        return 0u;
+    }
     HANDLE handles[BH_QUEUE_COUNT + 1u];
     DWORD count = 0u;
     for (uint32_t i = 0u; i < BH_QUEUE_COUNT; ++i) {
-        const BhPacketQueue *queue = bh_queue(i);
         if ((queue_mask & (1u << i)) != 0u) {
-            handles[count++] = queue->ready;
+            handles[count++] = g_queues[i].ready;
         }
     }
     handles[count++] = g_packets_wake;
@@ -315,14 +338,19 @@ uint32_t bh_packets_wait_any(uint32_t queue_mask, uint64_t deadline_ns) {
 }
 
 void bh_packets_wake(void) {
-    bh_queue(0u);
+    if (bh_queue(0u) == NULL) {
+        return;
+    }
     atomic_store_explicit(&g_packets_wake_pending, true, memory_order_release);
     SetEvent(g_packets_wake);
 }
 
 void bh_packets_reset(void) {
+    if (bh_queue(0u) == NULL) {
+        return;
+    }
     for (uint32_t i = 0; i < BH_QUEUE_COUNT; ++i) {
-        BhPacketQueue *queue = bh_queue(i);
+        BhPacketQueue *queue = &g_queues[i];
         AcquireSRWLockExclusive(&queue->producers);
         free(queue->bytes);
         queue->bytes = NULL;

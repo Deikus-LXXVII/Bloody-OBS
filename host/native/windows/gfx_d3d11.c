@@ -1240,12 +1240,21 @@ static bool bh_nv12_share_matches(const BhNv12Share *share, const BhGfxObject *t
     return true;
 }
 
+static bool bh_nv12_copyable(const D3D11_TEXTURE2D_DESC *from, uint32_t from_slice, const D3D11_TEXTURE2D_DESC *to,
+                             uint32_t to_slice) {
+    bool same_layout = from->Width == to->Width && from->Height == to->Height && from->Format == to->Format &&
+                       from->MipLevels == to->MipLevels;
+    bool single_sampled = from->SampleDesc.Count == 1u && from->SampleDesc.Quality == 0u && to->SampleDesc.Count == 1u &&
+                          to->SampleDesc.Quality == 0u;
+    return same_layout && single_sampled && from_slice < from->ArraySize && to_slice < to->ArraySize;
+}
+
 static bool bh_nv12_share_copy_locked(const BhNv12Share *share, ID3D11Texture2D *texture, uint32_t slice) {
     D3D11_TEXTURE2D_DESC from;
     D3D11_TEXTURE2D_DESC to;
     ID3D11Texture2D_GetDesc(share->texture, &from);
     ID3D11Texture2D_GetDesc(texture, &to);
-    if (from.Width != to.Width || from.Height != to.Height || from.Format != to.Format || from.MipLevels != to.MipLevels) {
+    if (!bh_nv12_copyable(&from, share->slice, &to, slice)) {
         return false;
     }
     ID3D11DeviceContext_CopySubresourceRegion(g_gfx.context, (ID3D11Resource *)texture, slice * to.MipLevels, 0, 0, 0,
