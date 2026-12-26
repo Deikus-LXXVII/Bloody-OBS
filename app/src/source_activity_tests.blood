@@ -809,6 +809,7 @@ test "a fade handles mid-transition switches, switch-backs, durations, shared so
         assert !live_entry_active(set, first_clip) && live_entry_active(set, second_clip) && live_entry_active(set, shared)
         let _ = doc.apply(.SetPreview { scene: .Some(second) })?
         let _ = doc.apply(.SetProgram { scene: first, kind: .Fade, dur_ns: bobs.doc.MAX_TRANSITION_NS })?
+        set.activity.mark_switch_published(doc.program_switch.serial, doc.rev)
         let watch = TransitionWatch {}
         assert watch.wait_ms(doc, set.activity, false, 100u64) == .Some(60_034u64)
         let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
@@ -1351,6 +1352,89 @@ test "a held scene change that fades rests the old scene after the fade with no 
         stage.reclaim_retired(current.rev)
         let settled_wake = finish_transition_wake(mut stage, shell.doc, control_loop, second_fade_rev, .MacOs, quiet, desk, mut watch, ui.app.DEFAULT_IDLE_WAIT_MS, now_ns)
         assert !settled_wake.wake_now && settled_wake.wait_ms == 250u64
+        stage.release_all()
+    }
+}
+
+priv shareable service TargetGate {
+    fn set_refuse(refuse: bool);
+    fn refuses() -> bool;
+}
+
+priv layer TargetGate.Switched: TargetGate {
+    let flag: Atomic<bool> = Atomic.new(false)
+
+    fn set_refuse(refuse: bool) {
+        flag.store(refuse, .Release)
+    }
+
+    fn refuses() -> bool {
+        flag.load(.Acquire)
+    }
+}
+
+priv layer bobs.port.Gfx.RefuseExtra: bobs.port.Gfx needs { bobs.port.Gfx, TargetGate } {
+    fn create_target(desc: bobs.hostabi.BhTargetDesc) -> bobs.port.Handle fails { bobs.port.HostError } {
+        if TargetGate.refuses() {
+            fail bobs.port.HostError { code: 3u32 }
+        }
+        bobs.port.Gfx.create_target(desc)?
+    }
+    ..
+}
+
+test "unfit stage still publishes after a hold ends or a spare snapshot buffer returns" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ActivityTap, HoldStarts.Switched, bobs.port.Sources.HeldStart, bobs.port.Web.Sim, bobs.port.Gfx.Sim, TargetGate.Switched, bobs.port.Gfx.RefuseExtra } {
+        defer HoldStarts.set_pending(false)
+        defer TargetGate.set_refuse(false)
+        HoldStarts.set_pending(false)
+        TargetGate.set_refuse(false)
+        let shell = bobs.shell.ShellState.new()
+        let first = shell.doc.program_scene
+        let _ = shell.doc.apply(.AddScene { name: "Second" })?
+        let second = bobs.base.SceneId { raw: shell.doc.last_created }
+        let _ = shell.doc.apply(.AddScene { name: "Third" })?
+        let third = bobs.base.SceneId { raw: shell.doc.last_created }
+        let _ = shell.doc.apply(.AddScene { name: "Fourth" })?
+        let fourth = bobs.base.SceneId { raw: shell.doc.last_created }
+        let _ = place_source(mut shell.doc, first, "FirstClip", media_kind("/first.mp4", false, false))?
+        let _ = place_source(mut shell.doc, second, "SecondClip", media_kind("/second.mp4", false, false))?
+        let _ = place_source(mut shell.doc, third, "ThirdClip", media_kind("/third.mp4", false, false))?
+        let stage = Stage.open(shell.doc)?
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let control_loop = bobs.engine.LoopControl.new()
+        let _ = stage.refresh(mut shell, link, control_loop, 0u64, .MacOs, false)
+        let _ = bobs.engine.latest_snapshot(link, mut current)
+        assert current.program_scene == first
+        TargetGate.set_refuse(true)
+        let _ = shell.doc.apply(.SetProgram { scene: fourth, kind: .Fade, dur_ns: 300_000_000u64 })?
+        let _ = stage.refresh(mut shell, link, control_loop, current.rev, .MacOs, false)
+        let _ = bobs.engine.latest_snapshot(link, mut current)
+        assert stage.unfit && current.program_scene == fourth && stage.published_doc_rev == shell.doc.rev
+        HoldStarts.set_pending(true)
+        let _ = shell.doc.apply(.SetProgram { scene: second, kind: .Fade, dur_ns: 300_000_000u64 })?
+        let _ = stage.refresh(mut shell, link, control_loop, current.rev, .MacOs, false)
+        assert stage.held.is_some() && stage.unfit
+        let watch = TransitionWatch {}
+        assert watch.wait_ms(shell.doc, stage.sources.activity, false, 0u64).is_none()
+        HoldStarts.set_pending(false)
+        let _ = stage.refresh(mut shell, link, control_loop, current.rev, .MacOs, false)
+        let _ = bobs.engine.latest_snapshot(link, mut current)
+        assert stage.unfit && current.program_scene == second && stage.published_doc_rev == shell.doc.rev
+        assert watch.wait_ms(shell.doc, stage.sources.activity, false, 6_000_000_000u64) == .Some(334u64)
+        let seen = current.rev
+        assert control_loop.publish_at(link, shell.doc, stage.bindings, stage.targets, seen + 1u64)
+        assert control_loop.publish_at(link, shell.doc, stage.bindings, stage.targets, seen + 2u64)
+        let _ = shell.doc.apply(.SetProgram { scene: third, kind: .Fade, dur_ns: 300_000_000u64 })?
+        let _ = stage.refresh(mut shell, link, control_loop, seen, .MacOs, false)
+        assert stage.unfit && stage.stale && stage.published_doc_rev != shell.doc.rev
+        let _ = bobs.engine.latest_snapshot(link, mut current)
+        assert current.program_scene == second
+        let _ = stage.refresh(mut shell, link, control_loop, current.rev, .MacOs, false)
+        let _ = bobs.engine.latest_snapshot(link, mut current)
+        assert current.program_scene == third && stage.published_doc_rev == shell.doc.rev
         stage.release_all()
     }
 }
