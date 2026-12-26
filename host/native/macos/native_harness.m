@@ -1535,8 +1535,11 @@ static NSString *harness_clip(void) {
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
     path = [path stringByAppendingPathExtension:@"mov"];
     AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:[NSURL fileURLWithPath:path] fileType:AVFileTypeQuickTimeMovie error:NULL];
-    NSDictionary *codec = @{AVVideoCodecKey: AVVideoCodecTypeH264, AVVideoWidthKey: @(HARNESS_EDGE), AVVideoHeightKey: @(HARNESS_EDGE)};
-    AVAssetWriterInput *video = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:codec];
+    CMSampleBufferRef first = harness_clip_picture(0u);
+    AVAssetWriterInput *video = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
+                                                                 outputSettings:nil
+                                                               sourceFormatHint:CMSampleBufferGetFormatDescription(first)];
+    CFRelease(first);
     CMSampleBufferRef silence = harness_silence(HARNESS_RATE * HARNESS_CLIP_FRAMES / HARNESS_CLIP_FPS);
     AVAssetWriterInput *sound = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
                                                                  outputSettings:nil
