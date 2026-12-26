@@ -292,7 +292,7 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
 }
 
 - (uint64_t)positionAt:(uint64_t)now {
-    if (!_running || now <= _anchorHostNs) {
+    if (!_running || _needsPoster || now <= _anchorHostNs) {
         return _anchorMediaNs;
     }
     return _anchorMediaNs + (uint64_t)((double)(now - _anchorHostNs) * _speed);
@@ -350,12 +350,22 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
     return reopen;
 }
 
+- (void)startClock {
+    _needsPoster = NO;
+    if (!_running) {
+        return;
+    }
+    pthread_mutex_lock(&lock);
+    _anchorHostNs = bh_now_ns();
+    bh_mac_audio_pace_passive(audioPort, _anchorHostNs, _anchorMediaNs, _speed, false);
+    pthread_mutex_unlock(&lock);
+}
+
 - (void)publishVideo:(CMSampleBufferRef)sample dueNs:(uint64_t)dueNs {
     CVPixelBufferRef buffer = CMSampleBufferGetImageBuffer(sample);
     if (buffer != NULL) {
         [source publishPixelBuffer:buffer ptsNs:dueNs flags:bh_mac_media_frame_flags(buffer, _file->hasAlpha)];
     }
-    _needsPoster = NO;
     _delivered = YES;
 }
 
@@ -463,8 +473,9 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
         bh_mac_audio_finish_passive(port);
     }
     CMSampleBufferRef picture = pictureKnown ? [_video peek] : NULL;
-    if (picture == NULL && pictureKnown) {
-        _needsPoster = NO;
+    BOOL startsPlayback = _needsPoster && pictureKnown;
+    if (startsPlayback) {
+        [self startClock];
     }
     if (!_running) {
         if (picture != NULL) {
@@ -491,7 +502,7 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
     uint64_t pictureNs = picture != NULL ? _passStartNs + bh_mac_media_time_ns(CMSampleBufferGetPresentationTimeStamp(picture)) : 0u;
     uint64_t pictureDue = picture != NULL ? [self hostTimeOf:pictureNs] : UINT64_MAX;
     uint64_t now = bh_now_ns();
-    if (picture != NULL && (pictureDue <= now || _needsPoster)) {
+    if (picture != NULL && (pictureDue <= now || startsPlayback)) {
         CMTime length = CMSampleBufferGetDuration(picture);
         _mediaEndNs = MAX(_mediaEndNs, pictureNs + bh_mac_media_time_ns(length));
         [self publishVideo:picture dueNs:pictureDue];

@@ -1509,11 +1509,14 @@ static BhSourceFrame harness_latched(uint64_t source) {
 #define HARNESS_FRAMES_BEFORE_SOUND 20u
 
 static IMP g_copy_sample;
-static dispatch_group_t g_sound_held;
+static dispatch_group_t g_samples_held;
+static Class g_held_output;
+static _Atomic uint32_t g_held_reads;
 
 static CMSampleBufferRef harness_copy_sample(id output, SEL selector) CF_RETURNS_RETAINED {
-    if ([output isKindOfClass:AVAssetReaderAudioMixOutput.class]) {
-        dispatch_group_wait(g_sound_held, DISPATCH_TIME_FOREVER);
+    if ([output isKindOfClass:g_held_output]) {
+        atomic_fetch_add(&g_held_reads, 1u);
+        dispatch_group_wait(g_samples_held, DISPATCH_TIME_FOREVER);
     }
     return ((CMSampleBufferRef (*)(id, SEL))g_copy_sample)(output, selector);
 }
@@ -1598,20 +1601,48 @@ static void harness_wait_for_picture(uint64_t source, uint64_t sequence) {
     }
 }
 
+static void harness_hold_samples(Class output) {
+    g_held_output = output;
+    g_samples_held = dispatch_group_create();
+    dispatch_group_enter(g_samples_held);
+    Method copy = class_getInstanceMethod(output, @selector(copyNextSampleBuffer));
+    g_copy_sample = method_setImplementation(copy, (IMP)harness_copy_sample);
+}
+
+static void harness_check_held_picture(void) {
+    harness_start();
+    NSString *path = harness_clip();
+    harness_hold_samples(AVAssetReaderTrackOutput.class);
+    NSData *config = [[NSString stringWithFormat:@"path=%@\nloop=1", path] dataUsingEncoding:NSUTF8StringEncoding];
+    BhSourceDesc desc = {.kind = BH_SRC_MEDIA};
+    uint64_t source = bh_source_open(&desc, config.bytes, config.length);
+    EXPECT(harness_announced_port(source) != 0u);
+    uint64_t deadline = bh_now_ns() + HARNESS_EVENT_TIMEOUT_NS;
+    while (atomic_load(&g_held_reads) == 0u) {
+        EXPECT(bh_now_ns() < deadline);
+        usleep(500);
+    }
+    uint64_t released = bh_now_ns();
+    dispatch_group_leave(g_samples_held);
+    harness_wait_for_picture(source, 1u);
+    BhSourceFrame shown = harness_latched(source);
+    EXPECT(shown.pts_ns - (shown.seq - 1u) * BH_MAC_NS_PER_SECOND / HARNESS_CLIP_FPS >= released);
+    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+    bh_source_close(source);
+    bh_shutdown();
+}
+
 static void harness_check_held_sound(void) {
     harness_start();
     NSString *path = harness_clip();
-    Method copy = class_getInstanceMethod(AVAssetReaderAudioMixOutput.class, @selector(copyNextSampleBuffer));
-    g_copy_sample = method_setImplementation(copy, (IMP)harness_copy_sample);
-    g_sound_held = dispatch_group_create();
-    dispatch_group_enter(g_sound_held);
+    harness_hold_samples(AVAssetReaderAudioMixOutput.class);
     NSData *config = [[NSString stringWithFormat:@"path=%@\nloop=1", path] dataUsingEncoding:NSUTF8StringEncoding];
     BhSourceDesc desc = {.kind = BH_SRC_MEDIA};
     uint64_t source = bh_source_open(&desc, config.bytes, config.length);
     uint64_t port = harness_announced_port(source);
     EXPECT(port != 0u);
     harness_wait_for_picture(source, HARNESS_FRAMES_BEFORE_SOUND);
-    dispatch_group_leave(g_sound_held);
+    dispatch_group_leave(g_samples_held);
     harness_wait_for_picture(source, HARNESS_CLIP_FRAMES + HARNESS_FRAMES_BEFORE_SOUND);
     BhAudioStamp stamp = {0};
     EXPECT(bh_audio_read(port, g_harness_sound, HARNESS_RING_FRAMES * 2u, &stamp) > 0u);
@@ -2102,6 +2133,7 @@ int main(int argc, char **argv) {
         {"unpaced-overflow", harness_check_unpaced_overflow},
         {"paced-seek", harness_check_paced_seek},
         {"loop-tail", harness_check_loop_tail},
+        {"held-picture", harness_check_held_picture},
         {"held-sound", harness_check_held_sound},
         {"capture-switch", harness_check_capture_switch},
         {"capture-switch-failure", harness_check_capture_switch_failure},
