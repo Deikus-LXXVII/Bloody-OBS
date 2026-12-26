@@ -14,6 +14,7 @@
 #define BH_SHADER_OPAQUE 1u
 #define BH_SHADER_PREMULTIPLIED 2u
 #define BH_SHADER_SOLID 4u
+#define BH_SHADER_STRAIGHTEN 8u
 #define BH_EFFECT_SLOTS 64u
 #define BH_CUSTOM_EFFECT_BASE 0x40000000u
 #define BH_EFFECT_GENERATION_MASK 0x3fffffu
@@ -155,6 +156,7 @@ static const char g_shader_source[] =
     "float4 pixel_main(Varying input) : SV_Target {\n"
     "    float4 color = (mode & 4) ? solid_color : source.Sample(source_sampler, input.uv);\n"
     "    if (mode & 1) { color.a = 1.0; }\n"
+    "    if ((mode & 8) && color.a > 0.0) { color.rgb = saturate(color.rgb / color.a); }\n"
     "    if ((mode & 2) == 0) { color.rgb *= color.a; }\n"
     "    return color * opacity;\n"
     "}\n";
@@ -1079,7 +1081,8 @@ uint64_t bh_gfx_target(const BhTargetDesc *desc) {
         return 0u;
     }
     DXGI_FORMAT format = desc->format == BH_IMAGE_FORMAT_RGBA8 ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
-    return bh_gfx_add_texture(BH_GFX_TARGET, desc->w, desc->h, format, NULL, BH_TEXTURE_PREMULTIPLIED);
+    return bh_gfx_add_texture(BH_GFX_TARGET, desc->w, desc->h, format, NULL,
+                              desc->kind == BH_TARGET_CANVAS ? BH_TEXTURE_PREMULTIPLIED : 0u);
 }
 
 void bh_gfx_release(uint64_t object) {
@@ -1338,8 +1341,18 @@ static bool bh_gfx_realize_target_locked(BhGfxObject *target) {
     return true;
 }
 
+static uint32_t bh_gfx_alpha_mode(uint32_t source_flags, bool keeps_straight) {
+    if ((source_flags & BH_TEXTURE_OPAQUE) != 0u) {
+        return BH_SHADER_OPAQUE | BH_SHADER_PREMULTIPLIED;
+    }
+    if ((source_flags & BH_TEXTURE_PREMULTIPLIED) != 0u) {
+        return BH_SHADER_PREMULTIPLIED | (keeps_straight ? BH_SHADER_STRAIGHTEN : 0u);
+    }
+    return keeps_straight ? BH_SHADER_PREMULTIPLIED : 0u;
+}
+
 static bool bh_gfx_draw_item_locked(const BhDrawItem *item, const BhGfxObject *source, uint32_t width, uint32_t height,
-                                    const uint8_t *uniforms, size_t n_uniforms) {
+                                    bool keeps_straight, const uint8_t *uniforms, size_t n_uniforms) {
     bool is_solid = item->effect == BH_EFFECT_SOLID;
     float src_w = is_solid ? (float)width : (float)source->width;
     float src_h = is_solid ? (float)height : (float)source->height;
@@ -1366,7 +1379,7 @@ static bool bh_gfx_draw_item_locked(const BhDrawItem *item, const BhGfxObject *s
     constants->target_height = (float)height;
     constants->opacity = item->opacity;
     if (is_solid) {
-        constants->mode = BH_SHADER_SOLID;
+        constants->mode = BH_SHADER_SOLID | bh_gfx_alpha_mode(0u, keeps_straight);
         if (uniforms != NULL && item->uniform_len >= 4u && (uint64_t)item->uniform_off + 4u <= n_uniforms) {
             const uint8_t *rgba = uniforms + item->uniform_off;
             constants->solid_color[0] = (float)rgba[0] / 255.0f;
@@ -1377,8 +1390,7 @@ static bool bh_gfx_draw_item_locked(const BhDrawItem *item, const BhGfxObject *s
             constants->solid_color[3] = 1.0f;
         }
     } else {
-        constants->mode = ((source->flags & BH_TEXTURE_OPAQUE) != 0u ? BH_SHADER_OPAQUE : 0u) |
-                          ((source->flags & (BH_TEXTURE_PREMULTIPLIED | BH_TEXTURE_OPAQUE)) != 0u ? BH_SHADER_PREMULTIPLIED : 0u);
+        constants->mode = bh_gfx_alpha_mode(source->flags, keeps_straight);
     }
     bool flip = !is_solid && (source->flags & BH_TEXTURE_FLIP_Y) != 0u;
     constants->uv[0] = left;
@@ -1509,7 +1521,7 @@ static bool bh_gfx_load_uniforms_locked(const BhEffect *effect, const BhDrawItem
 
 static bool bh_gfx_draw_effect_locked(const BhEffect *effect, const BhDrawItem *item, const BhGfxObject *source,
                                       const BhGfxObject *aux, ID3D11RenderTargetView *view, uint32_t width, uint32_t height,
-                                      const uint8_t *uniforms, size_t n_uniforms) {
+                                      bool keeps_straight, const uint8_t *uniforms, size_t n_uniforms) {
     uint32_t source_width = source != NULL ? source->width : width;
     uint32_t source_height = source != NULL ? source->height : height;
     uint32_t source_flags = source != NULL ? source->flags : 0u;
@@ -1517,18 +1529,14 @@ static bool bh_gfx_draw_effect_locked(const BhEffect *effect, const BhDrawItem *
     if (scratch == NULL) {
         return false;
     }
-    ID3D11SamplerState *sampler = item->sampler == 0u ? g_gfx.point_sampler : g_gfx.linear_sampler;
-    ID3D11SamplerState *samplers[BH_EFFECT_TEXTURE_LIMIT] = {sampler, sampler};
-    ID3D11DeviceContext_PSSetSamplers(g_gfx.context, 0, BH_EFFECT_TEXTURE_LIMIT, samplers);
     ID3D11ShaderResourceView *views[BH_EFFECT_TEXTURE_LIMIT] = {source != NULL ? source->shader_view : NULL,
                                                                 aux != NULL ? aux->shader_view : NULL};
-    if ((source_flags & (BH_TEXTURE_OPAQUE | BH_TEXTURE_FLIP_Y)) != 0u) {
-        uint32_t mode = (source_flags & BH_TEXTURE_OPAQUE) != 0u ? BH_SHADER_OPAQUE | BH_SHADER_PREMULTIPLIED
-                                                                 : BH_SHADER_PREMULTIPLIED;
-        if (!bh_gfx_cover_target_locked(scratch->targets[BH_SCRATCH_INPUT], source_width, source_height, mode,
-                                        (source_flags & BH_TEXTURE_FLIP_Y) != 0u)) {
+    if ((source_flags & (BH_TEXTURE_PREMULTIPLIED | BH_TEXTURE_OPAQUE | BH_TEXTURE_FLIP_Y)) != 0u) {
+        if (!bh_gfx_cover_target_locked(scratch->targets[BH_SCRATCH_INPUT], source_width, source_height,
+                                        bh_gfx_alpha_mode(source_flags, true), (source_flags & BH_TEXTURE_FLIP_Y) != 0u)) {
             return false;
         }
+        ID3D11DeviceContext_PSSetSamplers(g_gfx.context, 0, 1, &g_gfx.point_sampler);
         ID3D11DeviceContext_PSSetShaderResources(g_gfx.context, 0, 1, &views[0]);
         ID3D11DeviceContext_Draw(g_gfx.context, 4, 0);
         views[0] = scratch->views[BH_SCRATCH_INPUT];
@@ -1537,6 +1545,9 @@ static bool bh_gfx_draw_effect_locked(const BhEffect *effect, const BhDrawItem *
         !bh_gfx_load_uniforms_locked(effect, item, uniforms)) {
         return false;
     }
+    ID3D11SamplerState *sampler = item->sampler == 0u ? g_gfx.point_sampler : g_gfx.linear_sampler;
+    ID3D11SamplerState *samplers[BH_EFFECT_TEXTURE_LIMIT] = {sampler, sampler};
+    ID3D11DeviceContext_PSSetSamplers(g_gfx.context, 0, BH_EFFECT_TEXTURE_LIMIT, samplers);
     ID3D11DeviceContext_PSSetShader(g_gfx.context, effect->shader, NULL, 0);
     ID3D11DeviceContext_PSSetConstantBuffers(g_gfx.context, 1, 1, &effect->uniforms);
     ID3D11DeviceContext_PSSetShaderResources(g_gfx.context, 0, BH_EFFECT_TEXTURE_LIMIT, views);
@@ -1552,12 +1563,9 @@ static bool bh_gfx_draw_effect_locked(const BhEffect *effect, const BhDrawItem *
     filtered.shader_view = scratch->views[BH_SCRATCH_OUTPUT];
     filtered.width = source_width;
     filtered.height = source_height;
-    filtered.flags = (source_flags & (BH_TEXTURE_PREMULTIPLIED | BH_TEXTURE_OPAQUE)) == BH_TEXTURE_PREMULTIPLIED
-                         ? BH_TEXTURE_PREMULTIPLIED
-                         : 0u;
     BhDrawItem composite = *item;
     composite.effect = BH_EFFECT_TEXTURE;
-    return bh_gfx_draw_item_locked(&composite, &filtered, width, height, uniforms, n_uniforms);
+    return bh_gfx_draw_item_locked(&composite, &filtered, width, height, keeps_straight, uniforms, n_uniforms);
 }
 
 static void bh_gfx_unbind_locked(void) {
@@ -1622,17 +1630,18 @@ static bool bh_gfx_pass_locked(const BhTargetPass *pass, const BhDrawItem *items
         ID3D11DeviceContext_ClearRenderTargetView(g_gfx.context, view, pass->clear);
         target->opaque = pass->clear[3] >= 1.0f;
     }
+    bool keeps_straight = target->kind == BH_GFX_TARGET && (target->flags & BH_TEXTURE_PREMULTIPLIED) == 0u;
     bool ok = true;
     for (uint32_t i = 0; i < pass->item_count && ok; ++i) {
         const BhDrawItem *item = &items[pass->first_item + i];
         if (item->uniform_len != 0u && (uniforms == NULL || (uint64_t)item->uniform_off + item->uniform_len > n_uniforms)) {
             ok = bh_gfx_reject("item uniform range is out of bounds");
         } else if (item->effect == BH_EFFECT_SOLID) {
-            ok = bh_gfx_draw_item_locked(item, NULL, width, height, uniforms, n_uniforms);
+            ok = bh_gfx_draw_item_locked(item, NULL, width, height, keeps_straight, uniforms, n_uniforms);
         } else if (item->effect == BH_EFFECT_DEFAULT || item->effect == BH_EFFECT_TEXTURE) {
             const BhGfxObject *source = (const BhGfxObject *)bh_handle_get(item->texture, BH_HANDLE_GFX);
             if (source != NULL && source != target && source->shader_view != NULL) {
-                ok = bh_gfx_draw_item_locked(item, source, width, height, uniforms, n_uniforms);
+                ok = bh_gfx_draw_item_locked(item, source, width, height, keeps_straight, uniforms, n_uniforms);
             }
         } else {
             const BhEffect *effect = bh_gfx_effect_find_locked(item->effect);
@@ -1641,8 +1650,8 @@ static bool bh_gfx_pass_locked(const BhTargetPass *pass, const BhDrawItem *items
             if (effect == NULL) {
                 ok = bh_gfx_reject("unknown effect");
             } else if (item->texture == 0u || (source != NULL && source != target && source->shader_view != NULL)) {
-                ok = bh_gfx_draw_effect_locked(effect, item, source, aux != target ? aux : NULL, view, width, height, uniforms,
-                                               n_uniforms);
+                ok = bh_gfx_draw_effect_locked(effect, item, source, aux != target ? aux : NULL, view, width, height,
+                                               keeps_straight, uniforms, n_uniforms);
             }
         }
     }
