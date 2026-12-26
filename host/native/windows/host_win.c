@@ -354,7 +354,7 @@ uint64_t bh_enum(uint32_t kind, BhDevice *out, size_t cap) {
         bh_capture_enum_windows(out, cap, &count);
     } else if (kind == BH_SRC_CAMERA) {
         bh_capture_enum_cameras(out, cap, &count);
-    } else if (kind == BH_SRC_APP) {
+    } else if (kind == BH_SRC_APP || kind == BH_ENUM_APP_ALL) {
         bh_capture_enum_apps(out, cap, &count);
     } else if (kind > BH_ENUM_AUDIO_BASE) {
         bh_audio_enum_endpoints(kind - BH_ENUM_AUDIO_BASE, out, cap, &count);

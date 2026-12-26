@@ -167,6 +167,7 @@ typedef void (^BhMacStop)(void);
 
 uint64_t bh_mac_enum_windows(BhDevice *out, size_t cap);
 uint64_t bh_mac_enum_apps(BhDevice *out, size_t cap);
+uint64_t bh_mac_enum_all_apps(BhDevice *out, size_t cap);
 uint64_t bh_mac_enum_cameras(BhDevice *out, size_t cap);
 uint64_t bh_mac_enum_audio(uint32_t kind, BhDevice *out, size_t cap);
 void bh_mac_captures_wait_closed(void);
