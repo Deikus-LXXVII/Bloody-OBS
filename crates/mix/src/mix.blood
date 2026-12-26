@@ -84,6 +84,14 @@ pub struct StripControls {
 }
 
 @derive(Copy)
+struct BlockLevel {
+    peak: f32
+    rms: f32
+}
+
+priv const SILENT_LEVEL: BlockLevel = BlockLevel { peak: 0.0, rms: 0.0 }
+
+@derive(Copy)
 struct Ballistics {
     held_peak_db: f32 = SILENCE_DB
     hold_quanta: u64 = 0u64
@@ -825,18 +833,33 @@ priv fn advance_ballistics(mut ballistics: Ballistics, peak: f32, rms: f32) {
     }
 }
 
-priv fn write_meter(slots: MeterSlots, index: u64, mut ballistics: Ballistics, block: [f32]) {
-    let peak = 0.0f32
-    let sum_of_squares = 0.0f64
-    for position in 0u64..QUANTUM_SAMPLES {
-        let sample = block[position]
-        peak = std.f32.max(peak, std.f32.abs(sample))
-        sum_of_squares += sample.to_f64() * sample.to_f64()
+priv fn add_squares(sums: simd<f64, 4>, lanes: [f32; 8], first: u64) -> simd<f64, 4> {
+    let wide = std.simd.f64x4.from_array([lanes[first].to_f64(), lanes[first + 1u64].to_f64(), lanes[first + 2u64].to_f64(), lanes[first + 3u64].to_f64()])
+    std.simd.f64x4.fma(wide, wide, sums)
+}
+
+priv fn block_level(block: [f32]) -> BlockLevel {
+    let peaks = std.simd.f32x8.splat(0.0f32)
+    let low_sums = std.simd.f64x4.splat(0.0f64)
+    let high_sums = std.simd.f64x4.splat(0.0f64)
+    let position: u64 = 0u64
+    while position < QUANTUM_SAMPLES {
+        let samples = std.simd.f32x8.load_slice(block, position)
+        peaks = std.simd.f32x8.max(std.simd.f32x8.abs(samples), peaks)
+        let lanes = std.simd.f32x8.to_array(samples)
+        low_sums = add_squares(low_sums, lanes, 0u64)
+        high_sums = add_squares(high_sums, lanes, 4u64)
+        position += 8u64
     }
+    let sum_of_squares = std.simd.f64x4.reduce_add(std.simd.f64x4.add(low_sums, high_sums))
     let rms = std.f32.sqrt((sum_of_squares / QUANTUM_SAMPLES.to_f64()).to_f32())
-    advance_ballistics(mut ballistics, peak, rms)
-    store_meter_slot(slots.peak[index], encode_meter_db(linear_to_db(peak)))
-    store_meter_slot(slots.rms[index], encode_meter_db(linear_to_db(rms)))
+    BlockLevel { peak: std.simd.f32x8.reduce_max(peaks), rms }
+}
+
+priv fn write_meter(slots: MeterSlots, index: u64, mut ballistics: Ballistics, level: BlockLevel) {
+    advance_ballistics(mut ballistics, level.peak, level.rms)
+    store_meter_slot(slots.peak[index], encode_meter_db(linear_to_db(level.peak)))
+    store_meter_slot(slots.rms[index], encode_meter_db(linear_to_db(level.rms)))
     store_meter_slot(slots.peak_hold[index], encode_meter_db(ballistics.held_peak_db))
     store_meter_slot(slots.magnitude[index], encode_meter_db(linear_to_db(std.f32.sqrt(ballistics.magnitude_power))))
     store_meter_slot(slots.clipped[index], if ballistics.clip_quanta > 0u64 { 1u32 } else { 0u32 })
@@ -866,13 +889,24 @@ priv fn write_loudness(slots: MeterSlots, index: u64, tap: Option<LoudnessMeter>
     store_atomic_release(slots.loudness_seq[index], seq + 2u32)
 }
 
+priv fn add_block(block: [f32], mut bus: [f32]) {
+    let position: u64 = 0u64
+    while position < QUANTUM_SAMPLES {
+        let sum = std.simd.f32x8.add(std.simd.f32x8.load_slice(bus, position), std.simd.f32x8.load_slice(block, position))
+        std.simd.f32x8.store_slice(sum, mut bus, position)
+        position += 8u64
+    }
+}
+
+priv fn routes_to(track_mask: u8, track: u64) -> bool {
+    ((track_mask.to_u64() >> track) & 1u64) == 1u64
+}
+
 priv fn route_to_tracks(mut tracks: Vec<f32>, block: [f32], track_mask: u8) {
     for track in 0u64..TRACK_COUNT {
-        if ((track_mask.to_u64() >> track) & 1u64) == 1u64 {
+        if routes_to(track_mask, track) {
             let start = track * QUANTUM_SAMPLES
-            for index in 0u64..QUANTUM_SAMPLES {
-                tracks[start + index] += block[index]
-            }
+            add_block(block, mut tracks.items.slice_mut(start, start + QUANTUM_SAMPLES))
         }
     }
 }
@@ -904,6 +938,7 @@ pub fn Mixer.mix_quantum(mut mixer: Mixer, meters: MeterBank) {
     for index in 0u64..QUANTUM_SAMPLES {
         mixer.monitor[index] = 0.0
     }
+    let fed_tracks: u8 = 0u8
     for strip in 0u64..strip_count {
         let start = strip * QUANTUM_SAMPLES
         let controls = advance_talk_gate(mut mixer.strips[strip])
@@ -911,16 +946,18 @@ pub fn Mixer.mix_quantum(mut mixer: Mixer, meters: MeterBank) {
         apply_fader(mut mixer.strips[strip], controls, mut mixer.blocks.items.slice_mut(start, start + QUANTUM_SAMPLES))
         feed_tap(mut mixer.strips[strip].loudness, mixer.blocks.view_of()[start..start + QUANTUM_SAMPLES])
         if strip < meters.strips.peak.len() {
-            write_meter(meters.strips, strip, mut mixer.strips[strip].ballistics, mixer.blocks.view_of()[start..start + QUANTUM_SAMPLES])
+            write_meter(meters.strips, strip, mut mixer.strips[strip].ballistics, block_level(mixer.blocks.view_of()[start..start + QUANTUM_SAMPLES]))
             write_loudness(meters.strips, strip, mixer.strips[strip].loudness)
         }
         if controls.monitor_mode != MonitorMode.MonitorOnly {
+            fed_tracks = fed_tracks | controls.track_mask
             route_to_tracks(mut mixer.tracks, mixer.blocks.view_of()[start..start + QUANTUM_SAMPLES], controls.track_mask)
         }
     }
     for track in 0u64..TRACK_COUNT {
         let start = track * QUANTUM_SAMPLES
-        write_meter(meters.tracks, track, mut mixer.track_ballistics[track], mixer.tracks.view_of()[start..start + QUANTUM_SAMPLES])
+        let level = if routes_to(fed_tracks, track) { block_level(mixer.tracks.view_of()[start..start + QUANTUM_SAMPLES]) } else { SILENT_LEVEL }
+        write_meter(meters.tracks, track, mut mixer.track_ballistics[track], level)
         feed_tap(mut mixer.track_taps[track], mixer.tracks.view_of()[start..start + QUANTUM_SAMPLES])
         write_loudness(meters.tracks, track, mixer.track_taps[track])
     }
