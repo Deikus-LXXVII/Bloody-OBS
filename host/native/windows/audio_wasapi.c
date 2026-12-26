@@ -661,6 +661,9 @@ uint32_t bh_audio_wait(uint64_t deadline_ns) {
     return 1u;
 }
 
+void bh_audio_wake(void) {
+}
+
 void bh_audio_close(uint64_t port_handle) {
     bh_media_lock_exclusive();
     BhAudioPort *port = (BhAudioPort *)bh_handle_take(port_handle, BH_HANDLE_AUDIO);

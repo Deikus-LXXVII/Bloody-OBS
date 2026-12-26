@@ -181,6 +181,7 @@ uint64_t bh_gfx_submit(
 );
 uint32_t bh_gfx_stats(BhGfxStats *out);
 uint32_t bh_gfx_readback_rgba(uint64_t target_handle, uint8_t *rgba_out, size_t capacity, uint32_t *w_out, uint32_t *h_out);
+uint32_t bh_img_encode_png(const uint8_t *rgba, size_t rgba_len, uint32_t width, uint32_t height, uint8_t *out, size_t cap, uint64_t *written_out);
 
 uint64_t bh_preview_open(uint64_t ui_host, const BhRect *rect_px);
 uint32_t bh_preview_place(uint64_t preview, const BhRect *rect_px, uint32_t visible);
@@ -190,6 +191,7 @@ uint64_t bh_audio_open(const BhAudioDesc *desc, const uint8_t *device_uid, size_
 uint64_t bh_audio_read(uint64_t port, float *pcm, size_t cap_samples, BhAudioStamp *stamp);
 uint64_t bh_audio_write(uint64_t port, const float *pcm, size_t samples, uint64_t pts_ns);
 uint32_t bh_audio_wait(uint64_t deadline_ns);
+void bh_audio_wake(void);
 void bh_audio_close(uint64_t port);
 
 uint64_t bh_venc_open(const BhVideoEncDesc *desc);
@@ -200,6 +202,8 @@ uint32_t bh_aenc_push(uint64_t encoder, const float *pcm, size_t samples, uint64
 void bh_enc_close(uint64_t encoder);
 uint64_t bh_packets_read(uint32_t queue, BhPacket *heads, size_t cap_heads, uint8_t *bytes, size_t cap_bytes);
 uint32_t bh_packets_wait(uint32_t queue, uint64_t deadline_ns);
+uint32_t bh_packets_wait_any(uint32_t queue_mask, uint64_t deadline_ns);
+void bh_packets_wake(void);
 
 uint32_t bh_web_engine_load(uint32_t engine, const uint8_t *library_path, size_t len);
 uint64_t bh_web_open(const BhWebDesc *desc, const uint8_t *url, size_t url_len);

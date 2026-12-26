@@ -221,6 +221,24 @@ uint32_t bh_packets_wait(uint32_t queue_index, uint64_t deadline_ns) {
     }
 }
 
+uint32_t bh_packets_wait_any(uint32_t queue_mask, uint64_t deadline_ns) {
+    for (uint32_t i = 0u; i < BH_QUEUE_COUNT; ++i) {
+        if ((queue_mask & (1u << i)) != 0u) {
+            return bh_packets_wait(i, deadline_ns);
+        }
+    }
+    return 0u;
+}
+
+void bh_packets_wake(void) {
+    for (uint32_t i = 0u; i < BH_QUEUE_COUNT; ++i) {
+        BhPacketQueue *queue = bh_queue(i);
+        if (queue != NULL && queue->ready != NULL) {
+            SetEvent(queue->ready);
+        }
+    }
+}
+
 void bh_packets_reset(void) {
     for (uint32_t i = 0; i < BH_QUEUE_COUNT; ++i) {
         BhPacketQueue *queue = bh_queue(i);

@@ -468,6 +468,10 @@ uint32_t bh_audio_wait(uint64_t deadline_ns) {
     return 1u;
 }
 
+void bh_audio_wake(void) {
+    dispatch_semaphore_signal(bh_mac_audio_signal());
+}
+
 void bh_audio_close(uint64_t port) {
     @autoreleasepool {
         [(BhMacAudioPort *)bh_mac_claim(port, BhMacAudioPort.class) close];

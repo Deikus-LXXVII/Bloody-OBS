@@ -449,3 +449,18 @@ static void *bh_image_open(const BhSourceDesc *desc, const uint8_t *bytes, size_
 
 const BhSourceProvider bh_image_provider = {bh_image_open, bh_image_destroy, bh_image_update, bh_image_set_active,
                                             bh_image_poll, NULL};
+
+uint32_t bh_img_encode_png(const uint8_t *rgba, size_t rgba_len, uint32_t width, uint32_t height, uint8_t *out, size_t cap,
+                           uint64_t *written_out) {
+    (void)rgba;
+    (void)rgba_len;
+    (void)width;
+    (void)height;
+    (void)out;
+    (void)cap;
+    if (written_out != NULL) {
+        *written_out = 0u;
+    }
+    bh_common_set_error("PNG encoder not yet wired");
+    return 0u;
+}

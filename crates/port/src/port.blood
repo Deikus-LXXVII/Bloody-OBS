@@ -47,6 +47,7 @@ pub const SNAPSHOT_EDGE_LIMIT: u32 = 16_384u32
 
 pub shareable service Snapshots {
     fn readback_rgba(target: Handle, width: u32, height: u32) -> Vec<u8> fails { HostError };
+    fn encode_png(rgba: [u8], width: u32, height: u32) -> Vec<u8> fails { HostError };
 }
 
 pub shareable service Telemetry {
@@ -95,6 +96,7 @@ pub shareable service AudioIo {
     fn read(port: Handle, mut pcm: [f32], mut stamp: bobs.hostabi.BhAudioStamp) -> u64;
     fn write(port: Handle, pcm: [f32], pts_ns: u64) -> u64;
     fn wait(deadline_ns: u64) -> bool;
+    fn wake();
     fn close(port: Handle);
 }
 
@@ -110,6 +112,8 @@ pub shareable service Encoders {
 pub shareable service Packets {
     fn read(queue: u32, mut heads: [bobs.hostabi.BhPacket], mut bytes: [u8]) -> u64;
     fn wait(queue: u32, deadline_ns: u64) -> bool;
+    fn wait_any(queue_mask: u32, deadline_ns: u64) -> bool;
+    fn wake();
 }
 
 pub shareable service Web {
@@ -282,6 +286,87 @@ pub fn snapshot_bytes(width: u32, height: u32) -> Option<u64> {
     .Some(width.to_u64() * height.to_u64() * 4u64)
 }
 
+priv const PNG_STORED_LIMIT: u64 = 65_535u64
+priv const CRC_POLYNOMIAL: u32 = 0xedb8_8320u32
+priv const ADLER_MODULUS: u32 = 65_521u32
+
+priv fn png_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xffff_ffffu32
+    for byte in data {
+        let current = (crc ^ byte.to_u32()) & 0xffu32
+        for _ in 0u64..8u64 {
+            current = if (current & 1u32) != 0u32 { CRC_POLYNOMIAL ^ (current >> 1u32) } else { current >> 1u32 }
+        }
+        crc = current ^ (crc >> 8u32)
+    }
+    crc ^ 0xffff_ffffu32
+}
+
+priv fn png_adler32(data: [u8]) -> u32 {
+    let low: u32 = 1u32
+    let high: u32 = 0u32
+    for byte in data {
+        low = (low + byte.to_u32()) % ADLER_MODULUS
+        high = (high + low) % ADLER_MODULUS
+    }
+    (high << 16u32) | low
+}
+
+priv fn png_push_chunk(mut png: std.bytes.Bytes, kind: str, data: [u8]) {
+    png.push_u32_be(data.len().to_u32())
+    let start = png.len()
+    png.push_str(kind)
+    png.push_bytes(data)
+    png.push_u32_be(png_crc32(png.view_of()[start..png.len()]))
+}
+
+pub fn encode_stored_png(rgba: [u8], width: u32, height: u32) -> Vec<u8> fails { HostError } {
+    let expected = snapshot_bytes(width, height) ?? 0u64
+    if expected == 0u64 || rgba.len() != expected {
+        fail HostError { code: 12u32 }
+    }
+    let row = width.to_u64() * 4u64
+    let filtered = std.bytes.Bytes.with_capacity((row + 1u64) * height.to_u64())
+    for line in 0u64..height.to_u64() {
+        filtered.push_byte(0u8)
+        filtered.push_bytes(rgba[line * row..line * row + row])
+    }
+    let header = std.bytes.Bytes.with_capacity(13u64)
+    header.push_u32_be(width)
+    header.push_u32_be(height)
+    header.push_byte(8u8)
+    header.push_byte(6u8)
+    header.push_byte(0u8)
+    header.push_byte(0u8)
+    header.push_byte(0u8)
+    let raw = filtered.view_of()
+    let compressed = std.bytes.Bytes.new()
+    compressed.push_byte(0x78u8)
+    compressed.push_byte(0x01u8)
+    let at: u64 = 0u64
+    loop {
+        let size = std.num.min(raw.len() - at, PNG_STORED_LIMIT)
+        let last = at + size == raw.len()
+        compressed.push_byte(if last { 1u8 } else { 0u8 })
+        compressed.push_u16_le(size.to_u16())
+        compressed.push_u16_le((PNG_STORED_LIMIT - size).to_u16())
+        compressed.push_bytes(raw[at..at + size])
+        at += size
+        if last {
+            break
+        }
+    }
+    compressed.push_u32_be(png_adler32(raw))
+    let png = std.bytes.Bytes.new()
+    let signature: [u8; 8] = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+    png.push_bytes(signature)
+    let empty: Vec<u8> = []
+    png_push_chunk(mut png, "IHDR", header.view_of())
+    png_push_chunk(mut png, "IDAT", compressed.view_of())
+    png_push_chunk(mut png, "IEND", empty.view_of())
+    png.into_vec()
+}
+
 pub layer Snapshots.Sim: Snapshots {
     fn readback_rgba(target: Handle, width: u32, height: u32) -> Vec<u8> fails { HostError } {
         let size = snapshot_bytes(width, height) ?? 0u64
@@ -298,6 +383,10 @@ pub layer Snapshots.Sim: Snapshots {
             }
         }
         pixels
+    }
+
+    fn encode_png(rgba: [u8], width: u32, height: u32) -> Vec<u8> fails { HostError } {
+        encode_stored_png(rgba, width, height)?
     }
 }
 

@@ -617,3 +617,18 @@ bool bh_mac_image_attach(BhMacSource *source, NSDictionary<NSString *, NSString 
         return [image apply:update];
     });
 }
+
+uint32_t bh_img_encode_png(const uint8_t *rgba, size_t rgba_len, uint32_t width, uint32_t height, uint8_t *out, size_t cap,
+                           uint64_t *written_out) {
+    (void)rgba;
+    (void)rgba_len;
+    (void)width;
+    (void)height;
+    (void)out;
+    (void)cap;
+    if (written_out != NULL) {
+        *written_out = 0u;
+    }
+    bh_common_set_error("PNG encoder not yet wired");
+    return 0u;
+}

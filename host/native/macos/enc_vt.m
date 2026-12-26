@@ -170,6 +170,21 @@ uint32_t bh_packets_wait(uint32_t queue, uint64_t deadline_ns) {
     }
 }
 
+uint32_t bh_packets_wait_any(uint32_t queue_mask, uint64_t deadline_ns) {
+    for (uint32_t q = 0u; q < BH_MAC_MAX_PACKET_QUEUES; ++q) {
+        if ((queue_mask & (1u << q)) != 0u) {
+            return bh_packets_wait(q, deadline_ns);
+        }
+    }
+    return 0u;
+}
+
+void bh_packets_wake(void) {
+    for (uint32_t q = 0u; q < BH_MAC_MAX_PACKET_QUEUES; ++q) {
+        dispatch_semaphore_signal(bh_mac_queue_signal(q));
+    }
+}
+
 static void bh_mac_finish_session(VTCompressionSessionRef session, BhMacPacketRing *ring) {
     if (session != NULL) {
         VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
