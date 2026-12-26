@@ -123,12 +123,7 @@ struct Strip {
     ballistics: Ballistics = Ballistics {}
     talk_hold_frames: u64 = 0u64
     mute_hold_frames: u64 = 0u64
-    loudness: LoudnessTap
-}
-
-struct LoudnessTap {
-    meter: LoudnessMeter
-    enabled: bool = false
+    loudness: Option<LoudnessMeter> = Option<LoudnessMeter>.None
 }
 
 pub struct Mixer {
@@ -140,7 +135,7 @@ pub struct Mixer {
     priv monitor: Vec<f32>
     priv key_levels: Vec<f32>
     priv track_ballistics: Vec<Ballistics>
-    priv track_taps: Vec<LoudnessTap>
+    priv track_taps: Vec<Option<LoudnessMeter>>
     priv baseline_advance_frames: u64 = 0u64
 }
 
@@ -305,10 +300,6 @@ priv fn silent_ballistics(count: u64) -> Vec<Ballistics> {
     ballistics
 }
 
-priv fn idle_tap() -> LoudnessTap {
-    LoudnessTap { meter: LoudnessMeter.new(SpeakerLayout.Stereo) }
-}
-
 priv fn policy_is_valid(policy: JitterPolicy) -> bool {
     policy.min_target_frames >= QUANTUM_FRAMES
         && policy.max_target_frames >= policy.min_target_frames
@@ -330,13 +321,12 @@ pub fn Mixer.new(strip_count: u64, max_sync_frames: u64, policy: JitterPolicy) -
         strips.push(Strip {
             jitter: JitterBuffer { ring: zeroed_samples(RING_CAPACITY_FRAMES * CHANNEL_COUNT), target_frames: policy.min_target_frames },
             delay: DelayLine { ring: zeroed_samples(delay_frames * CHANNEL_COUNT), capacity_frames: delay_frames },
-            filters: Vec.with_capacity(MAX_FILTERS_PER_STRIP),
-            loudness: idle_tap()
+            filters: Vec.with_capacity(MAX_FILTERS_PER_STRIP)
         })
     }
-    let track_taps: Vec<LoudnessTap> = Vec.with_capacity(TRACK_COUNT)
+    let track_taps: Vec<Option<LoudnessMeter>> = Vec.with_capacity(TRACK_COUNT)
     for _ in 0u64..TRACK_COUNT {
-        track_taps.push(idle_tap())
+        track_taps.push(Option<LoudnessMeter>.None)
     }
     Mixer {
         policy,
@@ -438,15 +428,16 @@ priv fn require_track(track: u64) fails { MixError } {
     }
 }
 
-priv fn switch_tap(mut tap: LoudnessTap, enabled: bool) {
-    if enabled && !tap.enabled {
-        tap.meter.reset()
+priv fn switch_tap(mut tap: Option<LoudnessMeter>, enabled: bool) {
+    if !enabled {
+        tap = Option<LoudnessMeter>.None
+    } else if tap.is_none() {
+        tap = Option<LoudnessMeter>.Some(LoudnessMeter.new(SpeakerLayout.Stereo))
     }
-    tap.enabled = enabled
 }
 
-priv fn tap_reading(tap: LoudnessTap) -> Option<LoudnessReading> {
-    if tap.enabled { Option<LoudnessReading>.Some(tap.meter.reading()) } else { Option<LoudnessReading>.None }
+priv fn tap_reading(tap: Option<LoudnessMeter>) -> Option<LoudnessReading> {
+    if tap is .Some(meter) { Option<LoudnessReading>.Some(meter.reading()) } else { Option<LoudnessReading>.None }
 }
 
 pub fn Mixer.set_strip_loudness(mut mixer: Mixer, strip: u64, enabled: bool) fails { MixError } {
@@ -484,7 +475,7 @@ pub fn Mixer.monitor_output(mixer: Mixer) -> [f32] from { mixer } {
 }
 
 priv fn sanitized(sample: f32) -> f32 {
-    if sample >= -INPUT_SAMPLE_LIMIT && sample <= INPUT_SAMPLE_LIMIT { sample } else { 0.0 }
+    if sample >= -INPUT_SAMPLE_LIMIT && sample <= INPUT_SAMPLE_LIMIT { sample + 0.0 } else { 0.0 }
 }
 
 priv fn push_frames(mut jitter: JitterBuffer, pcm: [f32]) {
@@ -558,25 +549,28 @@ priv fn rate_ratio(jitter: JitterBuffer, policy: JitterPolicy) -> f64 {
     1.0f64
 }
 
-priv fn pull_quantum(mut jitter: JitterBuffer, policy: JitterPolicy, mut block: [f32]) {
-    for index in 0u64..QUANTUM_SAMPLES {
-        block[index] = 0.0
-    }
-    if !jitter.primed {
-        if jitter.written_frames - jitter.read_frame < jitter.target_frames {
-            return
-        }
-        jitter.primed = true
-        jitter.fade_in_frames = FADE_FRAMES
-        trim_backlog(mut jitter, policy)
-        jitter.smoothed_depth = (jitter.written_frames - jitter.read_frame).to_f32()
-    } else {
-        trim_backlog(mut jitter, policy)
-    }
-    let depth = jitter.written_frames - jitter.read_frame
-    jitter.smoothed_depth += (depth.to_f32() - jitter.smoothed_depth) * DEPTH_SMOOTHING
-    let ratio = rate_ratio(jitter, policy)
-    let starved = for frame in 0u64..QUANTUM_FRAMES {
+priv fn frames_before_wrap(ring_samples: u64, start_frame: u64, frames: u64) -> u64 {
+    std.num.min(frames, ring_samples / CHANNEL_COUNT - start_frame)
+}
+
+priv fn copy_from_ring(ring: [f32], start_frame: u64, mut block: [f32], frames: u64) {
+    let head = frames_before_wrap(ring.len(), start_frame, frames) * CHANNEL_COUNT
+    let start = start_frame * CHANNEL_COUNT
+    let _ = std.slice.copy_from(mut block[0u64..head], ring[start..start + head])
+    let total = frames * CHANNEL_COUNT
+    let _ = std.slice.copy_from(mut block[head..total], ring[0u64..total - head])
+}
+
+priv fn copy_into_ring(mut ring: [f32], start_frame: u64, block: [f32], frames: u64) {
+    let head = frames_before_wrap(ring.len(), start_frame, frames) * CHANNEL_COUNT
+    let start = start_frame * CHANNEL_COUNT
+    let _ = std.slice.copy_from(mut ring[start..start + head], block[0u64..head])
+    let total = frames * CHANNEL_COUNT
+    let _ = std.slice.copy_from(mut ring[0u64..total - head], block[head..total])
+}
+
+priv fn interpolate_quantum(mut jitter: JitterBuffer, ratio: f64, depth: u64, mut block: [f32]) -> bool {
+    for frame in 0u64..QUANTUM_FRAMES {
         let position = jitter.read_fraction + frame.to_f64() * ratio
         let offset = position.to_u64()
         if offset >= depth {
@@ -607,6 +601,32 @@ priv fn pull_quantum(mut jitter: JitterBuffer, policy: JitterPolicy, mut block: 
     } else {
         false
     }
+}
+
+priv fn pull_quantum(mut jitter: JitterBuffer, policy: JitterPolicy, mut block: [f32]) {
+    for index in 0u64..QUANTUM_SAMPLES {
+        block[index] = 0.0
+    }
+    if !jitter.primed {
+        if jitter.written_frames - jitter.read_frame < jitter.target_frames {
+            return
+        }
+        jitter.primed = true
+        jitter.fade_in_frames = FADE_FRAMES
+        trim_backlog(mut jitter, policy)
+        jitter.smoothed_depth = (jitter.written_frames - jitter.read_frame).to_f32()
+    } else {
+        trim_backlog(mut jitter, policy)
+    }
+    let depth = jitter.written_frames - jitter.read_frame
+    jitter.smoothed_depth += (depth.to_f32() - jitter.smoothed_depth) * DEPTH_SMOOTHING
+    let ratio = rate_ratio(jitter, policy)
+    let starved = if ratio == 1.0f64 && jitter.read_fraction == 0.0f64 && jitter.fade_in_frames == 0u64 {
+        copy_from_ring(jitter.ring.view_of(), jitter.read_frame % RING_CAPACITY_FRAMES, mut block, std.num.min(depth, QUANTUM_FRAMES))
+        depth < QUANTUM_FRAMES
+    } else {
+        interpolate_quantum(mut jitter, ratio, depth, mut block)
+    }
     if starved {
         jitter.read_frame = jitter.written_frames
         jitter.read_fraction = 0.0
@@ -633,15 +653,10 @@ priv fn pull_quantum(mut jitter: JitterBuffer, policy: JitterPolicy, mut block: 
 
 priv fn delay_block(mut delay: DelayLine, offset_frames: u64, mut block: [f32]) {
     let capacity = delay.capacity_frames
-    for frame in 0u64..QUANTUM_FRAMES {
-        let slot = ((delay.write_frame + frame) % capacity) * CHANNEL_COUNT
-        delay.ring[slot] = block[frame * CHANNEL_COUNT]
-        delay.ring[slot + 1u64] = block[frame * CHANNEL_COUNT + 1u64]
-    }
-    for frame in 0u64..QUANTUM_FRAMES {
-        let slot = ((delay.write_frame + frame + capacity - offset_frames) % capacity) * CHANNEL_COUNT
-        block[frame * CHANNEL_COUNT] = delay.ring[slot]
-        block[frame * CHANNEL_COUNT + 1u64] = delay.ring[slot + 1u64]
+    copy_into_ring(mut delay.ring.items.slice_mut(0u64, delay.ring.len()), delay.write_frame, block, QUANTUM_FRAMES)
+    if offset_frames != 0u64 {
+        let start = (delay.write_frame + capacity - offset_frames) % capacity
+        copy_from_ring(delay.ring.view_of(), start, mut block, QUANTUM_FRAMES)
     }
     delay.write_frame = (delay.write_frame + QUANTUM_FRAMES) % capacity
 }
@@ -738,27 +753,50 @@ priv fn advance_talk_gate(mut strip: Strip) -> StripControls {
     effective
 }
 
+priv fn scale_channels(mut block: [f32], left: f32, right: f32) {
+    if left == 1.0f32 && right == 1.0f32 {
+        return
+    }
+    for frame in 0u64..QUANTUM_FRAMES {
+        block[frame * CHANNEL_COUNT] *= left
+        block[frame * CHANNEL_COUNT + 1u64] *= right
+    }
+}
+
 priv fn apply_fader(mut strip: Strip, controls: StripControls, mut block: [f32]) {
     let (left, right) = fader_targets(controls)
     let from_left = strip.applied_left
     let from_right = strip.applied_right
-    for frame in 0u64..QUANTUM_FRAMES {
-        block[frame * CHANNEL_COUNT] *= ramped_gain(from_left, left, frame)
-        block[frame * CHANNEL_COUNT + 1u64] *= ramped_gain(from_right, right, frame)
+    if from_left == left && from_right == right {
+        scale_channels(mut block, left, right)
+    } else {
+        for frame in 0u64..QUANTUM_FRAMES {
+            block[frame * CHANNEL_COUNT] *= ramped_gain(from_left, left, frame)
+            block[frame * CHANNEL_COUNT + 1u64] *= ramped_gain(from_right, right, frame)
+        }
     }
     strip.applied_left = left
     strip.applied_right = right
+}
+
+priv fn add_scaled(block: [f32], left: f32, right: f32, mut bus: [f32]) {
+    for frame in 0u64..QUANTUM_FRAMES {
+        bus[frame * CHANNEL_COUNT] += block[frame * CHANNEL_COUNT] * left
+        bus[frame * CHANNEL_COUNT + 1u64] += block[frame * CHANNEL_COUNT + 1u64] * right
+    }
 }
 
 priv fn route_to_monitor(mut strip: Strip, controls: StripControls, block: [f32], mut monitor: [f32]) {
     let (left, right) = monitor_targets(controls)
     let from_left = strip.applied_monitor_left
     let from_right = strip.applied_monitor_right
-    if from_left != 0.0f32 || from_right != 0.0f32 || left != 0.0f32 || right != 0.0f32 {
+    if from_left != left || from_right != right {
         for frame in 0u64..QUANTUM_FRAMES {
             monitor[frame * CHANNEL_COUNT] += block[frame * CHANNEL_COUNT] * ramped_gain(from_left, left, frame)
             monitor[frame * CHANNEL_COUNT + 1u64] += block[frame * CHANNEL_COUNT + 1u64] * ramped_gain(from_right, right, frame)
         }
+    } else if left != 0.0f32 || right != 0.0f32 {
+        add_scaled(block, left, right, mut monitor)
     }
     strip.applied_monitor_left = left
     strip.applied_monitor_right = right
@@ -804,21 +842,22 @@ priv fn write_meter(slots: MeterSlots, index: u64, mut ballistics: Ballistics, b
     store_meter_slot(slots.clipped[index], if ballistics.clip_quanta > 0u64 { 1u32 } else { 0u32 })
 }
 
-priv fn feed_tap(mut tap: LoudnessTap, block: [f32]) {
-    if tap.enabled {
-        tap.meter.process(block)
+priv fn feed_tap(mut tap: Option<LoudnessMeter>, block: [f32]) {
+    let .Some(meter) = std.mem.replace(mut tap, Option<LoudnessMeter>.None) else {
+        return
     }
+    meter.process(block)
+    tap = Option<LoudnessMeter>.Some(move meter)
 }
 
-priv fn write_loudness(slots: MeterSlots, index: u64, tap: LoudnessTap) {
+priv fn write_loudness(slots: MeterSlots, index: u64, tap: Option<LoudnessMeter>) {
     let seq = load_atomic_relaxed(slots.loudness_seq[index])
     store_atomic_release(slots.loudness_seq[index], seq + 1u32)
-    if !tap.enabled {
+    let .Some(reading) = tap_reading(tap) else {
         store_atomic_release(slots.loudness_enabled[index], 0u32)
         store_atomic_release(slots.loudness_seq[index], seq + 2u32)
         return
     }
-    let reading = tap.meter.reading()
     store_meter_slot(slots.momentary[index], encode_meter_db(reading.momentary_lufs))
     store_meter_slot(slots.short_term[index], encode_meter_db(reading.short_term_lufs))
     store_meter_slot(slots.integrated[index], encode_meter_db(reading.integrated_lufs))

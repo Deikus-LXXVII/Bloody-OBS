@@ -14,6 +14,7 @@ pub const RIST_DATA_VIRTUAL_PORT: u16 = 1_968u16
 pub const RIST_CONTROL_VIRTUAL_PORT: u16 = 1_969u16
 
 priv const RTP_HEADER_BYTES: u64 = 12u64
+priv const RETRANSMIT_QUEUE_LIMIT: u64 = 256u64
 priv const RTCP_SENDER_REPORT: u8 = 200u8
 priv const RTCP_RECEIVER_REPORT: u8 = 201u8
 priv const RTCP_SOURCE_DESCRIPTION: u8 = 202u8
@@ -385,12 +386,16 @@ priv fn push_gre_header(mut out: std.bytes.Bytes, protocol: u16, sequence: u32) 
     out.push_u32_be(sequence)
 }
 
-pub fn rist_gre_wrap(sequence: u32, source_port: u16, destination_port: u16, packet: [u8]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(packet.len() + 12u64)
+priv fn push_reduced_gre(mut out: std.bytes.Bytes, sequence: u32, source_port: u16, destination_port: u16, packet: [u8]) {
     push_gre_header(mut out, GRE_PROTOCOL_REDUCED, sequence)
     out.push_u16_be(source_port)
     out.push_u16_be(destination_port)
     out.push_bytes(packet)
+}
+
+pub fn rist_gre_wrap(sequence: u32, source_port: u16, destination_port: u16, packet: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(packet.len() + 12u64)
+    push_reduced_gre(mut out, sequence, source_port, destination_port, packet)
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -436,52 +441,78 @@ pub fn rist_gre_unwrap(datagram: [u8]) -> RistGreFrame fails { NetError } {
     }
 }
 
-priv struct RistStored {
-    sequence: u16
-    sent_us: u64
-    packet: Vec<u8>
-}
-
 pub struct RistSendBuffer {
-    priv slots: Vec<Option<RistStored>>
+    priv ring: DatagramRing
+    priv sequences: Vec<u16>
+    priv sent_us: Vec<u64>
     priv resent: Vec<Option<u64>>
+    priv origin: u16
 }
 
 pub fn RistSendBuffer.new() -> RistSendBuffer {
-    let slots: Vec<Option<RistStored>> = Vec.with_capacity(RIST_SEND_CAPACITY)
-    let resent: Vec<Option<u64>> = Vec.with_capacity(RIST_SEND_CAPACITY)
-    for _ in 0u64..RIST_SEND_CAPACITY {
-        slots.push(Option<RistStored>.None)
-        resent.push(Option<u64>.None)
-    }
-    RistSendBuffer { slots, resent }
+    rist_send_buffer_at(0u16)
 }
 
-priv fn rist_slot_of(sequence: u16) -> u64 {
-    sequence.to_u64() % RIST_SEND_CAPACITY
+priv fn rist_send_buffer_at(origin: u16) -> RistSendBuffer {
+    RistSendBuffer {
+        ring: ring_new(RTP_HEADER_BYTES + RIST_PAYLOAD_BYTES, RIST_SEND_CAPACITY),
+        sequences: Vec.filled(RIST_SEND_CAPACITY, 0u16),
+        sent_us: Vec.filled(RIST_SEND_CAPACITY, 0u64),
+        resent: Vec.filled(RIST_SEND_CAPACITY, Option<u64>.None),
+        origin,
+    }
+}
+
+priv fn RistSendBuffer.slot(buffer: RistSendBuffer, sequence: u16) -> u64 {
+    std.u16.wrapping_sub(sequence, buffer.origin).to_u64() % RIST_SEND_CAPACITY
+}
+
+priv fn RistSendBuffer.claim(mut buffer: RistSendBuffer, sequence: u16, now_us: u64, length: u64) -> u64 {
+    let slot = buffer.slot(sequence)
+    buffer.sequences[slot] = sequence
+    buffer.sent_us[slot] = now_us
+    buffer.resent[slot] = .None
+    ring_claim(mut buffer.ring, slot, length)
+}
+
+priv fn RistSendBuffer.holds(buffer: RistSendBuffer, sequence: u16) -> bool {
+    let slot = buffer.slot(sequence)
+    buffer.ring.lengths[slot] > 0u64 && buffer.sequences[slot] == sequence
+}
+
+priv fn RistSendBuffer.retained(buffer: RistSendBuffer, sequence: u16, now_us: u64, max_age_us: u64) -> bool {
+    buffer.holds(sequence) && std.u64.saturating_sub(now_us, buffer.sent_us[buffer.slot(sequence)]) <= max_age_us
+}
+
+priv fn RistSendBuffer.datagram_length(buffer: RistSendBuffer, sequence: u16) -> u64 {
+    buffer.ring.lengths[buffer.slot(sequence)]
+}
+
+priv fn RistSendBuffer.datagram(buffer: RistSendBuffer, sequence: u16) -> [u8] {
+    ring_datagram(buffer.ring, buffer.slot(sequence))
 }
 
 priv fn RistSendBuffer.cooling(buffer: RistSendBuffer, sequence: u16, now_us: u64) -> bool {
-    match buffer.resent[rist_slot_of(sequence)] {
+    match buffer.resent[buffer.slot(sequence)] {
         .Some(resent_us) => std.u64.saturating_sub(now_us, resent_us) < RETRANSMIT_COOLDOWN_US
         .None => false
     }
 }
 
 pub fn RistSendBuffer.store(mut buffer: RistSendBuffer, sequence: u16, now_us: u64, move packet: Vec<u8>) {
-    buffer.slots[rist_slot_of(sequence)] = .Some(RistStored { sequence, sent_us: now_us, packet })
-    buffer.resent[rist_slot_of(sequence)] = .None
+    if packet.len() > buffer.ring.stride {
+        ring_release(mut buffer.ring, buffer.slot(sequence))
+        return
+    }
+    let at = buffer.claim(sequence, now_us, packet.len())
+    buffer.ring.bytes.copy_from_slice(at, packet.view_of(), 0u64, packet.len())
 }
 
 pub fn RistSendBuffer.fetch(buffer: RistSendBuffer, sequence: u16, now_us: u64, max_age_us: u64) -> Option<Vec<u8>> {
-    match buffer.slots[rist_slot_of(sequence)] {
-        .Some(stored) => if stored.sequence == sequence && std.u64.saturating_sub(now_us, stored.sent_us) <= max_age_us {
-            .Some(copy_bytes(stored.packet.view_of()))
-        } else {
-            .None
-        }
-        .None => .None
+    if !buffer.retained(sequence, now_us, max_age_us) {
+        return .None
     }
+    .Some(copy_bytes(buffer.datagram(sequence)))
 }
 
 @derive(Copy)
@@ -500,6 +531,10 @@ pub struct RistSender {
     priv ssrc: u32
     priv cname: str
     priv next_sequence: u16
+    priv unsent: u16
+    priv resend_queue: std.VecDeque<u16>
+    priv pacer: Pacer
+    priv evicted: u64
     priv buffer: RistSendBuffer
     priv buffer_us: u64
     priv bytes_per_second: u64
@@ -524,7 +559,11 @@ pub fn RistSender.new(url: RistUrl, ssrc: u32, initial_sequence: u16) -> RistSen
         ssrc: even,
         cname: cname_or_default(url.cname, even),
         next_sequence: initial_sequence,
-        buffer: RistSendBuffer.new(),
+        unsent: initial_sequence,
+        resend_queue: std.VecDeque.with_capacity(RETRANSMIT_QUEUE_LIMIT),
+        pacer: pacer_new(rate),
+        evicted: 0u64,
+        buffer: rist_send_buffer_at(initial_sequence),
         buffer_us: url.buffer_ms * 1_000u64,
         bytes_per_second: rate,
         tokens: std.num.max(rate / 10u64, BURST_FLOOR_BYTES),
@@ -542,23 +581,83 @@ priv fn rtp_clock(now_us: u64) -> u32 {
     (now_us / 100u64 * 9u64 & 0xFFFF_FFFFu64).to_u32()
 }
 
-pub fn RistSender.send(mut sender: RistSender, payload: [u8], now_us: u64) -> Vec<u8> fails { NetError } {
+priv fn sender_queue(mut sender: RistSender, payload: [u8], now_us: u64) -> u16 fails { NetError } {
     if payload.is_empty() || payload.len() > RIST_PAYLOAD_BYTES {
         fail .ProtocolViolation
     }
-    let packet = RistRtp {
-        sequence: sender.next_sequence,
-        timestamp: rtp_clock(now_us),
-        ssrc: sender.ssrc,
-        payload: copy_bytes(payload),
+    let sequence = sender.next_sequence
+    let timestamp = rtp_clock(now_us)
+    let at = sender.buffer.claim(sequence, now_us, RTP_HEADER_BYTES + payload.len())
+    sender.buffer.ring.bytes.set(at, 0x80u8)
+    sender.buffer.ring.bytes.set(at + 1u64, RIST_PAYLOAD_TYPE)
+    sender.buffer.ring.bytes.put_u16_be(at + 2u64, sequence)
+    sender.buffer.ring.bytes.put_u32_be(at + 4u64, timestamp)
+    sender.buffer.ring.bytes.put_u32_be(at + 8u64, sender.ssrc)
+    sender.buffer.ring.bytes.copy_from_slice(at + RTP_HEADER_BYTES, payload, 0u64, payload.len())
+    sender.next_sequence = std.u16.wrapping_add(sequence, 1u16)
+    if std.u16.wrapping_sub(sender.next_sequence, sender.unsent).to_u64() > RIST_SEND_CAPACITY {
+        sender.unsent = std.u16.wrapping_add(sender.unsent, 1u16)
+        sender.evicted += 1u64
     }
-    let datagram = packet.encode()
-    sender.buffer.store(packet.sequence, now_us, copy_bytes(datagram.view_of()))
-    sender.next_sequence = std.u16.wrapping_add(sender.next_sequence, 1u16)
     sender.sent += 1u64
     sender.octets += payload.len()
-    sender.last_timestamp = packet.timestamp
-    datagram
+    sender.last_timestamp = timestamp
+    sequence
+}
+
+pub fn RistSender.send(mut sender: RistSender, payload: [u8], now_us: u64) -> Vec<u8> fails { NetError } {
+    let sequence = sender_queue(mut sender, payload, now_us)?
+    if sender.unsent == sequence {
+        sender.unsent = sender.next_sequence
+    }
+    copy_bytes(sender.buffer.datagram(sequence))
+}
+
+priv fn RistSender.awaits_first_send(sender: RistSender, sequence: u16) -> bool {
+    std.u16.wrapping_sub(sequence, sender.unsent) < std.u16.wrapping_sub(sender.next_sequence, sender.unsent)
+}
+
+priv fn sender_peek_outbound(mut sender: RistSender, now_us: u64, paced: bool) -> Option<u16> {
+    pacer_refill(mut sender.pacer, now_us)
+    let chosen: Option<u16> = .None
+    while chosen.is_none() && !sender.resend_queue.is_empty() {
+        if sender.resend_queue.front() is .Some(queued) {
+            let sequence: u16 = queued.to_owned()
+            if sender.buffer.holds(sequence) {
+                chosen = .Some(sequence)
+            } else {
+                let _ = sender.resend_queue.pop_front()
+            }
+        }
+    }
+    if chosen.is_none() && sender.unsent != sender.next_sequence {
+        chosen = .Some(sender.unsent)
+    }
+    if chosen is .Some(sequence) {
+        if paced && sender.buffer.datagram_length(sequence) > sender.pacer.tokens {
+            return .None
+        }
+    }
+    chosen
+}
+
+priv fn sender_commit_outbound(mut sender: RistSender) {
+    if sender.resend_queue.pop_front() is .Some(sequence) {
+        pacer_spend(mut sender.pacer, sender.buffer.datagram_length(sequence))
+        return
+    }
+    pacer_spend(mut sender.pacer, sender.buffer.datagram_length(sender.unsent))
+    sender.unsent = std.u16.wrapping_add(sender.unsent, 1u16)
+}
+
+priv fn sender_materialize_resends(mut sender: RistSender, mut media: Vec<Vec<u8>>) {
+    while !sender.resend_queue.is_empty() {
+        if sender.resend_queue.pop_front() is .Some(sequence) {
+            if sender.buffer.holds(sequence) {
+                media.push(copy_bytes(sender.buffer.datagram(sequence)))
+            }
+        }
+    }
 }
 
 pub fn RistSender.report(sender: RistSender, ntp: u64) -> Vec<u8> {
@@ -578,36 +677,37 @@ priv fn refill_tokens(mut sender: RistSender, now_us: u64) {
     }
 }
 
-priv fn retransmit(mut sender: RistSender, sequences: [u16], now_us: u64, mut burst_budget: u64, mut media: Vec<Vec<u8>>) {
+priv fn retransmit(mut sender: RistSender, sequences: [u16], now_us: u64, mut burst_budget: u64) {
     let handled: Set<u16> = Set.new()
     for index in 0u64..sequences.len() {
         let sequence = sequences[index]
-        if !handled.insert(sequence) {
+        if !handled.insert(sequence) || sender.awaits_first_send(sequence) {
             continue
         }
-        if burst_budget == 0u64 || sender.buffer.cooling(sequence, now_us) {
+        if burst_budget == 0u64 || sender.resend_queue.len() >= RETRANSMIT_QUEUE_LIMIT || sender.buffer.cooling(sequence, now_us) {
             sender.refused += 1u64
             continue
         }
-        let .Some(packet) = sender.buffer.fetch(sequence, now_us, sender.buffer_us) else {
+        if !sender.buffer.retained(sequence, now_us, sender.buffer_us) {
             sender.refused += 1u64
             continue
         }
-        if packet.len() > sender.tokens {
+        let length = sender.buffer.datagram_length(sequence)
+        if length > sender.tokens {
             sender.refused += 1u64
             continue
         }
-        sender.tokens -= packet.len()
-        sender.buffer.resent[rist_slot_of(sequence)] = .Some(now_us)
+        sender.tokens -= length
+        let slot = sender.buffer.slot(sequence)
+        sender.buffer.resent[slot] = .Some(now_us)
+        ring_mark(mut sender.buffer.ring, slot, 11u64, 1u8)
         burst_budget -= 1u64
-        let marked = packet.clone()
-        marked[11u64] = marked[11u64] | 1u8
-        media.push(marked)
+        sender.resend_queue.push_back(sequence)
         sender.retransmitted += 1u64
     }
 }
 
-priv fn RistSender.apply_rtcp(mut sender: RistSender, packets: [RistRtcp], now_us: u64, mut media: Vec<Vec<u8>>, mut control: Vec<Vec<u8>>) {
+priv fn RistSender.apply_rtcp(mut sender: RistSender, packets: [RistRtcp], now_us: u64, mut control: Vec<Vec<u8>>) {
     refill_tokens(mut sender, now_us)
     let burst_budget = MAX_RETRANSMITS_PER_COMPOUND
     for index in 0u64..packets.len() {
@@ -617,7 +717,7 @@ priv fn RistSender.apply_rtcp(mut sender: RistSender, packets: [RistRtcp], now_u
             }
             .Nack { media_ssrc, sequences } => {
                 if media_ssrc & 0xFFFF_FFFEu32 == sender.ssrc {
-                    retransmit(mut sender, sequences.view_of(), now_us, mut burst_budget, mut media)
+                    retransmit(mut sender, sequences.view_of(), now_us, mut burst_budget)
                 }
             }
             .EchoRequest(echo) => {
@@ -632,7 +732,8 @@ priv fn RistSender.apply_rtcp(mut sender: RistSender, packets: [RistRtcp], now_u
 
 pub fn RistSender.receive_rtcp(mut sender: RistSender, data: [u8], now_us: u64, mut media: Vec<Vec<u8>>, mut control: Vec<Vec<u8>>) fails { NetError } {
     let packets = rist_decode_rtcp(data)?
-    sender.apply_rtcp(packets.view_of(), now_us, mut media, mut control)
+    sender.apply_rtcp(packets.view_of(), now_us, mut control)
+    sender_materialize_resends(mut sender, mut media)
 }
 
 pub fn RistSender.stats(sender: RistSender) -> RistStats {
@@ -642,7 +743,7 @@ pub fn RistSender.stats(sender: RistSender) -> RistStats {
         refused: sender.refused,
         received: 0u64,
         recovered: 0u64,
-        dropped: 0u64,
+        dropped: sender.evicted,
         peer_reports: sender.peer_reports,
         rejected: 0u64,
     }
@@ -813,9 +914,13 @@ priv fn skip_expired(mut receiver: RistReceiver, now_us: u64) {
 
 pub fn RistReceiver.feedback(mut receiver: RistReceiver, now_us: u64) -> Option<Vec<u8>> {
     skip_expired(mut receiver, now_us)
-    let missing = missing_sequences(receiver)
-    let nack_due = !missing.is_empty() && std.u64.saturating_sub(now_us, receiver.nack_us) >= NACK_INTERVAL_US
+    let nack_window_open = receiver.expected != receiver.edge && std.u64.saturating_sub(now_us, receiver.nack_us) >= NACK_INTERVAL_US
     let report_due = std.u64.saturating_sub(now_us, receiver.report_us) >= REPORT_INTERVAL_US
+    if !nack_window_open && !report_due {
+        return .None
+    }
+    let missing: Vec<u16> = if nack_window_open { missing_sequences(receiver) } else { [] }
+    let nack_due = !missing.is_empty()
     if !nack_due && !report_due {
         return .None
     }
@@ -868,6 +973,7 @@ pub linear struct RistSocket {
     priv keepalive_us: u64
     priv rejected: u64
     priv inbound: std.bytes.Bytes
+    priv scratch: std.bytes.Bytes
 }
 
 priv fn with_port(address: std.sys.SocketAddr, port: u16) -> std.sys.SocketAddr {
@@ -929,6 +1035,7 @@ pub fn RistSocket.open(url: RistUrl) -> RistSocket needs { std.sys.Net, std.sys.
             keepalive_us: 0u64,
             rejected: 0u64,
             inbound: std.bytes.Bytes.new(),
+            scratch: std.bytes.Bytes.new(),
         }
         .Err(error) => {
             std.sys.Net.close_quiet(move media)
@@ -959,6 +1066,7 @@ pub fn RistSocket.listen(url: RistUrl, style: RistNackStyle) -> RistSocket needs
             keepalive_us: 0u64,
             rejected: 0u64,
             inbound: std.bytes.Bytes.new(),
+            scratch: std.bytes.Bytes.new(),
         }
         .Err(error) => {
             std.sys.Net.close_quiet(move media)
@@ -990,14 +1098,26 @@ priv fn next_gre_sequence(mut socket: RistSocket) -> u32 {
     sequence
 }
 
-priv fn transmit_media(mut socket: RistSocket, packet: [u8]) needs { std.sys.Net } fails { NetError } {
-    let .Some(remote) = socket.media_remote else { fail .NotReady }
-    let datagram = if socket.profile == RistProfile.Main {
-        rist_gre_wrap(next_gre_sequence(mut socket), GRE_DATA_SOURCE_PORT, RIST_DATA_VIRTUAL_PORT, packet)
-    } else {
-        copy_bytes(packet)
+priv fn pump_media(mut socket: RistSocket, now_us: u64, paced: bool) needs { std.sys.Net } fails { NetError } {
+    let .Some(remote) = socket.media_remote else { return }
+    for sender in mut socket.senders {
+        while sender_peek_outbound(mut sender, now_us, paced) is .Some(sequence) {
+            let delivered = if socket.profile == RistProfile.Main {
+                socket.scratch.clear()
+                push_reduced_gre(mut socket.scratch, socket.gre_sequence, GRE_DATA_SOURCE_PORT, RIST_DATA_VIRTUAL_PORT, sender.buffer.datagram(sequence))
+                try_send(socket.media, remote, socket.scratch.view_of())?
+            } else {
+                try_send(socket.media, remote, sender.buffer.datagram(sequence))?
+            }
+            if !delivered {
+                break
+            }
+            if socket.profile == RistProfile.Main {
+                socket.gre_sequence = std.u32.wrapping_add(socket.gre_sequence, 1u32)
+            }
+            sender_commit_outbound(mut sender)
+        }
     }
-    send_datagrams(socket.media, remote, [datagram])?
 }
 
 priv fn transmit_control(mut socket: RistSocket, packet: [u8]) needs { std.sys.Net } fails { NetError } {
@@ -1011,17 +1131,14 @@ priv fn transmit_control(mut socket: RistSocket, packet: [u8]) needs { std.sys.N
 }
 
 priv fn deliver_control(mut socket: RistSocket, packets: [RistRtcp], now_us: u64) needs { std.sys.Net } fails { NetError } {
-    let media: Vec<Vec<u8>> = []
     let replies: Vec<Vec<u8>> = []
     for sender in mut socket.senders {
-        sender.apply_rtcp(packets, now_us, mut media, mut replies)
+        sender.apply_rtcp(packets, now_us, mut replies)
     }
     for receiver in mut socket.receivers {
         receiver.apply_rtcp(packets)
     }
-    for index in 0u64..media.len() {
-        transmit_media(mut socket, media[index].view_of())?
-    }
+    pump_media(mut socket, now_us, true)?
     for index in 0u64..replies.len() {
         transmit_control(mut socket, replies[index].view_of())?
     }
@@ -1225,23 +1342,35 @@ pub fn RistSocket.poll_once(mut socket: RistSocket) needs { std.sys.Net, std.sys
         drain_descriptor(mut socket, true)?
     }
     send_periodic(mut socket, now_micros())?
+    pump_media(mut socket, now_micros(), true)?
 }
 
 pub fn RistSocket.publish(mut socket: RistSocket, ts_stream: [u8]) -> u64 needs { std.sys.Net, std.sys.Clock } fails { NetError } {
-    let chunked = try ts_datagrams(ts_stream)
-    let .Ok(chunks) = move chunked else { fail .ProtocolViolation }
-    if socket.senders.is_empty() {
+    if ts_stream.len() % TS_PACKET_BYTES != 0u64 {
+        fail .ProtocolViolation
+    }
+    if socket.senders.is_empty() || socket.media_remote.is_none() {
         fail .NotReady
     }
-    for index in 0u64..chunks.len() {
-        let packet = socket.senders[0u64].send(chunks[index].view_of(), now_micros())?
-        transmit_media(mut socket, packet.view_of())?
+    let at: u64 = 0u64
+    let chunks: u64 = 0u64
+    while at < ts_stream.len() {
+        let end = std.num.min(at + TS_DATAGRAM_BYTES, ts_stream.len())
+        let _ = sender_queue(mut socket.senders[0u64], ts_stream[at..end], now_micros())?
+        chunks += 1u64
+        at = end
     }
-    chunks.len()
+    pump_media(mut socket, now_micros(), true)?
+    chunks
 }
 
 pub fn RistSocket.close(move socket: RistSocket) needs { std.sys.Net } {
-    let RistSocket { profile: _, media, control, senders: _, receivers: _, media_remote: _, control_remote: _, control_pinned: _, gre_sequence: _, identity: _, report_us: _, keepalive_us: _, rejected: _, inbound: _ } = move socket
+    let draining = socket
+    match try pump_media(mut draining, 0u64, false) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    let RistSocket { profile: _, media, control, senders: _, receivers: _, media_remote: _, control_remote: _, control_pinned: _, gre_sequence: _, identity: _, report_us: _, keepalive_us: _, rejected: _, inbound: _, scratch: _ } = move draining
     std.sys.Net.close_quiet(move media)
     close_descriptors(move control)
 }

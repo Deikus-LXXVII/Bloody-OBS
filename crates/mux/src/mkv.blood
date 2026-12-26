@@ -60,6 +60,8 @@ priv const MKV_DURATION_BYTES: u64 = 11u64
 priv const MKV_UNKNOWN_SIZE: u64 = 0x01FF_FFFF_FFFF_FFFFu64
 priv const MKV_SIZE_MARKER: u64 = 0x0100_0000_0000_0000u64
 priv const MKV_CLUSTER_SPAN_MS: i64 = 30_000i64
+priv const MKV_CLUSTER_HEADROOM: u64 = 22u64
+priv const MKV_TIMECODE_BEFORE_PAYLOAD: u64 = 3u64
 priv const MKV_OPUS_PRE_ROLL_NS: u64 = 80_000_000u64
 priv const MKV_VIDEO_TRACK: u8 = 1u8
 priv const MKV_AUDIO_TRACK: u8 = 2u8
@@ -69,8 +71,9 @@ struct MkvBlock {
     track: u8
     keyframe: bool
     pts_ns: i64
-    offset: u64
-    size: u64
+    element_at: u64 = 0u64
+    offset: u64 = 0u64
+    size: u64 = 0u64
     samples: u32 = 0u32
 }
 
@@ -315,6 +318,23 @@ priv fn block_end_milliseconds(muxer: MkvMuxer, block: MkvBlock) -> i64 {
     block_milliseconds(muxer, block.pts_ns + duration_ns)
 }
 
+priv fn cluster_header(timestamp_ms: u64, body_bytes: u64) -> std.bytes.Bytes {
+    let header = std.bytes.Bytes.new()
+    let cluster = open_master(mut header, MKV_CLUSTER)
+    push_uint_element(mut header, MKV_CLUSTER_TIMESTAMP, timestamp_ms)
+    header.put_u64_be(cluster, MKV_SIZE_MARKER | (header.len() - cluster - 8u64 + body_bytes))
+    header
+}
+
+priv fn hand_over(mut cluster: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    if out.is_empty() {
+        std.mem.swap(mut out, mut cluster)
+    } else {
+        out.push_bytes(cluster.view_of())
+    }
+    cluster.clear()
+}
+
 priv fn write_cluster(mut muxer: MkvMuxer, mut out: std.bytes.Bytes) fails { MuxError } {
     if muxer.blocks.is_empty() {
         return
@@ -328,23 +348,19 @@ priv fn write_cluster(mut muxer: MkvMuxer, mut out: std.bytes.Bytes) fails { Mux
         let time_ms = std.num.max(block_milliseconds(muxer, muxer.keyframe_pts_ns), 0i64).to_u64()
         muxer.cues.push(MkvCue { time_ms, position: muxer.emitted + out.len() - start - muxer.segment_start })
     }
-    let cluster = open_master(mut out, MKV_CLUSTER)
-    push_uint_element(mut out, MKV_CLUSTER_TIMESTAMP, base.to_u64())
     for index in 0u64..muxer.blocks.len() {
         let block = muxer.blocks[index]
         let relative = block_milliseconds(muxer, block.pts_ns) - base
-        push_element_id(mut out, MKV_SIMPLE_BLOCK)
-        push_element_size(mut out, block.size + 4u64)
-        out.push_byte(0x80u8 | block.track)
-        out.push_u16_be((std.num.clamp(relative, -32_768i64, 32_767i64).to_u64() & 0xffffu64).to_u16())
-        out.push_byte(if block.keyframe { 0x80u8 } else { 0u8 })
-        out.push_bytes(muxer.data.view_of()[block.offset..block.offset + block.size])
+        muxer.data.put_u16_be(block.offset - MKV_TIMECODE_BEFORE_PAYLOAD, (std.num.clamp(relative, -32_768i64, 32_767i64).to_u64() & 0xffffu64).to_u16())
         muxer.end_ms = std.num.max(muxer.end_ms, block_end_milliseconds(muxer, block))
     }
-    close_master(mut out, cluster)
-    muxer.emitted += out.len() - start
+    let header = cluster_header(base.to_u64(), muxer.data.len() - MKV_CLUSTER_HEADROOM)
+    let header_at = MKV_CLUSTER_HEADROOM - header.len()
+    muxer.data.copy_from_slice(header_at, header.view_of(), 0u64, header.len())
+    muxer.data.consume(header_at)
+    muxer.emitted += out.len() - start + muxer.data.len()
+    hand_over(mut muxer.data, mut out)
     muxer.blocks.clear()
-    muxer.data.clear()
     muxer.cluster_has_video = false
     muxer.cluster_has_keyframe = false
 }
@@ -356,7 +372,16 @@ priv fn close_overlong_cluster(mut muxer: MkvMuxer, pts_ns: i64, mut out: std.by
 }
 
 priv fn add_block(mut muxer: MkvMuxer, block: MkvBlock, payload: [u8]) {
+    if muxer.data.is_empty() {
+        push_zeros(mut muxer.data, MKV_CLUSTER_HEADROOM)
+    }
     let stored = block
+    stored.element_at = muxer.data.len()
+    push_element_id(mut muxer.data, MKV_SIMPLE_BLOCK)
+    push_element_size(mut muxer.data, payload.len() + 4u64)
+    muxer.data.push_byte(0x80u8 | block.track)
+    muxer.data.push_u16_be(0u16)
+    muxer.data.push_byte(if block.keyframe { 0x80u8 } else { 0u8 })
     stored.offset = muxer.data.len()
     stored.size = payload.len()
     muxer.data.push_bytes(payload)
@@ -374,10 +399,33 @@ priv fn absorb_ready_audio(mut muxer: MkvMuxer, mut out: std.bytes.Bytes) fails 
     for index in 0u64..muxer.gate.ready.frames.len() {
         let queued = muxer.gate.ready.frames[index]
         close_overlong_cluster(mut muxer, queued.pts_ns, mut out)?
-        let block = MkvBlock { track: MKV_AUDIO_TRACK, keyframe: true, pts_ns: queued.pts_ns, offset: 0u64, size: 0u64, samples: queued.samples }
+        let block = MkvBlock { track: MKV_AUDIO_TRACK, keyframe: true, pts_ns: queued.pts_ns, samples: queued.samples }
         add_block(mut muxer, block, muxer.gate.ready.data.view_of()[queued.offset..queued.offset + queued.size])
     }
     clear_audio(mut muxer.gate.ready)
+}
+
+priv fn discard_audio_from(mut muxer: MkvMuxer, cut_ns: i64) {
+    if muxer.blocks.is_empty() {
+        return
+    }
+    let kept: Vec<MkvBlock> = []
+    let end = MKV_CLUSTER_HEADROOM
+    for index in 0u64..muxer.blocks.len() {
+        let block = muxer.blocks[index]
+        if block.track == MKV_AUDIO_TRACK && block.pts_ns >= cut_ns {
+            continue
+        }
+        let length = block.offset + block.size - block.element_at
+        muxer.data.copy_within(end, block.element_at, length)
+        let moved = block
+        moved.offset -= block.element_at - end
+        moved.element_at = end
+        kept.push(moved)
+        end += length
+    }
+    muxer.data.truncate(end)
+    muxer.blocks = move kept
 }
 
 priv fn push_seek_entry(mut out: std.bytes.Bytes, target: u32, position: u64) {
@@ -478,15 +526,12 @@ priv fn finish_matroska(mut muxer: MkvMuxer, end_ns: i64, mut out: std.bytes.Byt
 
 priv fn split_matroska(mut muxer: MkvMuxer, boundary_ns: i64, dts_ns: i64, mut out: std.bytes.Bytes) -> FinishedSegment fails { MuxError } {
     let carried = new_audio_queue()
-    let kept: Vec<MkvBlock> = []
     for block in muxer.blocks {
         if block.track == MKV_AUDIO_TRACK && block.pts_ns >= boundary_ns {
             queue_audio(mut carried, muxer.data.view_of()[block.offset..block.offset + block.size], block.pts_ns, block.samples)
-        } else {
-            kept.push(block)
         }
     }
-    muxer.blocks = move kept
+    discard_audio_from(mut muxer, boundary_ns)
     let patches = finish_matroska(mut muxer, boundary_ns, mut out)?
     restart_segment(mut muxer.gate, boundary_ns, dts_ns, carried)
     FinishedSegment { patches }
@@ -512,7 +557,7 @@ pub fn MkvMuxer.push_video(mut muxer: MkvMuxer, data: [u8], dts_ns: i64, pts_ns:
     } else if video.keyframe && muxer.cluster_has_video {
         write_cluster(mut muxer, mut out)?
     }
-    let block = MkvBlock { track: MKV_VIDEO_TRACK, keyframe: video.keyframe, pts_ns: video.pts_ns, offset: 0u64, size: 0u64 }
+    let block = MkvBlock { track: MKV_VIDEO_TRACK, keyframe: video.keyframe, pts_ns: video.pts_ns }
     close_overlong_cluster(mut muxer, video.pts_ns, mut out)?
     add_block(mut muxer, block, muxer.gate.access_unit.view_of())
     absorb_ready_audio(mut muxer, mut out)?
@@ -527,7 +572,7 @@ pub fn MkvMuxer.push_audio(mut muxer: MkvMuxer, frame: [u8], pts_ns: i64, mut ou
 pub fn MkvMuxer.pause(mut muxer: MkvMuxer, pts_ns: i64) {
     gate_pause(mut muxer.gate, pts_ns)
     let cut = pause_cut_ns(muxer.gate, pts_ns)
-    muxer.blocks.retain({ block => block.track != MKV_AUDIO_TRACK || block.pts_ns < cut })
+    discard_audio_from(mut muxer, cut)
 }
 
 pub fn MkvMuxer.resume(mut muxer: MkvMuxer, pts_ns: i64) {

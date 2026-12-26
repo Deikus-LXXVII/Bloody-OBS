@@ -1,0 +1,591 @@
+namespace bobs.net;
+
+priv const GOLDEN_FRAME_NS: i64 = 16_666_667i64
+priv const SEND_AT_US: u64 = 2_000_000u64
+
+priv fn filler(length: u64, salt: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(length)
+    for index in 0u64..length {
+        out.push((((index * 29u64 + salt * 13u64) % 250u64) + 2u64).to_u8())
+    }
+    out
+}
+
+priv fn push_unit(mut out: Vec<u8>, header: [u8], length: u64, salt: u64) {
+    for byte in [0u8, 0u8, 0u8, 1u8] {
+        out.push(byte)
+    }
+    for index in 0u64..header.len() {
+        out.push(header[index])
+    }
+    let body = filler(length, salt)
+    for index in 0u64..body.len() {
+        out.push(body[index])
+    }
+}
+
+priv fn picture(codec: bobs.mux.VideoCodec, keyframe: bool, with_sets: bool, length: u64, salt: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if codec == bobs.mux.VideoCodec.Hevc {
+        if with_sets {
+            push_unit(mut out, [0x40u8, 0x01u8], 9u64, salt)
+            push_unit(mut out, [0x42u8, 0x01u8], 11u64, salt)
+            push_unit(mut out, [0x44u8, 0x01u8], 5u64, salt)
+        }
+        if keyframe {
+            push_unit(mut out, [0x26u8, 0x01u8], length, salt)
+        } else {
+            push_unit(mut out, [0x02u8, 0x01u8], length, salt)
+        }
+    } else {
+        if with_sets {
+            push_unit(mut out, [0x67u8], 12u64, salt)
+            push_unit(mut out, [0x68u8], 4u64, salt)
+        }
+        if keyframe {
+            push_unit(mut out, [0x65u8], length, salt)
+        } else {
+            push_unit(mut out, [0x41u8], length, salt)
+        }
+    }
+    out
+}
+
+priv fn mixed_muxer(video: bobs.mux.VideoCodec, audio: bobs.mux.AudioCodec) -> TsMuxer fails { TsError } {
+    TsMuxer.new(TsStreams {
+        video: Option<bobs.mux.VideoCodec>.Some(video),
+        audio: Option<bobs.mux.AudioConfig>.Some(bobs.mux.AudioConfig { codec: audio }),
+    })?
+}
+
+priv fn fold_bytes(seed: u64, data: [u8]) -> u64 {
+    let digest = seed
+    for index in 0u64..data.len() {
+        digest = std.u64.wrapping_mul(digest ^ data[index].to_u64(), 1_099_511_628_211u64)
+    }
+    digest
+}
+
+@derive(Copy)
+priv struct TransportDigest {
+    bytes: u64
+    digest: u64
+}
+
+priv fn mux_session(video: bobs.mux.VideoCodec, audio: bobs.mux.AudioCodec) -> TransportDigest fails { TsError } {
+    let muxer = mixed_muxer(video, audio)?
+    let out = std.bytes.Bytes.new()
+    let total: u64 = 0u64
+    let digest: u64 = 14_695_981_039_346_656_037u64
+    let sizes: [u64; 8] = [1u64, 100u64, 170u64, 184u64, 369u64, 5_000u64, 40_000u64, 3u64]
+    for frame in 0u64..48u64 {
+        out.clear()
+        let keyframe = frame % 12u64 == 0u64
+        let unit = picture(video, keyframe, frame % 24u64 == 0u64, sizes[frame % 8u64], frame)
+        let at = frame.to_i64() * GOLDEN_FRAME_NS
+        let _ = muxer.push_video(unit.view_of(), at, at + GOLDEN_FRAME_NS, mut out)?
+        muxer.push_audio(filler(sizes[(frame + 3u64) % 8u64] % 700u64 + 1u64, frame).view_of(), at, mut out)?
+        total += out.len()
+        digest = fold_bytes(digest, out.view_of())
+    }
+    TransportDigest { bytes: total, digest }
+}
+
+test "scratch-buffer muxing emits the same transport stream bytes" {
+    let advanced = mux_session(.H264, .Aac)?
+    let spread = mux_session(.Hevc, .Opus)?
+    assert advanced.bytes == 305_312u64 && advanced.digest == 2_807_437_115_476_060_293u64
+    assert spread.bytes == 305_312u64 && spread.digest == 17_046_523_463_626_301_137u64
+}
+
+priv struct SessionFrames {
+    pictures: Vec<Vec<u8>>
+    sounds: Vec<Vec<u8>>
+}
+
+priv fn session_frames(video: bobs.mux.VideoCodec, count: u64) -> SessionFrames {
+    let pictures: Vec<Vec<u8>> = []
+    let sounds: Vec<Vec<u8>> = []
+    for frame in 0u64..count {
+        let keyframe = frame % 12u64 == 0u64
+        pictures.push(picture(video, keyframe, frame % 24u64 == 0u64, 4_000u64, frame))
+        sounds.push(filler(300u64, frame))
+    }
+    SessionFrames { pictures, sounds }
+}
+
+priv fn push_session(mut muxer: TsMuxer, frames: SessionFrames, from: u64, to: u64, mut out: std.bytes.Bytes) fails { TsError } {
+    for frame in from..to {
+        out.clear()
+        let at = frame.to_i64() * GOLDEN_FRAME_NS
+        let _ = muxer.push_video(frames.pictures[frame].view_of(), at, at, mut out)?
+        muxer.push_audio(frames.sounds[frame].view_of(), at, mut out)?
+    }
+}
+
+priv fn warm_muxer_allocations(video: bobs.mux.VideoCodec, audio: bobs.mux.AudioCodec) -> u64 fails { TsError } {
+    let frames = session_frames(video, 240u64)
+    let muxer = mixed_muxer(video, audio)?
+    let out = std.bytes.Bytes.new()
+    push_session(mut muxer, frames, 0u64, 48u64, mut out)?
+    let before = std.perf.heap_allocs()
+    push_session(mut muxer, frames, 48u64, 240u64, mut out)?
+    std.perf.heap_allocs() - before
+}
+
+test "a warm transport muxer pushes frames without heap allocations" {
+    assert warm_muxer_allocations(.H264, .Aac)? == 0u64
+    assert warm_muxer_allocations(.Hevc, .Opus)? == 0u64
+}
+
+test "a refused access unit leaves the remembered parameter sets alone" {
+    let muxer = mixed_muxer(.H264, .Aac)?
+    let out = std.bytes.Bytes.new()
+    let first = picture(.H264, true, true, 40u64, 1u64)
+    let _ = muxer.push_video(first.view_of(), 0i64, 0i64, mut out)?
+    let lone: Vec<u8> = []
+    push_unit(mut lone, [0x67u8], 12u64, 99u64)
+    assert (try muxer.push_video(lone.view_of(), GOLDEN_FRAME_NS, GOLDEN_FRAME_NS, mut out)) is .Err(.EmptyAccessUnit)
+    let bare = picture(.H264, true, false, 40u64, 1u64)
+    let replayed = std.bytes.Bytes.new()
+    let _ = muxer.push_video(bare.view_of(), 2i64 * GOLDEN_FRAME_NS, 2i64 * GOLDEN_FRAME_NS, mut replayed)?
+    let payload = pes_payload(demux(replayed.view_of()).video[0u64].view_of())
+    let remembered = first.view_of()[0u64..25u64]
+    assert payload.len() > 31u64 && bytes_match(payload.view_of()[6u64..31u64], remembered)
+}
+
+priv fn srt_model(sequence: u32, index: u64) -> SrtData {
+    SrtData {
+        sequence,
+        message: (index % 60_000u64).to_u32() + 1u32,
+        retransmitted: false,
+        timestamp: (index * 101u64).to_u32(),
+        destination: 0x2222u32,
+        payload: filler(1u64 + index * 37u64 % SRT_PAYLOAD_BYTES, index),
+    }
+}
+
+priv fn stage_model(mut buffer: SrtSendBuffer, index: u64) -> Vec<u8> {
+    let model = srt_model(buffer.next_sequence(), index)
+    let _ = srt_buffer_stage(mut buffer, model.message, model.timestamp, model.destination, model.payload.view_of())
+    model.encode()
+}
+
+priv fn holds_exactly(buffer: SrtSendBuffer, origin: u32, wire: Vec<Vec<u8>>, first_held: u64) -> bool {
+    for index in 0u64..wire.len() {
+        let fetched = buffer.fetch(sequence_add(origin, index.to_u32()))
+        if index < first_held {
+            if fetched.is_some() {
+                return false
+            }
+        } else if fetched is .Some(datagram) {
+            if !bytes_match(datagram.view_of(), wire[index].view_of()) {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+test "srt ring slots match the packet encoder across wraps, eviction and acknowledgement" {
+    let origin = 0x7FFF_F000u32
+    let buffer = SrtSendBuffer.new(origin)
+    let wire: Vec<Vec<u8>> = []
+    for index in 0u64..8_200u64 {
+        wire.push(stage_model(mut buffer, index))
+    }
+    assert buffer.pending() == SRT_SEND_CAPACITY
+    assert holds_exactly(buffer, origin, wire, 8u64)
+    assert buffer.acknowledge(sequence_add(origin, 5_000u32))
+    assert holds_exactly(buffer, origin, wire, 5_000u64)
+    for index in 8_200u64..11_000u64 {
+        wire.push(stage_model(mut buffer, index))
+    }
+    assert holds_exactly(buffer, origin, wire, 5_000u64)
+    srt_buffer_restart(mut buffer, 77u32)
+    assert buffer.pending() == 0u64 && buffer.fetch(77u32).is_none()
+    let _ = stage_model(mut buffer, 3u64)
+    assert buffer.fetch(77u32).is_some()
+    buffer.push(filler(20u64, 4u64))
+    buffer.push(filler(2_000u64, 4u64))
+    assert buffer.fetch(79u32).is_none() && buffer.fetch(80u32).is_none()
+    if buffer.fetch(78u32) is .Some(pushed) {
+        assert bytes_match(pushed.view_of(), filler(20u64, 4u64).view_of())
+    } else {
+        assert false
+    }
+}
+
+test "rist ring slots match the rtp encoder across the sequence wrap" {
+    let url = RistUrl.parse("rist://h:5000?buffer=30000")?
+    let sender = RistSender.new(url, 0x0000_0100u32, 60_000u16)
+    let wire: Vec<Vec<u8>> = []
+    for index in 0u64..10_000u64 {
+        let now = 1_000_000u64 + index * 100u64
+        let payload = filler(1u64 + index * 37u64 % RIST_PAYLOAD_BYTES, index)
+        let sent = sender.send(payload.view_of(), now)?
+        let model = RistRtp { sequence: std.u16.wrapping_add(60_000u16, (index % 65_536u64).to_u16()), timestamp: rtp_clock(now), ssrc: 0x0000_0100u32, payload }
+        let expected = model.encode()
+        assert bytes_match(sent.view_of(), expected.view_of())
+        wire.push(expected)
+    }
+    for index in 0u64..10_000u64 {
+        let sequence = std.u16.wrapping_add(60_000u16, (index % 65_536u64).to_u16())
+        let fetched = sender.buffer.fetch(sequence, 2_000_000u64, 30_000_000u64)
+        if index < 10_000u64 - RIST_SEND_CAPACITY {
+            assert fetched.is_none()
+        } else if fetched is .Some(datagram) {
+            assert bytes_match(datagram.view_of(), wire[index].view_of())
+        } else {
+            assert false
+        }
+    }
+}
+
+priv fn drain_link(mut link: SrtLink, now_us: u64) -> Vec<u32> {
+    let released: Vec<u32> = []
+    while link_peek_outbound(mut link, now_us, true) is .Some(sequence) {
+        released.push(sequence)
+        link_commit_outbound(mut link)
+    }
+    released
+}
+
+priv fn pass_link(mut link: SrtLink, now_us: u64) -> u64 {
+    let released: u64 = 0u64
+    while link_peek_outbound(mut link, now_us, true) is .Some(_) {
+        link_commit_outbound(mut link)
+        released += 1u64
+    }
+    released
+}
+
+priv fn connected_caller(initial_sequence: u32) -> SrtCaller fails { NetError } {
+    let url = SrtUrl.parse("srt://h:9000")?
+    let caller = SrtCaller.new(url, 0x1111u32, initial_sequence)?
+    let listener = SrtListener.new(url, 0x2222u32, cookie_key())?
+    let peer = std.bytes.of_str("peer")
+    let opening: Vec<Vec<u8>> = []
+    caller.start(1_000_000u64, mut opening)?
+    let induced: Vec<Vec<u8>> = []
+    listener.receive(peer.view_of(), opening[0u64].view_of(), 1_001_000u64, mut induced)
+    let concluding: Vec<Vec<u8>> = []
+    caller.receive(induced[0u64].view_of(), 1_002_000u64, mut concluding)?
+    let accepted: Vec<Vec<u8>> = []
+    listener.receive(peer.view_of(), concluding[0u64].view_of(), 1_003_000u64, mut accepted)
+    let settled: Vec<Vec<u8>> = []
+    caller.receive(accepted[0u64].view_of(), 1_004_000u64, mut settled)?
+    caller
+}
+
+test "pacing caps one burst and congestion keeps datagrams queued in order" {
+    let caller = connected_caller(0x7FFF_FFD0u32)?
+    let payload = filler(SRT_PAYLOAD_BYTES, 1u64)
+    for _ in 0u64..100u64 {
+        let _ = link_queue(mut caller.link, payload.view_of(), SEND_AT_US)?
+    }
+    let held = link_peek_outbound(mut caller.link, SEND_AT_US, true)
+    let again = link_peek_outbound(mut caller.link, SEND_AT_US, true)
+    assert held == .Some(0x7FFF_FFD0u32) && again == held
+    let released = drain_link(mut caller.link, SEND_AT_US)
+    assert released.len() == 48u64
+    for step in 1u64..3u64 {
+        let more = drain_link(mut caller.link, SEND_AT_US + step * 20_000u64)
+        for index in 0u64..more.len() {
+            released.push(more[index])
+        }
+    }
+    assert released.len() == 100u64 && caller.stats().dropped == 0u64
+    for index in 0u64..100u64 {
+        assert released[index] == sequence_add(0x7FFF_FFD0u32, index.to_u32())
+    }
+}
+
+test "a queue that outruns the ring drops the oldest datagrams and counts them" {
+    let caller = connected_caller(100u32)?
+    let payload = filler(188u64, 1u64)
+    for _ in 0u64..8_200u64 {
+        let _ = link_queue(mut caller.link, payload.view_of(), SEND_AT_US)?
+    }
+    assert caller.stats().dropped == 8u64
+    assert link_peek_outbound(mut caller.link, SEND_AT_US, true) == .Some(108u32)
+
+    let sender = RistSender.new(RistUrl.parse("rist://h:5000")?, 0x0000_0100u32, 65_000u16)
+    for _ in 0u64..8_200u64 {
+        let _ = sender_queue(mut sender, payload.view_of(), 1_000_000u64)?
+    }
+    assert sender.stats().dropped == 8u64
+    assert sender_peek_outbound(mut sender, 1_000_000u64, true) == .Some(65_008u16)
+}
+
+test "a retransmit leaves the ring marked, otherwise unchanged and only after its first send" {
+    let caller = connected_caller(0x7FFF_FFFEu32)?
+    let originals: Vec<Vec<u8>> = []
+    for index in 0u64..4u64 {
+        originals.push(caller.send(filler(500u64, index).view_of(), SEND_AT_US)?)
+    }
+    let _ = link_queue(mut caller.link, filler(500u64, 4u64).view_of(), SEND_AT_US)?
+    assert !link_retransmit(mut caller.link, 2u32, SEND_AT_US)
+    assert link_retransmit(mut caller.link, 0u32, SEND_AT_US)
+    assert link_peek_outbound(mut caller.link, SEND_AT_US, true) == .Some(0u32)
+    let marked = originals[2u64].clone()
+    marked[4u64] = marked[4u64] | 0x04u8
+    assert bytes_match(srt_buffer_datagram(caller.link.send, 0u32), marked.view_of())
+    link_commit_outbound(mut caller.link)
+    assert link_peek_outbound(mut caller.link, SEND_AT_US, true) == .Some(2u32)
+}
+
+priv fn cycle_link(mut link: SrtLink, payload: [u8], from_us: u64, count: u64) -> u64 fails { NetError } {
+    let released: u64 = 0u64
+    for step in 0u64..count {
+        let now = from_us + step * 1_000u64
+        let sequence = link_queue(mut link, payload, now)?
+        released += pass_link(mut link, now)
+        if step % 8u64 == 0u64 {
+            let _ = link_retransmit(mut link, sequence, now)
+            released += pass_link(mut link, now)
+        }
+        if step % 64u64 == 63u64 {
+            let _ = link.send.acknowledge(sequence)
+        }
+    }
+    released
+}
+
+priv fn cycle_sender(mut sender: RistSender, payload: [u8], from_us: u64, count: u64) -> u64 fails { NetError } {
+    let released: u64 = 0u64
+    for step in 0u64..count {
+        let now = from_us + step * 1_000u64
+        let _ = sender_queue(mut sender, payload, now)?
+        while sender_peek_outbound(mut sender, now, true) is .Some(_) {
+            sender_commit_outbound(mut sender)
+            released += 1u64
+        }
+    }
+    released
+}
+
+test "warm send rings queue, pace and retransmit without heap allocations" {
+    let caller = connected_caller(5u32)?
+    let payload = filler(SRT_PAYLOAD_BYTES, 2u64)
+    assert cycle_link(mut caller.link, payload.view_of(), 2_000_000u64, 9_000u64)? > 9_000u64
+    let sender = RistSender.new(RistUrl.parse("rist://h:5000")?, 0x0000_0100u32, 65_000u16)
+    assert cycle_sender(mut sender, payload.view_of(), 2_000_000u64, 9_000u64)? == 9_000u64
+    let before = std.perf.heap_allocs()
+    let linked = cycle_link(mut caller.link, payload.view_of(), 20_000_000u64, 9_000u64)?
+    let relayed = cycle_sender(mut sender, payload.view_of(), 20_000_000u64, 9_000u64)?
+    let after = std.perf.heap_allocs()
+    assert linked > 9_000u64 && relayed == 9_000u64
+    assert after - before == 0u64
+}
+
+test "only a full send queue counts as udp backpressure" {
+    assert is_backpressure(std.sys.io(std.sys.IoKind.WouldBlock, "udp"))
+    assert is_backpressure(std.sys.io_of(std.os.ENOBUFS, "udp"))
+    assert !is_backpressure(std.sys.io_of(std.os.EBADF, "udp"))
+    assert !is_backpressure(std.sys.io_of(std.os.ECONNRESET, "udp"))
+    assert !is_backpressure(std.sys.io_of(std.os.EMSGSIZE, "udp"))
+}
+
+priv fn names_gap(report: Option<Vec<u8>>) -> bool fails { NetError } {
+    let .Some(packet) = report else { return false }
+    let packets = rist_decode_rtcp(packet.view_of())?
+    for index in 0u64..packets.len() {
+        if packets[index] is .Nack { .. } {
+            return true
+        }
+    }
+    false
+}
+
+test "rist feedback names a gap only when the nack window is open" {
+    let url = RistUrl.parse("rist://h:5000")?
+    let sender = RistSender.new(url, 0x0000_0100u32, 10u16)
+    let receiver = RistReceiver.new(url, 0x5000u32, .Range)
+    let first = sender.send(filler(188u64, 0u64).view_of(), 1_000u64)?
+    let _ = sender.send(filler(188u64, 1u64).view_of(), 1_000u64)?
+    let third = sender.send(filler(188u64, 2u64).view_of(), 1_000u64)?
+    receiver.receive_rtp(first.view_of(), 1_000_000u64)?
+    receiver.receive_rtp(third.view_of(), 1_000_000u64)?
+    assert names_gap(receiver.feedback(1_000_000u64))?
+    assert receiver.feedback(1_010_000u64).is_none()
+    assert names_gap(receiver.feedback(1_020_000u64))?
+}
+
+priv fn connect_srt(mut sender: SrtSocket, mut receiver: SrtSocket) needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    let started = std.sys.Clock.now()
+    while sender.phase() != .Connected || receiver.phase() != .Connected {
+        let _ = sender.poll_once()?
+        let _ = receiver.poll_once()?
+        if std.sys.Clock.now() - started > LIVE_PATIENCE_NS {
+            fail .TimedOut
+        }
+    }
+}
+
+priv fn append_payloads(mut joined: Vec<u8>, payloads: Vec<Vec<u8>>) {
+    for payload in payloads {
+        for index in 0u64..payload.len() {
+            joined.push(payload[index])
+        }
+    }
+}
+
+priv fn paced_srt_publish(mut sender: SrtSocket, mut receiver: SrtSocket, stream: [u8]) needs { std.sys.Net, std.sys.Clock, std.test.Asserts } fails { NetError } {
+    connect_srt(mut sender, mut receiver)?
+    assert sender.publish(stream)? == stream.len() / TS_DATAGRAM_BYTES
+    let waiting = sequence_offset(sender.callers[0u64].link.unsent, sender.callers[0u64].link.send.next_sequence())
+    assert waiting == (stream.len() / TS_DATAGRAM_BYTES).to_u32() - 48u32
+    let joined: Vec<u8> = []
+    let started = std.sys.Clock.now()
+    while joined.len() < stream.len() {
+        let _ = sender.poll_once()?
+        let _ = receiver.poll_once()?
+        append_payloads(mut joined, receiver.take_payloads())
+        if std.sys.Clock.now() - started > LIVE_PATIENCE_NS {
+            fail .TimedOut
+        }
+    }
+    assert bytes_match(joined.view_of(), stream)
+}
+
+priv fn open_srt_loopback() -> (SrtSocket, SrtSocket) needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock } fails { NetError } {
+    let (receiver, port) = open_srt_listener()?
+    let opened = try {
+        SrtSocket.open(SrtUrl.parse("srt://127.0.0.1:$port")?)?
+    }
+    match move opened {
+        .Ok(sender) => (sender, receiver)
+        .Err(error) => {
+            let _ = receiver.close()
+            fail error
+        }
+    }
+}
+
+priv fn publish_and_drain_once(mut sender: SrtSocket, mut receiver: SrtSocket, stream: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    connect_srt(mut sender, mut receiver)?
+    let _ = sender.publish(stream)?
+    let joined: Vec<u8> = []
+    let _ = receiver.poll_once()?
+    append_payloads(mut joined, receiver.take_payloads())
+    joined
+}
+
+priv fn receive_srt_until(mut receiver: SrtSocket, mut joined: Vec<u8>, expected: u64) needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    let started = std.sys.Clock.now()
+    while joined.len() < expected {
+        let _ = receiver.poll_once()?
+        append_payloads(mut joined, receiver.take_payloads())
+        if std.sys.Clock.now() - started > LIVE_PATIENCE_NS {
+            fail .TimedOut
+        }
+    }
+}
+
+priv fn flushed_srt_close(move sender: SrtSocket, mut receiver: SrtSocket, stream: [u8]) needs { std.sys.Net, std.sys.Clock, std.test.Asserts } fails { NetError } {
+    let publisher = sender
+    let outcome = try publish_and_drain_once(mut publisher, mut receiver, stream)
+    let _ = publisher.close()
+    let joined = outcome?
+    receive_srt_until(mut receiver, mut joined, stream.len())?
+    assert bytes_match(joined.view_of(), stream)
+}
+
+test "srt paces a large publish over loopback and flushes the queue on close" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        let (sender, receiver) = open_srt_loopback()?
+        let outcome = try paced_srt_publish(mut sender, mut receiver, filler(150u64 * TS_DATAGRAM_BYTES, 3u64).view_of())
+        let _ = sender.close()
+        let _ = receiver.close()
+        outcome?
+        let (closing_sender, closing_receiver) = open_srt_loopback()?
+        let flushed = try flushed_srt_close(move closing_sender, mut closing_receiver, filler(60u64 * TS_DATAGRAM_BYTES, 5u64).view_of())
+        let _ = closing_receiver.close()
+        flushed?
+    }
+}
+
+priv fn receive_rist_until(mut sender: RistSocket, mut receiver: RistSocket, mut joined: Vec<u8>, expected: u64) needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    let started = std.sys.Clock.now()
+    while joined.len() < expected {
+        sender.poll_once()?
+        receiver.poll_once()?
+        append_payloads(mut joined, receiver.take_payloads())
+        if std.sys.Clock.now() - started > LIVE_PATIENCE_NS {
+            fail .TimedOut
+        }
+    }
+}
+
+priv fn paced_rist_publish(mut sender: RistSocket, mut receiver: RistSocket, stream: [u8]) needs { std.sys.Net, std.sys.Clock, std.test.Asserts } fails { NetError } {
+    assert sender.publish(stream)? == stream.len() / TS_DATAGRAM_BYTES
+    let waiting = std.u16.wrapping_sub(sender.senders[0u64].next_sequence, sender.senders[0u64].unsent)
+    assert waiting == (stream.len() / TS_DATAGRAM_BYTES).to_u16() - 48u16
+    let joined: Vec<u8> = []
+    receive_rist_until(mut sender, mut receiver, mut joined, stream.len())?
+    assert bytes_match(joined.view_of(), stream)
+}
+
+priv fn open_rist_loopback(profile: str) -> (RistSocket, RistSocket) needs { std.sys.Net, std.sys.Dns, std.sys.Random } fails { NetError } {
+    let (receiver, port) = open_rist_listener(profile, .Range)?
+    let opened = try {
+        RistSocket.open(RistUrl.parse("rist://127.0.0.1:$port?profile=$profile")?)?
+    }
+    match move opened {
+        .Ok(sender) => (sender, receiver)
+        .Err(error) => {
+            receiver.close()
+            fail error
+        }
+    }
+}
+
+priv fn publish_and_receive_once(mut sender: RistSocket, mut receiver: RistSocket, stream: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    let _ = sender.publish(stream)?
+    let joined: Vec<u8> = []
+    receiver.poll_once()?
+    append_payloads(mut joined, receiver.take_payloads())
+    joined
+}
+
+priv fn drain_rist_receiver(mut receiver: RistSocket, mut joined: Vec<u8>, expected: u64) needs { std.sys.Net, std.sys.Clock } fails { NetError } {
+    let started = std.sys.Clock.now()
+    while joined.len() < expected {
+        receiver.poll_once()?
+        append_payloads(mut joined, receiver.take_payloads())
+        if std.sys.Clock.now() - started > LIVE_PATIENCE_NS {
+            fail .TimedOut
+        }
+    }
+}
+
+priv fn flushed_rist_close(move sender: RistSocket, mut receiver: RistSocket, stream: [u8]) needs { std.sys.Net, std.sys.Clock, std.test.Asserts } fails { NetError } {
+    let publisher = sender
+    let outcome = try publish_and_receive_once(mut publisher, mut receiver, stream)
+    publisher.close()
+    let joined = outcome?
+    drain_rist_receiver(mut receiver, mut joined, stream.len())?
+    assert bytes_match(joined.view_of(), stream)
+}
+
+priv fn paced_rist_loopback(profile: str) needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.test.Asserts } fails { NetError } {
+    let (sender, receiver) = open_rist_loopback(profile)?
+    let outcome = try paced_rist_publish(mut sender, mut receiver, filler(150u64 * TS_DATAGRAM_BYTES, 3u64).view_of())
+    sender.close()
+    receiver.close()
+    outcome?
+    let (closing_sender, closing_receiver) = open_rist_loopback(profile)?
+    let flushed = try flushed_rist_close(move closing_sender, mut closing_receiver, filler(60u64 * TS_DATAGRAM_BYTES, 5u64).view_of())
+    closing_receiver.close()
+    flushed?
+}
+
+test "rist paces a large publish over loopback and flushes the queue on close" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        paced_rist_loopback("main")?
+        paced_rist_loopback("simple")?
+    }
+}

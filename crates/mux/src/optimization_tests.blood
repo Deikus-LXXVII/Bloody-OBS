@@ -1,0 +1,299 @@
+namespace bobs.mux;
+
+priv const DIGEST_MODULUS: u64 = 1_000_000_007u64
+priv const EARLY_AUDIO_FRAMES: u64 = 1_100u64
+
+struct Capture {
+    digest: u64 = 0u64
+    length: u64 = 0u64
+    scratch: std.bytes.Bytes
+}
+
+priv fn new_capture() -> Capture {
+    Capture { scratch: std.bytes.Bytes.new() }
+}
+
+priv fn absorb_bytes(mut capture: Capture, data: [u8]) {
+    for byte in data {
+        capture.digest = (capture.digest * 131u64 + byte.to_u64() + 1u64) % DIGEST_MODULUS
+    }
+    capture.length += data.len()
+}
+
+priv fn absorb_patches(mut capture: Capture, patches: Vec<FilePatch>) {
+    for patch in patches {
+        capture.digest = (capture.digest * 131u64 + patch.offset) % DIGEST_MODULUS
+        absorb_bytes(mut capture, patch.bytes.view_of())
+    }
+}
+
+priv fn drain(mut capture: Capture, mut out: std.bytes.Bytes, every_push: bool) {
+    if every_push {
+        absorb_bytes(mut capture, out.view_of())
+        out.clear()
+    }
+}
+
+priv fn script_video_time(index: u64) -> i64 {
+    index.to_i64() * 33_333_333i64
+}
+
+priv fn script_audio_time(index: u64) -> i64 {
+    index.to_i64() * 21_333_333i64
+}
+
+priv fn script_audio_frame(index: u64) -> std.bytes.Bytes {
+    let frame = std.bytes.Bytes.new()
+    for position in 0u64..(8u64 + index % 5u64) {
+        frame.push_byte(((index * 7u64 + position) % 251u64).to_u8())
+    }
+    frame
+}
+
+priv fn matroska_script(every_push: bool) -> Capture fails { MuxError } {
+    let muxer = MkvMuxer.new(test_video(), Option<AudioConfig>.Some(AudioConfig {}))
+    let capture = new_capture()
+    let out = std.bytes.Bytes.new()
+    let audio_index = 0u64
+    for _ in 0u64..3u64 {
+        muxer.push_audio(script_audio_frame(audio_index).view_of(), script_audio_time(audio_index), mut out)?
+        audio_index += 1u64
+    }
+    for index in 0u64..120u64 {
+        if index == 25u64 {
+            muxer.add_chapter("first", script_video_time(index))
+        }
+        if index == 33u64 {
+            for _ in 0u64..6u64 {
+                muxer.push_audio(script_audio_frame(audio_index).view_of(), script_audio_time(audio_index), mut out)?
+                audio_index += 1u64
+            }
+            muxer.pause(script_video_time(index))
+        }
+        if index == 45u64 {
+            muxer.resume(script_video_time(index))
+        }
+        if index == 68u64 {
+            muxer.request_split()
+        }
+        if index == 69u64 {
+            for _ in 0u64..6u64 {
+                muxer.push_audio(script_audio_frame(audio_index).view_of(), script_audio_time(audio_index), mut out)?
+                audio_index += 1u64
+            }
+        }
+        let unit = access_unit(index, 10u64)
+        if muxer.push_video(unit.view_of(), script_video_time(index), script_video_time(index), mut out)? is .Some(segment) {
+            absorb_patches(mut capture, segment.patches)
+        }
+        drain(mut capture, mut out, every_push)
+        while script_audio_time(audio_index) < script_video_time(index + 1u64) {
+            muxer.push_audio(script_audio_frame(audio_index).view_of(), script_audio_time(audio_index), mut out)?
+            drain(mut capture, mut out, every_push)
+            audio_index += 1u64
+        }
+    }
+    let patches = muxer.finalize(mut out)?
+    absorb_bytes(mut capture, out.view_of())
+    absorb_patches(mut capture, patches)
+    capture
+}
+
+priv fn hybrid_script(every_push: bool) -> Capture fails { MuxError } {
+    let muxer = HybridMp4Muxer.new(test_video(), Option<AudioConfig>.Some(AudioConfig {}))
+    let capture = new_capture()
+    let out = std.bytes.Bytes.new()
+    let audio_index = 0u64
+    for _ in 0u64..EARLY_AUDIO_FRAMES {
+        muxer.push_audio(script_audio_frame(audio_index).view_of(), script_audio_time(audio_index) - 23_000_000_000i64)?
+        audio_index += 1u64
+    }
+    audio_index = 0u64
+    for index in 0u64..120u64 {
+        if index == 25u64 {
+            muxer.add_chapter("first", script_video_time(index))
+        }
+        if index == 33u64 {
+            for _ in 0u64..6u64 {
+                muxer.push_audio(script_audio_frame(audio_index).view_of(), script_audio_time(audio_index))?
+                audio_index += 1u64
+            }
+            muxer.pause(script_video_time(index))
+        }
+        if index == 45u64 {
+            muxer.resume(script_video_time(index))
+        }
+        if index == 68u64 {
+            muxer.request_split()
+        }
+        let unit = access_unit(index, 10u64)
+        if muxer.push_video(unit.view_of(), script_video_time(index), script_video_time(index), mut out)? is .Some(segment) {
+            absorb_patches(mut capture, segment.patches)
+        }
+        drain(mut capture, mut out, every_push)
+        while script_audio_time(audio_index) < script_video_time(index + 1u64) {
+            muxer.push_audio(script_audio_frame(audio_index).view_of(), script_audio_time(audio_index))?
+            audio_index += 1u64
+        }
+        if index % 10u64 == 5u64 {
+            muxer.flush_fragment(mut out)?
+            drain(mut capture, mut out, every_push)
+        }
+    }
+    let patches = muxer.finalize(mut out)?
+    absorb_bytes(mut capture, out.view_of())
+    absorb_patches(mut capture, patches)
+    capture
+}
+
+test "matroska output stays byte identical through pause, split, chapters and early audio" {
+    let accumulated = matroska_script(false)?
+    assert accumulated.length == 56_811u64
+    assert accumulated.digest == 365_448_785u64
+    let drained = matroska_script(true)?
+    assert drained.length == 56_811u64
+    assert drained.digest == 60_116_476u64
+}
+
+test "hybrid mp4 output stays byte identical through pause, split, chapters and held audio" {
+    let accumulated = hybrid_script(false)?
+    assert accumulated.length == 65_391u64
+    assert accumulated.digest == 452_898_774u64
+    let drained = hybrid_script(true)?
+    assert drained.length == 65_391u64
+    assert drained.digest == 869_051_415u64
+}
+
+priv fn reference_start_code_at(data: [u8], from: u64) -> u64 {
+    let at = from
+    while at + 2u64 < data.len() {
+        if data[at] == 0u8 && data[at + 1u64] == 0u8 && data[at + 2u64] == 1u8 {
+            return at
+        }
+        at += 1u64
+    }
+    data.len()
+}
+
+priv fn scanner_mismatches(data: [u8]) -> u64 {
+    let mismatches = 0u64
+    for from in 0u64..data.len() + 4u64 {
+        if start_code_at(data, from) != reference_start_code_at(data, from) {
+            mismatches += 1u64
+        }
+    }
+    mismatches
+}
+
+test "skip ahead start code scan matches the byte by byte scan on every short string" {
+    let alphabet: [u8; 5] = [0u8, 1u8, 2u8, 3u8, 255u8]
+    let mismatches = 0u64
+    let strings = 1u64
+    for length in 0u64..9u64 {
+        let data: Vec<u8> = Vec.filled(length, 0u8)
+        for code in 0u64..strings {
+            let rest = code
+            for index in 0u64..length {
+                data[index] = alphabet[rest % 5u64]
+                rest /= 5u64
+            }
+            mismatches += scanner_mismatches(data.view_of())
+        }
+        strings *= 5u64
+    }
+    assert mismatches == 0u64
+}
+
+test "start code scan keeps three and four byte boundaries across long streams" {
+    let four: [u8; 6] = [0u8, 0u8, 0u8, 1u8, 0x65u8, 0x11u8]
+    assert start_code_at(four, 0u64) == 1u64
+    let three: [u8; 4] = [0u8, 0u8, 1u8, 0x41u8]
+    assert start_code_at(three, 0u64) == 0u64
+    let short: [u8; 2] = [0u8, 1u8]
+    assert start_code_at(short, 0u64) == 2u64
+    let emulation: [u8; 4] = [0u8, 0u8, 2u8, 1u8]
+    assert start_code_at(emulation, 0u64) == 4u64
+
+    for seed in 0u64..200u64 {
+        let data: Vec<u8> = []
+        for index in 0u64..(300u64 + seed) {
+            let draw = ((seed * 7_919u64 + index) * 2_654_435_761u64 + 977u64) % 65_521u64
+            let byte: u8 = match draw % 8u64 {
+                0u64 => 0u8
+                1u64 => 0u8
+                2u64 => 0u8
+                3u64 => 1u8
+                4u64 => 2u8
+                5u64 => 3u8
+                _ => (draw % 256u64).to_u8()
+            }
+            data.push(byte)
+        }
+        assert scanner_mismatches(data.view_of()) == 0u64
+    }
+}
+
+test "held audio drains in place, stays bounded and releases the newest frames in order" {
+    let gate = new_gate(test_video(), Option<AudioConfig>.Some(AudioConfig {}))
+    for index in 0u64..6_000u64 {
+        gate_audio(mut gate, script_audio_frame(index).view_of(), script_audio_time(index))?
+    }
+    assert gate.held.frames.len() == HELD_AUDIO_LIMIT
+    assert gate.held.data.len() <= 3u64 * HELD_AUDIO_LIMIT * 12u64
+    assert gate.ready.frames.is_empty()
+    let before = std.perf.heap_allocs()
+    for index in 6_000u64..8_000u64 {
+        gate_audio(mut gate, script_audio_frame(index % 100u64).view_of(), script_audio_time(index))?
+    }
+    assert std.perf.heap_allocs() - before <= 2_000u64 + 8u64
+
+    gate.origin_ns = Option<i64>.Some(0i64)
+    settle_held_audio(mut gate)
+    assert gate.held.frames.is_empty() && gate.held.data.is_empty()
+    assert gate.ready.frames.len() == HELD_AUDIO_LIMIT
+    let mismatched = 0u64
+    for position in 0u64..gate.ready.frames.len() {
+        let index = 8_000u64 - HELD_AUDIO_LIMIT + position
+        let queued = gate.ready.frames[position]
+        let expected = script_audio_frame(index % 100u64)
+        if queued.pts_ns != script_audio_time(index) || !same_bytes(gate.ready.data.view_of()[queued.offset..queued.offset + queued.size], expected.view_of()) {
+            mismatched += 1u64
+        }
+    }
+    assert mismatched == 0u64
+}
+
+test "a refused or paused frame leaves no bytes behind in the hybrid fragment buffer" {
+    let muxer = HybridMp4Muxer.new(test_video(), Option<AudioConfig>.None)
+    let out = std.bytes.Bytes.new()
+    let early = access_unit(1u64, 10u64)
+    let refused = try muxer.push_video(early.view_of(), 0i64, 0i64, mut out)
+    assert refused.is_err()
+    assert muxer.fragments.video_data.is_empty()
+    let opening = access_unit(0u64, 10u64)
+    let _ = muxer.push_video(opening.view_of(), 0i64, 0i64, mut out)?
+    let held = muxer.fragments.video_data.len()
+    muxer.pause(script_video_time(1u64))
+    let skipped = access_unit(1u64, 10u64)
+    let _ = muxer.push_video(skipped.view_of(), script_video_time(1u64), script_video_time(1u64), mut out)?
+    assert muxer.fragments.video_data.len() == held
+    assert muxer.fragments.video_samples.len() == 1u64
+}
+
+test "a matroska cluster reaches an empty caller buffer without copying its body" {
+    let muxer = MkvMuxer.new(test_video(), Option<AudioConfig>.Some(AudioConfig {}))
+    let out = std.bytes.Bytes.new()
+    let opening = access_unit(0u64, 10u64)
+    let _ = muxer.push_video(opening.view_of(), 0i64, 0i64, mut out)?
+    write_cluster(mut muxer, mut out)?
+    let payload: Vec<u8> = Vec.filled(4_096u64, 7u8)
+    for index in 0u64..64u64 {
+        muxer.push_audio(payload.view_of(), script_audio_time(index + 1u64), mut out)?
+    }
+    let drained = std.bytes.Bytes.new()
+    let before = std.perf.heap_bytes()
+    write_cluster(mut muxer, mut drained)?
+    assert std.perf.heap_bytes() - before < 4_096u64
+    assert drained.len() > 64u64 * 4_096u64
+    assert muxer.data.is_empty()
+}
