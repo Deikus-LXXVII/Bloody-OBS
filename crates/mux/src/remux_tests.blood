@@ -1166,9 +1166,41 @@ priv fn matroska_with_children(count: u64) -> std.bytes.Bytes fails { MuxError }
     out
 }
 
-test "one element may hold four million children and no more" {
-    let over = metered_file(matroska_with_children(4_194_305u64)?.view_of())
-    assert is_malformed(over) && over.bytes_read >= 2u64 * 4_194_304u64
+test "empty matroska elements cost no memory and two passes of reads" {
+    let file = matroska_with_children(4_194_305u64)?
+    let done = metered_file(file.view_of())
+    assert done.kind.is_none() && done.video_packets == 1u64
+    assert done.bytes_allocated < 1_048_576u64
+    assert done.bytes_read < 2u64 * file.len() + 1_048_576u64
+}
+
+priv const SOUND_TRACK_PATH: [str; 5] = ["moov", "trak", "mdia", "minf", "stbl"]
+
+priv fn mp4_with_free_boxes(depth: u64, count: u64) -> std.bytes.Bytes fails { MuxError } {
+    let file = scattered_chapters_mp4(1u64, 0u64)?
+    let at: u64 = 0u64
+    for level in 0u64..depth + 1u64 {
+        at = find_bytes(file.view_of(), SOUND_TRACK_PATH[level], at)
+        let size = read_u32(file.view_of(), at - 4u64)
+        file.put_u32_be(at - 4u64, (size + count * 8u64).to_u32())
+        at += 4u64
+    }
+    let out = std.bytes.Bytes.with_capacity(file.len() + count * 8u64)
+    out.push_bytes(file.view_of()[0u64..at])
+    out.push_bytes(repeated([0u8, 0u8, 0u8, 8u8, 0x66u8, 0x72u8, 0x65u8, 0x65u8], count).view_of())
+    out.push_bytes(file.view_of()[at..file.len()])
+    out
+}
+
+test "free boxes at any depth cost no memory and two passes of reads" {
+    let plain = remux_fold(scattered_chapters_mp4(1u64, 0u64)?.view_of())
+    for depth in 0u64..SOUND_TRACK_PATH.len() {
+        let file = mp4_with_free_boxes(depth, 160_000u64)?
+        let done = metered_file(file.view_of())
+        assert done.kind.is_none() && remux_fold(file.view_of()) == plain
+        assert done.bytes_allocated < 1_048_576u64
+        assert done.bytes_read < 2u64 * file.len() + 524_288u64
+    }
 }
 
 test "matroska and flv demuxers stop at the packet limit" {
@@ -1217,4 +1249,61 @@ test "mp4 sample tables and fragments stop at sixteen million packets" {
         assert if count == over { is_malformed(done) } else { done.kind.is_none() }
         assert done.bytes_allocated < 1_048_576u64
     }
+}
+
+priv fn matroska_with_many(track_count: u64, chapter_count: u64, block_count: u64) -> std.bytes.Bytes {
+    let tracks = std.bytes.Bytes.new()
+    for index in 0u64..track_count {
+        let entry = std.bytes.Bytes.new()
+        push_uint_element(mut entry, MKV_TRACK_NUMBER, index + 1u64)
+        append_element(mut entry, MKV_CODEC_ID, "V_MPEG4/ISO/AVC")
+        append_element(mut entry, MKV_CODEC_PRIVATE, [1u8])
+        append_element(mut tracks, MKV_TRACK_ENTRY, entry.view_of())
+    }
+    let atoms = std.bytes.Bytes.new()
+    for _ in 0u64..chapter_count {
+        append_element(mut atoms, MKV_CHAPTER_ATOM, [])
+    }
+    let chapters = std.bytes.Bytes.new()
+    append_element(mut chapters, MKV_EDITION_ENTRY, atoms.view_of())
+    let cluster = std.bytes.Bytes.new()
+    push_uint_element(mut cluster, MKV_CLUSTER_TIMESTAMP, 0u64)
+    let block = std.bytes.Bytes.new()
+    append_element(mut block, MKV_SIMPLE_BLOCK, [0x81u8, 0u8, 0u8, 0x80u8, 1u8])
+    cluster.push_bytes(repeated(block.view_of(), block_count).view_of())
+    let out = std.bytes.Bytes.new()
+    append_element(mut out, EBML_HEADER, [])
+    push_element_id(mut out, MKV_SEGMENT)
+    out.push_byte(0xffu8)
+    append_element(mut out, MKV_TRACKS, tracks.view_of())
+    append_element(mut out, MKV_CHAPTERS, chapters.view_of())
+    append_element(mut out, MKV_CLUSTER, cluster.view_of())
+    out
+}
+
+priv fn plan_memory_bound(packets: u64, tracks: u64, chapters: u64) -> u64 {
+    1_048_576u64 + 512u64 * packets + 640u64 * tracks + 176u64 * chapters
+}
+
+test "plan memory is bounded by packets, tracks and chapters" {
+    let counts: [[u64; 3]; 3] = [[1u64, 1u64, 1_048_577u64], [100_000u64, 1u64, 1u64], [1u64, 900_000u64, 1u64]]
+    for count in counts {
+        let tracks = count[0u64]
+        let chapters = count[1u64]
+        let blocks = count[2u64]
+        let done = metered_file(matroska_with_many(tracks, chapters, blocks).view_of())
+        assert done.kind.is_none() && done.video_packets == blocks
+        assert done.bytes_allocated < plan_memory_bound(blocks, tracks, chapters)
+    }
+    let listed = crafted_opus_stsz_mp4(960u32, 1u32, 1_000_000u32, [], [])?
+    let sampled = mp4_with_sparse_payload(move listed, 2_000_000u64)
+    assert sampled.kind.is_none() && sampled.bytes_allocated < plan_memory_bound(1_000_000u64, 1u64, 0u64)
+    let files = record_everything(4_000u64)?
+    for source in [files.mkv.view_of(), files.hybrid.view_of(), files.flv.view_of()] {
+        let report = remuxed(source, RemuxSourceFormat.Auto)?.report
+        let done = metered_file(source)
+        assert done.bytes_allocated < plan_memory_bound(report.video_packets + report.audio_packets, 2u64, 0u64)
+    }
+    assert metered_file(matroska_with_many(1u64, 1_048_000u64, 1u64).view_of()).kind.is_none()
+    assert is_malformed(metered_file(matroska_with_many(1u64, 1_048_576u64, 1u64).view_of()))
 }

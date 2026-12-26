@@ -853,11 +853,62 @@ layer std.sys.Fs.CutShort(limit: u64): std.sys.Fs needs { std.sys.Fs } {
 layer std.sys.Fs.FullDisk(allowed_writes: u64): std.sys.Fs needs { std.sys.Fs } {
     let writes: Atomic<u64> = Atomic.new(0u64)
 
-    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         if writes.fetch_add(1u64, .Relaxed) >= allowed_writes {
             fail std.sys.io_of(std.os.ENOSPC, "")
         }
-        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+layer std.sys.Fs.Undeletable: std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EACCES, path)
+    }
+    ..
+}
+
+@derive(Copy, Eq)
+enum InputChange {
+    Edited
+    Appended
+    Shortened
+    Replaced
+}
+
+layer std.sys.Fs.ChangesInput(path: str, change: InputChange, on_read: u64): std.sys.Fs needs { std.sys.Fs } {
+    let reads: Atomic<u64> = Atomic.new(0u64)
+
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if reads.fetch_add(1u64, .Relaxed) == on_read {
+            if change == .Replaced {
+                std.sys.Fs.write_atomic(path, std.bytes.of_str("another file"))?
+            } else {
+                let writer = std.sys.Fs.open(path, .ReadWrite)?
+                defer std.sys.Fs.close_quiet(move writer)
+                let length = std.sys.Fs.stat_fd(writer)?.len
+                if change == .Shortened {
+                    std.sys.Fs.truncate(writer, length / 2u64)?
+                } else {
+                    let _ = std.sys.Fs.write_at(writer, if change == .Edited { length / 2u64 } else { length }, std.bytes.of_str("other bytes").view_of())?
+                }
+            }
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+layer std.sys.Fs.ReadBudget(budget: u64): std.sys.Fs needs { std.sys.Fs } {
+    let total: Atomic<u64> = Atomic.new(0u64)
+
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let count = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if total.fetch_add(count, .Relaxed) + count > budget {
+            fail std.sys.io_of(std.os.EIO, "")
+        }
+        count
     }
     ..
 }
@@ -884,6 +935,121 @@ test "a remux that cannot finish removes its partial output" {
             assert !std.sys.Fs.exists(target)?
         }
         assert remux_file(source, target)?.ok
+    }
+}
+
+test "an interrupted remux leaves a file that no reader takes for a recording" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-remux-killed-")?
+        defer folder.close_quiet()
+        let source = folder.join("take.mkv")?
+        std.sys.Fs.write_atomic(source, std.bytes.Bytes.into_vec(heavy_recording(20u64, 400_000u64)?))?
+        let left_over: u64 = 0u64
+        for allowed in 1u64..20u64 {
+            let target = folder.join("killed-$allowed.mp4")?
+            let finished = provide { std.sys.Fs.FullDisk(allowed) } {
+                provide { std.sys.Fs.Undeletable } {
+                    (try remux_file(source, target)).is_ok()
+                }
+            }
+            if finished {
+                break
+            }
+            left_over += 1u64
+            let bytes = std.sys.Fs.read(target)?
+            assert bytes.len() > 1_048_576u64 && same_bytes(bytes.view_of()[0u64..8u64], [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+            assert (try remux_file(target, folder.join("again.mp4")?)).is_err()
+        }
+        assert left_over > 5u64 && left_over < 19u64
+    }
+}
+
+test "an input that changes during the remux never yields mixed media" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-remux-changed-")?
+        defer folder.close_quiet()
+        let recorded = heavy_recording(20u64, 400_000u64)?
+        let whole = folder.join("whole.mkv")?
+        let wanted = folder.join("whole.mp4")?
+        std.sys.Fs.write_atomic(whole, recorded.view_of().to_vec())?
+        provide { std.sys.Fs.ReadBudget(2u64 * recorded.len()) } {
+            assert remux_file(whole, wanted)?.ok
+        }
+        let expected = std.sys.Fs.read(wanted)?
+        for on_read in [0u64, 6u64, 24u64] {
+            for change in [InputChange.Edited, InputChange.Appended, InputChange.Shortened, InputChange.Replaced] {
+                let source = folder.join("take.mkv")?
+                let target = folder.join("take.mp4")?
+                std.sys.Fs.write_atomic(source, recorded.view_of().to_vec())?
+                let done = provide { std.sys.Fs.ChangesInput(source, change, on_read) } {
+                    try remux_file(source, target)
+                }
+                if change == .Edited || change == .Shortened {
+                    assert done.is_err() && !std.sys.Fs.exists(target)?
+                } else {
+                    assert done.is_ok() && same_bytes(std.sys.Fs.read(target)?.view_of(), expected.view_of())
+                    std.sys.Fs.remove(target)?
+                }
+            }
+        }
+    }
+}
+
+test "an output that names the input or any existing file leaves both untouched" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-remux-same-")?
+        defer folder.close_quiet()
+        let source = folder.join("take.mkv")?
+        let recorded = heavy_recording(4u64, 1_000u64)?
+        std.sys.Fs.write_atomic(source, recorded.view_of().to_vec())?
+        let other = folder.join("other.mp4")?
+        std.sys.Fs.write_atomic(other, std.bytes.of_str("kept"))?
+        let taken: Vec<str> = [source.clone(), other.clone()]
+        if std.os.target() != .Windows {
+            let soft = folder.join("soft.mp4")?
+            let dangling = folder.join("dangling.mp4")?
+            std.sys.Fs.symlink(source, soft)?
+            std.sys.Fs.symlink(folder.join("absent.mp4")?, dangling)?
+            taken.push(soft)
+            taken.push(dangling)
+        }
+        for target in taken {
+            assert (try remux_file(source, target)) is .Err(refused) && refused.stage == "the output file already exists or cannot be created"
+        }
+        assert same_bytes(std.sys.Fs.read(source)?.view_of(), recorded.view_of())
+        assert same_bytes(std.sys.Fs.read(other)?.view_of(), std.bytes.of_str("kept").view_of())
+        assert !std.sys.Fs.exists(folder.join("absent.mp4")?)?
+    }
+}
+
+test "small scattered chunks never cost more than twice their bytes to copy" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-remux-scattered-")?
+        defer folder.close_quiet()
+        let source = folder.join("input.bin")?
+        std.sys.Fs.write_atomic(source, std.bytes.Bytes.into_vec(heavy_recording(1u64, 45_000u64)?))?
+        let input = std.sys.Fs.open(source, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move input)
+        let output = std.sys.Fs.open(folder.join("output.bin")?, .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move output)
+        let expected = std.bytes.Bytes.new()
+        expected.push_str("head")
+        let plan = bobs.mux.RemuxPlan {
+            head: expected.clone()
+            media: []
+            tail: std.bytes.Bytes.new()
+            report: bobs.mux.RemuxReport { format: .Fmp4, video_codec: .None, audio_codec: .None, video_packets: 0u64, audio_packets: 0u64, duration_ns: 0i64, output_bytes: 0u64 }
+        }
+        let bytes = std.sys.Fs.read(source)?
+        for index in 0u64..1_300u64 {
+            let offset = (index % 2u64) * 24_000u64 + index
+            plan.media.push(bobs.mux.RemuxRange { offset, size: 16u64 })
+            expected.push_bytes(bytes.view_of()[offset..offset + 16u64])
+        }
+        provide { std.sys.Fs.ReadBudget(2u64 * 16u64 * 1_300u64) } {
+            write_remuxed(input, inspect_recording(input)?, output, plan)?
+        }
+        assert same_bytes(std.sys.Fs.read(folder.join("output.bin")?)?.view_of(), expected.view_of())
     }
 }
 

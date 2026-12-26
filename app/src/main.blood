@@ -2644,7 +2644,7 @@ priv fn open_recording(path: str) -> std.os.Fd needs { std.sys.Fs } fails { AppE
     }
 }
 
-priv fn recording_length(recording: std.os.Fd) -> u64 needs { std.sys.Fs } fails { AppError } {
+priv fn inspect_recording(recording: std.os.Fd) -> std.sys.Stat needs { std.sys.Fs } fails { AppError } {
     let stat = try {
         std.sys.Fs.stat_fd(recording)?
     } catch {
@@ -2653,7 +2653,14 @@ priv fn recording_length(recording: std.os.Fd) -> u64 needs { std.sys.Fs } fails
     if !(stat.kind is .File) {
         fail failed("the input file must be a regular file")
     }
-    stat.len
+    stat
+}
+
+priv fn require_unedited(recording: std.os.Fd, opened: std.sys.Stat) needs { std.sys.Fs } fails { AppError } {
+    let copied = inspect_recording(recording)?
+    if copied.len <= opened.len && copied.modified != opened.modified {
+        fail failed("the input file changed during the remux")
+    }
 }
 
 priv fn read_recording(recording: std.os.Fd, at: u64, length: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { AppError } {
@@ -2666,14 +2673,14 @@ priv fn read_recording(recording: std.os.Fd, at: u64, length: u64, mut into: std
     }
 }
 
-priv fn write_output(output: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { AppError } {
-    if (try std.sys.Fs.write_all(output, bytes)) is .Err(_) {
+priv fn write_output(output: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { AppError } {
+    if (try write_fully_at(output, at, bytes)) is .Err(_) {
         fail failed("cannot write the output file")
     }
 }
 
-priv fn write_remuxed(recording: std.os.Fd, output: std.os.Fd, plan: bobs.mux.RemuxPlan) needs { std.sys.Fs } fails { AppError } {
-    write_output(output, plan.head.view_of())?
+priv fn write_remuxed(recording: std.os.Fd, opened: std.sys.Stat, output: std.os.Fd, plan: bobs.mux.RemuxPlan) needs { std.sys.Fs } fails { AppError } {
+    let written = plan.head.len()
     let incoming = std.bytes.Bytes.with_capacity(REMUX_COPY_BYTES)
     let outgoing = std.bytes.Bytes.with_capacity(2u64 * REMUX_COPY_BYTES)
     let index: u64 = 0u64
@@ -2682,9 +2689,14 @@ priv fn write_remuxed(recording: std.os.Fd, output: std.os.Fd, plan: bobs.mux.Re
         let start = plan.media[index].offset + copied
         let end = start + std.num.min(plan.media[index].size - copied, REMUX_COPY_BYTES)
         let last = index
+        let useful = end - start
         while last + 1u64 < plan.media.len() && end == plan.media[last].offset + plan.media[last].size {
             let next = plan.media[last + 1u64]
-            if next.offset < end || next.offset - end > REMUX_COPY_GAP_BYTES || next.offset + next.size - start > REMUX_COPY_BYTES {
+            if next.offset < end || next.offset - end > REMUX_COPY_GAP_BYTES {
+                break
+            }
+            useful += next.size
+            if next.offset + next.size - start > std.num.min(REMUX_COPY_BYTES, 2u64 * useful) {
                 break
             }
             end = next.offset + next.size
@@ -2698,7 +2710,8 @@ priv fn write_remuxed(recording: std.os.Fd, output: std.os.Fd, plan: bobs.mux.Re
             outgoing.push_bytes(incoming.view_of()[from..to])
         }
         if outgoing.len() >= REMUX_COPY_BYTES {
-            write_output(output, outgoing.view_of())?
+            write_output(output, written, outgoing.view_of())?
+            written += outgoing.len()
             outgoing.clear()
         }
         copied = end - plan.media[last].offset
@@ -2709,16 +2722,18 @@ priv fn write_remuxed(recording: std.os.Fd, output: std.os.Fd, plan: bobs.mux.Re
         }
     }
     outgoing.push_bytes(plan.tail.view_of())
-    write_output(output, outgoing.view_of())?
+    write_output(output, written, outgoing.view_of())?
+    require_unedited(recording, opened)?
+    write_output(output, 0u64, plan.head.view_of())?
 }
 
-priv fn create_remuxed(recording: std.os.Fd, path: str, plan: bobs.mux.RemuxPlan) needs { std.sys.Fs } fails { AppError } {
+priv fn create_remuxed(recording: std.os.Fd, opened: std.sys.Stat, path: str, plan: bobs.mux.RemuxPlan) needs { std.sys.Fs } fails { AppError } {
     let output = try {
         std.sys.Fs.open(path, .ReadWriteCreateNew)?
     } catch {
         std.sys.IoError { .. } => fail failed("the output file already exists or cannot be created")
     }
-    let written = try write_remuxed(recording, output, plan)
+    let written = try write_remuxed(recording, opened, output, plan)
     std.sys.Fs.close_quiet(move output)
     if written is .Err(refused) {
         remove_if_present(path)
@@ -2729,13 +2744,13 @@ priv fn create_remuxed(recording: std.os.Fd, path: str, plan: bobs.mux.RemuxPlan
 pub fn remux_file(input: str, output: str) -> RemuxSummary needs { std.sys.Fs } fails { AppError } {
     let recording = open_recording(input)?
     defer std.sys.Fs.close_quiet(move recording)
-    let length = recording_length(recording)?
+    let opened = inspect_recording(recording)?
     let planned = provide { bobs.mux.RemuxSource.Recording(recording) } {
-        bobs.mux.plan_remux(length, .Auto)
+        bobs.mux.plan_remux(opened.len, .Auto)
     }
     match move planned {
         .Ok(plan) => {
-            create_remuxed(recording, output, plan)?
+            create_remuxed(recording, opened, output, plan)?
             RemuxSummary {
                 mode: "remux"
                 format: remux_format_name(plan.report.format)
