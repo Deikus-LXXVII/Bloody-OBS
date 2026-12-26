@@ -3,10 +3,8 @@ namespace bobs.compose;
 pub const PENDING_TEXTURE: u64 = 0x8000_0000_0000_0000u64
 priv const PENDING_RESULT: u64 = 0xc000_0000_0000_0000u64
 pub const FILTER_TEXTURE_GRACE_TICKS: u32 = 24u32
-priv const FILTER_TEXTURE_CAPACITY: u64 = 256u64
+priv const FILTER_TEXTURE_CAPACITY: u64 = 512u64
 priv const PLANS_BEFORE_TAKEOVER: u64 = 2u64
-priv const REPAINT_PERIOD_NS: u64 = 1_000_000_000u64
-priv const REPAINT_SLOTS: u64 = 50u64
 priv const KEY_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15u64
 
 @derive(Copy)
@@ -34,7 +32,6 @@ priv struct FilterResult {
     key: u64
     kept: bool
     painted: bool
-    painted_ns: u64
     settled: bool
     uses: u32
     seen_plan: u64
@@ -52,12 +49,13 @@ pub struct FilterTextures {
     results: Vec<FilterResult>
     retired: Vec<u64>
     plan: u64
-    now_ns: u64
+    held_canvases: u64
+    held_texel_limit: u64
     refused: bool
 }
 
-fn FilterTextures.empty() -> FilterTextures {
-    FilterTextures { scratches: Vec.with_capacity<ScratchTexture>(FILTER_TEXTURE_CAPACITY), results: Vec.with_capacity<FilterResult>(FILTER_TEXTURE_CAPACITY), retired: Vec.with_capacity<u64>(FILTER_TEXTURE_CAPACITY), plan: 0u64, now_ns: 0u64, refused: false }
+fn FilterTextures.holding(held_canvases: u64) -> FilterTextures {
+    FilterTextures { scratches: Vec.with_capacity<ScratchTexture>(FILTER_TEXTURE_CAPACITY), results: Vec.with_capacity<FilterResult>(FILTER_TEXTURE_CAPACITY), retired: Vec.with_capacity<u64>(FILTER_TEXTURE_CAPACITY), plan: 0u64, held_canvases, held_texel_limit: 0u64, refused: false }
 }
 
 @overflow(wrap)
@@ -79,9 +77,39 @@ fn mix_key_bytes(key: u64, bytes: [u8]) -> u64 {
     mixed
 }
 
-fn FilterTextures.begin_plan(mut filters: FilterTextures, now_ns: u64) {
+fn texel_count(size: SourceSize) -> u64 {
+    size.w.to_u64() * size.h.to_u64()
+}
+
+fn FilterTextures.begin_plan(mut filters: FilterTextures, canvas: SourceSize) {
     filters.plan += 1u64
-    filters.now_ns = now_ns
+    let limit = filters.held_canvases * texel_count(canvas)
+    if limit < filters.held_texel_limit {
+        filters.retire_results()
+    }
+    filters.held_texel_limit = limit
+}
+
+fn FilterTextures.holds_results(filters: FilterTextures) -> bool {
+    filters.held_canvases > 0u64
+}
+
+pub fn FilterTextures.stop_holding(mut filters: FilterTextures) -> bool {
+    let was_holding = filters.holds_results()
+    filters.held_canvases = 0u64
+    filters.retire_results()
+    was_holding
+}
+
+priv fn FilterTextures.can_hold(filters: FilterTextures, at: Option<u64>, size: SourceSize) -> bool {
+    let texels = texel_count(size)
+    for index in 0u64..filters.results.len() {
+        let result = filters.results[index]
+        if at != Option<u64>.Some(index) && (result.kept || result.handle != 0u64) {
+            texels += texel_count(result.size)
+        }
+    }
+    texels <= filters.held_texel_limit
 }
 
 priv fn FilterTextures.retire(mut filters: FilterTextures, handle: u64) {
@@ -135,7 +163,7 @@ fn FilterTextures.result_of(mut filters: FilterTextures, chain: FilterChainInput
                 filters.results[at].seen_plan = filters.plan
                 filters.results[at].uses = 0u32
                 filters.results[at].settled = true
-                filters.results[at].kept = true
+                filters.results[at].kept = result.kept || filters.can_hold(.Some(at), chain.size)
             }
             return at
         }
@@ -143,13 +171,14 @@ fn FilterTextures.result_of(mut filters: FilterTextures, chain: FilterChainInput
             outdated = .Some(at)
         }
     }
-    let fresh = FilterResult { handle: 0u64, source: chain.source, size: chain.size, key: chain.key, kept: !chain.is_large, painted: false, painted_ns: 0u64, settled: false, uses: 0u32, seen_plan: filters.plan, idle_ticks: 0u32 }
+    let fits = filters.can_hold(outdated, chain.size)
+    let fresh = FilterResult { handle: 0u64, source: chain.source, size: chain.size, key: chain.key, kept: fits && !chain.is_large, painted: false, settled: false, uses: 0u32, seen_plan: filters.plan, idle_ticks: 0u32 }
     let .Some(at) = outdated else {
         filters.results.push(fresh)
         return filters.results.len() - 1u64
     }
     let previous = filters.results[at]
-    fresh.kept = !chain.is_large || previous.settled || previous.uses > 1u32
+    fresh.kept = fits && (!chain.is_large || previous.settled || previous.uses > 1u32)
     fresh.idle_ticks = previous.idle_ticks
     if previous.size == chain.size {
         fresh.handle = previous.handle
@@ -164,18 +193,13 @@ fn FilterTextures.is_kept(filters: FilterTextures, at: u64) -> bool {
     filters.results[at].kept
 }
 
-priv fn repaint_turn(at: u64, time_ns: u64) -> u64 {
-    (time_ns + at % REPAINT_SLOTS * (REPAINT_PERIOD_NS / REPAINT_SLOTS)) / REPAINT_PERIOD_NS
-}
-
 fn FilterTextures.needs_paint(filters: FilterTextures, at: u64) -> bool {
     let result = filters.results[at]
-    result.kept && (!result.painted || repaint_turn(at, result.painted_ns) != repaint_turn(at, filters.now_ns))
+    result.kept && !result.painted
 }
 
 fn FilterTextures.mark_painted(mut filters: FilterTextures, at: u64) {
     filters.results[at].painted = true
-    filters.results[at].painted_ns = filters.now_ns
 }
 
 fn FilterTextures.count_use(mut filters: FilterTextures, at: u64) {
@@ -290,9 +314,13 @@ pub fn FilterTextures.retire_all(mut filters: FilterTextures) {
     for at in 0u64..filters.scratches.len() {
         filters.retire(filters.scratches[at].handle)
     }
+    filters.scratches.clear()
+    filters.retire_results()
+}
+
+priv fn FilterTextures.retire_results(mut filters: FilterTextures) {
     for at in 0u64..filters.results.len() {
         filters.retire(filters.results[at].handle)
     }
-    filters.scratches.clear()
     filters.results.clear()
 }
