@@ -1,0 +1,371 @@
+namespace bobs.app;
+
+priv const OUTPUT_QUEUE_MASK: u32 = 3u32
+priv const SNAPSHOT_INTERVAL_NS: u64 = 200_000_000u64
+priv const NETWORK_POLL_NS: u64 = 8_000_000u64
+priv const WINDOWS_PACKET_WAIT_NS: u64 = 8_000_000u64
+priv const PACKET_WAIT_NS: u64 = 100_000_000u64
+priv const SETTLE_WAIT_NS: u64 = 5_000_000u64
+priv const IDLE_OUTPUT_WAIT_NS: u64 = 60_000_000_000u64
+priv const AUDIO_QUIESCE_TIMEOUT_NS: u64 = 1_000_000_000u64
+
+struct OutputOrder {
+    sequence: u64
+    request: OutputRequest
+    profile: bobs.doc.Profile
+    target: Option<StreamTarget>
+}
+
+@derive(Copy, Eq)
+struct StageFeedback {
+    generation: u64
+    published_rev: Option<u64>
+    plan_sequence: u64
+    plan_encoder: u64
+}
+
+enum OutputCommand {
+    Run { order: OutputOrder }
+    Follow { feedback: StageFeedback }
+    Shutdown
+}
+
+struct OutputSnapshot {
+    generation: u64 = 0u64
+    completed: u64 = 0u64
+    flags: OutputFlags = OutputFlags {}
+    targets: Vec<bobs.compose.EncodeTarget> = []
+    audio_encoder: u64 = 0u64
+    stats: OutputStats = OutputStats { record_kbps: 0u32, record_seconds: 0u32, stream_kbps: 0u32, stream_seconds: 0u32 }
+    progress: OutputProgress = OutputProgress {}
+    stream_dropped: u64 = 0u64
+    awaits_stage: bool = false
+    notices: Vec<str> = []
+}
+
+struct OutputLink {
+    commands: std.sync.Channel<OutputCommand>
+    snapshots: std.sync.Channel<OutputSnapshot>
+}
+
+fn OutputLink.new() -> OutputLink {
+    OutputLink { commands: std.sync.Channel.unbounded(), snapshots: std.sync.Channel.unbounded() }
+}
+
+fn OutputLink.send(link: OutputLink, move command: OutputCommand) -> bool needs { bobs.port.Packets } {
+    let sent = link.commands.try_send(move command)
+    bobs.port.Packets.wake()
+    sent is .Ok(_)
+}
+
+fn OutputLink.close(move link: OutputLink) {
+    let OutputLink { commands, snapshots } = link
+    commands.release()
+    snapshots.release()
+}
+
+@derive(Copy, Eq)
+struct OutputWait {
+    queue_mask: u32
+    span_ns: u64
+}
+
+fn output_wait(os: bobs.base.Os, flags: OutputFlags, settling: bool) -> OutputWait {
+    let packets = flags.recording || flags.streaming || flags.replaying
+    let span_ns = if settling {
+        SETTLE_WAIT_NS
+    } else if flags.streaming {
+        NETWORK_POLL_NS
+    } else if packets {
+        if os == bobs.base.Os.Windows { WINDOWS_PACKET_WAIT_NS } else { PACKET_WAIT_NS }
+    } else {
+        IDLE_OUTPUT_WAIT_NS
+    }
+    OutputWait { queue_mask: if packets { OUTPUT_QUEUE_MASK } else { 0u32 }, span_ns }
+}
+
+linear struct OutputWorker {
+    os: bobs.base.Os
+    manager: OutputManager
+    orders: Vec<OutputOrder>
+    feedback: Option<StageFeedback>
+    tail_deadline_ns: Option<u64>
+    generation: u64
+    completed: u64
+    notices: Vec<str>
+    shown: OutputSnapshot
+    shown_ns: u64
+    stopping: bool
+}
+
+fn OutputWorker.open(os: bobs.base.Os) -> OutputWorker {
+    OutputWorker { os, manager: OutputManager.new(os), orders: [], feedback: .None, tail_deadline_ns: .None, generation: 0u64, completed: 0u64, notices: [], shown: OutputSnapshot {}, shown_ns: 0u64, stopping: false }
+}
+
+priv fn OutputWorker.accept(mut worker: OutputWorker, move command: OutputCommand) {
+    match move command {
+        .Run { order } => worker.orders.push(move order)
+        .Follow { feedback } => worker.feedback = .Some(feedback)
+        .Shutdown => worker.stopping = true
+    }
+}
+
+priv fn OutputWorker.receive(mut worker: OutputWorker, link: OutputLink) {
+    loop {
+        match move link.commands.try_recv() {
+            .Ok(command) => worker.accept(move command)
+            .Err(_) => return
+        }
+    }
+}
+
+priv fn OutputWorker.current_feedback(worker: OutputWorker) -> Option<StageFeedback> {
+    if worker.feedback is .Some(feedback) && feedback.generation == worker.generation { .Some(feedback) } else { .None }
+}
+
+priv fn OutputWorker.tail_is_settled(mut worker: OutputWorker, audio: AudioLink, now_ns: u64) -> bool {
+    let .Some(deadline_ns) = worker.tail_deadline_ns else {
+        if !worker.manager.detach_tail_audio() {
+            return true
+        }
+        worker.tail_deadline_ns = .Some(now_ns + AUDIO_QUIESCE_TIMEOUT_NS)
+        worker.generation += 1u64
+        return false
+    }
+    if worker.current_feedback() is .Some(feedback) && feedback.plan_encoder == 0u64 && audio.acknowledged_plan.load(.Acquire) >= feedback.plan_sequence {
+        worker.manager.note_pushed_audio(audio.pushed_pts_ns.load(.Acquire))
+    } else if now_ns >= deadline_ns {
+        worker.manager.block_audio_tail()
+    } else {
+        return false
+    }
+    worker.tail_deadline_ns = .None
+    true
+}
+
+priv fn OutputWorker.perform(mut worker: OutputWorker, order: OutputOrder, places: OutputPlaces, now_ns: u64) needs { bobs.port.Encoders, bobs.port.Packets, bobs.port.VirtualCam, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let notice = try {
+        perform_request(mut worker.manager, order.profile, order.request, order.target, places, now_ns)?.notice.clone()
+    } catch {
+        OutputError { why } => why.clone()
+    }
+    if !notice.is_empty() {
+        worker.notices.push(notice)
+    }
+    worker.completed = order.sequence
+    worker.generation += 1u64
+}
+
+priv fn OutputWorker.advance_orders(mut worker: OutputWorker, audio: AudioLink, places: OutputPlaces, now_ns: u64) needs { bobs.port.Encoders, bobs.port.Packets, bobs.port.VirtualCam, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let waiting: Vec<OutputOrder> = []
+    for order in std.mem.take(mut worker.orders) {
+        if !waiting.is_empty() || (order.request is .StopRecord && !worker.tail_is_settled(audio, now_ns)) {
+            waiting.push(order.clone())
+            continue
+        }
+        worker.perform(order, places, now_ns)
+    }
+    worker.orders = move waiting
+}
+
+priv fn OutputWorker.follow_stage(mut worker: OutputWorker, audio: AudioLink, seen_rev: u64) needs { bobs.port.Encoders, bobs.port.VirtualCam } {
+    if worker.current_feedback() is .Some(feedback) {
+        if feedback.published_rev is .Some(rev) {
+            worker.manager.published(rev)
+        }
+        worker.manager.audio_plan_sent(feedback.plan_sequence, feedback.plan_encoder)
+    }
+    worker.manager.reclaim(seen_rev, audio.acknowledged_plan.load(.Acquire))
+}
+
+priv fn OutputWorker.structure_changed(worker: OutputWorker) -> bool {
+    output_flags(worker.manager) != worker.shown.flags || worker.manager.audio_encoder() != worker.shown.audio_encoder || !same_targets(worker.manager.encode_targets(), worker.shown.targets)
+}
+
+priv fn OutputWorker.snapshot(mut worker: OutputWorker, now_ns: u64) -> OutputSnapshot {
+    OutputSnapshot {
+        generation: worker.generation
+        completed: worker.completed
+        flags: output_flags(worker.manager)
+        targets: worker.manager.encode_targets()
+        audio_encoder: worker.manager.audio_encoder()
+        stats: worker.manager.stats(now_ns)
+        progress: worker.manager.progress(now_ns)
+        stream_dropped: worker.manager.stream_dropped_frames()
+        awaits_stage: worker.tail_deadline_ns.is_some() || worker.manager.awaits_release_marks()
+        notices: std.mem.take(mut worker.notices)
+    }
+}
+
+priv fn OutputWorker.publish(mut worker: OutputWorker, link: OutputLink, now_ns: u64) {
+    for notice in worker.manager.take_notices() {
+        worker.notices.push(notice.clone())
+    }
+    if worker.generation == worker.shown.generation && worker.structure_changed() {
+        worker.generation += 1u64
+    }
+    let awaits_stage = worker.tail_deadline_ns.is_some() || worker.manager.awaits_release_marks()
+    let progressed = worker.wait().queue_mask != 0u32 && now_ns >= worker.shown_ns + SNAPSHOT_INTERVAL_NS
+    if worker.generation == worker.shown.generation && worker.notices.is_empty() && awaits_stage == worker.shown.awaits_stage && !progressed {
+        return
+    }
+    let next = worker.snapshot(now_ns)
+    worker.shown = next.clone()
+    worker.shown_ns = now_ns
+    let _ = link.snapshots.try_send(move next)
+}
+
+fn OutputWorker.step(mut worker: OutputWorker, link: OutputLink, audio: AudioLink, places: OutputPlaces, seen_rev: u64, now_ns: u64) needs { bobs.port.Encoders, bobs.port.Packets, bobs.port.VirtualCam, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    worker.receive(link)
+    if worker.stopping {
+        return
+    }
+    worker.manager.pump(now_ns)
+    worker.advance_orders(audio, places, now_ns)
+    worker.follow_stage(audio, seen_rev)
+    worker.publish(link, now_ns)
+}
+
+fn OutputWorker.wait(worker: OutputWorker) -> OutputWait {
+    output_wait(worker.os, output_flags(worker.manager), worker.tail_deadline_ns.is_some() || worker.manager.awaits_release())
+}
+
+fn OutputWorker.sleep(mut worker: OutputWorker, link: OutputLink) needs { bobs.port.Clock, bobs.port.Packets } {
+    let wait = worker.wait()
+    if wait.queue_mask == 0u32 && worker.os == bobs.base.Os.Windows {
+        if link.commands.recv_timeout(wait.span_ns) is .Ok(command) {
+            worker.accept(command.clone())
+        }
+        return
+    }
+    let _ = bobs.port.Packets.wait_any(wait.queue_mask, bobs.port.Clock.now_ns() + wait.span_ns)
+}
+
+fn OutputWorker.close(move worker: OutputWorker, audio: AudioLink, places: OutputPlaces, now_ns: u64) -> Vec<str> needs { bobs.port.Encoders, bobs.port.Packets, bobs.port.VirtualCam, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    worker.manager.note_pushed_audio(audio.pushed_pts_ns.load(.Acquire))
+    for order in std.mem.take(mut worker.orders) {
+        if order.request is .SaveReplay || order.request is .StopRecord {
+            worker.perform(order, places, now_ns)
+        }
+    }
+    let OutputWorker { manager, notices, .. } = worker
+    for notice in manager.close() {
+        notices.push(notice.clone())
+    }
+    notices
+}
+
+fn output_loop(os: bobs.base.Os, link: OutputLink, audio: AudioLink, control_loop: bobs.engine.LoopControl, places: OutputPlaces) -> Vec<str> needs { bobs.port.Clock, bobs.port.Encoders, bobs.port.Packets, bobs.port.VirtualCam, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let worker = OutputWorker.open(os)
+    loop {
+        worker.step(link, audio, places, control_loop.seen_rev.load(.Acquire), std.sys.Clock.now())
+        if worker.stopping {
+            break
+        }
+        worker.sleep(link)
+    }
+    worker.close(audio, places, std.sys.Clock.now())
+}
+
+struct OutputPanel {
+    shown: OutputSnapshot = OutputSnapshot {}
+    predicted: OutputFlags = OutputFlags {}
+    sent: u64 = 0u64
+    told: Option<StageFeedback> = .None
+    notices: Vec<str> = []
+}
+
+fn OutputPanel.is_pending(panel: OutputPanel) -> bool {
+    panel.shown.completed < panel.sent
+}
+
+fn OutputPanel.flags(panel: OutputPanel) -> OutputFlags {
+    if panel.is_pending() { panel.predicted } else { panel.shown.flags }
+}
+
+fn OutputPanel.is_active(panel: OutputPanel) -> bool {
+    let flags = panel.flags()
+    panel.is_pending() || flags.recording || flags.streaming || flags.replaying || flags.virtual_cam
+}
+
+fn OutputPanel.receive(mut panel: OutputPanel, link: OutputLink) -> bool {
+    let before = panel.flags()
+    loop {
+        match move link.snapshots.try_recv() {
+            .Ok(snapshot) => {
+                for notice in snapshot.notices {
+                    panel.notices.push(notice.clone())
+                }
+                panel.shown = move snapshot
+            }
+            .Err(_) => break
+        }
+    }
+    panel.flags() != before
+}
+
+priv fn predicted_flags(flags: OutputFlags, request: OutputRequest, profile: bobs.doc.Profile) -> OutputFlags fails { OutputError } {
+    let next = flags
+    match request {
+        .StartRecord => {
+            if !flags.recording {
+                next.recording = true
+                next.splittable = true
+                next.chaptered = !profile.record.hls && (profile.record.format is .HybridMp4 || profile.record.format is .Mkv)
+            }
+        }
+        .StopRecord => {
+            next.recording = false
+            next.paused = false
+            next.splittable = false
+            next.chaptered = false
+        }
+        .StartStream => next.streaming = true
+        .StopStream => next.streaming = false
+        .StartReplay => next.replaying = true
+        .StopReplay => next.replaying = false
+        .StartVirtualCam => next.virtual_cam = true
+        .StopVirtualCam => next.virtual_cam = false
+        .SaveReplay => {
+            if !flags.replaying {
+                fail output_error("Start the replay buffer before saving a replay")
+            }
+        }
+        .PauseRecord | .ResumeRecord | .SplitRecord | .Chapter { .. } => {
+            if !flags.recording {
+                fail output_error("Start recording first")
+            }
+            if request is .Chapter { .. } && !flags.chaptered {
+                fail output_error("This recording format has no chapters")
+            }
+            if request is .PauseRecord {
+                next.paused = true
+            } else if request is .ResumeRecord {
+                next.paused = false
+            }
+        }
+    }
+    next
+}
+
+fn OutputPanel.submit(mut panel: OutputPanel, link: OutputLink, profile: bobs.doc.Profile, request: OutputRequest, catalogs: Vec<str>) -> OutputDone needs { bobs.port.Packets, std.sys.Fs, std.sys.Env } fails { OutputError } {
+    let target = wanted_stream_target(profile, request, panel.flags().streaming, catalogs)?
+    let next = predicted_flags(panel.flags(), request, profile)?
+    let sequence = panel.sent + 1u64
+    if !link.send(.Run { order: OutputOrder { sequence, request: request.clone(), profile: profile.clone(), target } }) {
+        fail output_error("The outputs are shutting down")
+    }
+    panel.sent = sequence
+    panel.predicted = next
+    if request is .StopRecord { OutputDone { path: panel.shown.progress.record_path.clone() } } else { OutputDone {} }
+}
+
+fn OutputPanel.follow(mut panel: OutputPanel, link: OutputLink, published_rev: Option<u64>, plan_sequence: u64, plan_encoder: u64) needs { bobs.port.Packets } {
+    if !panel.shown.awaits_stage {
+        return
+    }
+    let feedback = StageFeedback { generation: panel.shown.generation, published_rev, plan_sequence, plan_encoder }
+    if panel.told != Option<StageFeedback>.Some(feedback) && link.send(.Follow { feedback }) {
+        panel.told = .Some(feedback)
+    }
+}

@@ -64,6 +64,30 @@ priv fn is_matroska(data: [u8]) -> bool {
     starts_with_bytes(data, magic)
 }
 
+fn perform_requests(mut manager: OutputManager, mut shell: bobs.shell.ShellState, requests: Vec<OutputRequest>, places: OutputPlaces, now_ns: u64) -> bool needs { bobs.port.Encoders, bobs.port.Packets, bobs.port.VirtualCam, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let notice = ""
+    for request in requests {
+        try {
+            let target = wanted_stream_target(shell.profile, request, manager.is_streaming(), service_catalog_paths(manager.os, places.state_dir))?
+            let said = perform_request(mut manager, shell.profile, request, target, places, now_ns)?
+            if !said.notice.is_empty() {
+                notice = said.notice.clone()
+            }
+        } catch {
+            OutputError { why } => notice = why
+        }
+    }
+    let changed = mirror_outputs(output_flags(manager), mut shell)
+    for reported in manager.take_notices() {
+        notice = reported.clone()
+    }
+    if !notice.is_empty() {
+        shell.status_notice = notice
+        return true
+    }
+    changed
+}
+
 priv fn feed_frames(mut manager: OutputManager, frames: u64) needs { bobs.port.Encoders, bobs.port.Packets, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     let silence: Vec<f32> = Vec.filled(1_600u64, 0.0f32)
     for frame in 0u64..frames {
@@ -190,6 +214,43 @@ test "the replay buffer keeps compressed packets on disk and saves them as a pla
         assert is_mp4(file.view_of())
         assert occurrences(file.view_of(), "avcC") >= 1u64
         assert !std.sys.Fs.exists(ring)?
+    }
+}
+
+test "a replay streamed to disk in small chunks equals the same replay muxed in memory" {
+    provide { std.sys.Host } {
+        for format in [bobs.doc.RecordFormat.FragmentedMp4, bobs.doc.RecordFormat.HybridMp4, bobs.doc.RecordFormat.Mkv] {
+            let folder = std.r#test.TempDir.with_prefix("bobs-replay-chunks-")?
+            defer folder.close_quiet()
+            let streamed = folder.join("streamed")?
+            let buffered = folder.join("buffered")?
+            let unplayable = folder.join("unplayable")?
+            let ring = folder.join("replay.ring")?
+            provide { bobs.port.Encoders.Scripted(0u64, true), bobs.port.VirtualCam.Sim } {
+                let manager = OutputManager.new(.MacOs)
+                let started = try manager.start_replay(bobs.shell.ShellState.new().profile, ring)
+                assert started.is_ok()
+                let refused = try manager.save_replay_in_chunks(unplayable, format, 1u64)
+                assert refused.is_err()
+                assert close_manager(move manager).is_empty()
+            }
+            provide { bobs.port.Encoders.Scripted(60u64, true), bobs.port.VirtualCam.Sim } {
+                let manager = OutputManager.new(.MacOs)
+                let started = try manager.start_replay(bobs.shell.ShellState.new().profile, ring)
+                assert started.is_ok()
+                feed_frames(mut manager, 90u64)
+                let in_chunks = try manager.save_replay_in_chunks(streamed, format, 1u64)
+                assert in_chunks.is_ok()
+                let in_memory = try manager.save_replay_in_chunks(buffered, format, std.u64.MAX)
+                assert in_memory.is_ok()
+                assert close_manager(move manager).is_empty()
+            }
+            assert !std.sys.Fs.exists(unplayable)?
+            let file = std.sys.Fs.read(streamed)?
+            assert file.len() > 60u64
+            assert same_bytes(file.view_of(), std.sys.Fs.read(buffered)?.view_of())
+            assert if format is .Mkv { is_matroska(file.view_of()) } else { is_mp4(file.view_of()) }
+        }
     }
 }
 
@@ -681,28 +742,31 @@ priv fn big_endian(data: [u8], at: u64) -> u32 {
     (data[at].to_u32() << 24u32) | (data[at + 1u64].to_u32() << 16u32) | (data[at + 2u64].to_u32() << 8u32) | data[at + 3u64].to_u32()
 }
 
-test "screenshots encode as PNG with valid chunk and stream checksums" {
-    let check = std.bytes.of_str("123456789")
-    assert crc32(check) == 0xcbf4_3926u32
-    let text = std.bytes.of_str("Wikipedia")
-    assert adler32(text) == 0x11e6_0398u32
+test "finished screenshots are PNG files with valid checksums and unchanged pixels" {
+    assert png_crc32(std.bytes.of_str("123456789")) == 0xcbf4_3926u32
     let width = 200u32
     let height = 120u32
-    let pixels: Vec<u8> = Vec.filled(width.to_u64() * height.to_u64() * 4u64, 0x7fu8)
-    let png = encode_rgba_png(width, height, pixels.view_of())
-    let data = png.view_of()
-    let signature: [u8; 8] = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
-    assert starts_with_bytes(data, signature)
-    let at: u64 = 8u64
-    let kinds: Vec<str> = []
-    while at < data.len() {
-        let length = big_endian(data, at).to_u64()
-        kinds.push(std.text.from_utf8_lossy(data[at + 4u64..at + 8u64]))
-        assert crc32(data[at + 4u64..at + 8u64 + length]) == big_endian(data, at + 8u64 + length)
-        at += 12u64 + length
+    let pixels: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4u64)
+    for index in 0u64..width.to_u64() * height.to_u64() {
+        pixels.push((index % 251u64).to_u8())
+        pixels.push((index / 200u64).to_u8())
+        pixels.push(0x7fu8)
+        pixels.push(255u8)
     }
-    assert kinds.len() == 3u64 && kinds[0u64] == "IHDR" && kinds[1u64] == "IDAT" && kinds[2u64] == "IEND"
-    assert big_endian(data, 16u64) == width && big_endian(data, 20u64) == height
+    let expected = pixels.clone()
+    provide { bobs.port.Snapshots.Sim } {
+        let png = finish_shot(Shot { size: ShotSize { width, height }, rgba: move pixels }, 0u32, 0u32)?
+        let chunks = checked_png_chunks(png)
+        assert chunks.kinds.len() == 3u64 && chunks.kinds[1u64] == "IDAT"
+        let damaged = chunks.compressed.into_vec()
+        let last = damaged.len() - 1u64
+        damaged[last] = damaged[last] ^ 1u8
+        let refused = try std.compress.deflate.inflate_zlib(damaged, std.compress.deflate.Options.default())
+        assert refused.is_err()
+        let picture = decode_png(png)
+        assert picture.width == width && picture.height == height
+        assert same_bytes(picture.pixels, expected)
+    }
 }
 
 test "remux rejects directories and oversized files without creating output" {
@@ -2064,6 +2128,63 @@ priv shareable service FeedTape {
     fn live_after_tail() -> u64;
 }
 
+shareable service WaitTape {
+    fn waited(queue_mask: u32);
+    fn woken();
+    fn take_wake() -> bool;
+    fn wakes() -> u64;
+    fn waits(queue_mask: u32) -> u64;
+}
+
+layer WaitTape.Counted: WaitTape {
+    let pending: Atomic<bool> = Atomic.new(false)
+    let wake_total: Atomic<u64> = Atomic.new(0u64)
+    let idle_waits: Atomic<u64> = Atomic.new(0u64)
+    let packet_waits: Atomic<u64> = Atomic.new(0u64)
+
+    fn waited(queue_mask: u32) {
+        let _ = if queue_mask == 0u32 { idle_waits.fetch_add(1u64, .AcqRel) } else { packet_waits.fetch_add(1u64, .AcqRel) }
+    }
+
+    fn woken() {
+        pending.store(true, .Release)
+        let _ = wake_total.fetch_add(1u64, .AcqRel)
+    }
+
+    fn take_wake() -> bool {
+        pending.swap(false, .AcqRel)
+    }
+
+    fn wakes() -> u64 {
+        wake_total.load(.Acquire)
+    }
+
+    fn waits(queue_mask: u32) -> u64 {
+        if queue_mask == 0u32 { idle_waits.load(.Acquire) } else { packet_waits.load(.Acquire) }
+    }
+}
+
+layer bobs.port.Packets.Signalled: bobs.port.Packets needs { bobs.port.Packets, WaitTape, std.sys.Clock } {
+    fn wait_any(queue_mask: u32, deadline_ns: u64) -> bool {
+        let _ = deadline_ns
+        WaitTape.waited(queue_mask)
+        let started = std.sys.Clock.now()
+        while !WaitTape.take_wake() {
+            let elapsed = std.sys.Clock.now() - started
+            if elapsed > SOCKET_WAIT_NS || (queue_mask != 0u32 && elapsed > 1_000_000u64) {
+                return false
+            }
+            std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+        true
+    }
+
+    fn wake() {
+        WaitTape.woken()
+    }
+    ..
+}
+
 priv layer FeedTape.Recorded: FeedTape {
     let live: Atomic<u64> = Atomic.new(0u64)
     let latest: Atomic<u64> = Atomic.new(0u64)
@@ -2139,38 +2260,99 @@ priv fn wait_for_plan(link: AudioLink, sequence: u64) -> bool needs { std.sys.Cl
     true
 }
 
+struct OutputLinks {
+    places: OutputPlaces
+    outputs: OutputLink
+    audio: AudioLink
+    control_loop: bobs.engine.LoopControl
+}
+
+fn OutputLinks.open(folder: str) -> OutputLinks {
+    OutputLinks { places: OutputPlaces { record_dir: folder.clone(), temp_dir: folder.clone(), state_dir: folder.clone() }, outputs: OutputLink.new(), audio: AudioLink.new(), control_loop: bobs.engine.LoopControl.new() }
+}
+
+fn OutputLinks.close(move links: OutputLinks) {
+    let OutputLinks { outputs, audio, .. } = links
+    outputs.close()
+    audio.close()
+}
+
+struct OutputBench {
+    panel: OutputPanel
+    marks: LoopMarks
+    desktop: Desktop
+}
+
+fn OutputBench.open() -> OutputBench {
+    let desktop = Desktop.new(bobs.shell.ShellState.new())
+    desktop.shell.profile.record.format = .Mkv
+    OutputBench { panel: OutputPanel {}, marks: LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }, desktop }
+}
+
+fn OutputBench.turn(mut bench: OutputBench, links: OutputLinks) needs { bobs.port.AudioIo, bobs.port.Packets, std.sys.Fs, std.sys.Env } {
+    let _ = receive_outputs(mut bench.panel, links.outputs, mut bench.desktop.shell)
+    let _ = submit_requests(mut bench.panel, links.outputs, mut bench.desktop, [])
+    push_audio_plan(mut bench.marks, bench.desktop, bench.panel.shown.audio_encoder, links.audio)
+    let rev = bench.desktop.shell.doc.rev
+    links.control_loop.seen_rev.store(rev, .Release)
+    bench.panel.follow(links.outputs, .Some(rev), bench.marks.plan_sequence, bench.marks.plan_encoder)
+}
+
+fn OutputBench.settle(mut bench: OutputBench, links: OutputLinks) -> bool needs { bobs.port.AudioIo, bobs.port.Packets, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    loop {
+        bench.turn(links)
+        if !bench.panel.is_pending() && !bench.panel.shown.awaits_stage {
+            return true
+        }
+        if std.sys.Clock.now() - started > SOCKET_WAIT_NS {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+fn OutputBench.record_for(mut bench: OutputBench, links: OutputLinks, record_ms: u64) needs { bobs.port.AudioIo, bobs.port.Packets, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    while bench.panel.shown.progress.record_ms < record_ms && std.sys.Clock.now() - started < SOCKET_WAIT_NS {
+        bench.turn(links)
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+fn OutputBench.request(mut bench: OutputBench, links: OutputLinks, request: OutputRequest) -> bool needs { bobs.port.AudioIo, bobs.port.Packets, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    bench.desktop.requests.push(request.clone())
+    bench.settle(links)
+}
+
 test "stopping a recording detaches the live audio thread before the tail and stamps it after the last pushed audio" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Clock.Sim, bobs.port.Clock.Stepping, bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.AudioPlugins.Sim, bobs.port.Encoders.Scripted(30u64, true), FeedTape.Recorded, bobs.port.Encoders.Recorded, bobs.port.VirtualCam.Sim } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Clock.Sim, bobs.port.Clock.Stepping, bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.AudioPlugins.Sim, bobs.port.Encoders.Scripted(30u64, true), FeedTape.Recorded, bobs.port.Encoders.Recorded, WaitTape.Counted, bobs.port.Packets.Signalled, bobs.port.VirtualCam.Sim } {
         let folder = std.r#test.TempDir.with_prefix("bobs-quiesce-")?
         defer folder.close_quiet()
-        let places = OutputPlaces { record_dir: folder.path(), temp_dir: folder.path(), state_dir: folder.path() }
-        let link = AudioLink.new()
-        let manager = OutputManager.new(.MacOs)
-        let desktop = Desktop.new(bobs.shell.ShellState.new())
-        desktop.shell.profile.record.format = .Mkv
-        let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
-        desktop.requests.push(OutputRequest.StartRecord)
-        let _ = run_window_requests(mut marks, mut desktop, mut manager, link, places, 1u64)
-        let recording = manager.is_recording()
-        publish_audio_plan(mut marks, desktop, mut manager, link)
+        let links = OutputLinks.open(folder.path())
+        let bench = OutputBench.open()
+        let recording = false
         let live = false
+        let stopped = false
         let settled = false
+        let notices: Vec<str> = []
         scope {
-            let mixing = fork { audio_thread(link, bobs.studio.SafeModePolicy.normal()) }
+            let mixing = fork { audio_thread(links.audio, bobs.studio.SafeModePolicy.normal()) }
+            let encoding = fork { output_loop(.MacOs, links.outputs, links.audio, links.control_loop, links.places) }
+            recording = bench.request(links, .StartRecord) && bench.panel.flags().recording
             live = wait_for_live_pushes(50u64)
-            manager.pump(2_000_000_000u64)
-            desktop.requests.push(OutputRequest.StopRecord)
-            let _ = run_window_requests(mut marks, mut desktop, mut manager, link, places, 3u64)
-            desktop.edits += 1u64
-            publish_audio_plan(mut marks, desktop, mut manager, link)
-            settled = wait_for_plan(link, marks.plan_sequence)
-            link.stop.store(true, .Release)
+            stopped = bench.request(links, .StopRecord) && !bench.panel.flags().recording
+            bench.desktop.edits += 1u64
+            bench.turn(links)
+            settled = wait_for_plan(links.audio, bench.marks.plan_sequence)
+            links.audio.request_stop()
             let _ = mixing.join_ok()
+            let _ = links.outputs.send(.Shutdown)
+            notices = encoding.join_ok()
         }
-        let detached = marks.plan_encoder == 0u64 && link.acknowledged_plan.load(.Acquire) == marks.plan_sequence
-        let stopped = !manager.is_recording()
-        assert close_manager(move manager).is_empty()
-        link.close()
+        let detached = bench.marks.plan_encoder == 0u64 && links.audio.acknowledged_plan.load(.Acquire) == bench.marks.plan_sequence
+        links.close()
+        assert notices.is_empty()
         assert recording && live && stopped && settled
         assert detached
         assert FeedTape.live_after_tail() == 0u64
@@ -2179,25 +2361,33 @@ test "stopping a recording detaches the live audio thread before the tail and st
 }
 
 test "an audio thread that never acknowledges the detach gets no tail pushed behind its back" {
-    provide { std.sys.Host, bobs.port.Encoders.Scripted(30u64, true), FeedTape.Recorded, bobs.port.Encoders.Recorded, bobs.port.VirtualCam.Sim } {
+    provide { std.sys.Host, bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.Encoders.Scripted(30u64, true), FeedTape.Recorded, bobs.port.Encoders.Recorded, bobs.port.VirtualCam.Sim } {
         let folder = std.r#test.TempDir.with_prefix("bobs-silent-")?
         defer folder.close_quiet()
-        let places = OutputPlaces { record_dir: folder.path(), temp_dir: folder.path(), state_dir: folder.path() }
-        let link = AudioLink.new()
-        let manager = OutputManager.new(.MacOs)
-        let desktop = Desktop.new(bobs.shell.ShellState.new())
-        desktop.shell.profile.record.format = .Mkv
-        let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
-        desktop.requests.push(OutputRequest.StartRecord)
-        let _ = run_window_requests(mut marks, mut desktop, mut manager, link, places, 1u64)
-        feed_frames(mut manager, 30u64)
+        let links = OutputLinks.open(folder.path())
+        let bench = OutputBench.open()
+        let worker = OutputWorker.open(.MacOs)
+        bench.desktop.requests.push(OutputRequest.StartRecord)
+        bench.turn(links)
+        worker.step(links.outputs, links.audio, links.places, 0u64, 1u64)
+        bench.turn(links)
+        let started = worker.manager.is_recording()
+        feed_frames(mut worker.manager, 30u64)
         let fed = FeedTape.live_pushes()
-        desktop.requests.push(OutputRequest.StopRecord)
-        let _ = run_window_requests(mut marks, mut desktop, mut manager, link, places, 3u64)
-        let stopped = !manager.is_recording()
-        assert close_manager(move manager).is_empty()
-        link.close()
-        assert stopped && fed > 0u64
+        bench.desktop.requests.push(OutputRequest.StopRecord)
+        bench.turn(links)
+        for now_ns in [3_000_000_000u64, 3_000_000_001u64, 3_999_999_999u64] {
+            worker.step(links.outputs, links.audio, links.places, 0u64, now_ns)
+            bench.turn(links)
+        }
+        let waited = worker.manager.is_recording() && bench.panel.is_pending() && bench.panel.shown.audio_encoder == 0u64
+        worker.step(links.outputs, links.audio, links.places, 0u64, 4_000_000_000u64)
+        bench.turn(links)
+        let stopped = !worker.manager.is_recording() && !bench.panel.is_pending()
+        let notices = worker.close(links.audio, links.places, 4_000_000_001u64)
+        links.close()
+        assert notices.is_empty()
+        assert started && waited && stopped && fed > 0u64
         assert FeedTape.tail_pts() == 0u64
     }
 }
@@ -2211,15 +2401,15 @@ priv fn safe_mode_plugin_opens(policy: bobs.studio.SafeModePolicy) -> u64 needs 
     let before = PluginTape.plugin_opens()
     let plan = audio_plan(shell.doc, shell.profile, 0u64, HeldStrips {}, [])
     plan.sequence = 1u64
-    let sent = link.plans.try_send(move plan)
+    let sent = link.send_plan(move plan)
     let acknowledged = false
     scope {
         let mixing = fork { audio_thread(link, policy) }
         acknowledged = wait_for_plan(link, 1u64)
-        link.stop.store(true, .Release)
+        link.request_stop()
         let _ = mixing.join_ok()
     }
-    assert sent is .Ok(_)
+    assert sent
     assert acknowledged
     link.close()
     PluginTape.plugin_opens() - before

@@ -33,7 +33,7 @@ if [[ -z "$app_bin" ]]; then
     app_bin="$build_dir/bloody-obs"
     export PATH="$HOME/.blood/bin:$PATH"
     minimum_macos="$(plutil -extract LSMinimumSystemVersion raw -o - "$plist_template")"
-    (cd "$repo_root" && MACOSX_DEPLOYMENT_TARGET="$minimum_macos" blood build --release bobs.app.main -o "$app_bin")
+    (cd "$repo_root" && MACOSX_DEPLOYMENT_TARGET="$minimum_macos" blood build --opt s --lto full bobs.app.main -o "$app_bin")
 fi
 
 mkdir -p "$out_dir"

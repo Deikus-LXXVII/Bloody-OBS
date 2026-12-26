@@ -12,7 +12,8 @@ priv const DEFAULT_DEVICE_UID: str = "default"
 pub const MAX_METERED_STRIPS: u64 = 128u64
 priv const SIGNED_NANOS_PER_SECOND: i64 = 1_000_000_000i64
 priv const PLAN_QUEUE: u64 = 16u64
-priv const IDLE_AUDIO_WAIT_NS: u64 = 100_000_000u64
+priv const IDLE_AUDIO_WAIT_NS: u64 = 5_000_000_000u64
+priv const WINDOWS_IDLE_AUDIO_WAIT_NS: u64 = 100_000_000u64
 priv const MAX_PROCESSED_READS: u32 = 4u32
 
 pub struct StripRequest {
@@ -200,6 +201,32 @@ pub fn audio_plan(doc: bobs.doc.Document, profile: bobs.doc.Profile, encoder: u6
         strips[index].effects = strip_effects(doc, strip_sources, index)
     }
     AudioPlan { strips, encoder, layout: profile.channel_layout }
+}
+
+priv fn controls_key(controls: bobs.mix.StripControls) -> str {
+    let gain = "${std.f32.to_bits(controls.gain_db)},${std.f32.to_bits(controls.balance)}"
+    let routing = "${controls.muted},${controls.mono_downmix},${controls.sync_offset_frames},${controls.sync_offset_signed_frames},${controls.track_mask},${controls.monitor_mode},${controls.mute_monitor_when_muted}"
+    let talk = "${controls.ptt_enabled},${controls.ptt_active},${controls.ptt_delay_ms},${controls.ptm_enabled},${controls.ptm_active},${controls.ptm_delay_ms}"
+    "$gain,$routing,$talk"
+}
+
+priv fn effects_key(effects: StripEffects) -> str {
+    let key = "${effects.signature.len()}:${effects.signature}"
+    for plugin in effects.plugins {
+        key = "$key;${plugin.filter.raw},${plugin.path.len()}:${plugin.path}"
+        for setting in plugin.settings {
+            key = "$key,${setting.index}=${std.f32.to_bits(setting.value)}"
+        }
+    }
+    key
+}
+
+fn AudioPlan.key(plan: AudioPlan) -> str {
+    let key = "${plan.encoder},${std.json.encode(plan.layout)}"
+    for strip in plan.strips {
+        key = "$key|${strip.source.raw},${strip.kind},${strip.uid.len()}:${strip.uid},${strip.app},${strip.awaits_app},${strip.passive_port},${strip.loudness},${controls_key(strip.controls)},${effects_key(strip.effects)}"
+    }
+    key
 }
 
 pub fn AudioRuntime.new() -> AudioRuntime fails { bobs.mix.MixError } {
@@ -716,6 +743,17 @@ pub fn AudioLink.new() -> AudioLink {
     AudioLink { plans: std.sync.Channel.new(PLAN_QUEUE), meters: MeterBoard.new(), acknowledged_plan: Atomic.new(0u64), pushed_pts_ns: Atomic.new(0u64), refused: Atomic.new(0u64), monitor_refused: Atomic.new(false), plugins_refused: Atomic.new(0u64), xruns: Atomic.new(0u64), stop: Atomic.new(false) }
 }
 
+pub fn AudioLink.send_plan(link: AudioLink, move plan: AudioPlan) -> bool needs { bobs.port.AudioIo } {
+    let sent = link.plans.try_send(move plan)
+    bobs.port.AudioIo.wake()
+    sent is .Ok(_)
+}
+
+pub fn AudioLink.request_stop(link: AudioLink) needs { bobs.port.AudioIo } {
+    link.stop.store(true, .Release)
+    bobs.port.AudioIo.wake()
+}
+
 pub fn AudioLink.close(move link: AudioLink) {
     let AudioLink { plans, .. } = link
     plans.release()
@@ -734,6 +772,13 @@ priv fn latest_plan(link: AudioLink) -> Option<AudioPlan> {
 
 priv fn AudioRuntime.is_idle(runtime: AudioRuntime) -> bool {
     runtime.ports.is_empty() && runtime.graph.encoders.is_empty() && runtime.surround_encoder == 0u64
+}
+
+fn idle_audio_wait_ns(os: bobs.base.Os) -> u64 {
+    match os {
+        .MacOs => IDLE_AUDIO_WAIT_NS
+        .Windows => WINDOWS_IDLE_AUDIO_WAIT_NS
+    }
 }
 
 pub fn audio_thread(link: AudioLink, policy: bobs.studio.SafeModePolicy) -> bool needs { bobs.port.Clock, bobs.port.AudioIo, bobs.port.AudioPlugins, bobs.port.Encoders } {
@@ -761,7 +806,7 @@ pub fn audio_thread(link: AudioLink, policy: bobs.studio.SafeModePolicy) -> bool
             runtime.publish_meters(link.meters)
         }
         if runtime.is_idle() {
-            let _ = bobs.port.AudioIo.wait(bobs.port.Clock.now_ns() + IDLE_AUDIO_WAIT_NS)
+            let _ = bobs.port.AudioIo.wait(bobs.port.Clock.now_ns() + idle_audio_wait_ns(if std.os.target() == .Windows { .Windows } else { .MacOs }))
             origin_ns = bobs.port.Clock.now_ns()
             quantum = 0u64
             continue

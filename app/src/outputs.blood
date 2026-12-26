@@ -20,6 +20,7 @@ priv const HEVC_VPS_NAL: u8 = 32u8
 priv const HEVC_SPS_NAL: u8 = 33u8
 priv const HEVC_PPS_NAL: u8 = 34u8
 priv const AV1_SEQUENCE_HEADER_OBU: u8 = 1u8
+priv const REPLAY_CHUNK_BYTES: u64 = 1_048_576u64
 priv const REPLAY_HEADROOM_SECONDS: u64 = 4u64
 priv const OUTPUT_FILE_MODE: u32 = 420u32
 priv const RATE_WINDOW_NS: u64 = 1_000_000_000u64
@@ -992,6 +993,23 @@ priv fn close_acknowledged_vcam(mut retiring: Vec<RetiringEncoder>, acknowledged
         }
     }
     retiring = move pending
+}
+
+priv fn all_marked(retiring: Vec<RetiringEncoder>) -> bool {
+    for encoder in retiring {
+        if !encoder.marked {
+            return false
+        }
+    }
+    true
+}
+
+pub fn OutputManager.awaits_release_marks(manager: OutputManager) -> bool {
+    !all_marked(manager.retiring) || !all_marked(manager.retiring_audio) || !all_marked(manager.retiring_vcam)
+}
+
+pub fn OutputManager.awaits_release(manager: OutputManager) -> bool {
+    !manager.retiring.is_empty() || !manager.retiring_audio.is_empty() || !manager.retiring_vcam.is_empty()
 }
 
 pub fn OutputManager.reclaim(mut manager: OutputManager, seen_rev: u64, acknowledged_audio_plan: u64) needs { bobs.port.Encoders, bobs.port.VirtualCam } {
@@ -1978,9 +1996,14 @@ priv fn StreamSink.send_video(mut sink: StreamSink, data: [u8], dts_ns: i64, pts
         sink.awaiting_keyframe = false
     }
     if !sink.ts_muxer.is_empty() {
-        let unit = if keyframe { with_cached_parameter_sets(sink.video.codec, mut sink.parameter_sets, data) } else { copy_bytes_slice(data) }
         sink.ts_out.clear()
-        match try sink.ts_muxer[0u64].push_video(unit.view_of(), dts_ns, pts_ns, mut sink.ts_out) {
+        let pushed = if keyframe {
+            let unit = with_cached_parameter_sets(sink.video.codec, mut sink.parameter_sets, data)
+            try sink.ts_muxer[0u64].push_video(unit.view_of(), dts_ns, pts_ns, mut sink.ts_out)
+        } else {
+            try sink.ts_muxer[0u64].push_video(data, dts_ns, pts_ns, mut sink.ts_out)
+        }
+        match pushed {
             .Ok(_) => {
                 sink.ts_started = true
                 sink.flush_ts()
@@ -2006,14 +2029,6 @@ priv fn StreamSink.send_video(mut sink: StreamSink, data: [u8], dts_ns: i64, pts
         bobs.mux.MuxError { kind } => sink.package_failure = .Some(kind)
         bobs.net.NetError.InvalidUrl | bobs.net.NetError.InvalidCredential | bobs.net.NetError.ResolveFailed | bobs.net.NetError.SocketFailed | bobs.net.NetError.TlsFailed | bobs.net.NetError.PeerClosed | bobs.net.NetError.ProtocolViolation | bobs.net.NetError.ServerRejected | bobs.net.NetError.TimedOut | bobs.net.NetError.Stalled | bobs.net.NetError.NotReady => sink.publish_failed = true
     }
-}
-
-priv fn copy_bytes_slice(data: [u8]) -> Vec<u8> {
-    let copied: Vec<u8> = Vec.with_capacity(data.len())
-    for byte in data {
-        copied.push(byte)
-    }
-    copied
 }
 
 priv fn StreamSink.send_audio(mut sink: StreamSink, frame: [u8], pts_ns: i64) needs { std.sys.Net, std.sys.Clock } {
@@ -2302,26 +2317,6 @@ priv fn OutputManager.abandon_replay(mut manager: OutputManager) needs { std.sys
     manager.notices.push("Replay buffer stopped: its file could not be written")
 }
 
-priv fn mux_replay(sink: ReplaySink, format: bobs.doc.RecordFormat) -> std.bytes.Bytes needs { std.sys.Fs } fails { OutputError, bobs.mux.MuxError, std.sys.IoError } {
-    let .Some(plan) = sink.ring.extract_save_plan(sink.newest_pts_ns) else {
-        fail output_error("The replay buffer has no complete keyframe yet")
-    }
-    let container = if Muxer.supports(format) { format } else { bobs.doc.RecordFormat.HybridMp4 }
-    let muxer = Muxer.open(container, sink.video, audio_config(0u32))
-    let out = std.bytes.Bytes.new()
-    for entry in plan.entries {
-        let data = read_first_at(sink.file, entry.offset, entry.size.to_u64())?
-        if entry.track == REPLAY_VIDEO_TRACK {
-            let _ = muxer.push_video(data.view_of(), entry.dts_ns, entry.pts_ns, entry.keyframe, mut out)?
-        } else {
-            muxer.push_audio(data.view_of(), entry.pts_ns, mut out)?
-        }
-    }
-    let patches = muxer.finalize(mut out)?
-    apply_patches(mut out, patches)
-    out
-}
-
 priv fn write_new_output_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = open_new_file(path, OUTPUT_FILE_MODE)?
     let written = try write_fully_at(fd, 0u64, bytes)
@@ -2332,7 +2327,49 @@ priv fn write_new_output_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails
     }
 }
 
+priv struct ReplayFile {
+    path: str
+    written: u64 = 0u64
+}
+
+priv fn ReplayFile.append(mut replay: ReplayFile, fd: std.os.Fd, mut staged: std.bytes.Bytes) needs { std.sys.Fs } fails { OutputError } {
+    if (try write_fully_at(fd, replay.written, staged.view_of())) is .Err(_) {
+        fail output_error("Replay file ${replay.path} could not be written")
+    }
+    replay.written += staged.len()
+    staged.clear()
+}
+
+priv fn mux_replay(sink: ReplaySink, plan: bobs.engine.ReplaySavePlan, format: bobs.doc.RecordFormat, fd: std.os.Fd, path: str, chunk_bytes: u64) needs { std.sys.Fs } fails { OutputError, bobs.mux.MuxError, std.sys.IoError } {
+    let container = if Muxer.supports(format) { format } else { bobs.doc.RecordFormat.HybridMp4 }
+    let muxer = Muxer.open(container, sink.video, audio_config(0u32))
+    let replay = ReplayFile { path: path.clone() }
+    let staged = std.bytes.Bytes.new()
+    for entry in plan.entries {
+        let data = read_first_at(sink.file, entry.offset, entry.size.to_u64())?
+        if entry.track == REPLAY_VIDEO_TRACK {
+            let _ = muxer.push_video(data.view_of(), entry.dts_ns, entry.pts_ns, entry.keyframe, mut staged)?
+        } else {
+            muxer.push_audio(data.view_of(), entry.pts_ns, mut staged)?
+        }
+        if staged.len() >= chunk_bytes {
+            replay.append(fd, mut staged)?
+        }
+    }
+    let patches = muxer.finalize(mut staged)?
+    replay.append(fd, mut staged)?
+    for patch in patches {
+        if (try write_fully_at(fd, patch.offset, patch.bytes.view_of())) is .Err(_) {
+            fail output_error("Replay file $path could not be written")
+        }
+    }
+}
+
 pub fn OutputManager.save_replay(mut manager: OutputManager, path: str, format: bobs.doc.RecordFormat) needs { bobs.port.Packets, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { OutputError } {
+    manager.save_replay_in_chunks(path, format, REPLAY_CHUNK_BYTES)?
+}
+
+fn OutputManager.save_replay_in_chunks(mut manager: OutputManager, path: str, format: bobs.doc.RecordFormat, chunk_bytes: u64) needs { bobs.port.Packets, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { OutputError } {
     if manager.replays.is_empty() {
         fail output_error("Start the replay buffer before saving a replay")
     }
@@ -2340,17 +2377,26 @@ pub fn OutputManager.save_replay(mut manager: OutputManager, path: str, format: 
     if manager.replays.is_empty() {
         fail output_error("The replay buffer stopped")
     }
-    let out = try {
-        mux_replay(manager.replays[0u64], format)?
-    } catch {
-        OutputError { why } => fail output_error(why)
-        bobs.mux.MuxError { kind } => fail output_error("Replay could not be muxed: $kind")
-        std.sys.IoError { .. } => fail output_error("Replay buffer file could not be read")
+    let .Some(plan) = manager.replays[0u64].ring.extract_save_plan(manager.replays[0u64].newest_pts_ns) else {
+        fail output_error("The replay buffer has no complete keyframe yet")
     }
-    try {
-        write_new_output_file(path, out.view_of())?
+    let fd = try {
+        open_new_file(path, OUTPUT_FILE_MODE)?
     } catch {
         std.sys.IoError { .. } => fail output_error("Replay file already exists or could not be written")
+    }
+    let problem = try {
+        mux_replay(manager.replays[0u64], plan, format, fd, path, chunk_bytes)?
+        ""
+    } catch {
+        OutputError { why } => why.clone()
+        bobs.mux.MuxError { kind } => "Replay could not be muxed: $kind"
+        std.sys.IoError { .. } => "Replay buffer file could not be read"
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !problem.is_empty() {
+        remove_if_present(path)
+        fail output_error(problem)
     }
     manager.last_replay_path = path.clone()
     manager.replay_saves += 1u64
@@ -2416,41 +2462,35 @@ priv fn OutputManager.deliver_audio(mut manager: OutputManager, frame: [u8], pts
 }
 
 priv fn OutputManager.drain(mut manager: OutputManager) needs { bobs.port.Packets, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let heads = std.mem.take(mut manager.reader.heads)
+    let bytes = std.mem.take(mut manager.reader.bytes)
     for _ in 0u64..PUMP_ROUNDS {
-        let count = bobs.port.Packets.read(VIDEO_QUEUE, mut manager.reader.heads, mut manager.reader.bytes)
+        let count = bobs.port.Packets.read(VIDEO_QUEUE, mut heads, mut bytes)
         if count == 0u64 {
             break
         }
         for index in 0u64..count {
-            let head = manager.reader.heads[index]
+            let head = heads[index]
             let start = head.offset.to_u64()
-            let data = copy_range(manager.reader.bytes, start, head.size.to_u64())
-            manager.deliver_video(head.encoder, data.view_of(), head.dts_ns, head.pts_ns, (head.flags & PACKET_KEYFRAME) != 0u32)
+            manager.deliver_video(head.encoder, bytes.view_of()[start..start + head.size.to_u64()], head.dts_ns, head.pts_ns, (head.flags & PACKET_KEYFRAME) != 0u32)
         }
     }
     for _ in 0u64..PUMP_ROUNDS {
-        let count = bobs.port.Packets.read(AUDIO_QUEUE, mut manager.reader.heads, mut manager.reader.bytes)
+        let count = bobs.port.Packets.read(AUDIO_QUEUE, mut heads, mut bytes)
         if count == 0u64 {
             break
         }
         for index in 0u64..count {
-            let head = manager.reader.heads[index]
+            let head = heads[index]
             if (head.flags & PACKET_CONFIG) != 0u32 || manager.is_retiring_audio(head.encoder) {
                 continue
             }
             let start = head.offset.to_u64()
-            let data = copy_range(manager.reader.bytes, start, head.size.to_u64())
-            manager.deliver_audio(data.view_of(), head.pts_ns)
+            manager.deliver_audio(bytes.view_of()[start..start + head.size.to_u64()], head.pts_ns)
         }
     }
-}
-
-priv fn copy_range(bytes: Vec<u8>, start: u64, len: u64) -> Vec<u8> {
-    let data: Vec<u8> = Vec.with_capacity(len)
-    for index in start..start + len {
-        data.push(bytes[index])
-    }
-    data
+    manager.reader.heads = move heads
+    manager.reader.bytes = move bytes
 }
 
 pub fn OutputManager.pump(mut manager: OutputManager, now_ns: u64) needs { bobs.port.Encoders, bobs.port.Packets, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } {

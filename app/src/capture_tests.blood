@@ -6,30 +6,106 @@ struct Picture {
     pixels: Vec<u8>
 }
 
-fn decode_stored_png(png: [u8]) -> Picture needs { std.test.Asserts } {
-    assert png.len() > 57u64
-    assert png[0u64] == 0x89u8 && png[1u64] == 'P' && png[2u64] == 'N' && png[3u64] == 'G'
-    let width = big_endian(png, 16u64)
-    let height = big_endian(png, 20u64)
-    let compressed_bytes = big_endian(png, 33u64).to_u64()
-    let at: u64 = 43u64
-    let filtered = std.bytes.Bytes.new()
-    loop {
-        let last = png[at] == 1u8
-        let size = png[at + 1u64].to_u64() + png[at + 2u64].to_u64() * 256u64
-        filtered.push_bytes(png[at + 5u64..at + 5u64 + size])
-        at += 5u64 + size
-        if last {
-            break
+fn stored_png(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+    match move (try bobs.port.encode_stored_png(rgba, width, height)) {
+        .Ok(png) => move png
+        .Err(_) => []
+    }
+}
+
+fn png_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xffff_ffffu32
+    for byte in data {
+        crc = crc ^ byte.to_u32()
+        for _ in 0u64..8u64 {
+            crc = if (crc & 1u32) != 0u32 { 0xedb8_8320u32 ^ (crc >> 1u32) } else { crc >> 1u32 }
         }
     }
-    assert at + 4u64 == 41u64 + compressed_bytes
-    let row = width.to_u64() * 4u64
-    let pixels: Vec<u8> = []
+    crc ^ 0xffff_ffffu32
+}
+
+struct PngChunks {
+    kinds: Vec<str>
+    compressed: std.bytes.Bytes
+}
+
+fn checked_png_chunks(png: [u8]) -> PngChunks needs { std.test.Asserts } {
+    let signature: [u8; 8] = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+    assert starts_with_bytes(png, signature)
+    let chunks = PngChunks { kinds: [], compressed: std.bytes.Bytes.new() }
+    let at: u64 = 8u64
+    while at < png.len() {
+        let length = big_endian(png, at).to_u64()
+        let kind = std.text.from_utf8_lossy(png[at + 4u64..at + 8u64])
+        assert png_crc32(png[at + 4u64..at + 8u64 + length]) == big_endian(png, at + 8u64 + length)
+        if kind == "IDAT" {
+            chunks.compressed.push_bytes(png[at + 8u64..at + 8u64 + length])
+        }
+        chunks.kinds.push(kind)
+        at += 12u64 + length
+    }
+    assert chunks.kinds[0u64] == "IHDR" && chunks.kinds[chunks.kinds.len() - 1u64] == "IEND"
+    chunks
+}
+
+fn distance(estimate: i64, sample: u8) -> i64 {
+    std.num.max(estimate, sample.to_i64()) - std.num.min(estimate, sample.to_i64())
+}
+
+fn paeth_predictor(left: u8, above: u8, corner: u8) -> u8 {
+    let estimate = left.to_i64() + above.to_i64() - corner.to_i64()
+    let from_left = distance(estimate, left)
+    let from_above = distance(estimate, above)
+    let from_corner = distance(estimate, corner)
+    if from_left <= from_above && from_left <= from_corner {
+        left
+    } else if from_above <= from_corner {
+        above
+    } else {
+        corner
+    }
+}
+
+fn decode_png(png: [u8]) -> Picture needs { std.test.Asserts } {
+    let chunks = checked_png_chunks(png)
+    let width = big_endian(png, 16u64)
+    let height = big_endian(png, 20u64)
+    let color_type = png[25u64]
+    assert png[24u64] == 8u8 && (color_type == 6u8 || color_type == 2u8) && png[28u64] == 0u8
+    let channels: u64 = if color_type == 6u8 { 4u64 } else { 3u64 }
+    let inflated = try std.compress.deflate.inflate_zlib(chunks.compressed.view_of(), std.compress.deflate.Options.default())
+    assert inflated.is_ok()
+    let .Ok(filtered) = move inflated else {
+        return Picture { width, height, pixels: [] }
+    }
+    let row = width.to_u64() * channels
+    assert filtered.len() == (row + 1u64) * height.to_u64()
+    let samples: Vec<u8> = Vec.with_capacity(row * height.to_u64())
+    let pixels: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4u64)
     for line in 0u64..height.to_u64() {
-        assert filtered.view_of()[line * (row + 1u64)] == 0u8
-        for byte in filtered.view_of()[line * (row + 1u64) + 1u64..(line + 1u64) * (row + 1u64)] {
-            pixels.push(byte)
+        let start = line * (row + 1u64)
+        let filter = filtered[start]
+        assert filter <= 4u8
+        for column in 0u64..row {
+            let left = if column >= channels { samples[line * row + column - channels] } else { 0u8 }
+            let above = if line > 0u64 { samples[(line - 1u64) * row + column] } else { 0u8 }
+            let corner = if line > 0u64 && column >= channels { samples[(line - 1u64) * row + column - channels] } else { 0u8 }
+            let predicted = match filter {
+                0u8 => 0u8
+                1u8 => left
+                2u8 => above
+                3u8 => ((left.to_u32() + above.to_u32()) / 2u32).to_u8()
+                _ => paeth_predictor(left, above, corner)
+            }
+            samples.push(((filtered[start + 1u64 + column].to_u32() + predicted.to_u32()) & 0xffu32).to_u8())
+        }
+        for column in 0u64..width.to_u64() {
+            for channel in 0u64..channels {
+                pixels.push(samples[line * row + column * channels + channel])
+            }
+            if channels == 3u64 {
+                pixels.push(255u8)
+            }
         }
     }
     Picture { width, height, pixels }
@@ -97,7 +173,7 @@ test "a screenshot never replaces a file that is not a PNG" {
         defer folder.close_quiet()
         let notes = folder.join("notes.txt")?
         std.sys.Fs.write_atomic(notes, std.bytes.of_str("keep me"))?
-        let png = encode_rgba_png(1u32, 1u32, [1u8, 2u8, 3u8, 255u8])
+        let png = stored_png(1u32, 1u32, [1u8, 2u8, 3u8, 255u8])
         assert (try write_png(notes, png)).is_err()
         assert std.sys.Fs.read_text(notes)? == "keep me"
         assert (try write_png(folder.path(), png)).is_err()
@@ -114,7 +190,7 @@ test "a screenshot refuses a pipe or a device without opening it" {
         let folder = std.r#test.TempDir.with_prefix("bobs-pipe-")?
         defer folder.close_quiet()
         let has_pipes = std.os.target() != .Windows
-        let png = encode_rgba_png(1u32, 1u32, [1u8, 2u8, 3u8, 255u8])
+        let png = stored_png(1u32, 1u32, [1u8, 2u8, 3u8, 255u8])
         let specials: Vec<str> = []
         if has_pipes {
             let pipe = folder.join("pipe.png")?
@@ -141,7 +217,7 @@ test "a screenshot never replaces a link, not even one to a PNG" {
         let folder = std.r#test.TempDir.with_prefix("bobs-link-")?
         defer folder.close_quiet()
         if std.os.target() != .Windows {
-            let png = encode_rgba_png(1u32, 1u32, [1u8, 2u8, 3u8, 255u8])
+            let png = stored_png(1u32, 1u32, [1u8, 2u8, 3u8, 255u8])
             let real = folder.join("real.png")?
             write_png(real, png)?
             for target in [real.clone(), folder.join("absent.png")?] {
@@ -177,7 +253,7 @@ test "a screenshot names every shown source that cannot be opened" {
             for item in items {
                 let _ = shell.doc.apply(.SetItemVisible { item, visible: false })?
             }
-            let shown = decode_stored_png(render_scene_shot(mut shell, .Program, os, false, 0u32, 0u32)?.png)
+            let shown = decode_png(render_scene_shot(mut shell, .Program, os, false, 0u32, 0u32)?.png)
             assert close_to(shown.at(32u32, 18u32), [200u8, 67u8, 90u8, 255u8])
         }
     }
@@ -199,7 +275,7 @@ test "a screenshot of a hidden scene shows a page that stops when hidden" {
         let folder = std.r#test.TempDir.with_prefix("bobs-hidden-shot-")?
         defer folder.close_quiet()
         let still = folder.join("still.png")?
-        write_png(still, encode_rgba_png(1u32, 1u32, [255u8, 0u8, 0u8, 255u8]))?
+        write_png(still, stored_png(1u32, 1u32, [255u8, 0u8, 0u8, 255u8]))?
         let os = host_os()
         let shell = bobs.shell.ShellState.with_document(bobs.doc.Document.new(64u32, 36u32, bobs.base.Rational { num: 60u32, den: 1u32 }))
         let _ = shell.doc.apply(.AddScene { name: "Hidden" })?
@@ -209,7 +285,7 @@ test "a screenshot of a hidden scene shows a page that stops when hidden" {
             provide { bobs.port.Web.Painted(still) } {
                 for view in [bobs.compose.ProjectorView.Scene { scene: hidden }, bobs.compose.ProjectorView.Source { source: page }] {
                     let taken = render_scene_shot(mut shell, view, os, false, 0u32, 0u32)?
-                    let shown = decode_stored_png(taken.png)
+                    let shown = decode_png(taken.png)
                     assert close_to(shown.at(0u32, 0u32), [255u8, 0u8, 0u8, 255u8]) && taken.silent_sources.is_empty()
                 }
 
@@ -235,20 +311,20 @@ test "a screenshot of a hidden scene shows a page that stops when hidden" {
                 stage.release_all()
                 assert pictures.len() == 2u64 && still_open == [0u64, 0u64]
                 for picture in pictures {
-                    assert close_to(decode_stored_png(picture).at(0u32, 0u32), [255u8, 0u8, 0u8, 255u8])
+                    assert close_to(decode_png(picture).at(0u32, 0u32), [255u8, 0u8, 0u8, 255u8])
                 }
             }
         }
     }
 }
 
-test "the predicted PNG size is the encoded size" {
+test "the PNG size limit is the exact size of an uncompressed picture" {
     for size in [ShotSize { width: 1u32, height: 1u32 }, ShotSize { width: 7u32, height: 3u32 }, ShotSize { width: 4369u32, height: 15u32 }, ShotSize { width: 16_383u32, height: 1u32 }, ShotSize { width: 16_384u32, height: 1u32 }, ShotSize { width: 320u32, height: 180u32 }] {
         let pixels: Vec<u8> = []
         for _ in 0u64..size.width.to_u64() * size.height.to_u64() * 4u64 {
             pixels.push(0u8)
         }
-        assert encode_rgba_png(size.width, size.height, pixels).len() == rgba_png_bytes(size.width, size.height)
+        assert stored_png(size.width, size.height, pixels).len() == rgba_png_bytes(size.width, size.height)
     }
 }
 
@@ -259,7 +335,7 @@ test "the live GPU renders scenes and sources into decodable screenshots" {
         let folder = std.r#test.TempDir.with_prefix("bobs-gpu-")?
         defer folder.close_quiet()
         let still = folder.join("still.png")?
-        write_png(still, encode_rgba_png(2u32, 2u32, [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 0u8]))?
+        write_png(still, stored_png(2u32, 2u32, [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 0u8]))?
         let os = host_os()
         let shell = bobs.shell.ShellState.with_document(bobs.doc.Document.new(320u32, 180u32, bobs.base.Rational { num: 60u32, den: 1u32 }))
         let scene = shell.doc.program_scene
@@ -270,14 +346,15 @@ test "the live GPU renders scenes and sources into decodable screenshots" {
         let image = bobs.base.SourceId { raw: shell.doc.last_created }
         provide { bobs.host.Live } {
             let program = render_scene_shot(mut shell, .Program, os, false, 0u32, 0u32)?
-            let whole = decode_stored_png(program.png)
+            let whole = decode_png(program.png)
             assert whole.width == 320u32 && whole.height == 180u32
+            assert program.png.len() * 8u64 < rgba_png_bytes(320u32, 180u32)
             assert close_to(whole.at(160u32, 90u32), [100u8, 34u8, 45u8, 255u8])
             let source = render_scene_shot(mut shell, .Source { source: glass }, os, false, 64u32, 0u32)?
-            let see_through = decode_stored_png(source.png)
+            let see_through = decode_png(source.png)
             assert see_through.width == 64u32 && see_through.height == 36u32
             assert close_to(see_through.at(32u32, 18u32), [200u8, 67u8, 90u8, 128u8])
-            let picture = decode_stored_png(render_scene_shot(mut shell, .Source { source: image }, os, false, 0u32, 0u32)?.png)
+            let picture = decode_png(render_scene_shot(mut shell, .Source { source: image }, os, false, 0u32, 0u32)?.png)
             assert picture.width == 2u32 && picture.height == 2u32
             assert close_to(picture.at(0u32, 0u32), [255u8, 0u8, 0u8, 255u8])
             assert picture.at(1u32, 1u32)[3u64] < 3u8
