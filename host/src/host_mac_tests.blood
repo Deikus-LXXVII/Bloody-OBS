@@ -754,14 +754,98 @@ test "mac loads the servo bridge and streams frames audio and canonical web even
     }
 }
 
-fn assert_application_capture(applications: [bobs.hostabi.BhDevice], count: u64) needs { Sys } {
+fn open_owned_window(directory: str, bundle: str) -> std.sys.PipeChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let contents = "$directory/owner.app/Contents"
+    let program = "$contents/MacOS/owner"
+    std.sys.Fs.make_dir_all("$contents/MacOS")?
+    make_file("$contents/Info.plist", "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>$bundle</string><key>CFBundleExecutable</key><string>owner</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>")
+    run_clean("clang", ["-fobjc-arc", "-Wall", "-Wextra", "-Werror", "host/native/macos/window_owner.m", "-o", program.clone(), "-framework", "AppKit"])
+    let command = std.sys.command(program)
+    std.sys.arg(mut command, bundle)
+    std.sys.spawn_stdin(command)?
+}
+
+fn holds_text(field: [u8], expected: str) -> bool {
+    let bytes = std.bytes.of_str(expected)
+    bytes.len() < field.len() && field[0u64..bytes.len()] == bytes[0u64..bytes.len()] && field[bytes.len()] == 0u8
+}
+
+fn wait_for_owned_window(name: str) -> bobs.hostabi.BhDevice needs { Sys, MacHost } {
+    let deadline = Sys.now_ns() + 5u64 * NS_PER_SECOND
+    let windows = device_buffer(1_024u64)
+    loop {
+        let listed = std.num.min(MacHost.enumerate(bobs.hostabi.SRC_WINDOW, mut windows), windows.len())
+        for index in 0u64..listed {
+            if holds_text(windows[index].name, name) {
+                return windows[index]
+            }
+        }
+        assert Sys.now_ns() < deadline
+    }
+}
+
+fn holds_device(devices: [bobs.hostabi.BhDevice], id: u64) -> bool {
+    for device in devices {
+        if device.id == id {
+            return true
+        }
+    }
+    false
+}
+
+fn application_of(applications: [bobs.hostabi.BhDevice], bundle: str) -> u64 {
+    for application in applications {
+        if holds_text(application.uid, bundle) {
+            return application.id
+        }
+    }
+    0u64
+}
+
+fn listed_applications(kind: u32) -> Vec<bobs.hostabi.BhDevice> needs { MacHost } {
+    let applications = device_buffer(1_024u64)
+    let listed = MacHost.enumerate(kind, mut applications)
+    assert listed <= applications.len()
+    applications.slice(0u64, listed)
+}
+
+fn assert_application_capture(applications: [bobs.hostabi.BhDevice], owned: u64) needs { Sys } {
     let config: Vec<u8> = []
-    assert count > 0u64
-    assert applications[0u64].kind == bobs.hostabi.SRC_APP
-    let source = Sys.source_open(source_desc(bobs.hostabi.SRC_APP, applications[0u64].id), config)
+    for application in applications {
+        assert application.kind == bobs.hostabi.SRC_APP
+    }
+    assert owned != 0u64
+    let source = Sys.source_open(source_desc(bobs.hostabi.SRC_APP, owned), config)
     assert source != 0u64
     Sys.source_close(source)
-    let _ = dbg("application capture listed=$count opened pid=${applications[0u64].id}")
+    let _ = dbg("application capture listed=${applications.len()} opened pid=$owned")
+}
+
+fn assert_owned_captures(directory: str) needs { Sys, MacHost, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let bundle = "com.bobs.window-owner-${std.os.current_pid()}"
+    let owner = open_owned_window(directory, bundle)?
+    let window = wait_for_owned_window("owner - $bundle")
+    let applications = listed_applications(bobs.hostabi.SRC_APP)
+    let owned = application_of(applications, bundle)
+    assert_application_capture(applications, owned)
+    let all_applications = listed_applications(bobs.hostabi.ENUM_APP_ALL)
+    let still_listed = listed_applications(bobs.hostabi.SRC_APP)
+    assert holds_device(all_applications, owned)
+    for application in applications {
+        if holds_device(still_listed, application.id) {
+            assert holds_device(all_applications, application.id)
+        }
+    }
+    let _ = dbg("all_applications listed=${all_applications.len()} normal_listed=${applications.len()}")
+    let wrong_owner = std.bytes.of_str("window:${window.id}:com.example.wrong-owner")
+    assert Sys.source_open(source_desc(bobs.hostabi.SRC_WINDOW, window.id), wrong_owner) == 0u64
+    let right_owner = "window:${window.id}:$bundle"
+    assert holds_text(window.uid, right_owner)
+    let opened_window = Sys.source_open(source_desc(bobs.hostabi.SRC_WINDOW, window.id), std.bytes.of_str(right_owner))
+    assert opened_window != 0u64
+    Sys.source_close(opened_window)
+    owner.close_stdin()
+    let _ = owner.close_exit()?
 }
 
 fn assert_system_audio_capture() needs { Sys } {
@@ -787,7 +871,7 @@ fn assert_system_audio_capture() needs { Sys } {
 }
 
 test "mac screencapturekit display, application and system audio capture or fail cleanly" {
-    provide { Sys, MacHost } {
+    provide { Sys, MacHost, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
             let displays: Vec<bobs.hostabi.BhDevice> = []
             assert MacHost.enumerate(bobs.hostabi.SRC_DISPLAY, mut displays) >= 1u64
@@ -813,37 +897,10 @@ test "mac screencapturekit display, application and system audio capture or fail
                 let heads = packet_heads(4u64)
                 let bytes = zero_bytes(2_000_000u64)
                 assert Sys.packets_read(4u32, mut heads, mut bytes) == 1u64
-                let applications = device_buffer(64u64)
-                let listed = MacHost.enumerate(bobs.hostabi.SRC_APP, mut applications)
-                assert_application_capture(applications, listed)
-                let all_applications = device_buffer(1_024u64)
-                let all_listed = std.num.min(MacHost.enumerate(bobs.hostabi.ENUM_APP_ALL, mut all_applications), all_applications.len())
-                assert all_listed >= listed
-                for index in 0u64..std.num.min(listed, applications.len()) {
-                    let found = for all_index in 0u64..all_listed {
-                        if all_applications[all_index].id == applications[index].id {
-                            break true
-                        }
-                    } else {
-                        false
-                    }
-                    assert found
-                }
-                let _ = dbg("all_applications listed=$all_listed normal_listed=$listed")
-                let windows = device_buffer(64u64)
-                let windows_listed = MacHost.enumerate(bobs.hostabi.SRC_WINDOW, mut windows)
-                if windows_listed >= 1u64 {
-                    let wrong_owner = std.bytes.of_str("window:${windows[0u64].id}:com.example.wrong-owner")
-                    assert Sys.source_open(source_desc(bobs.hostabi.SRC_WINDOW, windows[0u64].id), wrong_owner) == 0u64
-                    let uid_end: u64 = 0u64
-                    while uid_end < windows[0u64].uid.len() && windows[0u64].uid[uid_end] != 0u8 {
-                        uid_end += 1u64
-                    }
-                    let right_owner = windows[0u64].uid[0u64..uid_end]
-                    let opened_window = Sys.source_open(source_desc(bobs.hostabi.SRC_WINDOW, windows[0u64].id), right_owner)
-                    assert opened_window != 0u64
-                    Sys.source_close(opened_window)
-                }
+                let workspace = mac_workspace()?
+                let captured: Option<()> = try assert_owned_captures(workspace.path())
+                assert captured.is_some()
+                discard_workspace(workspace)?
                 assert_system_audio_capture()
                 assert Sys.source_active(source, 0u32) == 1u32
                 assert Sys.source_active(source, 1u32) == 1u32
