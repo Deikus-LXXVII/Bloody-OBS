@@ -2709,25 +2709,58 @@ test "mac hotkeys register system wide with their own handles" {
     }
 }
 
-fn harness_arguments(output: str) -> Vec<str> {
-    let arguments: Vec<str> = ["-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-I", "host/include", "-I", "host/native/common", "host/native/common/rings.c", "-o", output.clone()]
-    for unit in ["native_harness", "host_mac", "gfx_metal", "capture_sck", "audio_coreaudio", "enc_vt", "web_wk", "preview_mac", "source_support_mac", "media_mac", "text_mac", "vcam_mac"] {
-        arguments.push("host/native/macos/$unit.m")
+fn harness_object(directory: str, unit: str) -> str {
+    let parts = unit.split("/")
+    "$directory/${parts[parts.len() - 1u64]}.o"
+}
+
+fn compile_harness_units(units: [str], directory: str) -> bool needs { std.sys.Process } {
+    for unit in units {
+        let arguments: Vec<str> = ["-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-I", "host/include", "-I", "host/native/common", "-c", unit.clone(), "-o", harness_object(directory, unit)]
+        let output = run_tool("clang", arguments)
+        if exit_code(output) != 0u32 {
+            let _ = dbg("clang failed: ${output.stderr}")
+            return false
+        }
+    }
+    true
+}
+
+fn build_harness(harness: str, directory: str, output: str) needs { std.sys.Process, std.tasks.Tasks, std.r#test.Asserts } {
+    let groups: Vec<Vec<str>> = [[], [], [], []]
+    let units: Vec<str> = ["host/native/common/rings.c"]
+    for unit in "host_mac gfx_metal audio_coreaudio enc_vt web_wk preview_mac source_support_mac media_mac text_mac vcam_mac $harness".split(" ") {
+        units.push("host/native/macos/$unit.m")
+    }
+    for index in 0u64..units.len() {
+        groups[index % 4u64].push(units[index].clone())
+    }
+    let compiled = scope {
+        let first = fork { compile_harness_units(groups[0u64], directory) }
+        let second = fork { compile_harness_units(groups[1u64], directory) }
+        let third = fork { compile_harness_units(groups[2u64], directory) }
+        let fourth = fork { compile_harness_units(groups[3u64], directory) }
+        [first.join_ok(), second.join_ok(), third.join_ok(), fourth.join_ok()]
+    }
+    assert compiled == [true, true, true, true]
+    let arguments: Vec<str> = ["-fobjc-arc", "-o", output.clone()]
+    for unit in units {
+        arguments.push(harness_object(directory, unit))
     }
     for framework in ["Foundation", "AppKit", "Metal", "QuartzCore", "IOSurface", "CoreVideo", "CoreMedia", "CoreGraphics", "ScreenCaptureKit", "AVFoundation", "CoreAudio", "AudioToolbox", "VideoToolbox", "WebKit", "CoreText", "ImageIO", "Carbon"] {
         push_all(mut arguments, ["-framework", framework.clone()])
     }
-    arguments
+    run_clean("clang", arguments)
 }
 
 test "mac native harness delivers hotkey events, declines unknown hotkeys, checks render buffers and presents each preview drawable once" {
-    provide { Sys, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { Sys, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
             Sys.shutdown()
             let workspace = mac_workspace()?
             let harness = "${workspace.path()}/native_harness"
-            run_clean("clang", harness_arguments(harness))
-            for check in ["hotkey-events", "hotkey-handler", "render-callback", "preview-drawables", "stats-sorts", "shared-conversion", "stalled-drawable", "preview-order", "text-timer", "png-alpha"] {
+            build_harness("native_harness", workspace.path(), harness)
+            for check in ["hotkey-events", "hotkey-handler", "render-callback", "preview-drawables", "stats-sorts", "shared-conversion", "stalled-drawable", "preview-order", "text-timer", "png-alpha", "capture-switch", "capture-switch-failure", "capture-switch-stuck"] {
                 let arguments: Vec<str> = [check.clone()]
                 run_clean(harness, arguments)
             }
@@ -3755,6 +3788,193 @@ test "mac snapshots compress a full hd frame to a small png that decodes to the 
             Sys.source_close(source)
             Sys.clock_close(clock)
             Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+const COUNTING_PAGE: str = "data:text/html,<html><body style='margin:0;background:rgb(0,64,0)'><script>let n=0;function f(){n++;requestAnimationFrame(f)}f()</script></body></html>"
+const BLUE_COUNTING_PAGE: str = "data:text/html,<html><body style='margin:0;background:rgb(0,0,200)'><script>let n=0;function f(){n++;requestAnimationFrame(f)}f()</script></body></html>"
+const REPORT_ACTIVITY: str = "window.webkit.messageHandlers.bloody.postMessage('x'.repeat(2+2*n+(document.visibilityState==='hidden'?1:0)))"
+const QUEUED_FRAME_TICKS: u64 = 12u64
+
+@derive(Copy)
+struct PageActivity {
+    hidden: bool
+    animation_frames: u64
+}
+
+fn page_activity(clock: u64, page: u64) -> PageActivity needs { Sys } {
+    web_command_with(page, bobs.hostabi.WEB_CMD_EVAL_JS, REPORT_ACTIVITY)
+    let message = event_buffer(1u64)[0u64]
+    assert wait_for_web_event(clock, bobs.hostabi.WEB_STATE_MESSAGE, mut message)
+    PageActivity { hidden: message.a % 2u64 == 1u64, animation_frames: message.a / 2u64 - 1u64 }
+}
+
+fn assert_page_becomes(clock: u64, page: u64, hidden: bool) needs { Sys } {
+    let deadline = Sys.now_ns() + LONG_WAIT_NS
+    while page_activity(clock, page).hidden != hidden {
+        assert Sys.now_ns() < deadline
+    }
+}
+
+fn assert_page_rests(clock: u64, page: u64) needs { Sys } {
+    assert_page_becomes(clock, page, true)
+    pause(clock, QUEUED_FRAME_TICKS)
+    let before = page_activity(clock, page)
+    pause(clock, 60u64)
+    let after = page_activity(clock, page)
+    assert before.hidden && after.hidden && after.animation_frames == before.animation_frames
+}
+
+fn assert_page_animates(clock: u64, page: u64) needs { Sys } {
+    assert_page_becomes(clock, page, false)
+    let before = page_activity(clock, page).animation_frames
+    pause(clock, 30u64)
+    assert page_activity(clock, page).animation_frames > before
+}
+
+test "mac hidden web source runs no animation frames and returns with a current picture and no blank frame" {
+    provide { Sys } {
+        if start_mac_host() {
+            let clock = Sys.clock_open(60u32, 1u32)
+            let page = open_page(COUNTING_PAGE, 320u32, 180u32)
+            let canvas = canvas_target(320u32, 180u32)
+            assert wait_for_color(clock, page, canvas, 0u8, 64u8, 0u8)
+            assert_page_animates(clock, page)
+            for round in 0u32..4u32 {
+                let newly_red = round % 2u32 == 0u32
+                assert Sys.source_active(page, 0u32) == 1u32
+                assert_page_rests(clock, page)
+                web_command_with(page, bobs.hostabi.WEB_CMD_EVAL_JS, if newly_red { "document.body.style.background='rgb(200,0,0)'" } else { "document.body.style.background='rgb(0,64,0)'" })
+                assert_page_rests(clock, page)
+                let seen = latest_seq(clock, page)
+                assert Sys.source_active(page, 1u32) == 1u32
+                let deadline = Sys.now_ns() + LONG_WAIT_NS
+                loop (current: bool = false) {
+                    if current {
+                        break
+                    }
+                    assert Sys.now_ns() < deadline
+                    let frame = empty_frame()
+                    assert wait_for_frame(clock, page, seen, mut frame)
+                    seen = frame.seq
+                    let texel = rendered_texel(canvas, frame.texture, 160u32, 120u32)
+                    let red = color_close(texel, 200u8, 0u8, 0u8)
+                    assert red || color_close(texel, 0u8, 64u8, 0u8)
+                    continue(red == newly_red)
+                }
+                assert_page_animates(clock, page)
+            }
+            Sys.source_close(page)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac web source that opens or reloads while hidden prepares its picture and then rests" {
+    provide { Sys } {
+        if start_mac_host() {
+            let clock = Sys.clock_open(60u32, 1u32)
+            let page = open_page(COUNTING_PAGE, 320u32, 180u32)
+            assert Sys.source_active(page, 0u32) == 1u32
+            let canvas = canvas_target(320u32, 180u32)
+            assert wait_for_color(clock, page, canvas, 0u8, 64u8, 0u8)
+            assert_page_rests(clock, page)
+            web_command_with(page, bobs.hostabi.WEB_CMD_SET_CSS, "body{background:rgb(0,0,200) !important}")
+            web_command_with(page, bobs.hostabi.WEB_CMD_RELOAD, "")
+            assert wait_for_color(clock, page, canvas, 0u8, 0u8, 200u8)
+            assert_page_rests(clock, page)
+            Sys.source_close(page)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac web source keeps the last state after rapid scene switches" {
+    provide { Sys } {
+        if start_mac_host() {
+            let clock = Sys.clock_open(60u32, 1u32)
+            for last in 0u32..2u32 {
+                let page = open_page(COUNTING_PAGE, 320u32, 180u32)
+                for toggle in 0u32..21u32 {
+                    assert Sys.source_active(page, (toggle + last) % 2u32) == 1u32
+                    pause(clock, 3u64)
+                }
+                if last == 0u32 {
+                    assert_page_rests(clock, page)
+                } else {
+                    assert_page_animates(clock, page)
+                    let settled = latest_seq(clock, page)
+                    let frame = empty_frame()
+                    web_command_with(page, bobs.hostabi.WEB_CMD_EVAL_JS, "document.body.style.background='rgb(200,0,0)'")
+                    assert wait_for_frame(clock, page, settled, mut frame)
+                }
+                Sys.source_close(page)
+            }
+            Sys.clock_close(clock)
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac web source that navigates while hidden shows the new page and rests" {
+    provide { Sys } {
+        if start_mac_host() {
+            let clock = Sys.clock_open(60u32, 1u32)
+            let page = open_page(COUNTING_PAGE, 320u32, 180u32)
+            let canvas = canvas_target(320u32, 180u32)
+            assert wait_for_color(clock, page, canvas, 0u8, 64u8, 0u8)
+            assert Sys.source_active(page, 0u32) == 1u32
+            assert_page_rests(clock, page)
+            web_command_with(page, bobs.hostabi.WEB_CMD_NAVIGATE, BLUE_COUNTING_PAGE)
+            assert wait_for_color(clock, page, canvas, 0u8, 0u8, 200u8)
+            assert_page_rests(clock, page)
+            Sys.source_close(page)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac obsstudio visibility callbacks run while the page is visible" {
+    provide { Sys } {
+        if start_mac_host() {
+            let page = "data:text/html,<html><script>const send=n=>window.webkit.messageHandlers.bloody.postMessage('x'.repeat(n));window.obsstudio.onVisibilityChange=shown=>send((shown?20:30)+(document.visibilityState==='visible'?1:2));requestAnimationFrame(()=>send(10))</script></html>"
+            let source = open_page(page, 320u32, 180u32)
+            let clock = Sys.clock_open(60u32, 1u32)
+            let started: Vec<u64> = [10u64]
+            assert wait_for_messages(clock, started)
+            for _ in 0u32..3u32 {
+                assert Sys.source_active(source, 0u32) == 1u32
+                let hidden: Vec<u64> = [31u64]
+                assert wait_for_messages(clock, hidden)
+                pause(clock, 30u64)
+                assert Sys.source_active(source, 1u32) == 1u32
+                let shown: Vec<u64> = [21u64]
+                assert wait_for_messages(clock, shown)
+                pause(clock, 30u64)
+            }
+            Sys.source_close(source)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac hidden web work ends after a process death, a blocked page and a load that never finishes" {
+    provide { Sys, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            Sys.shutdown()
+            let workspace = mac_workspace()?
+            let harness = "${workspace.path()}/web_harness"
+            build_harness("web_harness fxplug_mac hotkey_mac capture_sck", workspace.path(), harness)
+            for check in ["death-during-wake", "hidden-work-limit"] {
+                let arguments: Vec<str> = [check.clone()]
+                run_clean(harness, arguments)
+            }
             discard_workspace(workspace)?
         }
     }
