@@ -723,3 +723,86 @@ test "a track without priming carries no edit list" {
     let primed = single_frame_mp4(2_112u32)?
     assert primed.len() == file.len() + 36u64 + 54u64
 }
+
+priv fn hybrid_with_two_frames() -> HybridMp4Muxer fails { MuxError } {
+    let muxer = HybridMp4Muxer.new(test_video(), test_audio())
+    let unused = std.bytes.Bytes.new()
+    for index in 0u64..2u64 {
+        let unit = access_unit(index, 30u64)
+        let _ = muxer.push_video(unit.view_of(), frame_time(index), frame_time(index), mut unused)?
+    }
+    muxer
+}
+
+priv fn holds_audio_frame(data: [u8], tag: u64) -> bool {
+    let frame = tagged_frame(tag)
+    find_bytes(data, frame.view_of(), 0u64) < data.len()
+}
+
+priv fn finished_audio_is(data: [u8], tags: Vec<u64>) -> bool {
+    let audio = indexed_samples(data, 1u64)
+    if audio.len() != tags.len() {
+        return false
+    }
+    for index in 0u64..tags.len() {
+        let expected = tagged_frame(tags[index])
+        if !same_bytes(audio[index].view_of(), expected.view_of()) {
+            return false
+        }
+    }
+    true
+}
+
+test "a video only hybrid fragment keeps queued future audio for the next fragment" {
+    let muxer = hybrid_with_two_frames()?
+    let out = std.bytes.Bytes.new()
+    for tag in [1u64, 2u64] {
+        let frame = tagged_frame(tag)
+        muxer.push_audio(frame.view_of(), frame_time(1u64) + (tag - 1u64).to_i64() * AUDIO_FRAME_NS)?
+    }
+    muxer.flush_fragment(mut out)?
+    let first_length = out.len()
+    let first = out.view_of()
+    let moof = descend(first, 0u64, first_length, ["moof"])
+    let moof_end = moof + read_u32(first, moof)
+    let video = expected_sample(0u64)
+    assert child_box(first, moof + 8u64, moof_end, "traf", 1u64) == moof_end
+    assert read_u32(first, moof_end) == video.len() + 8u64
+    assert same_bytes(first[moof_end + 8u64..first_length], video.view_of())
+    assert !holds_audio_frame(first, 1u64) && !holds_audio_frame(first, 2u64)
+
+    let unit = access_unit(2u64, 30u64)
+    let _ = muxer.push_video(unit.view_of(), frame_time(3u64), frame_time(3u64), mut out)?
+    muxer.flush_fragment(mut out)?
+    let second = out.view_of()[first_length..out.len()]
+    let second_moof_end = read_u32(second, 0u64)
+    let audio_fragment = child_box(second, 8u64, second_moof_end, "traf", 1u64)
+    assert audio_fragment < second_moof_end
+    let run = descend(second, audio_fragment + 8u64, second_moof_end, ["trun"])
+    assert read_u32(second, run + 12u64) == 2u64
+    let audio_at = read_u32(second, run + 16u64)
+    let one = tagged_frame(1u64)
+    let two = tagged_frame(2u64)
+    assert same_bytes(second[audio_at..audio_at + one.len()], one.view_of())
+    assert same_bytes(second[audio_at + one.len()..second.len()], two.view_of())
+
+    apply_patches(mut out, muxer.finalize(mut out)?)
+    assert finished_audio_is(out.view_of(), [1u64, 2u64])
+    assert indexed_samples(out.view_of(), 0u64).len() == 3u64
+}
+
+test "a video only fragment drops audio before the origin and keeps the audio after its cut" {
+    let muxer = hybrid_with_two_frames()?
+    let out = std.bytes.Bytes.new()
+    let early = tagged_frame(9u64)
+    append_audio_sample(mut muxer.fragments, early.view_of(), -AUDIO_FRAME_NS, 1_024u32)
+    let late = tagged_frame(1u64)
+    muxer.push_audio(late.view_of(), frame_time(1u64))?
+    muxer.flush_fragment(mut out)?
+    assert !holds_audio_frame(out.view_of(), 9u64) && !holds_audio_frame(out.view_of(), 1u64)
+    assert muxer.fragments.audio_samples.len() == 1u64 && muxer.fragments.audio_samples[0u64].offset == 0u64
+    assert same_bytes(muxer.fragments.audio_data.view_of(), late.view_of())
+    apply_patches(mut out, muxer.finalize(mut out)?)
+    assert finished_audio_is(out.view_of(), [1u64])
+    assert !holds_audio_frame(out.view_of(), 9u64)
+}
