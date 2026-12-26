@@ -1,0 +1,122 @@
+namespace bobs.app;
+
+const SERVE_WINDOW_NS: u64 = 8_000_000u64
+const SERVE_BUDGET_NS: u64 = 1_000_000u64
+const SERVE_REST_NS: u64 = 6_000_000u64
+const TURN_OVERHEAD_NS: u64 = 50_000u64
+
+@derive(Copy)
+priv struct SocketWatch {
+    socket: bobs.net.WatchedFd
+    window: u64
+    handle: u64
+}
+
+@derive(Copy)
+enum WatchCall {
+    Attach { window: u64, fd: i32 }
+    Rearm { handle: u64 }
+    Detach { handle: u64 }
+}
+
+@derive(Copy)
+struct SocketPoll {
+    did_work: bool
+    has_unserved_requests: bool
+}
+
+@derive(Copy)
+struct SocketTurn {
+    wait_ms: u64
+    wake_now: bool
+    follow: bool
+}
+
+struct SocketWatches {
+    attached: Vec<SocketWatch> = []
+    window_ns: u64 = 0u64
+    served_ns: u64 = 0u64
+    rest_until_ns: u64 = 0u64
+}
+
+priv fn SocketWatches.holds(watches: SocketWatches, socket: bobs.net.WatchedFd) -> bool {
+    for watch in watches.attached {
+        if watch.socket == socket {
+            return true
+        }
+    }
+    false
+}
+
+fn SocketWatches.follow(mut watches: SocketWatches, window: u64, sockets: Vec<bobs.net.WatchedFd>) -> bool needs { ui.WindowHost } {
+    watches.follow_through(window, sockets, call_window_host)
+}
+
+priv fn call_window_host(call: WatchCall) -> u64 needs { ui.WindowHost } {
+    match call {
+        .Attach { window, fd } => ui.WindowHost.watch_fd(window, fd, ui.app.FD_WAKE_EVENT_KIND)
+        .Rearm { handle } => ui.WindowHost.rearm_fd(handle)
+        .Detach { handle } => ui.WindowHost.unwatch_fd(handle)
+    }
+}
+
+fn SocketWatches.follow_through(mut watches: SocketWatches, window: u64, sockets: Vec<bobs.net.WatchedFd>, host: (WatchCall) -> u64) -> bool {
+    let kept: Vec<SocketWatch> = []
+    for watch in watches.attached {
+        if watch.window == window && sockets.contains(watch.socket) && host(.Rearm { handle: watch.handle }) == 1u64 {
+            kept.push(watch)
+        } else {
+            let _ = host(.Detach { handle: watch.handle })
+        }
+    }
+    watches.attached = move kept
+    let complete = true
+    for socket in sockets {
+        if watches.holds(socket) {
+            continue
+        }
+        let handle = host(.Attach { window, fd: socket.fd })
+        if handle == 0u64 {
+            complete = false
+        } else {
+            watches.attached.push(SocketWatch { socket, window, handle })
+        }
+    }
+    complete
+}
+
+fn SocketWatches.charge(mut watches: SocketWatches, began_ns: u64, ended_ns: u64) {
+    if std.u64.saturating_sub(began_ns, watches.window_ns) >= SERVE_WINDOW_NS {
+        watches.window_ns = began_ns
+        watches.served_ns = 0u64
+    }
+    watches.served_ns += std.u64.saturating_sub(ended_ns, began_ns) + TURN_OVERHEAD_NS
+    if watches.served_ns >= SERVE_BUDGET_NS {
+        watches.rest_until_ns = ended_ns + SERVE_REST_NS
+        watches.window_ns = watches.rest_until_ns
+        watches.served_ns = 0u64
+    }
+}
+
+fn SocketWatches.rest_ms(watches: SocketWatches, now_ns: u64) -> u64 {
+    (std.u64.saturating_sub(watches.rest_until_ns, now_ns) + NANOS_PER_MILLI - 1u64) / NANOS_PER_MILLI
+}
+
+fn SocketWatches.finish_turn(mut watches: SocketWatches, os: bobs.base.Os, poll: SocketPoll, began_ns: u64, ended_ns: u64) -> SocketTurn {
+    if os != bobs.base.Os.MacOs {
+        let wait_ms = if poll.has_unserved_requests { 0u64 } else { ui.app.DEFAULT_IDLE_WAIT_MS }
+        return SocketTurn { wait_ms, wake_now: poll.has_unserved_requests, follow: false }
+    }
+    if poll.did_work {
+        watches.charge(began_ns, ended_ns)
+    }
+    let rest_ms = watches.rest_ms(ended_ns)
+    if rest_ms > 0u64 {
+        return SocketTurn { wait_ms: rest_ms, wake_now: false, follow: false }
+    }
+    SocketTurn { wait_ms: ui.app.DEFAULT_IDLE_WAIT_MS, wake_now: poll.has_unserved_requests, follow: true }
+}
+
+fn SocketWatches.close(mut watches: SocketWatches) needs { ui.WindowHost } {
+    let _ = watches.follow(0u64, [])
+}

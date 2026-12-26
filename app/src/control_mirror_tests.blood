@@ -1,0 +1,626 @@
+namespace bobs.app;
+
+priv fn reference_filters(doc: bobs.doc.Document, source: bobs.base.SourceId) -> Vec<bobs.ctl.Filter> {
+    let filters: Vec<bobs.ctl.Filter> = []
+    for filter in doc.filters {
+        if filter.source == source {
+            filters.push(bobs.ctl.Filter { name: filter_name(filter), kind: obs_filter_kind(filter.effect), enabled: filter.enabled, settings: filter_settings(filter) })
+        }
+    }
+    filters
+}
+
+priv fn reference_control_state(doc: bobs.doc.Document) -> bobs.ctl.State {
+    let scenes: Vec<bobs.ctl.Scene> = []
+    for scene in doc.scenes {
+        let items: Vec<bobs.ctl.SceneItem> = []
+        let layouts: Vec<bobs.ctl.ItemLayout> = []
+        for item in doc.items {
+            if item.scene == scene.id {
+                items.push(bobs.ctl.SceneItem { id: item.id, input: item.source, enabled: item.visible, locked: item.locked, blend: item.blend })
+                let transform = listed_transform(item.transform)
+                transform.source_width = item.source_w.to_f64()
+                transform.source_height = item.source_h.to_f64()
+                layouts.push(bobs.ctl.ItemLayout { item: item.id, transform })
+            }
+        }
+        let transition_override: Option<str> = if scene.transition_override is .Some(spec) { .Some(transition_name(spec.kind)) } else { .None }
+        let transition_override_ms: Option<u64> = if scene.transition_override is .Some(spec) { .Some(spec.dur_ns / NANOS_PER_MILLISECOND) } else { .None }
+        scenes.push(bobs.ctl.Scene { id: scene.id, uuid: "scene-${scene.id.raw}", name: scene.name.clone(), items, layouts, transition_override, transition_override_ms })
+    }
+    let inputs: Vec<bobs.ctl.Input> = []
+    for source in doc.sources {
+        let has_audio = false
+        let muted = false
+        let volume_mul = 1.0f64
+        let balance = 0.5f64
+        let sync_offset_ms = 0i64
+        let monitor = bobs.ctl.MonitorType.Disabled
+        let tracks = ALL_TRACKS
+        if doc.strip_index(source.id) is .Some(index) {
+            let strip = doc.audio_strips[index]
+            has_audio = true
+            muted = strip.muted
+            volume_mul = bobs.ctl.multiplier_from_decibels(strip.gain_db.to_f64())
+            balance = strip.balance.to_f64() / 2.0 + 0.5
+            sync_offset_ms = strip.sync_ns / NANOS_PER_MILLISECOND.to_i64()
+            monitor = listed_monitor(strip.monitor)
+            tracks = strip.tracks.to_u32()
+        }
+        inputs.push(bobs.ctl.Input { id: source.id, uuid: "input-${source.id.raw}", name: source.name.clone(), kind: source_kind_name(source.kind), has_audio, muted, volume_mul, settings: source_settings(source.kind), balance, sync_offset_ms, monitor, tracks, filters: reference_filters(doc, source.id) })
+    }
+    bobs.ctl.State {
+        platform: control_platform()
+        stats: bobs.ctl.Stats { cpu_percent: 0.0, memory_megabytes: 0.0, free_disk_megabytes: 0.0, active_fps: 0.0, average_render_ms: 0.0, render_skipped_frames: 0u64, render_total_frames: 0u64, output_skipped_frames: 0u64, output_total_frames: 0u64 }
+        scenes
+        inputs
+        program: doc.program_scene
+        preview: doc.preview_scene ?? doc.program_scene
+        studio_mode: doc.preview_scene.is_some()
+        record: bobs.ctl.Output.idle()
+        record_path: ""
+        stream: bobs.ctl.Output.idle()
+        virtual_cam_available: false
+        virtual_cam_active: false
+        replay_buffer_available: true
+        replay_buffer_active: false
+        profiles: bobs.ctl.Catalog { current: "Default", names: ["Default"] }
+        collections: bobs.ctl.Catalog { current: "Default", names: ["Default"] }
+    }
+}
+
+priv fn reference_source_enabled(doc: bobs.doc.Document, source: bobs.base.SourceId) -> bool {
+    let placed = false
+    for item in doc.items {
+        if item.source == source {
+            if item.visible {
+                return true
+            }
+            placed = true
+        }
+    }
+    !placed
+}
+
+priv fn reference_engine_state(state: bobs.shell.ShellState, flags: OutputFlags) -> bobs.script.EngineState {
+    let scenes: Vec<bobs.script.SceneState> = []
+    let current = ""
+    for scene in state.doc.scenes {
+        let items: Vec<bobs.script.SceneItemState> = []
+        for item in state.doc.items {
+            if item.scene == scene.id {
+                if state.doc.source_index(item.source) is .Some(index) {
+                    items.push(bobs.script.SceneItemState { source: state.doc.sources[index].name.clone(), visible: item.visible })
+                }
+            }
+        }
+        if scene.id == state.doc.program_scene {
+            current = scene.name.clone()
+        }
+        scenes.push(bobs.script.SceneState { name: scene.name.clone(), items })
+    }
+    let sources: Vec<bobs.script.SourceState> = []
+    for source in state.doc.sources {
+        let muted = false
+        let volume = 1.0f64
+        if state.doc.strip_index(source.id) is .Some(index) {
+            muted = state.doc.audio_strips[index].muted
+            volume = bobs.ctl.multiplier_from_decibels(state.doc.audio_strips[index].gain_db.to_f64())
+        }
+        sources.push(bobs.script.SourceState { name: source.name.clone(), enabled: reference_source_enabled(state.doc, source.id), muted, volume })
+    }
+    bobs.script.EngineState { scenes, sources, current_scene: current, recording: flags.recording, streaming: flags.streaming, replay_buffer: flags.replaying }
+}
+
+priv fn reference_changed_actions(before: bobs.ctl.State, after: bobs.ctl.State) -> Vec<bobs.ctl.Action> {
+    let actions: Vec<bobs.ctl.Action> = []
+    if before.program != after.program {
+        actions.push(bobs.ctl.Action.SetProgramScene { scene: after.program })
+    }
+    if before.studio_mode != after.studio_mode {
+        actions.push(bobs.ctl.Action.SetStudioMode { enabled: after.studio_mode })
+    }
+    flag_action(before.record.active, after.record.active, .StartRecord, .StopRecord, mut actions)
+    flag_action(before.stream.active, after.stream.active, .StartStream, .StopStream, mut actions)
+    flag_action(before.replay_buffer_active, after.replay_buffer_active, .Output(bobs.ctl.OutputAction.StartReplayBuffer), .Output(bobs.ctl.OutputAction.StopReplayBuffer), mut actions)
+    flag_action(before.virtual_cam_active, after.virtual_cam_active, .Output(bobs.ctl.OutputAction.StartVirtualCam), .Output(bobs.ctl.OutputAction.StopVirtualCam), mut actions)
+    if after.record.active {
+        flag_action(before.record.paused, after.record.paused, .Output(bobs.ctl.OutputAction.PauseRecord), .Output(bobs.ctl.OutputAction.ResumeRecord), mut actions)
+    }
+    for input in after.inputs {
+        for previous in before.inputs {
+            if previous.id != input.id {
+                continue
+            }
+            if previous.muted != input.muted {
+                actions.push(bobs.ctl.Action.SetInputMute { input: input.id, muted: input.muted })
+            }
+            if std.f64.abs(previous.volume_mul - input.volume_mul) > 0.000_1 {
+                actions.push(bobs.ctl.Action.SetInputVolume { input: input.id, mul: input.volume_mul })
+            }
+        }
+    }
+    for scene in after.scenes {
+        for previous in before.scenes {
+            if previous.id != scene.id {
+                continue
+            }
+            for item in scene.items {
+                for old in previous.items {
+                    if old.id == item.id && old.enabled != item.enabled {
+                        actions.push(bobs.ctl.Action.SetSceneItemEnabled { scene: scene.id, item: item.id, enabled: item.enabled })
+                    }
+                }
+            }
+        }
+    }
+    actions
+}
+
+@overflow(wrap)
+priv fn draw(mut seed: u64, bound: u64) -> u64 {
+    seed = seed * 6_364_136_223_846_793_005u64 + 1_442_695_040_888_963_407u64
+    (seed >> 33u64) % bound
+}
+
+priv fn drawn_transform(mut seed: u64) -> bobs.doc.Transform {
+    let transform = bobs.doc.Transform.identity()
+    transform.pos_x = draw(mut seed, 1_920u64).to_f64().to_f32()
+    transform.pos_y = draw(mut seed, 1_080u64).to_f64().to_f32()
+    transform.scale_x = (draw(mut seed, 4u64) + 1u64).to_f64().to_f32() / 2.0f32
+    transform.rot_deg = draw(mut seed, 360u64).to_f64().to_f32()
+    transform.crop_l = draw(mut seed, 50u64).to_f64().to_f32()
+    transform
+}
+
+priv fn drawn_kind(mut seed: u64, step: u64) -> bobs.doc.SourceKind {
+    match draw(mut seed, 5u64) {
+        0u64 => bobs.doc.SourceKind.AudioInput { device: "dev-$step" }
+        1u64 => bobs.doc.SourceKind.Image { path: "/media/overlays/background-image-$step.png" }
+        2u64 => bobs.doc.SourceKind.Text { text: "line $step", font: "Inter", size_pt: 32.0f32, rgba: 0xebe5daffu32 }
+        3u64 => bobs.doc.SourceKind.Group
+        _ => bobs.doc.SourceKind.Color { rgba: 0xc8435affu32 }
+    }
+}
+
+priv fn drawn_name(mut seed: u64, label: str) -> str {
+    "$label ${draw(mut seed, 40u64)}"
+}
+
+priv fn drawn_edit(doc: bobs.doc.Document, mut seed: u64, step: u64) -> Option<bobs.doc.Cmd> {
+    let choice = draw(mut seed, 34u64)
+    let scene = doc.scenes[draw(mut seed, doc.scenes.len())].id
+    if choice == 0u64 {
+        return .Some(.AddScene { name: drawn_name(mut seed, "Scene") })
+    } else if choice == 1u64 {
+        return .Some(.RenameScene { scene, name: drawn_name(mut seed, "Scene") })
+    } else if choice == 2u64 {
+        return .Some(.RemoveScene { scene })
+    } else if choice == 3u64 {
+        return .Some(.MoveScene { scene, position: draw(mut seed, doc.scenes.len()) })
+    } else if choice == 4u64 {
+        return .Some(.SetProgram { scene, kind: .Cut, dur_ns: 0u64 })
+    } else if choice == 5u64 {
+        let preview: Option<bobs.base.SceneId> = if draw(mut seed, 3u64) == 0u64 { .None } else { .Some(scene) }
+        return .Some(.SetPreview { scene: preview })
+    } else if choice == 6u64 {
+        let spec: Option<bobs.doc.TransitionSpec> = if draw(mut seed, 2u64) == 0u64 { .None } else { .Some(bobs.doc.TransitionSpec { kind: .Fade, dur_ns: draw(mut seed, 900u64) * 1_000_000u64 }) }
+        return .Some(.SetSceneTransitionOverride { scene, spec })
+    } else if choice == 7u64 {
+        return .Some(.DuplicateScene { scene, name: drawn_name(mut seed, "Copy") })
+    } else if choice <= 11u64 || doc.sources.is_empty() {
+        return .Some(.AddSource { name: drawn_name(mut seed, "Source"), kind: drawn_kind(mut seed, step) })
+    }
+    let source = doc.sources[draw(mut seed, doc.sources.len())].id
+    if choice == 12u64 {
+        return .Some(.RenameSource { source, name: drawn_name(mut seed, "Source") })
+    } else if choice == 13u64 {
+        return .Some(.RemoveSource { source })
+    } else if choice == 14u64 {
+        return .Some(.SetStrip { source, gain_db: -(draw(mut seed, 30u64).to_f64().to_f32()), muted: draw(mut seed, 2u64) == 0u64, tracks: draw(mut seed, 64u64).to_u8(), sync_ns: draw(mut seed, 500u64).to_i64() * 1_000_000i64 })
+    } else if choice == 15u64 {
+        return .Some(.SetAudioBalance { source, balance: (draw(mut seed, 21u64).to_f64().to_f32() - 10.0f32) / 10.0f32 })
+    } else if choice == 16u64 {
+        let monitor: bobs.doc.MonitorMode = if draw(mut seed, 2u64) == 0u64 { .Off } else { .MonitorOnly }
+        return .Some(.SetAudioMonitor { source, monitor })
+    } else if choice == 17u64 {
+        return .Some(.AddFilter { source, effect: if draw(mut seed, 2u64) == 0u64 { "gain" } else { "color_correction" } })
+    } else if choice <= 21u64 || doc.items.is_empty() {
+        return .Some(.AddItem { scene, source })
+    }
+    if choice == 22u64 && !doc.filters.is_empty() {
+        let filter = doc.filters[draw(mut seed, doc.filters.len())].id
+        let shape = draw(mut seed, 3u64)
+        if shape == 0u64 {
+            return .Some(.RemoveFilter { filter })
+        } else if shape == 1u64 {
+            return .Some(.SetFilterEnabled { filter, enabled: draw(mut seed, 2u64) == 0u64 })
+        }
+        return .Some(.SetFilterParam { filter, name: "obs.name", value: drawn_name(mut seed, "Filter") })
+    }
+    let item = doc.items[draw(mut seed, doc.items.len())].id
+    if choice == 23u64 {
+        return .Some(.RemoveItem { item })
+    } else if choice == 24u64 {
+        return .Some(.MoveItem { item, position: draw(mut seed, 4u64) })
+    } else if choice == 25u64 {
+        return .Some(.SetItemVisible { item, visible: draw(mut seed, 2u64) == 0u64 })
+    } else if choice == 26u64 {
+        return .Some(.SetItemLocked { item, locked: draw(mut seed, 4u64) == 0u64 })
+    } else if choice == 27u64 {
+        let blend: bobs.base.BlendMode = if draw(mut seed, 2u64) == 0u64 { .Normal } else { .Additive }
+        return .Some(.SetItemBlend { item, blend, opacity: 1.0f32 })
+    } else if choice <= 29u64 {
+        return .Some(.SetItemTransform { item, transform: drawn_transform(mut seed), source_w: 1920.0f32, source_h: 1080.0f32 })
+    } else if choice == 30u64 {
+        return .Some(.DuplicateItem { item, duplicate_source: draw(mut seed, 2u64) == 0u64 })
+    } else if choice == 31u64 {
+        let group: Option<bobs.base.ItemId> = if draw(mut seed, 3u64) == 0u64 { .None } else { .Some(doc.items[draw(mut seed, doc.items.len())].id) }
+        return .Some(.SetItemGroup { item, group })
+    } else if choice == 32u64 {
+        return .Some(.Undo)
+    }
+    .Some(.Redo)
+}
+
+priv fn edit_at_random(mut doc: bobs.doc.Document, mut seed: u64, step: u64) -> bool {
+    let .Some(edit) = drawn_edit(doc, mut seed, step) else {
+        return false
+    }
+    (try doc.apply(move edit)) is .Ok(_)
+}
+
+priv fn put(mut session: bobs.ctl.Session, mut state: bobs.ctl.State, request_type: str, data: str, mut seen: Vec<str>) {
+    let reply = session.receive(mut state, "{\"op\":6,\"d\":{\"requestType\":\"$request_type\",\"requestId\":\"o\",\"requestData\":$data}}")
+    for message in reply.messages {
+        seen.push(message.clone())
+    }
+}
+
+priv fn observe(mut state: bobs.ctl.State) -> str {
+    let greeting = bobs.ctl.Session.open(control_platform(), .None)
+    let session = greeting.session
+    let _ = session.receive(mut state, "{\"op\":1,\"d\":{\"rpcVersion\":1}}")
+    let seen: Vec<str> = []
+    for request_type in ["GetSceneList", "GetInputList", "GetCurrentProgramScene", "GetCurrentPreviewScene", "GetStudioModeEnabled", "GetCurrentSceneTransition", "GetSceneTransitionList"] {
+        put(mut session, mut state, request_type, "{}", mut seen)
+    }
+    for index in 0u64..state.scenes.len() {
+        let data = "{\"sceneUuid\":\"${state.scenes[index].uuid}\"}"
+        for request_type in ["GetSceneItemList", "GetSceneSceneTransitionOverride"] {
+            put(mut session, mut state, request_type, data, mut seen)
+        }
+    }
+    for index in 0u64..state.inputs.len() {
+        let data = "{\"inputUuid\":\"${state.inputs[index].uuid}\"}"
+        for request_type in ["GetInputSettings", "GetInputVolume", "GetInputMute", "GetInputAudioBalance", "GetInputAudioSyncOffset", "GetInputAudioMonitorType", "GetInputAudioTracks"] {
+            put(mut session, mut state, request_type, data, mut seen)
+        }
+        put(mut session, mut state, "GetSourceFilterList", "{\"sourceUuid\":\"${state.inputs[index].uuid}\"}", mut seen)
+    }
+    std.text.join(seen, "\n")
+}
+
+priv fn described_engine(engine: bobs.script.EngineState) -> str {
+    let seen: Vec<str> = ["current ${engine.current_scene} ${json_flag(engine.recording)} ${json_flag(engine.streaming)} ${json_flag(engine.replay_buffer)}"]
+    for scene in engine.scenes {
+        seen.push("scene ${scene.name}")
+        for item in scene.items {
+            seen.push("item ${item.source} ${json_flag(item.visible)}")
+        }
+    }
+    for source in engine.sources {
+        seen.push("source ${source.name} ${json_flag(source.enabled)} ${json_flag(source.muted)} ${source.volume}")
+    }
+    std.text.join(seen, "\n")
+}
+
+priv fn described_actions(actions: Vec<bobs.ctl.Action>) -> str {
+    let seen: Vec<str> = []
+    for action in actions {
+        seen.push(match action {
+            .SetProgramScene { scene } => "program ${scene.raw}"
+            .SetStudioMode { enabled } => "studio ${json_flag(enabled)}"
+            .SetInputMute { input, muted } => "mute ${input.raw} ${json_flag(muted)}"
+            .SetInputVolume { input, mul } => "volume ${input.raw} $mul"
+            .SetSceneItemEnabled { scene, item, enabled } => "enabled ${scene.raw} ${item.raw} ${json_flag(enabled)}"
+            _ => "other"
+        })
+    }
+    std.text.join(seen, "\n")
+}
+
+priv fn scene_data(doc: bobs.doc.Document, mut seed: u64) -> str {
+    "\"sceneUuid\":\"scene-${doc.scenes[draw(mut seed, doc.scenes.len())].id.raw}\""
+}
+
+priv fn item_data(doc: bobs.doc.Document, mut seed: u64) -> str {
+    if doc.items.is_empty() {
+        return "\"sceneName\":\"Scene\",\"sceneItemId\":9999"
+    }
+    let at = draw(mut seed, doc.items.len())
+    "\"sceneUuid\":\"scene-${doc.items[at].scene.raw}\",\"sceneItemId\":${doc.items[at].id.raw}"
+}
+
+priv fn input_data(doc: bobs.doc.Document, mut seed: u64) -> str {
+    if doc.sources.is_empty() {
+        return "\"inputName\":\"Nobody\""
+    }
+    "\"inputUuid\":\"input-${doc.sources[draw(mut seed, doc.sources.len())].id.raw}\""
+}
+
+priv fn filter_data(doc: bobs.doc.Document, mut seed: u64) -> str {
+    if doc.filters.is_empty() {
+        return "\"sourceName\":\"Nobody\",\"filterName\":\"None\""
+    }
+    let at = draw(mut seed, doc.filters.len())
+    "\"sourceUuid\":\"input-${doc.filters[at].source.raw}\",\"filterName\":${std.json.encode(filter_name(doc.filters[at]))}"
+}
+
+priv fn drawn_request(doc: bobs.doc.Document, mut seed: u64, step: u64) -> str {
+    let choice = draw(mut seed, 44u64)
+    let flag = json_flag(draw(mut seed, 2u64) == 0u64)
+    let amount = draw(mut seed, 900u64)
+    let (request_type, data) = match choice {
+        0u64 | 1u64 | 2u64 | 3u64 => ("SetSceneItemTransform", "${item_data(doc, mut seed)},\"sceneItemTransform\":{\"positionX\":$amount,\"rotation\":${amount % 360u64},\"cropLeft\":${amount % 40u64}}")
+        4u64 => ("GetSceneItemTransform", item_data(doc, mut seed))
+        5u64 => ("SetSceneItemEnabled", "${item_data(doc, mut seed)},\"sceneItemEnabled\":$flag")
+        6u64 => ("SetSceneItemLocked", "${item_data(doc, mut seed)},\"sceneItemLocked\":$flag")
+        7u64 => ("SetSceneItemBlendMode", "${item_data(doc, mut seed)},\"sceneItemBlendMode\":\"OBS_BLEND_ADDITIVE\"")
+        8u64 => ("SetSceneItemIndex", "${item_data(doc, mut seed)},\"sceneItemIndex\":${amount % 3u64}")
+        9u64 => ("GetSceneItemList", scene_data(doc, mut seed))
+        10u64 => ("SetInputMute", "${input_data(doc, mut seed)},\"inputMuted\":$flag")
+        11u64 => ("ToggleInputMute", input_data(doc, mut seed))
+        12u64 => ("SetInputVolume", "${input_data(doc, mut seed)},\"inputVolumeDb\":-${amount % 40u64}")
+        13u64 => ("GetInputVolume", input_data(doc, mut seed))
+        14u64 => ("SetInputAudioBalance", "${input_data(doc, mut seed)},\"inputAudioBalance\":0.${amount % 9u64}")
+        15u64 => ("SetInputAudioSyncOffset", "${input_data(doc, mut seed)},\"inputAudioSyncOffset\":$amount")
+        16u64 => ("SetInputAudioMonitorType", "${input_data(doc, mut seed)},\"monitorType\":\"OBS_MONITORING_TYPE_MONITOR_ONLY\"")
+        17u64 => ("SetInputAudioTracks", "${input_data(doc, mut seed)},\"inputAudioTracks\":{\"1\":$flag,\"3\":true}")
+        18u64 => ("SetInputSettings", "${input_data(doc, mut seed)},\"inputSettings\":{\"text\":\"said $step\",\"color\":$amount,\"file\":\"/media/clip-$step.png\"}")
+        19u64 => ("GetInputSettings", input_data(doc, mut seed))
+        20u64 => ("SetSourceFilterEnabled", "${filter_data(doc, mut seed)},\"filterEnabled\":$flag")
+        21u64 => ("SetSourceFilterSettings", "${filter_data(doc, mut seed)},\"filterSettings\":{\"db\":-${amount % 20u64},\"opacity\":0.5}")
+        22u64 => ("CreateSourceFilter", "\"sourceUuid\":\"input-${if doc.sources.is_empty() { 0u32 } else { doc.sources[draw(mut seed, doc.sources.len())].id.raw }}\",\"filterName\":\"Added $step\",\"filterKind\":\"gain_filter\"")
+        23u64 => ("RemoveSourceFilter", filter_data(doc, mut seed))
+        24u64 => ("SetSourceFilterName", "${filter_data(doc, mut seed)},\"newFilterName\":\"Renamed $step\"")
+        25u64 => ("SetSourceFilterIndex", "${filter_data(doc, mut seed)},\"filterIndex\":${amount % 3u64}")
+        26u64 => ("SetInputName", "${input_data(doc, mut seed)},\"newInputName\":\"Named $step\"")
+        27u64 | 28u64 => ("CreateInput", "${scene_data(doc, mut seed)},\"inputName\":\"Made $step\",\"inputKind\":\"color_source_v3\",\"inputSettings\":{}")
+        29u64 => ("RemoveInput", input_data(doc, mut seed))
+        30u64 => ("CreateSceneItem", "${scene_data(doc, mut seed)},${input_data(doc, mut seed).replace("inputUuid", "sourceUuid")}")
+        31u64 => ("RemoveSceneItem", item_data(doc, mut seed))
+        32u64 => ("CreateScene", "\"sceneName\":\"Added $step\"")
+        33u64 => ("RemoveScene", scene_data(doc, mut seed))
+        34u64 => ("SetSceneName", "${scene_data(doc, mut seed)},\"newSceneName\":\"Renamed $step\"")
+        35u64 => ("SetStudioModeEnabled", "\"studioModeEnabled\":$flag")
+        36u64 => ("SetCurrentPreviewScene", scene_data(doc, mut seed))
+        37u64 => ("SetCurrentProgramScene", scene_data(doc, mut seed))
+        38u64 => ("TriggerStudioModeTransition", "")
+        39u64 => ("SetTBarPosition", "\"position\":0.${amount % 9u64},\"release\":false")
+        40u64 => (if draw(mut seed, 2u64) == 0u64 { "StartRecord" } else { "StopRecord" }, "")
+        41u64 => ("GetSourceScreenshot", "\"sourceUuid\":\"input-${if doc.sources.is_empty() { 0u32 } else { doc.sources[0u64].id.raw }}\",\"imageFormat\":\"png\",\"imageWidth\":8,\"imageHeight\":8")
+        _ => ("GetSourceFilterList", "${input_data(doc, mut seed).replace("inputUuid", "sourceUuid").replace("inputName", "sourceName")}")
+    }
+    "{\"requestType\":\"$request_type\",\"requestData\":{$data}}"
+}
+
+priv fn answer_batch_on(mut session: bobs.ctl.Session, mut mirror: bobs.ctl.State, mut desktop: Desktop, mut store: SettingsStore, rules: HostRules, text: str, patching: bool) -> Vec<str> needs { std.sys.Fs } {
+    let mirror_follows_batch = false
+    let reply = session.receive_with(mut mirror, text, { mut shown, action =>
+        if !patching {
+            mirror_follows_batch = false
+        }
+        try perform_action(
+            mut shown,
+            mut desktop,
+            mut store,
+            rules,
+            action,
+            mut mirror_follows_batch,
+            { mut _, _ => Result<OutputDone, OutputError>.Ok(OutputDone { path: "/takes/last.mp4" }) },
+            { mut _, _ => Result<Vec<u8>, ShotError>.Ok(stored_png(1u32, 1u32, [1u8, 2u8, 3u8, 255u8])) }
+        )
+    })
+    let seen = reply.messages.clone()
+    for action in reply.actions {
+        if bobs.ctl.Event.before(mirror, action) is .Some(event) {
+            seen.push("${event.kind} ${event.intent} ${event.data}")
+        }
+    }
+    for action in reply.actions {
+        for event in bobs.ctl.Event.all_after(mirror, action) {
+            seen.push("${event.kind} ${event.intent} ${event.data}")
+        }
+    }
+    seen
+}
+
+priv fn seeded_shell(seed: u64, edits: u64) -> bobs.shell.ShellState {
+    let shell = bobs.shell.ShellState.new()
+    let state = seed
+    for step in 0u64..edits {
+        let _ = edit_at_random(mut shell.doc, mut state, step)
+    }
+    shell
+}
+
+priv fn crowded_doc(source_count: u64) -> bobs.doc.Document fails { bobs.doc.Rejected } {
+    let doc = bobs.doc.Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+    for index in 0u64..source_count {
+        let kind: bobs.doc.SourceKind = if index % 4u64 == 0u64 { bobs.doc.SourceKind.AudioInput { device: "microphone-on-the-desk-$index" } } else { bobs.doc.SourceKind.Image { path: "/media/overlays/background-image-$index.png" } }
+        let _ = doc.apply_continuing(bobs.doc.Cmd.AddSource { name: "A source with a long name $index", kind })?
+        let source = bobs.base.SourceId { raw: doc.last_created }
+        let _ = doc.apply_continuing(bobs.doc.Cmd.AddItem { scene: doc.program_scene, source })?
+        let _ = doc.apply_continuing(bobs.doc.Cmd.AddFilter { source, effect: "gain" })?
+    }
+    doc
+}
+
+priv fn dragged(mut desktop: Desktop, step: u64) fails { bobs.doc.Rejected } {
+    let item = desktop.shell.doc.items[0u64].id
+    let transform = desktop.shell.doc.items[0u64].transform
+    transform.pos_x = step.to_f64().to_f32()
+    let _ = desktop.shell.doc.apply_continuing(bobs.doc.Cmd.SetItemTransform { item, transform, source_w: 1920.0f32, source_h: 1080.0f32 })?
+    desktop.edits += 1u64
+}
+
+priv fn reply_holding(mut control: ControlRuntime, mut desktop: Desktop, mut store: SettingsStore, socket: std.os.Fd, mut client: SocketClient, marker: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.test.Asserts } {
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < SOCKET_WAIT_NS {
+        poll_desktop(mut control, mut desktop, mut store)
+        let _ = try std.sys.Net.recv_upto(socket, mut client.inbound, 1_048_576u64)
+        while take_frame(mut client) is .Some(text) {
+            if text.contains(marker) {
+                return text
+            }
+        }
+    }
+    assert marker == "a frame that arrived"
+    ""
+}
+
+priv fn identified_client(mut control: ControlRuntime, mut desktop: Desktop, mut store: SettingsStore, mut client: SocketClient) -> std.os.Fd needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(control.ws_port() ?? 0u16), Option<std.os.Timespec>.Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+    let configured: Option<()> = try std.sys.Net.set_nonblocking(socket, true)
+    let upgraded: Option<()> = try std.sys.Net.send(socket, std.bytes.of_str("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: obswebsocket.json\r\n\r\n"))
+    let opened = answer_from(mut control, mut desktop, mut store, socket, mut client, "101")
+    send_text(socket, "{\"op\":1,\"d\":{\"rpcVersion\":1}}")
+    let _ = reply_holding(mut control, mut desktop, mut store, socket, mut client, "\"op\":2")
+    assert configured.is_some() && upgraded.is_some() && opened
+    move socket
+}
+
+test "the linear control mirror matches the nested scan over random document edits" {
+    provide { std.sys.Host } {
+        let applied = 0u64
+        for start in [11u64, 29u64, 47u64, 83u64] {
+            let shell = bobs.shell.ShellState.new()
+            let seed = start
+            let previous = control_state(shell.doc)
+            for step in 0u64..260u64 {
+                if edit_at_random(mut shell.doc, mut seed, step) {
+                    applied += 1u64
+                }
+                let next = control_state(shell.doc)
+                assert described_actions(changed_actions(previous, next)) == described_actions(reference_changed_actions(previous, next))
+                previous = move next
+                assert described_engine(script_engine_state(shell, OutputFlags { streaming: true })) == described_engine(reference_engine_state(shell, OutputFlags { streaming: true }))
+                if step % 4u64 == 0u64 {
+                    let listed = control_state(shell.doc)
+                    let scanned = reference_control_state(shell.doc)
+                    assert observe(mut listed) == observe(mut scanned)
+                }
+            }
+        }
+        assert applied > 600u64
+    }
+}
+
+test "a request batch that patches the mirror answers like one that rebuilds it" {
+    provide { std.sys.Host } {
+        let succeeded = 0u64
+        let refused = 0u64
+        for start in [5u64, 17u64, 23u64, 71u64, 97u64, 113u64] {
+            let patched = HostBench.open("", seeded_shell(start, 120u64))
+            let rebuilt = HostBench.open("", seeded_shell(start, 120u64))
+            let seed = start
+            for round in 0u64..24u64 {
+                let requests: Vec<str> = []
+                for index in 0u64..16u64 {
+                    requests.push(drawn_request(patched.desktop.shell.doc, mut seed, round * 16u64 + index))
+                }
+                let text = "{\"op\":8,\"d\":{\"requestId\":\"b$round\",\"requests\":[${std.text.join(requests, ",")}]}}"
+                let fast = answer_batch_on(mut patched.session, mut patched.mirror, mut patched.desktop, mut patched.store, patched.rules, text, true)
+                let slow = answer_batch_on(mut rebuilt.session, mut rebuilt.mirror, mut rebuilt.desktop, mut rebuilt.store, rebuilt.rules, text, false)
+                assert std.text.join(fast, "\n") == std.text.join(slow, "\n")
+                assert observe(mut patched.mirror) == observe(mut rebuilt.mirror)
+                succeeded += std.text.join(fast, "\n").split("\"result\":true").len() - 1u64
+                refused += std.text.join(fast, "\n").split("\"result\":false").len() - 1u64
+                if round % 6u64 == 5u64 {
+                    let same_seed = seed
+                    let _ = edit_at_random(mut patched.desktop.shell.doc, mut seed, round)
+                    let _ = edit_at_random(mut rebuilt.desktop.shell.doc, mut same_seed, round)
+                }
+            }
+        }
+        assert succeeded > 1_000u64 && refused > 100u64
+    }
+}
+
+test "a client that connects in the middle of a drag sees the current document" {
+    provide { std.sys.Host } {
+        let desktop = Desktop.new(bobs.shell.ShellState.with_document(crowded_doc(3u64)?))
+        let store = SettingsStore.open("", false)
+        let control = ControlRuntime.new(desktop.shell.doc, bobs.studio.SafeModePolicy.normal())
+        defer control.close()
+        assert (try control.listen(0u16, .None)).is_ok()
+        for step in 1u64..21u64 {
+            dragged(mut desktop, step)?
+            poll_desktop(mut control, mut desktop, mut store)
+        }
+        assert control.mirror_builds == 0u64
+        let item = desktop.shell.doc.items[0u64].id.raw
+        let asked = "{\"op\":6,\"d\":{\"requestType\":\"GetSceneItemTransform\",\"requestId\":\"at\",\"requestData\":{\"sceneName\":\"Scene\",\"sceneItemId\":$item}}}"
+        let first = SocketClient { inbound: std.bytes.Bytes.new(), requests: [] }
+        let early = identified_client(mut control, mut desktop, mut store, mut first)?
+        defer std.sys.Net.close_quiet(move early)
+        send_text(early, asked)
+        assert reply_holding(mut control, mut desktop, mut store, early, mut first, "\"requestId\":\"at\"").contains("\"positionX\":20.0,")
+        for step in 21u64..31u64 {
+            dragged(mut desktop, step)?
+            poll_desktop(mut control, mut desktop, mut store)
+        }
+        let second = SocketClient { inbound: std.bytes.Bytes.new(), requests: [] }
+        let late = identified_client(mut control, mut desktop, mut store, mut second)?
+        defer std.sys.Net.close_quiet(move late)
+        send_text(late, asked)
+        assert reply_holding(mut control, mut desktop, mut store, late, mut second, "\"requestId\":\"at\"").contains("\"positionX\":30.0,")
+        let _ = desktop.shell.doc.apply(.SetItemVisible { item: bobs.base.ItemId { raw: item }, visible: false })?
+        desktop.edits += 1u64
+        assert reply_holding(mut control, mut desktop, mut store, early, mut first, "SceneItemEnableStateChanged").contains("\"sceneItemEnabled\":false")
+        assert reply_holding(mut control, mut desktop, mut store, late, mut second, "SceneItemEnableStateChanged").contains("\"sceneItemEnabled\":false")
+    }
+}
+
+test "control mirror work follows the listeners and what changed" {
+    provide { std.sys.Host } {
+        let desktop = Desktop.new(bobs.shell.ShellState.with_document(crowded_doc(400u64)?))
+        let store = SettingsStore.open("", false)
+        let control = ControlRuntime.new(desktop.shell.doc, bobs.studio.SafeModePolicy.normal())
+        defer control.close()
+        assert (try control.listen(0u16, .None)).is_ok()
+        for step in 1u64..11u64 {
+            dragged(mut desktop, step)?
+            poll_desktop(mut control, mut desktop, mut store)
+        }
+        assert control.mirror_builds == 0u64
+        let client = SocketClient { inbound: std.bytes.Bytes.new(), requests: [] }
+        let socket = identified_client(mut control, mut desktop, mut store, mut client)?
+        defer std.sys.Net.close_quiet(move socket)
+        assert control.mirror_builds == 1u64
+        let requests: Vec<str> = []
+        for index in 0u64..64u64 {
+            requests.push("{\"requestType\":\"SetSceneItemTransform\",\"requestData\":{\"sceneName\":\"Scene\",\"sceneItemId\":${desktop.shell.doc.items[index].id.raw},\"sceneItemTransform\":{\"positionX\":${index + 1u64}}}}")
+        }
+        send_text(socket, "{\"op\":8,\"d\":{\"requestId\":\"moves\",\"requests\":[${std.text.join(requests, ",")}]}}")
+        let before_batch = std.perf.heap_allocs()
+        let answered = reply_holding(mut control, mut desktop, mut store, socket, mut client, "\"requestId\":\"moves\"")
+        let batch_allocs = std.perf.heap_allocs() - before_batch
+        assert answered.split("\"result\":true").len() == 65u64
+        let before_history = std.perf.heap_allocs()
+        for index in 0u64..64u64 {
+            let item = desktop.shell.doc.items[index].id
+            let transform = desktop.shell.doc.items[index].transform
+            transform.pos_y = 1.0f32
+            let _ = desktop.shell.doc.apply(.SetItemTransform { item, transform, source_w: 1920.0f32, source_h: 1080.0f32 })?
+        }
+        let history_allocs = std.perf.heap_allocs() - before_history
+        let before_rebuild = std.perf.heap_allocs()
+        let rebuilt = control_state(desktop.shell.doc)
+        let rebuild_allocs = std.perf.heap_allocs() - before_rebuild
+        let _ = dbg("batch=$batch_allocs history=$history_allocs rebuild=$rebuild_allocs")
+        assert batch_allocs - history_allocs < 16u64 * rebuild_allocs
+        assert rebuilt.inputs.len() == 400u64
+    }
+}

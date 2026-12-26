@@ -1,6 +1,7 @@
 namespace bobs.app;
 
 priv const CAPTURE_WAIT_NS: u64 = 1_000_000_000u64
+priv const CAPTURE_START_WAIT_NS: u64 = 5_000_000_000u64
 priv const NO_SIZE: u64 = 0u64
 priv const FIRST_SIZE_WAIT_MS: u64 = 250u64
 priv const RESIZE_WAIT_MS: u64 = 2_000u64
@@ -11,13 +12,14 @@ pub struct CaptureDesk {
     target: Atomic<u64>
     watched_source: Atomic<u64>
     watched_size: Atomic<u64>
+    watched_since_ns: Atomic<u64>
     measured_handles: Vec<Atomic<u64>>
     measured_sizes: Vec<Atomic<u64>>
     measured_count: Atomic<u64>
 }
 
 pub fn CaptureDesk.open() -> Shared<CaptureDesk> {
-    Shared.new(CaptureDesk { target: Atomic.new(0u64), watched_source: Atomic.new(0u64), watched_size: Atomic.new(NO_SIZE), measured_handles: std.Vec.zeroed_atomic_u64(MAX_MEASURED_SOURCES), measured_sizes: std.Vec.zeroed_atomic_u64(MAX_MEASURED_SOURCES), measured_count: Atomic.new(0u64) })
+    Shared.new(CaptureDesk { target: Atomic.new(0u64), watched_source: Atomic.new(0u64), watched_size: Atomic.new(NO_SIZE), watched_since_ns: Atomic.new(0u64), measured_handles: std.Vec.zeroed_atomic_u64(MAX_MEASURED_SOURCES), measured_sizes: std.Vec.zeroed_atomic_u64(MAX_MEASURED_SOURCES), measured_count: Atomic.new(0u64) })
 }
 
 priv fn aim(desk: Shared<CaptureDesk>, target: u64) {
@@ -28,8 +30,10 @@ priv fn aimed_target(desk: Shared<CaptureDesk>) -> u64 {
     desk.with() { state => state.target.load(.Acquire) }
 }
 
-priv fn watch(desk: Shared<CaptureDesk>, handle: u64) {
+priv fn watch(desk: Shared<CaptureDesk>, handle: u64, since_ns: u64) {
     desk.with() { state =>
+        state.watched_source.store(0u64, .Release)
+        state.watched_since_ns.store(since_ns, .Release)
         state.watched_size.store(NO_SIZE, .Release)
         state.watched_source.store(handle, .Release)
     }
@@ -37,6 +41,10 @@ priv fn watch(desk: Shared<CaptureDesk>, handle: u64) {
 
 priv fn watched_source(desk: Shared<CaptureDesk>) -> u64 {
     desk.with() { state => state.watched_source.load(.Acquire) }
+}
+
+priv fn watched_since(desk: Shared<CaptureDesk>) -> u64 {
+    desk.with() { state => state.watched_since_ns.load(.Acquire) }
 }
 
 priv fn note_size(desk: Shared<CaptureDesk>, packed: u64) {
@@ -194,7 +202,7 @@ pub layer bobs.port.Sources.MeasuredCapture(move desk: Shared<CaptureDesk>): bob
         let watched = watched_source(desk)
         if watched != 0u64 {
             for index in 0u64..latched {
-                if frames[index].source == watched && packed_size(frames[index]) != NO_SIZE {
+                if frames[index].source == watched && frames[index].pts_ns >= watched_since(desk) && packed_size(frames[index]) != NO_SIZE {
                     note_size(desk, packed_size(frames[index]))
                 }
             }
@@ -415,8 +423,20 @@ priv fn Stage.handle_of(stage: Stage, source: bobs.base.SourceId) -> u64 {
     0u64
 }
 
-pub fn wait_for_source(desk: Shared<CaptureDesk>, control_loop: bobs.engine.LoopControl, handle: u64, limit_ns: u64) -> Option<ShotSize> needs { bobs.port.Clock, std.sys.Clock } {
-    watch(desk, handle)
+priv const WAIT_STEPS_PER_SECOND: bobs.base.Rational = bobs.base.Rational { num: 1_000u32, den: 1u32 }
+
+priv fn wait_one_step(clock: Option<bobs.port.ClockId>) needs { bobs.port.Clock, std.sys.Clock } {
+    match clock {
+        .Some(open) => {
+            let _ = bobs.port.Clock.wait(open)
+        }
+        .None => std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+pub fn wait_for_source(desk: Shared<CaptureDesk>, control_loop: bobs.engine.LoopControl, handle: u64, since_ns: u64, limit_ns: u64) -> Option<ShotSize> needs { bobs.port.Clock, std.sys.Clock } {
+    let clock: Option<bobs.port.ClockId> = try bobs.port.Clock.open(WAIT_STEPS_PER_SECOND)
+    watch(desk, handle, since_ns)
     let deadline_ns = std.sys.Clock.now() + limit_ns
     let size = NO_SIZE
     loop {
@@ -425,9 +445,12 @@ pub fn wait_for_source(desk: Shared<CaptureDesk>, control_loop: bobs.engine.Loop
         if size != NO_SIZE || std.sys.Clock.now() >= deadline_ns {
             break
         }
-        std.sys.Clock.sleep(std.time.millis(1i64))
+        wait_one_step(clock)
     }
-    watch(desk, 0u64)
+    watch(desk, 0u64, 0u64)
+    if clock is .Some(open) {
+        bobs.port.Clock.close(open)
+    }
     if size == NO_SIZE { .None } else { .Some(unpacked_size(size)) }
 }
 
@@ -465,7 +488,7 @@ priv fn Stage.natural_size(stage: Stage, doc: bobs.doc.Document, view: bobs.comp
     if handle == 0u64 {
         fail shot_error("The source shows no video")
     }
-    let .Some(size) = wait_for_source(desk, control_loop, handle, CAPTURE_WAIT_NS) else {
+    let .Some(size) = wait_for_source(desk, control_loop, handle, 0u64, CAPTURE_WAIT_NS) else {
         fail shot_error("The source has not delivered a video frame")
     }
     size
@@ -497,10 +520,21 @@ priv fn Stage.publish_now(mut stage: Stage, mut state: bobs.shell.ShellState, li
         if !stage.stale {
             return
         }
-        if std.sys.Clock.now() >= deadline_ns {
+        if stage.held.is_none() && std.sys.Clock.now() >= deadline_ns {
             fail shot_error("The renderer did not take the scene in time")
         }
         std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+priv fn Stage.await_starts(stage: Stage, shown: Set<u32>) needs { bobs.port.Sources, std.sys.Clock } {
+    let deadline_ns = std.sys.Clock.now() + CAPTURE_START_WAIT_NS
+    for live in stage.sources.open {
+        if live.active && live.handle.raw != 0u64 && shown.contains(live.source.raw) {
+            while bobs.port.Sources.is_starting(live.handle) && std.sys.Clock.now() < deadline_ns {
+                std.sys.Clock.sleep(std.time.millis(1i64))
+            }
+        }
     }
 }
 
@@ -519,19 +553,39 @@ fn Stage.end_shot_view(mut stage: Stage) {
     stage.rebind_due = true
 }
 
+priv fn SourceSet.repaints_on_wake(set: SourceSet, doc: bobs.doc.Document, source: bobs.base.SourceId, os: bobs.base.Os, servo_installed: bool) -> bool {
+    for live in set.open {
+        if live.source == source && live.active {
+            return false
+        }
+    }
+    let .Some(index) = doc.source_index(source) else {
+        return false
+    }
+    let .Browser { engine, .. } = doc.sources[index].kind else {
+        return false
+    }
+    engine.resolve(os, servo_installed) == bobs.base.Engine.WebKit
+}
+
 pub fn Stage.capture(mut stage: Stage, mut state: bobs.shell.ShellState, request: ShotRequest, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, desk: Shared<CaptureDesk>, os: bobs.base.Os, servo_installed: bool) -> Shot needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx, bobs.port.Snapshots, std.sys.Clock } fails { ShotError } {
     let view = request.view
     if request.view is .Source { source } && shown_scene(state.doc, source) is .Some(scene) {
         view = bobs.compose.ProjectorView.Scene { scene }
     }
     let held = stage.bindings.clone()
+    let shown = sources_in_view(state.doc, view)
+    let woken = held.filter({ binding => stage.sources.repaints_on_wake(state.doc, binding.source, os, servo_installed) && shown.contains(binding.source.raw) })
+    let woken_ns = bobs.port.Clock.now_ns()
     stage.shot_view = .Some(request.view)
     stage.rebind_due = true
     defer stage.end_shot_view()
     stage.publish_now(mut state, link, control_loop, os, servo_installed)?
-    let shown = sources_in_view(state.doc, view)
+    stage.await_starts(shown)
     let opened = stage.bindings.filter({ binding => !held.contains(binding) && shown.contains(binding.source.raw) })
-    let _ = await_first_frames(opened, state.doc, control_loop, desk)
+    let frames_deadline_ns = std.sys.Clock.now() + FIRST_FRAMES_WAIT_NS
+    let _ = await_frames(opened, 0u64, frames_deadline_ns, state.doc, control_loop, desk)
+    let _ = await_frames(woken, woken_ns, frames_deadline_ns, state.doc, control_loop, desk)
     let size = stage.natural_size(state.doc, view, desk, control_loop)?
     request.require_fit(size)?
     let target = create_canvas(size.width, size.height) catch {
@@ -567,13 +621,12 @@ pub struct SceneShot {
     pub silent_sources: Vec<str>
 }
 
-priv fn await_first_frames(bindings: Vec<bobs.compose.SourceBinding>, doc: bobs.doc.Document, control_loop: bobs.engine.LoopControl, desk: Shared<CaptureDesk>) -> Vec<str> needs { bobs.port.Clock, std.sys.Clock } {
+priv fn await_frames(bindings: Vec<bobs.compose.SourceBinding>, since_ns: u64, deadline_ns: u64, doc: bobs.doc.Document, control_loop: bobs.engine.LoopControl, desk: Shared<CaptureDesk>) -> Vec<str> needs { bobs.port.Clock, std.sys.Clock } {
     let silent: Vec<str> = []
-    let deadline_ns = std.sys.Clock.now() + FIRST_FRAMES_WAIT_NS
     for binding in bindings {
         let now_ns = std.sys.Clock.now()
         let limit_ns = if now_ns < deadline_ns { deadline_ns - now_ns } else { 0u64 }
-        if wait_for_source(desk, control_loop, binding.handle, limit_ns).is_none() {
+        if wait_for_source(desk, control_loop, binding.handle, since_ns, limit_ns).is_none() {
             silent.push(source_name(doc, binding.source))
         }
     }
@@ -598,7 +651,7 @@ priv fn capture_settled(mut stage: Stage, mut state: bobs.shell.ShellState, requ
     if !unopened.is_empty() {
         fail ShotError { why: "The screenshot was not taken because these sources could not be opened: ${std.text.join(unopened, ", ")}" }
     }
-    let silent_sources = await_first_frames(stage.bindings, state.doc, control_loop, desk)
+    let silent_sources = await_frames(stage.bindings, 0u64, std.sys.Clock.now() + FIRST_FRAMES_WAIT_NS, state.doc, control_loop, desk)
     let png = stage.shoot(mut state, request, link, control_loop, desk, os, servo_installed)?
     SceneShot { png, silent_sources }
 }

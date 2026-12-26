@@ -158,7 +158,7 @@ test "a recording started and stopped in one batch answers with the path of the 
 }
 
 test "separate start and stop requests each report the real recording path" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Clock.Sim, bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.AudioPlugins.Sim, bobs.port.Encoders.Scripted(0u64, true), WaitTape.Counted, bobs.port.Packets.Signalled, bobs.port.VirtualCam.Sim } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Clock.Sim, bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.AudioPlugins.Sim, bobs.port.Encoders.Scripted(60u64, true), WaitTape.Counted, bobs.port.Packets.Signalled, bobs.port.VirtualCam.Sim } {
         let folder = std.r#test.TempDir.with_prefix("bobs-pair-")?
         defer folder.close_quiet()
         let remote = RemoteDesk.open()?
@@ -186,8 +186,80 @@ test "separate start and stop requests each report the real recording path" {
         let path = json_text_field(stopped, "outputPath")
         assert identified && started.contains("\"result\":true") && stopped.contains("\"result\":true")
         assert path.starts_with(folder.path())
+        assert is_matroska(std.sys.Fs.read(path)?.view_of())
         assert started_events.len() == 1u64 && events.len() == 2u64 && all_name_path(events, path)
         assert events[0u64].contains("\"outputActive\":true") && events[1u64].contains("\"outputActive\":false")
+    }
+}
+
+test "a recording that got no frame answers with an empty path because its file is gone" {
+    for batched in [false, true] {
+        provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Clock.Sim, bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.AudioPlugins.Sim, bobs.port.Encoders.Scripted(0u64, true), WaitTape.Counted, bobs.port.Packets.Signalled, bobs.port.VirtualCam.Sim } {
+            let folder = std.r#test.TempDir.with_prefix("bobs-empty-take-")?
+            defer folder.close_quiet()
+            let remote = RemoteDesk.open()?
+            let links = OutputLinks.open(folder.path())
+            let identified = false
+            let stopped = ""
+            let shown_path = "unset"
+            let notice = ""
+            scope {
+                let mixing = fork { audio_thread(links.audio, bobs.studio.SafeModePolicy.normal()) }
+                let encoding = fork { output_loop(.MacOs, links.outputs, links.audio, links.control_loop, links.places) }
+                identified = remote.identify(links)
+                if batched {
+                    stopped = remote.ask_both(links, "StartRecord", "StopRecord")
+                } else {
+                    let _ = remote.ask(links, "StartRecord")
+                    stopped = remote.ask(links, "StopRecord")
+                }
+                notice = remote.desktop.shell.status_notice.clone()
+                let _ = remote.ask(links, "GetRecordStatus")
+                shown_path = remote.panel.shown.progress.record_path.clone()
+                finish_threads(links)
+                let _ = mixing.join_ok()
+                let _ = encoding.join_ok()
+            }
+            let events = remote.events("RecordStateChanged")
+            remote.close()
+            links.close()
+            assert identified && !stopped.contains("\"result\":false")
+            assert stopped.contains("\"outputPath\":\"\"") && shown_path.is_empty()
+            assert notice == "The recording had no video, so no file was kept"
+            for event in events {
+                assert event.contains("\"outputActive\":true") || json_text_field(event, "outputPath").is_empty()
+            }
+            assert std.sys.Fs.list(folder.path())?.is_empty()
+        }
+    }
+}
+
+layer std.sys.Clock.Leaping(step_ns: u64): std.sys.Clock needs { std.sys.Clock } {
+    let reads: Atomic<u64> = Atomic.new(0u64)
+
+    fn now() -> u64 {
+        reads.fetch_add(1u64, .AcqRel) * step_ns
+    }
+    ..
+}
+
+test "a flush that takes twelve seconds is still answered and only by its own reply" {
+    provide { std.sys.Host, std.sys.Clock.Leaping(3u64 * TEST_SECOND_NS), bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.Encoders.Scripted(0u64, true), WaitTape.Counted, bobs.port.Packets.Signalled } {
+        let links = OutputLinks.open(".")
+        let bench = OutputBench.open()
+        bench.panel.shown.flags.replaying = true
+        let refused = OutputReply { sequence: 9u64, outcome: Result<OutputDone, OutputError>.Err(output_error("Another request")) }
+        let finished = OutputReply { sequence: 1u64, outcome: Result<OutputDone, OutputError>.Ok(OutputDone { path: "/replay.mkv" }) }
+        for _ in 0u64..3u64 {
+            let _ = links.outputs.snapshots.try_send(OutputSnapshot { replies: [refused.clone()] })
+        }
+        let _ = links.outputs.snapshots.try_send(OutputSnapshot { completed: 1u64, replies: [finished] })
+        let answered = try run_output(mut bench.panel, links.outputs, mut bench.marks, links.audio, mut bench.desktop, .SaveReplay, [])
+        links.close()
+        match answered {
+            .Ok(done) => assert done.path == "/replay.mkv"
+            .Err(problem) => assert problem.why == ""
+        }
     }
 }
 
@@ -288,28 +360,4 @@ test "a recording toggled in the window is announced only with its real path" {
         assert shown_at_once && before.contains("\"outputActive\":false") && early == 0u64
         assert started.contains("\"outputActive\":true") && path.starts_with(folder.path()) && all_name_path(events, path)
     }
-}
-
-test "a reused descriptor is left out for one turn and then watched with its new id" {
-    let listener = bobs.net.WatchedFd { fd: 5i32, id: 0u64 }
-    let gone = bobs.net.WatchedFd { fd: 9i32, id: 1u64 }
-    let fresh = bobs.net.WatchedFd { fd: 9i32, id: 2u64 }
-    let other = bobs.net.WatchedFd { fd: 11i32, id: 3u64 }
-    let steady = plan_watches([listener, gone], [listener, gone])
-    assert steady.declared == [listener, gone] && !steady.rewatch_pending
-    let reused = plan_watches(steady.declared, [listener, fresh, other])
-    assert reused.declared == [listener, other] && reused.rewatch_pending
-    let settled = plan_watches(reused.declared, [listener, fresh, other])
-    assert settled.declared == [listener, fresh, other] && !settled.rewatch_pending
-    let closed = plan_watches(settled.declared, [listener])
-    assert closed.declared == [listener] && !closed.rewatch_pending
-    let desktop = Desktop.new(bobs.shell.ShellState.new())
-    let counts: Vec<u64> = []
-    for turn in [steady, reused, settled] {
-        desktop.websocket_fds = turn.declared.clone()
-        let declared = ui.app.Shell.new<ui.app.Main, WindowMsg>()
-        declare_window(desktop, mut declared)
-        counts.push(declared.fd_len())
-    }
-    assert counts == [2u64, 2u64, 3u64]
 }

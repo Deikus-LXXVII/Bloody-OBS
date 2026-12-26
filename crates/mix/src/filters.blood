@@ -1,6 +1,7 @@
 namespace bobs.mix;
 
 priv const SILENT_FILTER_MEMORY: f64 = 0.000000000000000000000000000001
+priv const SILENT_LEVEL_POWER: f32 = 0.000000000001
 priv const DETECTOR_WINDOW_MS: f32 = 10.0
 priv const EXPANSION_FLOOR_DB: f32 = -60.0
 priv const UPWARD_NOISE_FLOOR_DB: f32 = -60.0
@@ -117,6 +118,8 @@ struct FilterState {
     open: bool = false
     mean_square: f32 = 0.0
     gain_db: f32 = 0.0
+    converted_db: f32 = 0.0
+    converted_gain: f32 = 1.0
     low_band: EqBand = EqBand {}
     mid_band: EqBand = EqBand {}
     high_band: EqBand = EqBand {}
@@ -210,18 +213,35 @@ priv fn run_gate(params: GateParams, mut state: FilterState, mut block: [f32]) {
     }
 }
 
+priv fn cached_db_to_linear(mut state: FilterState, db: f32) -> f32 {
+    if db != state.converted_db {
+        state.converted_db = db
+        state.converted_gain = db_to_linear(db)
+    }
+    state.converted_gain
+}
+
+priv fn compression_onset(threshold_db: f32) -> f32 {
+    if threshold_db >= SILENCE_DB { std.f32.pow(10.0, threshold_db / 20.0) } else { -1.0 }
+}
+
 priv fn run_compressor(params: CompressorParams, mut state: FilterState, mut block: [f32], key_levels: [f32]) {
     let attack = time_coefficient(params.attack_ms)
     let release = time_coefficient(params.release_ms)
     let slope = 1.0 - 1.0 / std.f32.max(params.ratio, 1.0)
     let makeup = db_to_linear(params.makeup_db)
     let keyed = params.sidechain.is_some()
+    let onset = compression_onset(params.threshold_db)
     for frame in 0u64..QUANTUM_FRAMES {
         let level = if keyed { key_levels[frame] } else { frame_peak(block, frame) }
         let coefficient = if level > state.envelope { attack } else { release }
         state.envelope = level + coefficient * (state.envelope - level)
-        let over_db = linear_to_db(state.envelope) - params.threshold_db
-        let gain = if over_db > 0.0 { db_to_linear(-slope * over_db) } else { 1.0 }
+        let gain = if state.envelope <= onset {
+            1.0f32
+        } else {
+            let over_db = linear_to_db(state.envelope) - params.threshold_db
+            if over_db > 0.0 { cached_db_to_linear(mut state, -slope * over_db) } else { 1.0 }
+        }
         scale_frame(mut block, frame, gain * makeup)
     }
 }
@@ -270,7 +290,7 @@ priv fn upward_follower(params: UpwardCompressorParams) -> LevelFollower {
     }
 }
 
-priv fn detected_level_db(detector: LevelDetector, mut state: FilterState, peak: f32, window: f32) -> f32 {
+priv fn detect_level(detector: LevelDetector, mut state: FilterState, peak: f32, window: f32) -> f32 {
     let level = finite_signal(peak)
     match detector {
         .Peak => {
@@ -278,7 +298,7 @@ priv fn detected_level_db(detector: LevelDetector, mut state: FilterState, peak:
             if state.envelope * state.envelope < SILENT_POWER {
                 state.envelope = 0.0
             }
-            linear_to_db(state.envelope)
+            state.envelope
         }
         .Rms => {
             let power = level * level
@@ -286,8 +306,22 @@ priv fn detected_level_db(detector: LevelDetector, mut state: FilterState, peak:
             if state.mean_square < SILENT_POWER {
                 state.mean_square = 0.0
             }
-            linear_to_db(std.f32.sqrt(state.mean_square))
+            state.mean_square
         }
+    }
+}
+
+priv fn level_to_db(detector: LevelDetector, level: f32) -> f32 {
+    match detector {
+        .Peak => linear_to_db(level)
+        .Rms => if level > SILENT_LEVEL_POWER { 10.0 * std.f32.log10(level) } else { SILENCE_DB }
+    }
+}
+
+priv fn idle_level(detector: LevelDetector, threshold_db: f32) -> f32 {
+    match detector {
+        .Peak => std.f32.pow(10.0, threshold_db / 20.0)
+        .Rms => std.f32.pow(10.0, threshold_db / 10.0)
     }
 }
 
@@ -307,16 +341,18 @@ priv fn follower_gain_db(follower: LevelFollower, level_db: f32) -> f32 {
 
 priv fn run_follower(follower: LevelFollower, mut state: FilterState, mut block: [f32]) {
     let window = time_coefficient(DETECTOR_WINDOW_MS)
+    let untouched_from = idle_level(follower.detector, follower.threshold_db)
     for frame in 0u64..QUANTUM_FRAMES {
-        let level_db = detected_level_db(follower.detector, mut state, frame_peak(block, frame), window)
-        let target = follower_gain_db(follower, level_db)
+        let level = detect_level(follower.detector, mut state, frame_peak(block, frame), window)
+        let target = if level >= untouched_from { 0.0f32 } else { follower_gain_db(follower, level_to_db(follower.detector, level)) }
         let signal_grew = match follower.response {
             .Expand => target > state.gain_db
             .Lift => target < state.gain_db
         }
         let coefficient = if signal_grew { follower.attack } else { follower.release }
         state.gain_db = target + coefficient * (state.gain_db - target)
-        scale_frame(mut block, frame, db_to_linear(state.gain_db + follower.output_gain_db))
+        let gain = cached_db_to_linear(mut state, state.gain_db + follower.output_gain_db)
+        scale_frame(mut block, frame, gain)
     }
 }
 
