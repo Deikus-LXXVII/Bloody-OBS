@@ -12,6 +12,7 @@ pub const SILENCE_DB: f32 = -120.0
 
 priv const RING_GUARD_FRAMES: u64 = 4u64
 priv const FADE_FRAMES: u64 = 96u64
+priv const DELAY_GROWTH_FRAMES: u64 = 48_000u64
 priv const UNDERRUN_TARGET_STEP_FRAMES: u64 = 240u64
 priv const STABLE_QUANTA_BEFORE_DECAY: u64 = 200u64
 priv const TARGET_DECAY_STEP_FRAMES: u64 = 48u64
@@ -109,6 +110,9 @@ struct DelayLine {
     ring: Vec<f32>
     capacity_frames: u64
     write_frame: u64 = 0u64
+    recorded_frames: u64 = 0u64
+    retained_frames: u64 = 0u64
+    applied_frames: u64 = 0u64
 }
 
 struct Strip {
@@ -137,6 +141,7 @@ pub struct Mixer {
     priv track_ballistics: Vec<Ballistics>
     priv track_taps: Vec<Option<LoudnessMeter>>
     priv baseline_advance_frames: u64 = 0u64
+    priv applied_advance_frames: u64 = 0u64
 }
 
 struct MeterSlots {
@@ -317,10 +322,9 @@ pub fn Mixer.new(strip_count: u64, max_sync_frames: u64, policy: JitterPolicy) -
     }
     let strips: Vec<Strip> = Vec.with_capacity(strip_count)
     for _ in 0u64..strip_count {
-        let delay_frames = max_sync_frames * 2u64 + QUANTUM_FRAMES
         strips.push(Strip {
             jitter: JitterBuffer { ring: zeroed_samples(RING_CAPACITY_FRAMES * CHANNEL_COUNT), target_frames: policy.min_target_frames },
-            delay: DelayLine { ring: zeroed_samples(delay_frames * CHANNEL_COUNT), capacity_frames: delay_frames },
+            delay: DelayLine { ring: zeroed_samples(QUANTUM_SAMPLES), capacity_frames: QUANTUM_FRAMES },
             filters: Vec.with_capacity(MAX_FILTERS_PER_STRIP)
         })
     }
@@ -379,11 +383,54 @@ pub fn Mixer.strip_count(mixer: Mixer) -> u64 {
     mixer.strips.len()
 }
 
+priv fn regrown_capacity_frames(delay: DelayLine, delay_frames: u64, max_delay_frames: u64) -> u64 {
+    let needed_history = (delay_frames + DELAY_GROWTH_FRAMES - 1u64) / DELAY_GROWTH_FRAMES * DELAY_GROWTH_FRAMES
+    let doubled_history: u64 = if delay.recorded_frames > 0u64 { (delay.capacity_frames - QUANTUM_FRAMES) * 2u64 } else { 0u64 }
+    std.num.min(std.num.max(needed_history, doubled_history), max_delay_frames) + QUANTUM_FRAMES
+}
+
+priv fn grow_delay(mut delay: DelayLine, capacity_frames: u64) {
+    let ring = zeroed_samples(capacity_frames * CHANNEL_COUNT)
+    let oldest_frame = delay.write_frame + delay.capacity_frames - delay.retained_frames
+    for frame in 0u64..delay.retained_frames {
+        let slot = ((oldest_frame + frame) % delay.capacity_frames) * CHANNEL_COUNT
+        ring[frame * CHANNEL_COUNT] = delay.ring[slot]
+        ring[frame * CHANNEL_COUNT + 1u64] = delay.ring[slot + 1u64]
+    }
+    delay.ring = move ring
+    delay.capacity_frames = capacity_frames
+    delay.write_frame = delay.retained_frames
+}
+
+priv fn fit_delays(mut mixer: Mixer) {
+    mixer.baseline_advance_frames = required_advance(mixer.strips)
+    for strip in 0u64..mixer.strips.len() {
+        let delay_frames = strip_delay_frames(mixer.strips[strip].controls, mixer.baseline_advance_frames)
+        if delay_frames + QUANTUM_FRAMES > mixer.strips[strip].delay.capacity_frames {
+            let capacity_frames = regrown_capacity_frames(mixer.strips[strip].delay, delay_frames, mixer.max_sync_frames * 2u64)
+            grow_delay(mut mixer.strips[strip].delay, capacity_frames)
+        }
+    }
+}
+
 pub fn Mixer.set_controls(mut mixer: Mixer, strip: u64, controls: StripControls) fails { MixError } {
     require_strip(mixer, strip)?
     require_sync_range(controls, mixer.max_sync_frames)?
     mixer.strips[strip].controls = controls
-    mixer.baseline_advance_frames = required_advance(mixer.strips)
+    fit_delays(mut mixer)
+}
+
+pub fn Mixer.set_all_controls(mut mixer: Mixer, controls: [StripControls]) fails { MixError } {
+    if controls.len() > mixer.strips.len() {
+        fail MixError { kind: MixErrorKind.UnknownStrip }
+    }
+    for strip in 0u64..controls.len() {
+        require_sync_range(controls[strip], mixer.max_sync_frames)?
+    }
+    for strip in 0u64..controls.len() {
+        mixer.strips[strip].controls = controls[strip]
+    }
+    fit_delays(mut mixer)
 }
 
 pub fn Mixer.add_filter(mut mixer: Mixer, strip: u64, kind: FilterKind) fails { MixError } {
@@ -651,6 +698,39 @@ priv fn pull_quantum(mut jitter: JitterBuffer, policy: JitterPolicy, mut block: 
     }
 }
 
+priv fn holds_history(delay: DelayLine, delay_frames: u64) -> bool {
+    delay_frames <= delay.retained_frames || delay.retained_frames == delay.recorded_frames
+}
+
+priv fn every_strip_holds_history(strips: Vec<Strip>, advance_frames: u64) -> bool {
+    for strip in strips {
+        if !holds_history(strip.delay, strip_delay_frames(strip.controls, advance_frames)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn apply_delays(mut mixer: Mixer) {
+    let advance_frames = mixer.baseline_advance_frames
+    if advance_frames != mixer.applied_advance_frames && !every_strip_holds_history(mixer.strips, advance_frames) {
+        return
+    }
+    mixer.applied_advance_frames = advance_frames
+    for strip in 0u64..mixer.strips.len() {
+        let delay_frames = strip_delay_frames(mixer.strips[strip].controls, advance_frames)
+        if holds_history(mixer.strips[strip].delay, delay_frames) {
+            mixer.strips[strip].delay.applied_frames = delay_frames
+        }
+    }
+}
+
+priv fn advance_history(mut delay: DelayLine) {
+    delay.write_frame = (delay.write_frame + QUANTUM_FRAMES) % delay.capacity_frames
+    delay.recorded_frames += QUANTUM_FRAMES
+    delay.retained_frames = std.num.min(delay.retained_frames + QUANTUM_FRAMES, delay.capacity_frames)
+}
+
 priv fn delay_block(mut delay: DelayLine, offset_frames: u64, mut block: [f32]) {
     let capacity = delay.capacity_frames
     copy_into_ring(mut delay.ring.items.slice_mut(0u64, delay.ring.len()), delay.write_frame, block, QUANTUM_FRAMES)
@@ -658,7 +738,7 @@ priv fn delay_block(mut delay: DelayLine, offset_frames: u64, mut block: [f32]) 
         let start = (delay.write_frame + capacity - offset_frames) % capacity
         copy_from_ring(delay.ring.view_of(), start, mut block, QUANTUM_FRAMES)
     }
-    delay.write_frame = (delay.write_frame + QUANTUM_FRAMES) % capacity
+    advance_history(mut delay)
 }
 
 priv fn downmix_to_mono(mut block: [f32]) {
@@ -879,10 +959,11 @@ priv fn route_to_tracks(mut tracks: Vec<f32>, block: [f32], track_mask: u8) {
 
 pub fn Mixer.mix_quantum(mut mixer: Mixer, meters: MeterBank) {
     let strip_count = mixer.strips.len()
+    apply_delays(mut mixer)
     for strip in 0u64..strip_count {
         let start = strip * QUANTUM_SAMPLES
         pull_quantum(mut mixer.strips[strip].jitter, mixer.policy, mut mixer.blocks.items.slice_mut(start, start + QUANTUM_SAMPLES))
-        let delay_frames = strip_delay_frames(mixer.strips[strip].controls, mixer.baseline_advance_frames)
+        let delay_frames = mixer.strips[strip].delay.applied_frames
         delay_block(mut mixer.strips[strip].delay, delay_frames, mut mixer.blocks.items.slice_mut(start, start + QUANTUM_SAMPLES))
         if mixer.strips[strip].controls.mono_downmix {
             downmix_to_mono(mut mixer.blocks.items.slice_mut(start, start + QUANTUM_SAMPLES))
