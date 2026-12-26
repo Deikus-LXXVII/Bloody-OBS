@@ -22,10 +22,11 @@ pub fn SnapshotLink.reader_buffer(link: SnapshotLink) -> bobs.compose.SceneSnaps
     bobs.compose.SceneSnapshot.with_capacity(link.capacity)
 }
 
-pub fn SnapshotLink.publish(link: SnapshotLink, doc: bobs.doc.Document, bindings: [bobs.compose.SourceBinding], targets: bobs.compose.RenderTargets) -> bool {
+pub fn SnapshotLink.publish_at(link: SnapshotLink, doc: bobs.doc.Document, bindings: [bobs.compose.SourceBinding], targets: bobs.compose.RenderTargets, rev: u64) -> bool {
     match move link.spare.try_recv() {
         .Ok(buffer) => {
             bobs.compose.build_snapshot(doc, mut buffer)
+            buffer.rev = rev
             buffer.targets.copy_from(targets)
             buffer.bindings.clear()
             for binding in bindings {
@@ -35,6 +36,10 @@ pub fn SnapshotLink.publish(link: SnapshotLink, doc: bobs.doc.Document, bindings
         }
         .Err(_) => false
     }
+}
+
+pub fn SnapshotLink.publish(link: SnapshotLink, doc: bobs.doc.Document, bindings: [bobs.compose.SourceBinding], targets: bobs.compose.RenderTargets) -> bool {
+    link.publish_at(doc, bindings, targets, doc.rev)
 }
 
 pub fn latest_snapshot(link: SnapshotLink, mut current: bobs.compose.SceneSnapshot) -> bool {
@@ -61,10 +66,13 @@ pub fn SnapshotLink.close(move link: SnapshotLink) {
     std.sync.Channel.release(move spare)
 }
 
+priv const EARLY_ATTEMPT: u32 = 0u32
+
 @derive(Copy)
 pub struct RetryPolicy {
     pub max_attempts: u32 = 20u32
     pub base_delay_ns: u64 = 2000000000u64
+    pub early_retry_after_live_ns: u64 = 30000000000u64
 }
 
 @derive(Copy, Eq)
@@ -101,9 +109,11 @@ pub fn OutputState.step(state: OutputState, event: OutputEvent, now_ns: u64, pol
             .Stop => OutputState.Stopping { since_ns: now_ns }
             _ => state
         }
-        .Live { .. } => match event {
+        .Live { since_ns } => match event {
             .Lost { code } => if policy.max_attempts == 0u32 {
                 OutputState.Failed { code }
+            } else if now_ns >= since_ns && now_ns - since_ns >= policy.early_retry_after_live_ns {
+                OutputState.Reconnecting { attempt: EARLY_ATTEMPT, retry_at_ns: now_ns, connecting: false }
             } else {
                 OutputState.Reconnecting { attempt: 1u32, retry_at_ns: now_ns + policy.base_delay_ns, connecting: false }
             }
@@ -111,10 +121,19 @@ pub fn OutputState.step(state: OutputState, event: OutputEvent, now_ns: u64, pol
             _ => state
         }
         .Reconnecting { attempt, retry_at_ns, connecting } => match event {
-            .RetryDue => if !connecting && now_ns >= retry_at_ns { OutputState.Reconnecting { attempt, retry_at_ns, connecting: true } } else { state }
+            .RetryDue => if !connecting && now_ns >= retry_at_ns {
+                OutputState.Reconnecting { attempt, retry_at_ns, connecting: true }
+            } else if connecting && attempt == EARLY_ATTEMPT && now_ns >= std.u64.saturating_add(retry_at_ns, policy.base_delay_ns) {
+                OutputState.Reconnecting { attempt: 1u32, retry_at_ns: std.u64.saturating_add(retry_at_ns, policy.base_delay_ns), connecting: true }
+            } else {
+                state
+            }
             .Connected => if connecting { OutputState.Live { since_ns: now_ns } } else { state }
             .Lost { code } => if !connecting {
                 state
+            } else if attempt == EARLY_ATTEMPT {
+                let planned_ns = std.u64.saturating_add(retry_at_ns, policy.base_delay_ns)
+                OutputState.Reconnecting { attempt: 1u32, retry_at_ns: if now_ns < planned_ns { planned_ns } else { std.u64.saturating_add(now_ns, policy.base_delay_ns) }, connecting: false }
             } else if attempt >= policy.max_attempts {
                 OutputState.Failed { code }
             } else {
@@ -295,6 +314,7 @@ pub fn Renderer.with_capacity(capacity: bobs.compose.PlanCapacity) -> Renderer {
 
 pub fn render_tick(snap: bobs.compose.SceneSnapshot, mut renderer: Renderer, tick: bobs.hostabi.BhTick) -> bobs.compose.PlanOutcome needs { bobs.port.Sources, bobs.port.Gfx } fails { bobs.port.HostError } {
     let latched = std.num.min(bobs.port.Sources.latch(mut renderer.frames), renderer.frames.len())
+    renderer.planner.note_lost_frames(bobs.port.Gfx.lost_frames())
     if bobs.port.Gfx.take_preview_return() {
         renderer.planner.damage.invalidate()
     }
@@ -302,7 +322,14 @@ pub fn render_tick(snap: bobs.compose.SceneSnapshot, mut renderer: Renderer, tic
     defer renderer.release_unused_filter_textures()
     if outcome == bobs.compose.PlanOutcome.Render {
         errdefer renderer.planner.invalidate()
+        renderer.release_retired()
         let supplied = renderer.supply_filter_textures()
+        if !supplied && renderer.planner.filters.stop_holding() {
+            renderer.release_retired()
+            renderer.planner.invalidate()
+            let _ = bobs.compose.plan_frame(snap, renderer.frames[0u64..latched], tick, mut renderer.planner, mut renderer.plan)
+            supplied = renderer.supply_filter_textures()
+        }
         if !supplied {
             renderer.planner.filters.refuse()
             renderer.planner.invalidate()
@@ -352,12 +379,14 @@ pub struct LoopControl {
     pub skipped: Atomic<u64>
     pub failed: Atomic<u64>
     pub seen_rev: Atomic<u64>
+    pub settled_rev: Atomic<u64>
+    pub exited: Atomic<bool>
     pub clock: Atomic<u64>
     pub woken: Atomic<bool>
 }
 
 pub fn LoopControl.new() -> LoopControl {
-    LoopControl { stop: Atomic.new(false), ticks: Atomic.new(0u64), rendered: Atomic.new(0u64), skipped: Atomic.new(0u64), failed: Atomic.new(0u64), seen_rev: Atomic.new(0u64), clock: Atomic.new(0u64), woken: Atomic.new(false) }
+    LoopControl { stop: Atomic.new(false), ticks: Atomic.new(0u64), rendered: Atomic.new(0u64), skipped: Atomic.new(0u64), failed: Atomic.new(0u64), seen_rev: Atomic.new(0u64), settled_rev: Atomic.new(0u64), exited: Atomic.new(false), clock: Atomic.new(0u64), woken: Atomic.new(false) }
 }
 
 pub fn LoopControl.wake_clock(control: LoopControl) needs { bobs.port.Clock } {
@@ -374,10 +403,14 @@ pub fn LoopControl.request_stop(control: LoopControl) needs { bobs.port.Clock } 
     control.wake_clock()
 }
 
-pub fn LoopControl.publish(control: LoopControl, link: SnapshotLink, doc: bobs.doc.Document, bindings: [bobs.compose.SourceBinding], targets: bobs.compose.RenderTargets) -> bool needs { bobs.port.Clock } {
-    let published = link.publish(doc, bindings, targets)
+pub fn LoopControl.publish_at(control: LoopControl, link: SnapshotLink, doc: bobs.doc.Document, bindings: [bobs.compose.SourceBinding], targets: bobs.compose.RenderTargets, rev: u64) -> bool needs { bobs.port.Clock } {
+    let published = link.publish_at(doc, bindings, targets, rev)
     control.wake_clock()
     published
+}
+
+pub fn LoopControl.publish(control: LoopControl, link: SnapshotLink, doc: bobs.doc.Document, bindings: [bobs.compose.SourceBinding], targets: bobs.compose.RenderTargets) -> bool needs { bobs.port.Clock } {
+    control.publish_at(link, doc, bindings, targets, doc.rev)
 }
 
 pub const IDLE_GRACE_TICKS: u32 = 30u32
@@ -421,6 +454,7 @@ priv fn settle_demand(clock: bobs.port.ClockId, control: LoopControl, change: Op
 }
 
 pub fn render_loop(link: SnapshotLink, control: LoopControl, capacity: bobs.compose.PlanCapacity) needs { bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx } fails { bobs.port.HostError } {
+    defer control.exited.store(true, .Release)
     let current = link.reader_buffer()
     let renderer = Renderer.with_capacity(capacity)
     defer renderer.release_filter_textures()
@@ -448,6 +482,7 @@ pub fn render_loop(link: SnapshotLink, control: LoopControl, capacity: bobs.comp
             apply_demand(clock, gate.observe(current.targets, true))
         }
         let busy = changed
+        let tick_ok = true
         try {
             match render_tick(current, mut renderer, tick)? {
                 .Render => {
@@ -460,13 +495,17 @@ pub fn render_loop(link: SnapshotLink, control: LoopControl, capacity: bobs.comp
             }
         } catch {
             bobs.port.HostError { .. } => {
+                tick_ok = false
                 busy = true
                 let _ = control.failed.fetch_add(1u64, .Relaxed)
             }
         }
+        if tick_ok && !renderer.planner.program.transition.is_running() {
+            control.settled_rev.store(current.rev, .Release)
+        }
         settle_demand(clock, control, gate.observe(current.targets, busy))
-        let _ = control.ticks.fetch_add(1u64, .Relaxed)
         control.seen_rev.store(current.rev, .Release)
+        let _ = control.ticks.fetch_add(1u64, .Release)
         continue(!stopping)
     }
     control.clock.store(0u64, .Release)

@@ -234,19 +234,27 @@ void bh_mac_copy_text(uint8_t *destination, size_t capacity, NSString *text) {
 }
 @end
 
+BhMacFrame *bh_mac_frame_create(CVPixelBufferRef buffer) {
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(buffer);
+    if (surface == NULL) {
+        return nil;
+    }
+    BhMacFrame *frame = [[BhMacFrame alloc] init];
+    frame->pixelBuffer = CVPixelBufferRetain(buffer);
+    IOSurfaceIncrementUseCount(surface);
+    return frame;
+}
+
 @implementation BhMacSource {
     _Atomic(void *) _pending;
     _Atomic uint64_t _sequence;
 }
 
 - (void)publishPixelBuffer:(CVPixelBufferRef)buffer ptsNs:(uint64_t)ptsNs flags:(uint32_t)flags {
-    IOSurfaceRef surface = CVPixelBufferGetIOSurface(buffer);
-    if (surface == NULL) {
+    BhMacFrame *frame = bh_mac_frame_create(buffer);
+    if (frame == nil) {
         return;
     }
-    BhMacFrame *frame = [[BhMacFrame alloc] init];
-    frame->pixelBuffer = CVPixelBufferRetain(buffer);
-    IOSurfaceIncrementUseCount(surface);
     frame->ptsNs = ptsNs;
     frame->flags = flags;
     frame->sequence = atomic_fetch_add_explicit(&_sequence, 1u, memory_order_relaxed) + 1u;
@@ -463,6 +471,7 @@ void bh_mac_source_close_all(void) {
     for (BhMacSource *source in bh_mac_objects(BhMacSource.class)) {
         bh_source_close(source->handle);
     }
+    bh_mac_captures_wait_closed();
 }
 
 static bool bh_mac_attach_device(BhMacSource *source, const BhSourceDesc *desc, const uint8_t *config, size_t config_len) {
@@ -726,6 +735,8 @@ uint64_t bh_enum(uint32_t kind, BhDevice *out, size_t cap) {
                 return bh_mac_enum_windows(out, cap);
             case BH_SRC_APP:
                 return bh_mac_enum_apps(out, cap);
+            case BH_ENUM_APP_ALL:
+                return bh_mac_enum_all_apps(out, cap);
             case BH_SRC_CAMERA:
                 return bh_mac_enum_cameras(out, cap);
             case BH_MAC_ENUM_AUDIO_INPUT:

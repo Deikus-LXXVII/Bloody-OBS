@@ -615,6 +615,7 @@ linear struct StreamSink {
     bytes: u64
     meter: RateMeter
     delay: Vec<bobs.studio.StreamDelayQueue>
+    trust: bobs.net.TrustCache
 }
 
 priv linear struct ReplaySink {
@@ -1697,8 +1698,8 @@ pub fn resolve_stream_target(server: str, key_ref: str) -> (str, str) needs { st
     (server[0u64..last].clone(), "${server[last + 1u64..end]}${server[suffix..server.len()]}")
 }
 
-priv fn open_publisher(url: str, key: str, video: bobs.mux.VideoConfig, audio: bobs.mux.AudioConfig) -> bobs.net.RtmpPublisher needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } fails { OutputError } {
-    match try bobs.net.RtmpPublisher.open(url, key, video, Option<bobs.mux.AudioConfig>.Some(audio), bobs.net.PublisherOptions {}) {
+priv fn open_publisher(url: str, key: str, video: bobs.mux.VideoConfig, audio: bobs.mux.AudioConfig, mut trust: bobs.net.TrustCache) -> bobs.net.RtmpPublisher needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } fails { OutputError } {
+    match try bobs.net.RtmpPublisher.open(url, key, video, Option<bobs.mux.AudioConfig>.Some(audio), bobs.net.PublisherOptions {}, mut trust) {
         .Ok(publisher) => publisher
         .Err(refused) => fail output_error("Cannot connect to the stream server: $refused")
     }
@@ -1739,7 +1740,7 @@ priv fn open_rist_socket(url: str) -> bobs.net.RistSocket needs { std.sys.Net, s
     }
 }
 
-priv fn open_stream_transports(url: str, key: str, video: bobs.mux.VideoConfig, audio: bobs.mux.AudioConfig, mut publishers: Vec<bobs.net.RtmpPublisher>, mut srt_sockets: Vec<bobs.net.SrtSocket>, mut rist_sockets: Vec<bobs.net.RistSocket>, mut ts_muxers: Vec<bobs.net.TsMuxer>) needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } fails { OutputError } {
+priv fn open_stream_transports(url: str, key: str, video: bobs.mux.VideoConfig, audio: bobs.mux.AudioConfig, mut publishers: Vec<bobs.net.RtmpPublisher>, mut srt_sockets: Vec<bobs.net.SrtSocket>, mut rist_sockets: Vec<bobs.net.RistSocket>, mut ts_muxers: Vec<bobs.net.TsMuxer>, mut trust: bobs.net.TrustCache) needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } fails { OutputError } {
     if url.starts_with("srt://") {
         let muxer = open_ts_muxer(video, audio)?
         let socket = open_srt_socket(url, key)?
@@ -1754,7 +1755,7 @@ priv fn open_stream_transports(url: str, key: str, video: bobs.mux.VideoConfig, 
         ts_muxers.push(muxer)
         return
     }
-    let publisher = open_publisher(url, key, video, audio)?
+    let publisher = open_publisher(url, key, video, audio, mut trust)?
     publishers.push_linear(move publisher)
 }
 
@@ -1779,7 +1780,8 @@ pub fn OutputManager.start_streaming(mut manager: OutputManager, profile: bobs.d
     let srt_sockets = Vec.new_linear<bobs.net.SrtSocket>()
     let rist_sockets = Vec.new_linear<bobs.net.RistSocket>()
     let ts_muxers: Vec<bobs.net.TsMuxer> = []
-    match try open_stream_transports(url, key, video, audio, mut publishers, mut srt_sockets, mut rist_sockets, mut ts_muxers) {
+    let trust = bobs.net.TrustCache.new()
+    match try open_stream_transports(url, key, video, audio, mut publishers, mut srt_sockets, mut rist_sockets, mut ts_muxers, mut trust) {
         .Ok(_) => {}
         .Err(refused) => {
             publishers.drain_with(|move link| { let _ = link.close() })
@@ -1820,6 +1822,7 @@ pub fn OutputManager.start_streaming(mut manager: OutputManager, profile: bobs.d
         bytes: 0u64
         meter: RateMeter {}
         delay: stream_delay(profile, shape.kbps)
+        trust
     })
 }
 
@@ -2070,12 +2073,18 @@ priv fn OutputManager.poll_stream(mut manager: OutputManager, now_ns: u64) needs
     let handle = manager.streams[0u64].video_handle
     let become_live = false
     let lost = manager.streams[0u64].publish_failed
+    let peer_went_silent = false
     if !manager.streams[0u64].publisher.is_empty() {
         let phase = manager.streams[0u64].publisher[0u64].poll_once()
         if phase == bobs.net.PublisherPhase.Publishing && !(manager.streams[0u64].state is .Live { .. }) {
             become_live = true
         } else if phase == bobs.net.PublisherPhase.Failed || manager.streams[0u64].publisher[0u64].needs_reconnect() {
             lost = true
+            let failure = manager.streams[0u64].publisher[0u64].stats().failure
+            peer_went_silent = failure == .Some(.Stalled) || failure == .Some(.TimedOut)
+            if manager.streams[0u64].publisher[0u64].certificate_refused() {
+                manager.streams[0u64].trust.note_certificate_refusal()
+            }
         }
     } else if !manager.streams[0u64].srt.is_empty() {
         match try manager.streams[0u64].srt[0u64].poll_once() {
@@ -2086,7 +2095,10 @@ priv fn OutputManager.poll_stream(mut manager: OutputManager, now_ns: u64) needs
                     lost = true
                 }
             }
-            .Err(_) => lost = true
+            .Err(error) => {
+                lost = true
+                peer_went_silent = error == .TimedOut
+            }
         }
     } else if !manager.streams[0u64].rist.is_empty() {
         match try manager.streams[0u64].rist[0u64].poll_once() {
@@ -2115,20 +2127,25 @@ priv fn OutputManager.poll_stream(mut manager: OutputManager, now_ns: u64) needs
         if !manager.streams[0u64].delay.is_empty() {
             manager.streams[0u64].delay[0u64].disconnect(now_ns)
         }
-        manager.streams[0u64].state = bobs.engine.OutputState.step(manager.streams[0u64].state, .Lost { code: STREAM_LOST_CODE }, now_ns, manager.streams[0u64].policy)
+        let policy = manager.streams[0u64].policy
+        if peer_went_silent {
+            policy.early_retry_after_live_ns = std.u64.MAX
+        }
+        manager.streams[0u64].state = bobs.engine.OutputState.step(manager.streams[0u64].state, .Lost { code: STREAM_LOST_CODE }, now_ns, policy)
     }
-    let due = match manager.streams[0u64].state {
-        .Reconnecting { retry_at_ns, connecting, .. } => !connecting && now_ns >= retry_at_ns
-        _ => false
-    }
-    if due {
-        manager.streams[0u64].state = bobs.engine.OutputState.step(manager.streams[0u64].state, .RetryDue, now_ns, manager.streams[0u64].policy)
+    let retried = bobs.engine.OutputState.step(manager.streams[0u64].state, .RetryDue, now_ns, manager.streams[0u64].policy)
+    if retried != manager.streams[0u64].state {
+        manager.streams[0u64].state = retried
+        manager.streams[0u64].hang_up()
         let dialing_since_ns = std.sys.Clock.now()
         let url = manager.streams[0u64].url.clone()
         let key = manager.streams[0u64].key.clone()
         let video = manager.streams[0u64].video
         let audio = manager.streams[0u64].audio
-        let reconnected = try open_stream_transports(url, key, video, audio, mut manager.streams[0u64].publisher, mut manager.streams[0u64].srt, mut manager.streams[0u64].rist, mut manager.streams[0u64].ts_muxer)
+        if manager.os != .MacOs {
+            manager.streams[0u64].trust = bobs.net.TrustCache.new()
+        }
+        let reconnected = try open_stream_transports(url, key, video, audio, mut manager.streams[0u64].publisher, mut manager.streams[0u64].srt, mut manager.streams[0u64].rist, mut manager.streams[0u64].ts_muxer, mut manager.streams[0u64].trust)
         if reconnected is .Err(_) {
             let failed_at_ns = now_ns + (std.sys.Clock.now() - dialing_since_ns)
             manager.streams[0u64].state = bobs.engine.OutputState.step(manager.streams[0u64].state, .Lost { code: STREAM_LOST_CODE }, failed_at_ns, manager.streams[0u64].policy)
@@ -2149,12 +2166,12 @@ priv fn OutputManager.adapt_stream(mut manager: OutputManager, now_ns: u64) need
         return
     }
     let bytes_sent = manager.streams[0u64].ts_bytes
-    let pending_bytes: u64 = 0u64
+    let sample = bobs.mux.NetworkSample { now_ns: now_ns.to_i64(), queued_ms: 0u32 }
     let datagram = Option<DatagramCounters>.None
     if !manager.streams[0u64].publisher.is_empty() {
         let stats = manager.streams[0u64].publisher[0u64].stats()
         bytes_sent = stats.bytes_sent
-        pending_bytes = stats.pending_bytes
+        sample = stats.network_sample(now_ns, manager.streams[0u64].governor.kbps())
     } else if !manager.streams[0u64].srt.is_empty() {
         let stats = manager.streams[0u64].srt[0u64].stats()
         datagram = .Some(DatagramCounters { srt_retransmitted: stats.retransmitted, srt_lost: stats.lost_reported })
@@ -2172,8 +2189,7 @@ priv fn OutputManager.adapt_stream(mut manager: OutputManager, now_ns: u64) need
         manager.observe_datagram_loss(now_ns, counters)
         return
     }
-    let current = std.num.max(manager.streams[0u64].governor.kbps(), 1u32)
-    manager.govern_bitrate(now_ns, (pending_bytes * 8u64 / current.to_u64()).to_u32())
+    manager.govern_bitrate(sample)
 }
 
 pub fn OutputManager.observe_datagram_loss(mut manager: OutputManager, now_ns: u64, counters: DatagramCounters) needs { bobs.port.Encoders } {
@@ -2181,16 +2197,16 @@ pub fn OutputManager.observe_datagram_loss(mut manager: OutputManager, now_ns: u
         return
     }
     if manager.streams[0u64].loss_per_mille(now_ns, counters) is .Some(per_mille) {
-        manager.govern_bitrate(now_ns, per_mille)
+        manager.govern_bitrate(bobs.mux.NetworkSample { now_ns: now_ns.to_i64(), queued_ms: per_mille })
     }
 }
 
-priv fn OutputManager.govern_bitrate(mut manager: OutputManager, now_ns: u64, queued_ms: u32) needs { bobs.port.Encoders } {
+priv fn OutputManager.govern_bitrate(mut manager: OutputManager, sample: bobs.mux.NetworkSample) needs { bobs.port.Encoders } {
     let handle = manager.streams[0u64].video_handle
     if manager.shared(handle) {
         return
     }
-    if manager.streams[0u64].governor.observe(bobs.mux.NetworkSample { now_ns: now_ns.to_i64(), queued_ms }) is .Some(kbps) {
+    if manager.streams[0u64].governor.observe(sample) is .Some(kbps) {
         if bobs.port.Encoders.control_video(bobs.port.Handle { raw: handle }, ENCODER_BITRATE, kbps.to_u64()) && manager.video_index(handle) is .Some(index) {
             manager.videos[index].live_kbps = kbps
         }

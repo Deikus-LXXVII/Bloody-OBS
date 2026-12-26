@@ -638,10 +638,12 @@ pub linear struct ControlRuntime {
     servers: Vec<bobs.net.WsServer>
     mirror: bobs.ctl.State
     mirrored_at: DesktopMark
+    mirrored_profile: str
     canvas_rev: u64
     mirror_builds: u64
     traffic: bool
     performed: bool
+    serve_ns: u64
     pub progress: OutputProgress
     virtual_cam_driver: bool
     scripts: Vec<bobs.script.ScriptManager>
@@ -700,10 +702,12 @@ pub fn ControlRuntime.new(doc: bobs.doc.Document, policy: bobs.studio.SafeModePo
         servers: Vec.new_linear<bobs.net.WsServer>()
         mirror: control_state(doc)
         mirrored_at: DesktopMark { rev: doc.rev, edits: 0u64 }
+        mirrored_profile: ""
         canvas_rev: doc.rev
         mirror_builds: 0u64
         traffic: false
         performed: false
+        serve_ns: 0u64
         progress: OutputProgress {}
         virtual_cam_driver: false
         scripts: []
@@ -775,6 +779,10 @@ fn ControlRuntime.has_unserved_requests(control: ControlRuntime) -> bool {
     !control.servers.is_empty() && control.servers[0u64].has_unserved_frames()
 }
 
+fn ControlRuntime.socket_poll(control: ControlRuntime) -> SocketPoll {
+    SocketPoll { did_work: control.had_socket_work(), has_unserved_requests: control.has_unserved_requests(), serve_ns: control.serve_ns }
+}
+
 fn ControlRuntime.websocket_fds(control: ControlRuntime) -> Vec<bobs.net.WatchedFd> {
     if control.servers.is_empty() { [] } else { control.servers[0u64].watched_fds() }
 }
@@ -787,7 +795,11 @@ fn ControlRuntime.websocket_activity(control: ControlRuntime, has_traffic: bool)
 }
 
 pub fn ControlRuntime.listen(mut control: ControlRuntime, port: u16, password: Option<str>) needs { std.sys.Net } fails { OutputError } {
-    match try bobs.net.WsServer.listen(port, password, bobs.net.WsServerOptions { max_backlog_bytes: MAX_WS_BACKLOG_BYTES, max_total_backlog_bytes: MAX_WS_TOTAL_BACKLOG_BYTES }) {
+    let options = bobs.net.WsServerOptions { max_backlog_bytes: MAX_WS_BACKLOG_BYTES, max_total_backlog_bytes: MAX_WS_TOTAL_BACKLOG_BYTES }
+    if std.os.target() is .MacOs {
+        options.serve_slice_ns = SERVE_BUDGET_NS
+    }
+    match try bobs.net.WsServer.listen(port, password, options) {
         .Ok(server) => control.servers.push_linear(move server)
         .Err(refused) => fail output_error("WebSocket server could not start: $refused")
     }
@@ -954,6 +966,14 @@ pub fn ControlRuntime.set_virtual_cam_driver(mut control: ControlRuntime, presen
     control.mirror_stale = true
 }
 
+fn ControlRuntime.follow_live_sizes(mut control: ControlRuntime, sources: SourceSet, desk: Shared<CaptureDesk>, mut doc: bobs.doc.Document) -> bool {
+    let changed = sync_live_sizes(sources, desk, mut doc)
+    if changed {
+        control.mirror_stale = true
+    }
+    changed
+}
+
 priv fn ControlRuntime.refresh(mut control: ControlRuntime, desktop: Desktop, store: SettingsStore, rules: HostRules, flags: OutputFlags) needs { std.sys.Fs } {
     let doc = desktop.shell.doc
     if doc.rev != control.canvas_rev {
@@ -966,9 +986,10 @@ priv fn ControlRuntime.refresh(mut control: ControlRuntime, desktop: Desktop, st
         control.mirror_stale = true
         return
     }
-    if control.mirrors(desktop, flags) {
+    if control.mirrors(desktop, flags) && control.mirrored_profile == store.profile {
         return
     }
+    control.mirrored_profile = store.profile.clone()
     let next = host_state(desktop.shell, store, rules)
     carry_outputs(mut next, control.mirror)
     next.record.active = flags.recording
@@ -1051,7 +1072,9 @@ priv fn ControlRuntime.announce_saved_replay(mut control: ControlRuntime) {
 pub fn ControlRuntime.poll(mut control: ControlRuntime, mut desktop: Desktop, mut store: SettingsStore, rules: HostRules, flags: OutputFlags, elapsed_ms: u64, active_window: str, run_output: (mut Desktop, OutputRequest) -> Result<OutputDone, OutputError>, take_shot: (mut Desktop, ShotRequest) -> Result<Vec<u8>, ShotError>) -> Vec<OutputRequest> needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let requests: Vec<OutputRequest> = []
     let peers_before = 0u64
+    let began_ns = 0u64
     if !control.servers.is_empty() {
+        began_ns = std.sys.Clock.now()
         peers_before = control.servers[0u64].client_count()
         control.servers[0u64].admit_pending(control_platform())
     }
@@ -1070,6 +1093,7 @@ pub fn ControlRuntime.poll(mut control: ControlRuntime, mut desktop: Desktop, mu
             performed = true
             try perform_action(mut mirror, mut desktop, mut store, rules, action, mut mirror_follows_batch, run_output, take_shot)
         })
+        control.serve_ns = std.u64.saturating_sub(std.sys.Clock.now(), began_ns)
         control.performed = performed
         if !actions.is_empty() {
             control.mirrored_at = desktop.mark()

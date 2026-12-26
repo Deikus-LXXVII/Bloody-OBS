@@ -113,17 +113,19 @@ uint64_t bh_preview_open(uint64_t ui_host, const BhRect *rect_px) {
 }
 
 uint32_t bh_preview_place(uint64_t preview, const BhRect *rect_px, uint32_t visible) {
-    BhMacPreview *found = bh_mac_lookup(preview, BhMacPreview.class);
-    if (found == nil || rect_px == NULL || rect_px->w == 0u || rect_px->h == 0u) {
-        return 0u;
+    @autoreleasepool {
+        BhMacPreview *found = bh_mac_lookup(preview, BhMacPreview.class);
+        if (found == nil || rect_px == NULL || rect_px->w == 0u || rect_px->h == 0u) {
+            return 0u;
+        }
+        BhRect rect = *rect_px;
+        bh_mac_on_main(^{
+            atomic_store_explicit(&found->visible, visible != 0u ? 1u : 0u, memory_order_release);
+            found->view.hidden = visible == 0u;
+            bh_mac_place_preview(found, &rect);
+        });
+        return 1u;
     }
-    BhRect rect = *rect_px;
-    bh_mac_on_main(^{
-        atomic_store_explicit(&found->visible, visible != 0u ? 1u : 0u, memory_order_release);
-        found->view.hidden = visible == 0u;
-        bh_mac_place_preview(found, &rect);
-    });
-    return 1u;
 }
 
 uint32_t bh_preview_seen(uint64_t preview) {

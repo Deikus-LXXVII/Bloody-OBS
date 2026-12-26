@@ -1799,6 +1799,10 @@ static void bh_percentiles_refresh(uint64_t now_ns) {
                          count > 0u ? sorted[(count - 1u) * 99u / 100u] : 0u);
 }
 
+uint64_t bh_gfx_lost_frames(void) {
+    return 0u;
+}
+
 uint32_t bh_gfx_stats(BhGfxStats *out) {
     if (out == NULL) {
         return 0u;

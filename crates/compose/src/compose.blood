@@ -388,7 +388,7 @@ pub fn ProgramState.new() -> ProgramState {
 pub fn ProgramState.advance(mut state: ProgramState, snap: SceneSnapshot, now_ns: u64) {
     let switch = snap.program_switch
     if switch.serial != state.seen_serial {
-        let immediate = state.seen_serial == 0u64 || switch.kind == bobs.doc.TransitionKind.Cut || switch.dur_ns == 0u64
+        let immediate = state.seen_serial == 0u64 || switch.kind == bobs.doc.TransitionKind.Cut || switch.dur_ns == 0u64 || switch.from == snap.program_scene
         state.transition = if immediate {
             Transition.Idle { scene: snap.program_scene }
         } else {
@@ -416,6 +416,14 @@ pub struct PlanCapacity {
     pub uniform_bytes: u64 = 16384u64
     pub drawn_sources: u64 = 1024u64
     pub item_transitions: u64 = 128u64
+    pub held_filter_canvases: u64 = 16u64
+}
+
+pub fn PlanCapacity.on(os: bobs.base.Os) -> PlanCapacity {
+    match os {
+        .MacOs => PlanCapacity {}
+        .Windows => PlanCapacity { held_filter_canvases: 0u64 }
+    }
 }
 
 pub fn FramePlan.with_capacity(capacity: PlanCapacity) -> FramePlan {
@@ -581,15 +589,40 @@ priv fn latched_frame(frames: [bobs.hostabi.BhSourceFrame], handle: u64) -> Opti
     .None
 }
 
+pub const LOSS_REPAINT_LIMIT: u32 = 8u32
+
 pub struct PlannerState {
     pub program: ProgramState
     pub damage: DamageTracker
     pub item_transitions: ItemTransitions
     pub filters: FilterTextures
+    lost_frames: u64 = 0u64
+    frame_was_lost: bool = false
+    loss_repaints: u32 = 0u32
 }
 
 pub fn PlannerState.with_capacity(capacity: PlanCapacity) -> PlannerState {
-    PlannerState { program: ProgramState.new(), damage: DamageTracker.with_capacity(capacity.drawn_sources), item_transitions: ItemTransitions.with_capacity(capacity.item_transitions), filters: FilterTextures.empty() }
+    PlannerState { program: ProgramState.new(), damage: DamageTracker.with_capacity(capacity.drawn_sources), item_transitions: ItemTransitions.with_capacity(capacity.item_transitions), filters: FilterTextures.holding(capacity.held_filter_canvases) }
+}
+
+pub fn PlannerState.note_lost_frames(mut state: PlannerState, lost_frames: u64) {
+    if lost_frames != state.lost_frames {
+        state.lost_frames = lost_frames
+        state.frame_was_lost = true
+        state.filters.forget_pixels()
+    }
+}
+
+priv fn PlannerState.repaints_a_loss(mut state: PlannerState, scene_changed: bool) -> bool {
+    if scene_changed {
+        state.loss_repaints = 0u32
+    }
+    let repaints = state.frame_was_lost && !scene_changed && state.loss_repaints < LOSS_REPAINT_LIMIT
+    state.frame_was_lost = false
+    if repaints {
+        state.loss_repaints += 1u32
+    }
+    repaints
 }
 
 pub fn PlannerState.invalidate(mut state: PlannerState) {
@@ -771,8 +804,8 @@ pub fn plan_frame(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], tic
     state.damage.observe_views(snap, state.item_transitions, frames)
     let items_moving = state.damage.observed_item_moving
     let signature = TargetSignature { canvas_w: snap.canvas_w, canvas_h: snap.canvas_h, canvas: snap.targets.canvas, studio_canvas: snap.targets.studio_canvas, preview: snap.targets.preview, preview_w: snap.targets.preview_w, preview_h: snap.targets.preview_h, still_scene, views: view_fingerprint(snap.targets), encoders: encoder_fingerprint(snap.targets.encoders) }
-    let damaged = !state.damage.primed || state.damage.rev != snap.rev || running || items_moving || state.damage.transition_active || state.damage.observed_animated || state.damage.signature != signature || !state.damage.matches_latched()
-    if !damaged {
+    let scene_changed = !state.damage.primed || state.damage.rev != snap.rev || running || items_moving || state.damage.transition_active || state.damage.observed_animated || state.damage.signature != signature || !state.damage.matches_latched()
+    if !state.repaints_a_loss(scene_changed) && !scene_changed {
         if snap.targets.encoders.is_empty() {
             return PlanOutcome.SkipUnchanged
         }
@@ -784,7 +817,7 @@ pub fn plan_frame(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], tic
         return PlanOutcome.Render
     }
     plan.reset(tick.index, tick.target_ns + snap.rate.frame_ns(1u64))
-    state.filters.begin_plan(tick.target_ns)
+    state.filters.begin_plan(SourceSize { w: snap.canvas_w, h: snap.canvas_h })
     plan.uniforms.push_bytes(snap.uniforms.view_of())
     plan_canvas(snap, state.item_transitions, frames, shot, tick.target_ns, mut state.filters, mut plan)
     if studio is .Some(scene) {
@@ -959,8 +992,8 @@ priv fn runs_last_filter_in_composite(snap: SceneSnapshot, chain: FilterChain, u
     is_uncropped(uv) || !is_geometry_effect(snap.filters[chain.last_at].effect)
 }
 
-priv fn stored_filters(snap: SceneSnapshot, chain: FilterChain, fit: ScratchFit, uv: [f32; 4]) -> u32 {
-    if fit.is_canvas_sized && runs_last_filter_in_composite(snap, chain, uv) { chain.count - 1u32 } else { chain.count }
+priv fn stored_filters(snap: SceneSnapshot, chain: FilterChain, fit: ScratchFit, uv: [f32; 4], filters: FilterTextures) -> u32 {
+    if (fit.is_canvas_sized || !filters.holds_results()) && runs_last_filter_in_composite(snap, chain, uv) { chain.count - 1u32 } else { chain.count }
 }
 
 priv fn effect_reads_time(effect: u32) -> bool {
@@ -985,7 +1018,7 @@ priv fn chain_inputs(snap: SceneSnapshot, item: SnapItem, input: ItemInput, fit:
     if changes_by_itself {
         key = mix_key(key, plan_index)
     }
-    let is_large = fit.texels.w.to_u64() * fit.texels.h.to_u64() * LARGE_CHAIN_CANVAS_SHARE >= snap.canvas_w.to_u64() * snap.canvas_h.to_u64()
+    let is_large = texel_count(fit.texels) * LARGE_CHAIN_CANVAS_SHARE >= snap.canvas_w.to_u64() * snap.canvas_h.to_u64()
     FilterChainInputs { source: item.source, size: fit.texels, key, is_large }
 }
 
@@ -993,7 +1026,7 @@ priv fn paint_scene_chains(snap: SceneSnapshot, motions: ItemTransitions, frames
     let .Some(range) = snap.scene_range(scene) else {
         return
     }
-    if filters.refused {
+    if filters.refused || !filters.holds_results() {
         return
     }
     for index in range.first_item..range.first_item + range.item_count {
@@ -1012,12 +1045,21 @@ priv fn paint_scene_chains(snap: SceneSnapshot, motions: ItemTransitions, frames
         }
         let fit = scratch_fit(snap, input.size)
         let placement = placement_of(resting_placement(item, input.live), input.size.w.to_f32(), motions.motion(item.item))
-        let stored = stored_filters(snap, chain, fit, placement.uv)
+        let stored = stored_filters(snap, chain, fit, placement.uv, filters)
         let result = filters.result_of(chain_inputs(snap, item, input, fit, stored, filters.plan))
         if filters.needs_paint(result) {
             paint_result(snap, item, input, fit, stored, result, pts_ns, mut filters, mut plan)
         }
     }
+}
+
+priv fn use_of_kept_result(snap: SceneSnapshot, item: SnapItem, input: ItemInput, fit: ScratchFit, stored: u32, mut filters: FilterTextures) -> Option<u64> {
+    if !filters.holds_results() {
+        return .None
+    }
+    let result = filters.result_of(chain_inputs(snap, item, input, fit, stored, filters.plan))
+    filters.count_use(result)
+    if filters.is_kept(result) { .Some(result) } else { .None }
 }
 
 priv fn paint_result(snap: SceneSnapshot, item: SnapItem, input: ItemInput, fit: ScratchFit, stored: u32, result: u64, pts_ns: u64, mut filters: FilterTextures, mut plan: FramePlan) {
@@ -1115,19 +1157,16 @@ priv fn append_item_draw(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFram
         return
     }
     let fit = scratch_fit(snap, size)
-    let stored = stored_filters(snap, chain, fit, placement.uv)
-    let result = filters.result_of(chain_inputs(snap, item, input, fit, stored, filters.plan))
-    filters.count_use(result)
-    if !filters.is_kept(result) || filters.needs_paint(result) {
-        interrupt_pass(mut plan, mut pass)
-    }
-    if filters.needs_paint(result) {
-        paint_result(snap, item, input, fit, stored, result, pass.pts_ns, mut filters, mut plan)
-        pass.first_item = plan.items.len().to_u32()
-    }
-    if filters.is_kept(result) {
+    let stored = stored_filters(snap, chain, fit, placement.uv, filters)
+    if use_of_kept_result(snap, item, input, fit, stored, mut filters) is .Some(result) {
+        if filters.needs_paint(result) {
+            interrupt_pass(mut plan, mut pass)
+            paint_result(snap, item, input, fit, stored, result, pass.pts_ns, mut filters, mut plan)
+            pass.first_item = plan.items.len().to_u32()
+        }
         draw.texture = filters.result_texture(result)
     } else {
+        interrupt_pass(mut plan, mut pass)
         draw.texture = append_chain_passes(snap, item, input, fit, stored, .None, pass.pts_ns, mut filters, mut plan)
         pass.first_item = plan.items.len().to_u32()
     }

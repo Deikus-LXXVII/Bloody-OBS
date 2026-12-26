@@ -8,40 +8,69 @@
 #define BH_MAC_CAPTURE_TIMEOUT_SECONDS 5.0
 #define BH_MAC_CAPTURE_TIMEOUT_NS 5000000000ull
 #define BH_MAC_AUDIO_CHANNELS_MAX 2u
+#define BH_MAC_UNCOMPARED_FRAMES_MAX 8u
 
 typedef void (^BhMacCaptureChange)(BOOL active, void (^finished)(NSError *error));
 
 @interface BhMacCaptureSwitch : NSObject {
     BhMacCaptureChange _change;
     dispatch_queue_t _changes;
-    dispatch_semaphore_t _settled;
+    dispatch_group_t _stopped;
+    dispatch_group_t _predecessor;
     uint64_t _source;
     uint64_t _request;
     uint64_t _requestedNs;
-    uint64_t _changeStartedNs;
     BOOL _wanted;
     BOOL _running;
     BOOL _changing;
     BOOL _failed;
     BOOL _closed;
 }
-- (instancetype)initWithSource:(uint64_t)source change:(BhMacCaptureChange)change;
+- (instancetype)initWithSource:(uint64_t)source
+                       stopped:(dispatch_group_t)stopped
+                   predecessor:(dispatch_group_t)predecessor
+                        change:(BhMacCaptureChange)change;
 - (void)setActive:(BOOL)active;
 - (BOOL)isStarting;
 - (void)close;
 @end
 
+static dispatch_group_t bh_mac_closing_captures(void) {
+    static dispatch_group_t closings;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        closings = dispatch_group_create();
+    });
+    return closings;
+}
+
+static dispatch_time_t bh_mac_capture_deadline(void) {
+    return dispatch_time(DISPATCH_TIME_NOW, (int64_t)BH_MAC_CAPTURE_TIMEOUT_NS);
+}
+
+void bh_mac_captures_wait_closed(void) {
+    dispatch_group_wait(bh_mac_closing_captures(), bh_mac_capture_deadline());
+}
+
 @implementation BhMacCaptureSwitch
-- (instancetype)initWithSource:(uint64_t)source change:(BhMacCaptureChange)change {
+- (instancetype)initWithSource:(uint64_t)source
+                       stopped:(dispatch_group_t)stopped
+                   predecessor:(dispatch_group_t)predecessor
+                        change:(BhMacCaptureChange)change {
     self = [super init];
     if (self != nil) {
         _source = source;
         _change = change;
         _changes = dispatch_queue_create("bloody.capture.switch", dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL_WITH_AUTORELEASE_POOL, QOS_CLASS_USER_INITIATED, 0));
-        _settled = dispatch_semaphore_create(0);
+        _stopped = stopped;
+        _predecessor = predecessor;
         _wanted = YES;
-        _running = YES;
+        _running = predecessor == nil;
+        if (predecessor != nil) {
+            dispatch_group_enter(stopped);
+            [self requestLocked:YES];
+        }
     }
     return self;
 }
@@ -59,20 +88,38 @@ typedef void (^BhMacCaptureChange)(BOOL active, void (^finished)(NSError *error)
         return;
     }
     if (_wanted == _running || _failed) {
-        if (_closed) {
-            dispatch_semaphore_signal(_settled);
+        if (_closed && _stopped != nil) {
+            bh_mac_activity_release();
+            dispatch_group_leave(_stopped);
+            dispatch_group_leave(bh_mac_closing_captures());
+            _stopped = nil;
         }
         return;
     }
     BOOL active = _wanted;
     uint64_t request = _request;
     _changing = YES;
-    _changeStartedNs = bh_now_ns();
     dispatch_async(_changes, ^{
+        if (![self isWantedAfterPredecessor]) {
+            [self finishChange:NO request:request error:nil];
+            return;
+        }
         self->_change(active, ^(NSError *error) {
             [self finishChange:active request:request error:error];
         });
     });
+}
+
+- (BOOL)isWantedAfterPredecessor {
+    if (_predecessor == nil) {
+        return YES;
+    }
+    dispatch_group_wait(_predecessor, bh_mac_capture_deadline());
+    _predecessor = nil;
+    @synchronized(self) {
+        dispatch_group_leave(_stopped);
+        return _wanted;
+    }
 }
 
 - (void)finishChange:(BOOL)active request:(uint64_t)request error:(NSError *)error {
@@ -102,41 +149,41 @@ typedef void (^BhMacCaptureChange)(BOOL active, void (^finished)(NSError *error)
     }
 }
 
-- (uint64_t)changeStartedNs {
-    @synchronized(self) {
-        return _changeStartedNs;
-    }
-}
-
-- (void)waitUntilSettled {
-    uint64_t started = 0u;
-    uint64_t latest = [self changeStartedNs];
-    do {
-        started = latest;
-        uint64_t now = bh_now_ns();
-        uint64_t deadline = started + BH_MAC_CAPTURE_TIMEOUT_NS;
-        if (bh_mac_wait_semaphore(_settled, deadline > now ? (double)(deadline - now) / 1e9 : 0.0)) {
-            return;
-        }
-        latest = [self changeStartedNs];
-    } while (latest != started);
-}
-
 - (void)close {
     @synchronized(self) {
         if (_closed) {
             return;
         }
         _closed = YES;
+        dispatch_group_enter(bh_mac_closing_captures());
+        dispatch_group_enter(_stopped);
         [self requestLocked:NO];
     }
-    [self waitUntilSettled];
-    bh_mac_activity_release();
 }
 @end
 
-static bool bh_mac_install_switch(BhMacSource *source, BhMacCaptureChange change) {
-    BhMacCaptureSwitch *control = [[BhMacCaptureSwitch alloc] initWithSource:source->handle change:change];
+static NSMutableDictionary<NSString *, dispatch_group_t> *bh_mac_camera_stops(void) {
+    static NSMutableDictionary<NSString *, dispatch_group_t> *stops;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        stops = [NSMutableDictionary dictionary];
+    });
+    return stops;
+}
+
+static dispatch_group_t bh_mac_stopping_camera(NSString *camera) {
+    NSMutableDictionary<NSString *, dispatch_group_t> *stops = bh_mac_camera_stops();
+    @synchronized(stops) {
+        dispatch_group_t stopped = stops[camera];
+        return stopped != nil && dispatch_group_wait(stopped, DISPATCH_TIME_NOW) != 0 ? stopped : nil;
+    }
+}
+
+static bool bh_mac_install_switch(BhMacSource *source, dispatch_group_t stopped, dispatch_group_t predecessor, BhMacCaptureChange change) {
+    BhMacCaptureSwitch *control = [[BhMacCaptureSwitch alloc] initWithSource:source->handle
+                                                                      stopped:stopped
+                                                                  predecessor:predecessor
+                                                                       change:change];
     bh_mac_activity_retain();
     bool installed = bh_mac_source_install(source, ^(BOOL active) {
         [control setActive:active];
@@ -147,6 +194,15 @@ static bool bh_mac_install_switch(BhMacSource *source, BhMacCaptureChange change
         return [control isStarting];
     });
     return installed;
+}
+
+static bool bh_mac_install_camera(BhMacSource *source, NSString *camera, dispatch_group_t predecessor, BhMacCaptureChange change) {
+    dispatch_group_t stopped = dispatch_group_create();
+    NSMutableDictionary<NSString *, dispatch_group_t> *stops = bh_mac_camera_stops();
+    @synchronized(stops) {
+        stops[camera] = stopped;
+    }
+    return bh_mac_install_switch(source, stopped, predecessor, change);
 }
 
 static bool bh_mac_packed_float_audio(CMSampleBufferRef sample) {
@@ -189,6 +245,138 @@ static void bh_mac_mix_lanes(const AudioBufferList *list, uint32_t lanes, size_t
     }
 }
 
+static NSString *const BH_MAC_COMPARE_SHADER = @""
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "vertex float4 bh_cover(uint vertexId [[vertex_id]]) {\n"
+    "    return float4(float((vertexId << 1) & 2) * 2.0 - 1.0, float(vertexId & 2) * 2.0 - 1.0, 0.0, 1.0);\n"
+    "}\n"
+    "fragment void bh_find_difference(float4 position [[position]], texture2d<uint> published [[texture(0)]], texture2d<uint> captured [[texture(1)]], device atomic_uint &different [[buffer(0)]]) {\n"
+    "    uint2 pixel = uint2(position.xy);\n"
+    "    if (published.read(pixel).r != captured.read(pixel).r) { atomic_store_explicit(&different, 1u, memory_order_relaxed); }\n"
+    "}\n";
+
+static id<MTLRenderPipelineState> g_compare_pipeline;
+static double g_compare_timeout_seconds = 0.016;
+
+static bool bh_mac_compare_start(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        id<MTLDevice> device = bh_mac_device();
+        NSError *error = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:BH_MAC_COMPARE_SHADER options:nil error:&error];
+        MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
+        descriptor.vertexFunction = [library newFunctionWithName:@"bh_cover"];
+        descriptor.fragmentFunction = [library newFunctionWithName:@"bh_find_difference"];
+        g_compare_pipeline = library != nil ? [device newRenderPipelineStateWithDescriptor:descriptor error:&error] : nil;
+        if (g_compare_pipeline == nil) {
+            NSLog(@"bloody host: capture compare pipeline build failed: %@", error);
+        }
+    });
+    return g_compare_pipeline != nil;
+}
+
+static id<MTLTexture> bh_mac_pixel_words(CVPixelBufferRef buffer) {
+    MTLTextureDescriptor *descriptor =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+                                                           width:CVPixelBufferGetWidth(buffer)
+                                                          height:CVPixelBufferGetHeight(buffer)
+                                                       mipmapped:NO];
+    descriptor.usage = MTLTextureUsageShaderRead;
+    return [bh_mac_device() newTextureWithDescriptor:descriptor iosurface:CVPixelBufferGetIOSurface(buffer) plane:0];
+}
+
+static bool bh_mac_comparable(CVPixelBufferRef published, CVPixelBufferRef captured) {
+    return CVPixelBufferGetIOSurface(captured) != NULL
+        && CVPixelBufferGetPixelFormatType(captured) == kCVPixelFormatType_32BGRA
+        && CVPixelBufferGetPixelFormatType(published) == kCVPixelFormatType_32BGRA
+        && CVPixelBufferGetWidth(published) == CVPixelBufferGetWidth(captured)
+        && CVPixelBufferGetHeight(published) == CVPixelBufferGetHeight(captured);
+}
+
+@interface BhMacRepeatFilter : NSObject {
+    id<MTLCommandQueue> _compares;
+    id<MTLCommandBuffer> _unfinishedCompare;
+    BhMacFrame *_published;
+    uint64_t _publishedRun;
+    uint32_t _uncomparedFrames;
+    uint32_t _uncomparedLeft;
+}
+- (BOOL)repeatsPublished:(CVPixelBufferRef)buffer run:(uint64_t)run;
+- (void)forgetPublished;
+@end
+
+@implementation BhMacRepeatFilter
+- (BOOL)isStillComparing {
+    if (_unfinishedCompare != nil && _unfinishedCompare.status >= MTLCommandBufferStatusCompleted) {
+        _unfinishedCompare = nil;
+    }
+    return _unfinishedCompare != nil;
+}
+
+- (BOOL)provesEqual:(CVPixelBufferRef)captured {
+    if (!bh_mac_compare_start() || [self isStillComparing]) {
+        return NO;
+    }
+    if (_compares == nil) {
+        _compares = [bh_mac_device() newCommandQueue];
+    }
+    id<MTLTexture> before = bh_mac_pixel_words(_published->pixelBuffer);
+    id<MTLTexture> after = bh_mac_pixel_words(captured);
+    uint32_t same = 0u;
+    id<MTLBuffer> different = [bh_mac_device() newBufferWithBytes:&same length:sizeof(same) options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> commands = [_compares commandBuffer];
+    MTLRenderPassDescriptor *area = [MTLRenderPassDescriptor renderPassDescriptor];
+    area.renderTargetWidth = CVPixelBufferGetWidth(captured);
+    area.renderTargetHeight = CVPixelBufferGetHeight(captured);
+    area.defaultRasterSampleCount = 1u;
+    id<MTLRenderCommandEncoder> render = [commands renderCommandEncoderWithDescriptor:area];
+    if (before == nil || after == nil || different == nil || render == nil) {
+        [render endEncoding];
+        return NO;
+    }
+    [render setRenderPipelineState:g_compare_pipeline];
+    [render setFragmentTexture:before atIndex:0];
+    [render setFragmentTexture:after atIndex:1];
+    [render setFragmentBuffer:different offset:0 atIndex:0];
+    [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [render endEncoding];
+    dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        (void)completed;
+        dispatch_semaphore_signal(finished);
+    }];
+    [commands commit];
+    if (!bh_mac_wait_semaphore(finished, g_compare_timeout_seconds)) {
+        _unfinishedCompare = commands;
+        return NO;
+    }
+    return commands.status == MTLCommandBufferStatusCompleted && *(const uint32_t *)different.contents == same;
+}
+
+- (BOOL)repeatsPublished:(CVPixelBufferRef)buffer run:(uint64_t)run {
+    if (_published == nil || _publishedRun != run || !bh_mac_comparable(_published->pixelBuffer, buffer)) {
+        _uncomparedFrames = 0u;
+        _uncomparedLeft = 0u;
+    } else if (_uncomparedLeft > 0u) {
+        _uncomparedLeft -= 1u;
+    } else if ([self provesEqual:buffer]) {
+        _uncomparedFrames = 0u;
+        return YES;
+    } else {
+        _uncomparedFrames = MIN(MAX(_uncomparedFrames * 2u, 1u), BH_MAC_UNCOMPARED_FRAMES_MAX);
+        _uncomparedLeft = _uncomparedFrames;
+    }
+    _published = bh_mac_frame_create(buffer);
+    _publishedRun = run;
+    return NO;
+}
+
+- (void)forgetPublished {
+    _published = nil;
+}
+@end
+
 @interface BhMacScreenStream : NSObject <SCStreamOutput, SCStreamDelegate> {
 @public
     __weak BhMacSource *source;
@@ -198,10 +386,22 @@ static void bh_mac_mix_lanes(const AudioBufferList *list, uint32_t lanes, size_t
     BhMacPcmSink sink;
     uint32_t channels;
     NSMutableData *interleaved;
+    BhMacRepeatFilter *repeats;
+    _Atomic uint64_t captureRun;
 }
+- (void)changeCapture:(BOOL)active finished:(void (^)(NSError *error))finished;
 @end
 
 @implementation BhMacScreenStream
+- (void)changeCapture:(BOOL)active finished:(void (^)(NSError *error))finished {
+    atomic_fetch_add(&captureRun, 1u);
+    if (active) {
+        [stream startCaptureWithCompletionHandler:finished];
+    } else {
+        [stream stopCaptureWithCompletionHandler:finished];
+    }
+}
+
 - (void)deliverAudio:(CMSampleBufferRef)sample {
     CMItemCount sampleFrames = CMSampleBufferGetNumSamples(sample);
     CMTime pts = CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(sample), (int32_t)BH_MAC_NS_PER_SECOND,
@@ -243,6 +443,15 @@ static void bh_mac_mix_lanes(const AudioBufferList *list, uint32_t lanes, size_t
         NSNumber *status = attachments.firstObject[SCStreamFrameInfoStatus];
         CVPixelBufferRef buffer = CMSampleBufferGetImageBuffer(sample);
         if (status.integerValue != SCFrameStatusComplete || buffer == NULL) {
+            return;
+        }
+        uint64_t run = atomic_load(&captureRun);
+        BOOL repeated = [repeats repeatsPublished:buffer run:run];
+        if (atomic_load(&captureRun) != run) {
+            [repeats forgetPublished];
+            return;
+        }
+        if (repeated) {
             return;
         }
         CMTime pts = CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(sample), (int32_t)BH_MAC_NS_PER_SECOND,
@@ -313,11 +522,13 @@ static bool bh_mac_owns_normal_window(SCShareableContent *content, SCRunningAppl
     return false;
 }
 
-uint64_t bh_mac_enum_apps(BhDevice *out, size_t cap) {
+static uint64_t bh_mac_list_apps(bool require_normal_window, BhDevice *out, size_t cap) {
     SCShareableContent *content = bh_mac_shareable_content();
     uint64_t count = 0;
     for (SCRunningApplication *application in content.applications) {
-        if (application.applicationName.length == 0 || !bh_mac_owns_normal_window(content, application)) {
+        bool hasNormalWindow = application.applicationName.length > 0 && bh_mac_owns_normal_window(content, application);
+        if (require_normal_window ? !hasNormalWindow
+                                  : (application.applicationName.length == 0 && application.bundleIdentifier.length == 0)) {
             continue;
         }
         if (out != NULL && count < cap) {
@@ -325,12 +536,21 @@ uint64_t bh_mac_enum_apps(BhDevice *out, size_t cap) {
             memset(device, 0, sizeof(*device));
             device->id = (uint64_t)application.processID;
             device->kind = BH_SRC_APP;
+            device->flags = hasNormalWindow ? 1u : 0u;
             bh_mac_copy_text(device->name, sizeof(device->name), application.applicationName);
             bh_mac_copy_text(device->uid, sizeof(device->uid), application.bundleIdentifier);
         }
         count += 1u;
     }
     return count;
+}
+
+uint64_t bh_mac_enum_apps(BhDevice *out, size_t cap) {
+    return bh_mac_list_apps(true, out, cap);
+}
+
+uint64_t bh_mac_enum_all_apps(BhDevice *out, size_t cap) {
+    return bh_mac_list_apps(false, out, cap);
 }
 
 static NSArray<SCRunningApplication *> *bh_mac_applications(SCShareableContent *content, pid_t process, NSString *bundle) {
@@ -393,6 +613,31 @@ static SCDisplay *bh_mac_application_display(SCShareableContent *content, NSArra
     return chosen;
 }
 
+static bool bh_mac_window_matches(SCWindow *window, const BhSourceDesc *desc, NSString *identifier) {
+    if (window.windowID != (CGWindowID)desc->device) {
+        return false;
+    }
+    if (identifier == nil || identifier.length <= 7u || ![identifier.lowercaseString hasPrefix:@"window:"]) {
+        return true;
+    }
+    NSRange separator = [identifier rangeOfString:@":" options:0 range:NSMakeRange(7u, identifier.length - 7u)];
+    if (separator.location == NSNotFound || separator.location == 7u || separator.location + 1u >= identifier.length) {
+        return true;
+    }
+    for (NSUInteger index = 7u; index < separator.location; index += 1u) {
+        unichar ch = [identifier characterAtIndex:index];
+        if (ch < '0' || ch > '9') {
+            return true;
+        }
+    }
+    NSString *expectedBundle = [identifier substringFromIndex:separator.location + 1u];
+    NSString *ownerBundle = window.owningApplication.bundleIdentifier;
+    if ([expectedBundle isEqualToString:@"(null)"]) {
+        return ownerBundle == nil;
+    }
+    return ownerBundle != nil && [ownerBundle caseInsensitiveCompare:expectedBundle] == NSOrderedSame;
+}
+
 static SCContentFilter *bh_mac_filter(SCShareableContent *content, const BhSourceDesc *desc, NSString *identifier, CGSize *pixels) {
     if (desc->kind == BH_SRC_APP) {
         NSArray<SCRunningApplication *> *applications = bh_mac_applications(content, (pid_t)desc->device, identifier);
@@ -418,7 +663,7 @@ static SCContentFilter *bh_mac_filter(SCShareableContent *content, const BhSourc
         return [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
     }
     for (SCWindow *window in content.windows) {
-        if (window.windowID != (CGWindowID)desc->device) {
+        if (!bh_mac_window_matches(window, desc, identifier)) {
             continue;
         }
         SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
@@ -486,7 +731,11 @@ bool bh_mac_capture_attach(BhMacSource *source, const BhSourceDesc *desc, NSStri
     BhMacScreenStream *screen = [[BhMacScreenStream alloc] init];
     screen->source = source;
     screen->sourceHandle = source->handle;
+    screen->repeats = [[BhMacRepeatFilter alloc] init];
     screen->frames = dispatch_queue_create("bloody.capture", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(screen->frames, ^{
+        bh_mac_compare_start();
+    });
     screen->stream = [[SCStream alloc] initWithFilter:filter configuration:configuration delegate:screen];
     NSError *error = nil;
     if (![screen->stream addStreamOutput:screen type:SCStreamOutputTypeScreen sampleHandlerQueue:screen->frames error:&error]
@@ -494,12 +743,8 @@ bool bh_mac_capture_attach(BhMacSource *source, const BhSourceDesc *desc, NSStri
         bh_common_set_error("ScreenCaptureKit could not start the stream");
         return false;
     }
-    return bh_mac_install_switch(source, ^(BOOL active, void (^finished)(NSError *)) {
-        if (active) {
-            [screen->stream startCaptureWithCompletionHandler:finished];
-        } else {
-            [screen->stream stopCaptureWithCompletionHandler:finished];
-        }
+    return bh_mac_install_switch(source, dispatch_group_create(), nil, ^(BOOL active, void (^finished)(NSError *)) {
+        [screen changeCapture:active finished:finished];
     });
 }
 
@@ -690,12 +935,15 @@ bool bh_mac_camera_attach(BhMacSource *source, const BhSourceDesc *desc, NSStrin
     [stream->session addInput:input];
     [stream->session addOutput:output];
     bh_mac_camera_frame_rate(camera, desc);
-    [stream->session startRunning];
-    if (!stream->session.isRunning) {
-        bh_common_set_error("AVFoundation could not start the camera");
-        return false;
+    dispatch_group_t predecessor = bh_mac_stopping_camera(camera.uniqueID);
+    if (predecessor == nil) {
+        [stream->session startRunning];
+        if (!stream->session.isRunning) {
+            bh_common_set_error("AVFoundation could not start the camera");
+            return false;
+        }
     }
-    return bh_mac_install_switch(source, ^(BOOL active, void (^finished)(NSError *)) {
+    return bh_mac_install_camera(source, camera.uniqueID, predecessor, ^(BOOL active, void (^finished)(NSError *)) {
         if (active) {
             [stream->session startRunning];
         } else {

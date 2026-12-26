@@ -138,6 +138,7 @@ id bh_mac_unregister(uint64_t handle);
 NSArray *bh_mac_objects(Class expected);
 
 void bh_mac_push_event(uint32_t kind, uint32_t code, uint64_t subject, uint64_t a, uint64_t b);
+BhMacFrame *bh_mac_frame_create(CVPixelBufferRef buffer);
 void bh_mac_texture_set_frame(BhMacTexture *texture, BhMacFrame *frame);
 BhMacFrame *bh_mac_texture_retain_frame(BhMacTexture *texture);
 bool bh_mac_wait_semaphore(dispatch_semaphore_t semaphore, double seconds);
@@ -171,8 +172,10 @@ typedef void (^BhMacStop)(void);
 
 uint64_t bh_mac_enum_windows(BhDevice *out, size_t cap);
 uint64_t bh_mac_enum_apps(BhDevice *out, size_t cap);
+uint64_t bh_mac_enum_all_apps(BhDevice *out, size_t cap);
 uint64_t bh_mac_enum_cameras(BhDevice *out, size_t cap);
 uint64_t bh_mac_enum_audio(uint32_t kind, BhDevice *out, size_t cap);
+void bh_mac_captures_wait_closed(void);
 bool bh_mac_capture_attach(BhMacSource *source, const BhSourceDesc *desc, NSString *identifier);
 bool bh_mac_camera_attach(BhMacSource *source, const BhSourceDesc *desc, NSString *identifier);
 BhMacStop bh_mac_capture_audio(uint64_t port, pid_t application, uint32_t rate, uint32_t channels, BhMacPcmSink sink);
@@ -181,6 +184,8 @@ void bh_mac_encoders_close_all(void);
 void bh_mac_audio_close_all(void);
 uint64_t bh_mac_audio_open_passive(uint32_t rate, uint32_t channels);
 void bh_mac_audio_feed_passive(uint64_t port, const float *pcm, size_t frames, uint32_t channels, uint64_t pts_ns);
+void bh_mac_audio_pace_passive(uint64_t port, uint64_t host_ns, uint64_t media_ns, double speed, bool discard);
+void bh_mac_audio_finish_passive(uint64_t port);
 uint64_t bh_mac_web_engines_mask(void);
 void bh_mac_web_close_all(void);
 void bh_mac_preview_close_all(void);
