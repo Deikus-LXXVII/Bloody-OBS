@@ -637,6 +637,345 @@ static void harness_check_capture_switch_stuck(void) {
     EXPECT(waited > BH_MAC_CAPTURE_TIMEOUT_NS / 2u && waited < BH_MAC_CAPTURE_TIMEOUT_NS * 3u / 2u);
 }
 
+typedef struct HarnessScreen {
+    BhMacScreenStream *stream;
+    uint64_t source;
+    uint64_t fed;
+} HarnessScreen;
+
+enum { HARNESS_SCREEN_WIDTH = 253, HARNESS_SCREEN_HEIGHT = 131 };
+
+static HarnessScreen harness_open_screen(void) {
+    harness_start();
+    BhMacSource *source = bh_mac_source_create(BH_SRC_DISPLAY);
+    EXPECT(source != nil);
+    BhMacScreenStream *stream = [[BhMacScreenStream alloc] init];
+    stream->source = source;
+    stream->sourceHandle = source->handle;
+    stream->repeats = [[BhMacRepeatFilter alloc] init];
+    EXPECT(bh_mac_compare_start());
+    g_compare_timeout_seconds = HARNESS_EVENT_TIMEOUT_NS / 1e9;
+    EXPECT(bh_mac_install_switch(source, ^(BOOL active, void (^finished)(NSError *)) {
+        [stream changeCapture:active finished:finished];
+        finished(nil);
+    }));
+    return (HarnessScreen){.stream = stream, .source = source->handle};
+}
+
+static CVPixelBufferRef harness_picture(size_t width, size_t height, OSType format) CF_RETURNS_RETAINED {
+    NSDictionary *attributes = @{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}};
+    CVPixelBufferRef buffer = NULL;
+    EXPECT(CVPixelBufferCreate(NULL, width, height, format, (__bridge CFDictionaryRef)attributes, &buffer) == kCVReturnSuccess);
+    CVPixelBufferLockBaseAddress(buffer, 0);
+    size_t planes = MAX(CVPixelBufferGetPlaneCount(buffer), 1u);
+    for (size_t plane = 0; plane < planes; ++plane) {
+        bool planar = CVPixelBufferIsPlanar(buffer);
+        uint8_t *bytes = planar ? CVPixelBufferGetBaseAddressOfPlane(buffer, plane) : CVPixelBufferGetBaseAddress(buffer);
+        size_t stride = planar ? CVPixelBufferGetBytesPerRowOfPlane(buffer, plane) : CVPixelBufferGetBytesPerRow(buffer);
+        size_t rows = planar ? CVPixelBufferGetHeightOfPlane(buffer, plane) : height;
+        for (size_t offset = 0; offset < stride * rows; ++offset) {
+            bytes[offset] = (uint8_t)(offset % stride * 7u + offset / stride * 13u);
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, 0);
+    return buffer;
+}
+
+static CVPixelBufferRef harness_screen_picture(void) CF_RETURNS_RETAINED {
+    return harness_picture(HARNESS_SCREEN_WIDTH, HARNESS_SCREEN_HEIGHT, kCVPixelFormatType_32BGRA);
+}
+
+static CVPixelBufferRef harness_changed_picture(size_t column, size_t row, size_t channel, uint8_t bits) CF_RETURNS_RETAINED {
+    CVPixelBufferRef buffer = harness_screen_picture();
+    CVPixelBufferLockBaseAddress(buffer, 0);
+    uint8_t *bytes = CVPixelBufferGetBaseAddress(buffer);
+    bytes[row * CVPixelBufferGetBytesPerRow(buffer) + column * 4u + channel] ^= bits;
+    CVPixelBufferUnlockBaseAddress(buffer, 0);
+    return buffer;
+}
+
+static uint64_t harness_published(uint64_t source, uint64_t *pts_ns) {
+    BhSourceFrame frames[BH_MAX_SOURCES];
+    uint64_t count = MIN(bh_sources_latch(frames, BH_MAX_SOURCES), BH_MAX_SOURCES);
+    for (uint64_t index = 0; index < count; ++index) {
+        if (frames[index].source == source) {
+            *pts_ns = frames[index].pts_ns;
+            return frames[index].seq;
+        }
+    }
+    return 0u;
+}
+
+static void harness_deliver(BhMacScreenStream *stream, CVPixelBufferRef picture, uint64_t pts_ns) {
+    CMVideoFormatDescriptionRef format = NULL;
+    EXPECT(CMVideoFormatDescriptionCreateForImageBuffer(NULL, picture, &format) == noErr);
+    CMSampleTimingInfo timing = {.duration = kCMTimeInvalid, .decodeTimeStamp = kCMTimeInvalid,
+                                 .presentationTimeStamp = CMTimeMake((int64_t)pts_ns, (int32_t)BH_MAC_NS_PER_SECOND)};
+    CMSampleBufferRef sample = NULL;
+    EXPECT(CMSampleBufferCreateReadyWithImageBuffer(NULL, picture, format, &timing, &sample) == noErr);
+    NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, true);
+    ((NSMutableDictionary *)attachments.firstObject)[SCStreamFrameInfoStatus] = @(SCFrameStatusComplete);
+    SCStream *capture = stream->stream;
+    [stream stream:capture didOutputSampleBuffer:sample ofType:SCStreamOutputTypeScreen];
+    CFRelease(sample);
+    CFRelease(format);
+}
+
+static bool harness_is_held(CVPixelBufferRef picture) {
+    CVPixelBufferRef unheld = harness_screen_picture();
+    int32_t resting = IOSurfaceGetUseCount(CVPixelBufferGetIOSurface(unheld));
+    CVPixelBufferRelease(unheld);
+    return IOSurfaceGetUseCount(CVPixelBufferGetIOSurface(picture)) != resting;
+}
+
+static bool harness_feed(HarnessScreen *screen, CVPixelBufferRef picture) {
+    uint64_t before_pts = 0u;
+    uint64_t before = harness_published(screen->source, &before_pts);
+    uint64_t pts_ns = ++screen->fed * 1000000u;
+    @autoreleasepool {
+        harness_deliver(screen->stream, picture, pts_ns);
+    }
+    uint64_t after_pts = 0u;
+    uint64_t after = harness_published(screen->source, &after_pts);
+    EXPECT(after == before || (after == before + 1u && after_pts == pts_ns));
+    EXPECT(after != before || after_pts == before_pts);
+    return after != before;
+}
+
+static bool harness_feed_picture(HarnessScreen *screen, CVPixelBufferRef CF_CONSUMED picture) {
+    bool published = harness_feed(screen, picture);
+    CVPixelBufferRelease(picture);
+    return published;
+}
+
+static void harness_close_screen(HarnessScreen *screen) {
+    screen->stream = nil;
+    bh_source_close(screen->source);
+    bh_shutdown();
+}
+
+static void harness_check_repeated_captures(void) {
+    enum { REPEATS = 60 };
+    HarnessScreen screen = harness_open_screen();
+    CVPixelBufferRef pictures[3] = {harness_screen_picture(), harness_screen_picture(), harness_screen_picture()};
+    uint32_t published = 0u;
+    for (uint32_t frame = 0; frame < REPEATS; ++frame) {
+        published += harness_feed(&screen, pictures[frame % 3u]) ? 1u : 0u;
+    }
+    EXPECT(published == 1u);
+    BhGfxStats stats;
+    EXPECT(bh_gfx_stats(&stats) == 1u && stats.readback_bytes == 0u);
+    harness_close_screen(&screen);
+    for (uint32_t index = 0; index < 3u; ++index) {
+        EXPECT(!harness_is_held(pictures[index]));
+        CVPixelBufferRelease(pictures[index]);
+    }
+}
+
+static void harness_check_captured_changes(void) {
+    enum { LAST_COLUMN = HARNESS_SCREEN_WIDTH - 1, LAST_ROW = HARNESS_SCREEN_HEIGHT - 1 };
+    static const struct { size_t column, row, channel; uint8_t bits; } changes[] = {
+        {0u, 0u, 0u, 0xffu}, {LAST_COLUMN, 0u, 1u, 0xffu}, {0u, LAST_ROW, 2u, 0xffu}, {LAST_COLUMN, LAST_ROW, 0u, 0xffu},
+        {LAST_COLUMN / 2, 0u, 0u, 1u}, {LAST_COLUMN / 2, LAST_ROW, 1u, 1u}, {0u, LAST_ROW / 2, 2u, 1u},
+        {LAST_COLUMN, LAST_ROW / 2, 0u, 1u}, {LAST_COLUMN / 2, LAST_ROW / 2, 3u, 0xffu}, {LAST_COLUMN, LAST_ROW, 3u, 1u}
+    };
+    HarnessScreen screen = harness_open_screen();
+    EXPECT(harness_feed_picture(&screen, harness_screen_picture()));
+    for (size_t index = 0; index < sizeof(changes) / sizeof(changes[0]); ++index) {
+        EXPECT(!harness_feed_picture(&screen, harness_screen_picture()));
+        for (uint32_t direction = 0; direction < 2u; ++direction) {
+            uint8_t bits = direction == 0u ? changes[index].bits : 0u;
+            CVPixelBufferRef picture = harness_changed_picture(changes[index].column, changes[index].row, changes[index].channel, bits);
+            EXPECT(harness_feed(&screen, picture));
+            harness_feed(&screen, picture);
+            EXPECT(!harness_feed(&screen, picture));
+            CVPixelBufferRelease(picture);
+        }
+    }
+    harness_close_screen(&screen);
+}
+
+static _Atomic uint32_t g_render_passes;
+static IMP g_render_encoder;
+
+static id harness_render_encoder(id commands, SEL selector, MTLRenderPassDescriptor *descriptor) {
+    atomic_fetch_add(&g_render_passes, 1u);
+    return ((id (*)(id, SEL, MTLRenderPassDescriptor *))g_render_encoder)(commands, selector, descriptor);
+}
+
+static void harness_check_captured_motion(void) {
+    enum { FRAMES = 400 };
+    HarnessScreen screen = harness_open_screen();
+    id<MTLCommandBuffer> sample = [[bh_mac_device() newCommandQueue] commandBuffer];
+    Method render = class_getInstanceMethod(object_getClass(sample), @selector(renderCommandEncoderWithDescriptor:));
+    EXPECT(render != NULL);
+    g_render_encoder = method_setImplementation(render, (IMP)harness_render_encoder);
+    CVPixelBufferRef first = harness_screen_picture();
+    CVPixelBufferRef second = harness_changed_picture(3u, 5u, 0u, 1u);
+    for (uint32_t frame = 0; frame < FRAMES; ++frame) {
+        EXPECT(harness_feed(&screen, frame % 2u == 0u ? first : second));
+    }
+    uint32_t compares = atomic_load(&g_render_passes);
+    EXPECT(compares >= FRAMES / (BH_MAC_UNCOMPARED_FRAMES_MAX + 1u) && compares <= FRAMES / BH_MAC_UNCOMPARED_FRAMES_MAX);
+    uint32_t extra = 0u;
+    while (harness_feed(&screen, second)) {
+        extra += 1u;
+    }
+    EXPECT(extra <= BH_MAC_UNCOMPARED_FRAMES_MAX);
+    EXPECT(harness_feed(&screen, first));
+    CVPixelBufferRelease(first);
+    CVPixelBufferRelease(second);
+    harness_close_screen(&screen);
+}
+
+static void harness_check_captured_layouts(void) {
+    static const struct { size_t width, height; } layouts[] = {
+        {HARNESS_SCREEN_WIDTH + 1u, HARNESS_SCREEN_HEIGHT},
+        {HARNESS_SCREEN_WIDTH, HARNESS_SCREEN_HEIGHT},
+        {HARNESS_SCREEN_WIDTH, HARNESS_SCREEN_HEIGHT + 1u},
+        {HARNESS_SCREEN_WIDTH, HARNESS_SCREEN_HEIGHT}
+    };
+    HarnessScreen screen = harness_open_screen();
+    for (size_t index = 0; index < 2u * sizeof(layouts) / sizeof(layouts[0]); ++index) {
+        size_t layout = index % (sizeof(layouts) / sizeof(layouts[0]));
+        CVPixelBufferRef picture = harness_picture(layouts[layout].width, layouts[layout].height, kCVPixelFormatType_32BGRA);
+        EXPECT(harness_feed(&screen, picture));
+        EXPECT(!harness_feed(&screen, picture));
+        CVPixelBufferRelease(picture);
+    }
+    CVPixelBufferRef planar = harness_picture(HARNESS_SCREEN_WIDTH + 1u, HARNESS_SCREEN_HEIGHT + 1u,
+                                              kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+    EXPECT(harness_feed(&screen, planar));
+    EXPECT(harness_feed(&screen, planar));
+    CVPixelBufferRelease(planar);
+    EXPECT(harness_feed_picture(&screen, harness_screen_picture()));
+    harness_close_screen(&screen);
+}
+
+static void harness_wait_until_running(HarnessScreen *screen, uint64_t runs) {
+    uint64_t deadline = bh_now_ns() + HARNESS_EVENT_TIMEOUT_NS;
+    while (atomic_load(&screen->stream->captureRun) != runs) {
+        EXPECT(bh_now_ns() < deadline);
+        usleep(200);
+    }
+}
+
+static void (^g_before_commit)(void);
+static IMP g_commit;
+static IMP g_status;
+static bool g_withholds_commits;
+static id<MTLCommandBuffer> g_withheld_commands;
+static _Atomic uint32_t g_fail_commands;
+
+static void harness_commit(id commands, SEL selector) {
+    void (^before_commit)(void) = g_before_commit;
+    g_before_commit = nil;
+    if (before_commit != nil) {
+        before_commit();
+    }
+    if (g_withholds_commits) {
+        g_withheld_commands = commands;
+        return;
+    }
+    ((void (*)(id, SEL))g_commit)(commands, selector);
+}
+
+static MTLCommandBufferStatus harness_status(id commands, SEL selector) {
+    return atomic_load(&g_fail_commands) != 0u ? MTLCommandBufferStatusError
+                                              : ((MTLCommandBufferStatus (*)(id, SEL))g_status)(commands, selector);
+}
+
+static void harness_intercept_commands(void) {
+    id<MTLCommandBuffer> sample = [[bh_mac_device() newCommandQueue] commandBuffer];
+    Method commit = class_getInstanceMethod(object_getClass(sample), @selector(commit));
+    Method status = class_getInstanceMethod(object_getClass(sample), @selector(status));
+    EXPECT(commit != NULL && status != NULL);
+    g_commit = method_setImplementation(commit, (IMP)harness_commit);
+    g_status = method_setImplementation(status, (IMP)harness_status);
+}
+
+static void harness_check_capture_restart(void) {
+    HarnessScreen screen = harness_open_screen();
+    harness_intercept_commands();
+    EXPECT(harness_feed_picture(&screen, harness_screen_picture()));
+    EXPECT(!harness_feed_picture(&screen, harness_screen_picture()));
+    bh_source_active(screen.source, 0u);
+    harness_wait_until_running(&screen, 1u);
+    bh_source_active(screen.source, 1u);
+    harness_wait_until_running(&screen, 2u);
+    EXPECT(harness_feed_picture(&screen, harness_screen_picture()));
+    EXPECT(!harness_feed_picture(&screen, harness_screen_picture()));
+    uint64_t source = screen.source;
+    HarnessScreen *running = &screen;
+    __block bool stopped = false;
+    g_before_commit = ^{
+        bh_source_active(source, 0u);
+        harness_wait_until_running(running, 3u);
+        stopped = true;
+    };
+    EXPECT(!harness_feed_picture(&screen, harness_changed_picture(9u, 9u, 0u, 1u)));
+    EXPECT(stopped);
+    bh_source_active(source, 1u);
+    harness_wait_until_running(&screen, 4u);
+    EXPECT(harness_feed_picture(&screen, harness_changed_picture(9u, 9u, 0u, 1u)));
+    harness_close_screen(&screen);
+}
+
+static void harness_check_capture_close(void) {
+    HarnessScreen screen = harness_open_screen();
+    harness_intercept_commands();
+    CVPixelBufferRef shown = harness_screen_picture();
+    CVPixelBufferRef next = harness_changed_picture(9u, 9u, 0u, 1u);
+    EXPECT(harness_feed(&screen, shown));
+    uint64_t source = screen.source;
+    BhMacSource *closing = nil;
+    @autoreleasepool {
+        closing = bh_mac_source_find(source);
+    }
+    __block bool closed = false;
+    g_before_commit = ^{
+        bh_source_close(source);
+        closed = true;
+    };
+    @autoreleasepool {
+        harness_deliver(screen.stream, next, 2000000u);
+    }
+    uint64_t pts_ns = 0u;
+    EXPECT(closed && closing->closed && harness_published(source, &pts_ns) == 0u);
+    screen.stream = nil;
+    EXPECT(!harness_is_held(next));
+    closing = nil;
+    EXPECT(!harness_is_held(shown));
+    CVPixelBufferRelease(shown);
+    CVPixelBufferRelease(next);
+    bh_shutdown();
+}
+
+static void harness_check_unproven_compares(void) {
+    HarnessScreen screen = harness_open_screen();
+    harness_intercept_commands();
+    CVPixelBufferRef picture = harness_screen_picture();
+    EXPECT(harness_feed(&screen, picture));
+    EXPECT(!harness_feed(&screen, picture));
+    atomic_store(&g_fail_commands, 1u);
+    EXPECT(harness_feed(&screen, picture));
+    atomic_store(&g_fail_commands, 0u);
+    EXPECT(harness_feed(&screen, picture));
+    EXPECT(!harness_feed(&screen, picture));
+    double patience = g_compare_timeout_seconds;
+    g_compare_timeout_seconds = 0.001;
+    g_withholds_commits = true;
+    EXPECT(harness_feed(&screen, picture));
+    g_withholds_commits = false;
+    g_compare_timeout_seconds = patience;
+    [g_withheld_commands commit];
+    g_withheld_commands = nil;
+    EXPECT(harness_feed(&screen, picture));
+    EXPECT(!harness_feed(&screen, picture));
+    CVPixelBufferRelease(picture);
+    harness_close_screen(&screen);
+}
+
 int main(int argc, char **argv) {
     static const struct {
         const char *name;
@@ -654,7 +993,14 @@ int main(int argc, char **argv) {
         {"png-alpha", harness_check_png_alpha},
         {"capture-switch", harness_check_capture_switch},
         {"capture-switch-failure", harness_check_capture_switch_failure},
-        {"capture-switch-stuck", harness_check_capture_switch_stuck}
+        {"capture-switch-stuck", harness_check_capture_switch_stuck},
+        {"repeated-captures", harness_check_repeated_captures},
+        {"captured-changes", harness_check_captured_changes},
+        {"captured-motion", harness_check_captured_motion},
+        {"captured-layouts", harness_check_captured_layouts},
+        {"capture-restart", harness_check_capture_restart},
+        {"capture-close", harness_check_capture_close},
+        {"unproven-compares", harness_check_unproven_compares}
     };
     @autoreleasepool {
         for (size_t index = 0; index < sizeof(checks) / sizeof(checks[0]); ++index) {
