@@ -228,7 +228,8 @@ static uint64_t bh_mac_list_apps(bool require_normal_window, BhDevice *out, size
     SCShareableContent *content = bh_mac_shareable_content();
     uint64_t count = 0;
     for (SCRunningApplication *application in content.applications) {
-        if (require_normal_window ? (application.applicationName.length == 0 || !bh_mac_owns_normal_window(content, application))
+        bool hasNormalWindow = application.applicationName.length > 0 && bh_mac_owns_normal_window(content, application);
+        if (require_normal_window ? !hasNormalWindow
                                   : (application.applicationName.length == 0 && application.bundleIdentifier.length == 0)) {
             continue;
         }
@@ -237,6 +238,7 @@ static uint64_t bh_mac_list_apps(bool require_normal_window, BhDevice *out, size
             memset(device, 0, sizeof(*device));
             device->id = (uint64_t)application.processID;
             device->kind = BH_SRC_APP;
+            device->flags = hasNormalWindow ? 1u : 0u;
             bh_mac_copy_text(device->name, sizeof(device->name), application.applicationName);
             bh_mac_copy_text(device->uid, sizeof(device->uid), application.bundleIdentifier);
         }
