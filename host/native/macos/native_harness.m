@@ -15,6 +15,7 @@
 #define HARNESS_STATS_CALLS 1000u
 #define HARNESS_STATS_REFRESH_NS 250000000ull
 #define HARNESS_EDGE 64u
+#define HARNESS_RELEASE_CYCLES 6u
 
 #define EXPECT(condition) \
     do { \
@@ -1025,6 +1026,82 @@ static void harness_check_capture_switch_stuck(void) {
     EXPECT(waited > BH_MAC_CAPTURE_TIMEOUT_NS / 2u && waited < BH_MAC_CAPTURE_TIMEOUT_NS * 3u / 2u);
 }
 
+typedef struct HarnessReleaseArg {
+    _Atomic uint32_t done;
+    uint32_t live;
+} HarnessReleaseArg;
+
+static uint32_t harness_count_live(__weak id *items, size_t count) {
+    uint32_t live = 0u;
+    @autoreleasepool {
+        for (size_t index = 0; index < count; ++index) {
+            if (items[index] != nil) {
+                live += 1u;
+            }
+        }
+    }
+    return live;
+}
+
+static uint32_t harness_run_on_worker(void *(*entry)(void *)) {
+    HarnessReleaseArg arg = {0};
+    pthread_t worker;
+    EXPECT(pthread_create(&worker, NULL, entry, &arg) == 0);
+    while (atomic_load(&arg.done) == 0u) {
+        @autoreleasepool {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, false);
+        }
+    }
+    EXPECT(pthread_join(worker, NULL) == 0);
+    return arg.live;
+}
+
+static void *harness_encoder_target_thread(void *context) {
+    HarnessReleaseArg *arg = context;
+    __weak id encoders[HARNESS_RELEASE_CYCLES];
+    for (uint32_t index = 0; index < HARNESS_RELEASE_CYCLES; ++index) {
+        uint64_t encoder = harness_encoder(0u, 0u);
+        @autoreleasepool {
+            encoders[index] = bh_mac_lookup(encoder, BhMacVideoEncoder.class);
+        }
+        EXPECT(bh_venc_target(encoder) == encoder);
+        bh_enc_close(encoder);
+    }
+    arg->live = harness_count_live(encoders, HARNESS_RELEASE_CYCLES);
+    atomic_store(&arg->done, 1u);
+    return NULL;
+}
+
+static void harness_check_encoder_target_release(void) {
+    harness_start();
+    EXPECT(harness_run_on_worker(harness_encoder_target_thread) == 0u);
+    bh_shutdown();
+}
+
+static void *harness_preview_place_thread(void *context) {
+    HarnessReleaseArg *arg = context;
+    __weak id previews[HARNESS_RELEASE_CYCLES];
+    BhRect rect = {.w = HARNESS_EDGE, .h = HARNESS_EDGE};
+    for (uint32_t index = 0; index < HARNESS_RELEASE_CYCLES; ++index) {
+        uint64_t preview = bh_preview_open(0u, &rect);
+        EXPECT(preview != 0u);
+        @autoreleasepool {
+            previews[index] = bh_mac_lookup(preview, BhMacPreview.class);
+        }
+        EXPECT(bh_preview_place(preview, &rect, 1u) == 1u);
+        bh_preview_close(preview);
+    }
+    arg->live = harness_count_live(previews, HARNESS_RELEASE_CYCLES);
+    atomic_store(&arg->done, 1u);
+    return NULL;
+}
+
+static void harness_check_preview_place_release(void) {
+    harness_start();
+    EXPECT(harness_run_on_worker(harness_preview_place_thread) == 0u);
+    bh_shutdown();
+}
+
 typedef struct HarnessScreen {
     BhMacScreenStream *stream;
     uint64_t source;
@@ -1702,11 +1779,13 @@ int main(int argc, char **argv) {
         {"held-sound", harness_check_held_sound},
         {"capture-switch", harness_check_capture_switch},
         {"capture-switch-failure", harness_check_capture_switch_failure},
+        {"capture-switch-stuck", harness_check_capture_switch_stuck},
         {"capture-close", harness_check_capture_close},
         {"capture-reopen", harness_check_capture_reopen},
         {"camera-reopen", harness_check_camera_reopen},
         {"camera-stuck", harness_check_camera_stuck},
-        {"capture-switch-stuck", harness_check_capture_switch_stuck},
+        {"encoder-target-release", harness_check_encoder_target_release},
+        {"preview-place-release", harness_check_preview_place_release},
         {"repeated-captures", harness_check_repeated_captures},
         {"captured-changes", harness_check_captured_changes},
         {"captured-motion", harness_check_captured_motion},
