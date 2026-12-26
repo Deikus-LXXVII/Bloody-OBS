@@ -1,5 +1,6 @@
 #import <WebKit/WebKit.h>
 #include <arpa/inet.h>
+#include <objc/runtime.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -10,6 +11,7 @@
 #define HARNESS_REST_SECONDS 20.0
 #define HARNESS_LIMIT_SECONDS 14.5
 #define HARNESS_COMMIT_DELAY_SECONDS 8.0
+#define HARNESS_SILENCE_LIMIT_SECONDS 20.0
 
 #define HARNESS_SURFACES 4u
 #define HARNESS_PAGE_BGRA 0xff004000u
@@ -36,6 +38,9 @@ static NSString *const HARNESS_MOVING_PAGE = @"data:text/html,<html><body style=
 static NSString *const HARNESS_SOUND_PAGE = @"data:text/html,<html><body style='margin:0;background:rgb(0,64,0)'><script>"
     "let c=new AudioContext(),o=c.createOscillator(),g=c.createGain();g.gain.value=0.0005;o.connect(g);g.connect(c.destination);"
     "o.start();c.resume();function f(){requestAnimationFrame(f)}f()</script></body></html>";
+
+static NSString *const HARNESS_TICKING_PAGE = @"data:text/html,<html><script>"
+    "setInterval(()=>window.webkit.messageHandlers.bloody.postMessage('tick'),1000)</script></html>";
 
 static NSString *const HARNESS_HELD_PAGE = @"data:text/html,<html><body style='margin:0;background:rgb(0,64,0)'><script>"
     "let c=new AudioContext(),o=c.createOscillator(),g=c.createGain();g.gain.value=0.0005;o.connect(g);g.connect(c.destination);"
@@ -113,7 +118,6 @@ static uint64_t harness_open_painted(WKWebView *__strong *web) {
 static void harness_check_death_during_wake(void) {
     WKWebView *web = nil;
     uint64_t source = harness_open_painted(&web);
-    EXPECT(web.configuration.preferences.inactiveSchedulingPolicy == WKInactiveSchedulingPolicyNone);
     EXPECT(bh_source_active(source, 0u) == 1u);
     EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
         return web.hidden;
@@ -148,7 +152,7 @@ typedef struct HarnessServer {
     dispatch_semaphore_t stopped;
 } HarnessServer;
 
-static HarnessServer harness_serve_slow_page(void) {
+static HarnessServer harness_serve_slow_page(double commitDelay) {
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     socklen_t size = sizeof(address);
@@ -163,7 +167,7 @@ static HarnessServer harness_serve_slow_page(void) {
     [NSThread detachNewThreadWithBlock:^{
         int client = accept(listener, NULL, NULL);
         static const char answer[] = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 99999\r\n\r\n<html><body>slow";
-        dispatch_time_t commit = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(HARNESS_COMMIT_DELAY_SECONDS * 1e9));
+        dispatch_time_t commit = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(commitDelay * 1e9));
         if (client >= 0) {
             if (dispatch_semaphore_wait(server.stop, commit) != 0) {
                 send(client, answer, sizeof(answer) - 1u, 0);
@@ -196,7 +200,7 @@ static void harness_check_hidden_work_limit(void) {
     EXPECT(bh_source_active(blockedSource, 0u) == 1u);
 
     WKWebView *slow = nil;
-    HarnessServer server = harness_serve_slow_page();
+    HarnessServer server = harness_serve_slow_page(HARNESS_COMMIT_DELAY_SECONDS);
     uint64_t slowSource = harness_open([NSString stringWithFormat:@"http://127.0.0.1:%u/", server.port], &slow);
     EXPECT(bh_source_active(slowSource, 0u) == 1u);
     EXPECT(!slow.hidden);
@@ -210,6 +214,11 @@ static void harness_check_hidden_work_limit(void) {
     EXPECT(blockedRests);
     EXPECT(slowRests);
     EXPECT(rested);
+}
+
+static void harness_navigate(uint64_t source, NSString *address) {
+    NSData *url = [address dataUsingEncoding:NSUTF8StringEncoding];
+    EXPECT(bh_web_command(source, BH_WEB_CMD_NAVIGATE, url.bytes, url.length) == 1u);
 }
 
 static IOSurfaceRef harness_surface(uint64_t source) {
@@ -242,8 +251,7 @@ static void harness_check_occupied_surfaces(void) {
     uint64_t source = harness_open(HARNESS_MOVING_PAGE, &web);
     NSDictionary *occupied = harness_occupy_surfaces(source);
     EXPECT(bh_source_active(source, 0u) == 1u);
-    NSData *next = [HARNESS_PAGE dataUsingEncoding:NSUTF8StringEncoding];
-    EXPECT(bh_web_command(source, BH_WEB_CMD_NAVIGATE, next.bytes, next.length) == 1u);
+    harness_navigate(source, HARNESS_PAGE);
     harness_run(2.0);
     for (id surface in occupied.allValues) {
         IOSurfaceDecrementUseCount((__bridge IOSurfaceRef)surface);
@@ -251,8 +259,116 @@ static void harness_check_occupied_surfaces(void) {
     EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
         return web.hidden;
     }));
-    harness_run(0.2);
     EXPECT(harness_picture(source).bgra == HARNESS_PAGE_BGRA);
+}
+
+static uint32_t g_failing_paints;
+
+static void harness_fail_paints(uint32_t count) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SEL call = @selector(callAsyncJavaScript:arguments:inFrame:inContentWorld:completionHandler:);
+        Method method = class_getInstanceMethod(WKWebView.class, call);
+        typedef void (^Finish)(id, NSError *);
+        typedef void (*Call)(id, SEL, NSString *, NSDictionary *, WKFrameInfo *, WKContentWorld *, Finish);
+        Call original = (Call)method_getImplementation(method);
+        method_setImplementation(method, imp_implementationWithBlock(^(WKWebView *web, NSString *body, NSDictionary *arguments,
+                                                                        WKFrameInfo *frame, WKContentWorld *world, Finish finish) {
+            if (g_failing_paints == 0u) {
+                original(web, call, body, arguments, frame, world, finish);
+                return;
+            }
+            g_failing_paints -= 1u;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                finish(nil, [NSError errorWithDomain:WKErrorDomain code:WKErrorUnknown userInfo:nil]);
+            });
+        }));
+    });
+    g_failing_paints = count;
+}
+
+static void harness_check_failed_paint(void) {
+    WKWebView *web = nil;
+    uint64_t source = harness_open(HARNESS_MOVING_PAGE, &web);
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return harness_picture(source).sequence > 2u;
+    }));
+    EXPECT(bh_source_active(source, 0u) == 1u);
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return web.hidden;
+    }));
+    harness_fail_paints(12u);
+    harness_navigate(source, HARNESS_PAGE);
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return !web.hidden;
+    }));
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return web.hidden;
+    }));
+    EXPECT(g_failing_paints == 0u);
+    EXPECT(harness_picture(source).bgra == HARNESS_PAGE_BGRA);
+}
+
+static void harness_check_emptied_page(void) {
+    WKWebView *web = nil;
+    uint64_t source = harness_open_painted(&web);
+    EXPECT(bh_source_active(source, 0u) == 1u);
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return web.hidden;
+    }));
+    HarnessServer server = harness_serve_slow_page(0.0);
+    harness_navigate(source, [NSString stringWithFormat:@"http://127.0.0.1:%u/", server.port]);
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return !web.hidden && [web.URL.host isEqualToString:@"127.0.0.1"];
+    }));
+    harness_run(1.0);
+    EXPECT(!web.hidden);
+    HarnessPicture last = harness_picture(source);
+    harness_fail_paints(UINT32_MAX);
+    for (CALayer *layer in web.layer.sublayers.copy) {
+        [layer removeFromSuperlayer];
+    }
+    [web.navigationDelegate webView:web didFinishNavigation:nil];
+    harness_run(0.5);
+    EXPECT(harness_picture(source).bgra == last.bgra && last.bgra == HARNESS_PAGE_BGRA);
+    EXPECT(harness_wait(HARNESS_LIMIT_SECONDS, ^BOOL {
+        return web.hidden;
+    }));
+    EXPECT(harness_picture(source).bgra == last.bgra);
+    harness_stop_server(server);
+}
+
+static void harness_check_awake_settings(void) {
+    WKWebView *web = nil;
+    (void)harness_open_painted(&web);
+    WKPreferences *preferences = web.configuration.preferences;
+    SEL throttled = NSSelectorFromString(@"_hiddenPageDOMTimerThrottlingEnabled");
+    EXPECT(preferences.inactiveSchedulingPolicy == WKInactiveSchedulingPolicyNone);
+    EXPECT([preferences respondsToSelector:throttled]);
+    EXPECT(!((BOOL (*)(id, SEL))[preferences methodForSelector:throttled])(preferences, throttled));
+}
+
+static void harness_check_silent_hide(double seconds) {
+    WKWebView *web = nil;
+    uint64_t source = harness_open(HARNESS_TICKING_PAGE, &web);
+    __block uint64_t ticks = 0u;
+    BOOL (^ticked)(void) = ^BOOL {
+        BhEvent events[32];
+        uint64_t count = bh_events_poll(events, 32u);
+        uint64_t before = ticks;
+        for (uint64_t index = 0u; index < count; ++index) {
+            ticks += events[index].kind == BH_EV_WEB_STATE && events[index].code == BH_WEB_STATE_MESSAGE ? 1u : 0u;
+        }
+        return ticks > before;
+    };
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ticked));
+    EXPECT(bh_source_active(source, 0u) == 1u);
+    uint64_t end = bh_now_ns() + (uint64_t)(seconds * 1e9);
+    while (bh_now_ns() < end) {
+        EXPECT(harness_wait(HARNESS_SILENCE_LIMIT_SECONDS, ticked));
+    }
+    EXPECT(web.hidden);
+    printf("silent page hidden for %.0f s ticked %llu times\n", seconds, ticks);
 }
 
 static BOOL harness_plays_audio(WKWebView *web) {
@@ -346,13 +462,21 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         signal(SIGPIPE, SIG_IGN);
         BhInit init = {.abi = BH_ABI_VERSION};
-        EXPECT(argc == 2 && bh_init(&init) == 1u);
+        EXPECT(argc >= 2 && bh_init(&init) == 1u);
         if (strcmp(argv[1], "death-during-wake") == 0) {
             harness_check_death_during_wake();
         } else if (strcmp(argv[1], "hidden-work-limit") == 0) {
             harness_check_hidden_work_limit();
         } else if (strcmp(argv[1], "occupied-surfaces") == 0) {
             harness_check_occupied_surfaces();
+        } else if (strcmp(argv[1], "failed-paint") == 0) {
+            harness_check_failed_paint();
+        } else if (strcmp(argv[1], "emptied-page") == 0) {
+            harness_check_emptied_page();
+        } else if (strcmp(argv[1], "awake-settings") == 0) {
+            harness_check_awake_settings();
+        } else if (strcmp(argv[1], "silent-hide") == 0 && argc == 3) {
+            harness_check_silent_hide(atof(argv[2]));
         } else if (strcmp(argv[1], "muted-sound") == 0) {
             harness_check_muted_sound();
         } else if (strcmp(argv[1], "muted-hold") == 0) {

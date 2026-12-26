@@ -8,7 +8,7 @@
 #define BH_MAC_OFFSCREEN_ORIGIN (-20000.0)
 #define BH_MAC_WEB_MAX_POINTER_BUTTON 4u
 #define BH_MAC_WEB_MAX_FPS 240u
-#define BH_MAC_WEB_SURFACE_RETRY_NS (NSEC_PER_SEC / 60)
+#define BH_MAC_WEB_RETRY_NS (NSEC_PER_SEC / 60)
 #define BH_MAC_WEB_HIDDEN_WORK_LIMIT_NS (10 * (int64_t)NSEC_PER_SEC)
 
 static NSString *const BH_MAC_OBS_SHIM = @""
@@ -98,7 +98,10 @@ typedef void (^BhMacWebDelivery)(BOOL rendered);
     BOOL active;
     BOOL loading;
     BOOL waking;
+    uint64_t hiddenWorkDeadline;
     BOOL hiddenWork;
+    BOOL publishing;
+    BOOL crashed;
     BOOL parked;
     BOOL layersStale;
 }
@@ -111,7 +114,7 @@ typedef void (^BhMacWebDelivery)(BOOL rendered);
 - (void)beginLoading;
 - (void)finishLoading;
 - (void)settle;
-- (BOOL)publishHiddenPicture;
+- (void)finishPublishing:(BOOL)rendered navigation:(uint64_t)navigation;
 - (void)attachRendererAfterPaint;
 - (void)requestRedraw;
 - (BOOL)renderAtTime:(uint64_t)targetNs batch:(BhMacWebFrameBatch *)batch;
@@ -237,7 +240,7 @@ static NSString *bh_mac_css_script(NSString *css) {
         layersStale = YES;
         web.hidden = YES;
     } else {
-        waking = YES;
+        waking = !crashed;
         web.hidden = NO;
         [self attachRendererAfterPaint];
     }
@@ -253,6 +256,7 @@ static NSString *bh_mac_css_script(NSString *css) {
         return;
     }
     hiddenWorks += 1u;
+    hiddenWorkDeadline = bh_now_ns() + BH_MAC_WEB_HIDDEN_WORK_LIMIT_NS;
     __weak BhMacWebView *pending = self;
     uint64_t work = hiddenWorks;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, BH_MAC_WEB_HIDDEN_WORK_LIMIT_NS), dispatch_get_main_queue(), ^{
@@ -266,11 +270,14 @@ static NSString *bh_mac_css_script(NSString *css) {
 - (void)abandonWork {
     loading = NO;
     waking = NO;
-    [self publishHiddenPicture];
-    [self parkOrPresent];
+    [self settle];
 }
 
-- (void)afterPaint:(void (^)(BhMacWebView *painted, BOOL drawn))handler {
+- (BOOL)awaitsPaint:(uint64_t)parkingsBefore {
+    return renderer != nil && !crashed && !parked && parkings == parkingsBefore;
+}
+
+- (void)afterPaint:(void (^)(BhMacWebView *painted))handler {
     __weak BhMacWebView *pending = self;
     uint64_t parkingsBefore = parkings;
     [web callAsyncJavaScript:@"await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))"
@@ -280,22 +287,30 @@ static NSString *bh_mac_css_script(NSString *css) {
            completionHandler:^(id result, NSError *error) {
         (void)result;
         BhMacWebView *painted = pending;
-        if (painted == nil || painted->renderer == nil || painted->parked || painted->parkings != parkingsBefore) {
+        if (![painted awaitsPaint:parkingsBefore]) {
             return;
         }
-        handler(painted, error == nil || !painted->layersStale);
-    }];
-}
-
-- (void)attachRendererAfterPaint {
-    [self afterPaint:^(BhMacWebView *painted, BOOL drawn) {
-        if (drawn) {
+        if (error == nil) {
             painted->layersStale = NO;
             if (painted->renderer.layer == nil) {
                 painted->renderer.layer = painted->web.layer;
             }
             [painted requestRedraw];
+            handler(painted);
+            return;
         }
+        painted->layersStale = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, BH_MAC_WEB_RETRY_NS), dispatch_get_main_queue(), ^{
+            BhMacWebView *retried = pending;
+            if ([retried awaitsPaint:parkingsBefore]) {
+                [retried afterPaint:handler];
+            }
+        });
+    }];
+}
+
+- (void)attachRendererAfterPaint {
+    [self afterPaint:^(BhMacWebView *painted) {
         if (painted->waking) {
             painted->waking = NO;
             [painted settle];
@@ -303,29 +318,43 @@ static NSString *bh_mac_css_script(NSString *css) {
     }];
 }
 
-- (BOOL)publishHiddenPicture {
-    if (active || loading || waking || parked || layersStale) {
-        return YES;
-    }
-    BhMacWebFrameBatch *batch = [[BhMacWebFrameBatch alloc] init];
-    [self requestRedraw];
-    BOOL drawn = [self renderAtTime:bh_now_ns() batch:batch];
-    [batch commit];
-    return drawn;
-}
-
 - (void)settle {
-    if ([self publishHiddenPicture]) {
+    if (active || loading || waking || parked || layersStale) {
         [self parkOrPresent];
         return;
     }
+    if (publishing) {
+        return;
+    }
+    publishing = YES;
     __weak BhMacWebView *pending = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, BH_MAC_WEB_SURFACE_RETRY_NS), dispatch_get_main_queue(), ^{
-        [pending settle];
-    });
+    uint64_t navigation = navigations;
+    BhMacWebDelivery finish = ^(BOOL rendered) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, rendered ? 0 : BH_MAC_WEB_RETRY_NS), dispatch_get_main_queue(), ^{
+            [pending finishPublishing:rendered navigation:navigation];
+        });
+    };
+    BhMacWebFrameBatch *batch = [[BhMacWebFrameBatch alloc] init];
+    [self requestRedraw];
+    if ([self renderAtTime:bh_now_ns() batch:batch]) {
+        [batch->deliveries addObject:finish];
+        [batch commit];
+    } else {
+        finish(NO);
+    }
+}
+
+- (void)finishPublishing:(BOOL)rendered navigation:(uint64_t)navigation {
+    publishing = NO;
+    if ((rendered && navigation == navigations) || bh_now_ns() >= hiddenWorkDeadline) {
+        [self parkOrPresent];
+    } else {
+        [self settle];
+    }
 }
 
 - (void)beginLoading {
+    crashed = NO;
     loading = YES;
     navigations += 1u;
     [self parkOrPresent];
@@ -341,8 +370,7 @@ static NSString *bh_mac_css_script(NSString *css) {
 - (void)finishLoadingAfterPaint {
     [self attachRendererAfterPaint];
     uint64_t navigation = navigations;
-    [self afterPaint:^(BhMacWebView *painted, BOOL drawn) {
-        (void)drawn;
+    [self afterPaint:^(BhMacWebView *painted) {
         if (painted->navigations == navigation) {
             [painted finishLoading];
         }
@@ -379,6 +407,7 @@ static NSString *bh_mac_css_script(NSString *css) {
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     layersStale = YES;
+    crashed = YES;
     [self abandonWork];
     bh_mac_web_emit(self, BH_WEB_STATE_CRASHED, @"");
 }
@@ -524,11 +553,9 @@ static void bh_mac_web_keep_rendering_offscreen(BhMacWebView *view) {
 
 static void bh_mac_web_keep_running_while_hidden(WKPreferences *preferences) {
     preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicyNone;
-    for (NSString *name in @[@"_setHiddenPageDOMTimerThrottlingEnabled:", @"_setPageVisibilityBasedProcessSuppressionEnabled:"]) {
-        SEL setter = NSSelectorFromString(name);
-        if ([preferences respondsToSelector:setter]) {
-            ((void (*)(id, SEL, BOOL))[preferences methodForSelector:setter])(preferences, setter, NO);
-        }
+    SEL throttling = NSSelectorFromString(@"_setHiddenPageDOMTimerThrottlingEnabled:");
+    if ([preferences respondsToSelector:throttling]) {
+        ((void (*)(id, SEL, BOOL))[preferences methodForSelector:throttling])(preferences, throttling, NO);
     }
 }
 
