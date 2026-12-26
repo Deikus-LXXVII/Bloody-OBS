@@ -10,6 +10,9 @@ priv const TLS_LEAF_HEX: str = "308201443081f7a00302010202146445f627b57a94948f3c
 priv const TLS_ROOT_HEX: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
 priv const TLS_KEY_HEX: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
 
+priv const ROGUE_LEAF_HEX: str = "308201403081f3a003020102021444033aae5e73952b212be1875f8bfdc4de5b5a8d300506032b6570301a3118301606035504030c0f526f677565205465737420526f6f74301e170d3236313231303030303030305a170d3336313230373030303030305a30173115301306035504030c0c6578616d706c652e74657374302a300506032b6570032100798e8507316bf8a8fa37ac3b1ad8ea7f731d97ab2685f28c18b9df001a3e0b25a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100a90fa606d8aa3b3f96d93522b488b05808ba2a6a845cca2b1b1aeff74a1246a31e8ae389fc8103864ec7e6e6018ecc0e7e80d9668ff0074f6eb7d6c92c459202"
+priv const ROGUE_KEY_HEX: str = "ea465c3197a8360be1eab6fd6bca303a3a936151b170fb53833730b54066ef26"
+
 priv fn still_waiting(started: u64) -> bool needs { std.sys.Clock } {
     std.sys.Clock.sleep(std.time.millis(1i64))
     std.sys.Clock.now() - started < PATIENCE_NS
@@ -606,7 +609,8 @@ priv fn test_video() -> bobs.mux.VideoConfig {
 }
 
 priv fn open_publisher(url: str, options: PublisherOptions) -> RtmpPublisher needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } fails { NetError } {
-    RtmpPublisher.open(url, "live_key_7", test_video(), Option<bobs.mux.AudioConfig>.Some(bobs.mux.AudioConfig {}), options)?
+    let trust = TrustCache.new()
+    RtmpPublisher.open(url, "live_key_7", test_video(), Option<bobs.mux.AudioConfig>.Some(bobs.mux.AudioConfig {}), options, mut trust)?
 }
 
 priv fn close_publisher(move publisher: RtmpPublisher) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.test.Asserts } {
@@ -891,6 +895,167 @@ test "rtmps publisher refuses a server whose certificate is not trusted" {
         }
         assert (publisher.stats().failure ?? .NotReady) == .TlsFailed
         assert ingest.commands.is_empty()
+    }
+}
+
+priv fn open_trusted_publisher(url: str, mut trust: TrustCache) -> RtmpPublisher needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } fails { NetError } {
+    RtmpPublisher.open(url, "live_key_7", test_video(), Option<bobs.mux.AudioConfig>.Some(bobs.mux.AudioConfig {}), PublisherOptions {}, mut trust)?
+}
+
+priv fn rogue_identity() -> tls.TlsServer fails { tls.ServerConfigError } {
+    let raw_key = std.text.from_hex(ROGUE_KEY_HEX) ?? []
+    let key = tls.ServerKey.ed25519(tls.array32(raw_key.view_of()))
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [std.text.from_hex(ROGUE_LEAF_HEX) ?? []], key, names: [TLS_HOST] }],
+        fallback: .Some(0),
+    })?
+}
+
+priv fn settle_over_tls(mut publisher: RtmpPublisher, listener: std.os.Fd, identity: tls.TlsServer) -> PublisherPhase
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.test.Asserts } {
+    let accepted = try accept_within(listener)
+    let initial = match move accepted {
+        .Ok(server) => Option<TlsIngestStage>.Some(TlsIngestStage.Handshaking { handshake: tls.io.Handshake.server_manual(identity, move server, [7u8; 32]) })
+        .Err(_) => {
+            assert false
+            Option<TlsIngestStage>.None
+        }
+    }
+    let ingest = mock_ingest(false)
+    let started = std.sys.Clock.now()
+    let phase = PublisherPhase.Connecting
+    loop (current: Option<TlsIngestStage> = move initial) {
+        phase = publisher.poll_once()
+        let settled = phase != .Connecting || !still_waiting(started)
+        match move current {
+            .Some(live) => {
+                if settled {
+                    close_tls_ingest(move live)
+                    break
+                }
+                let stepped: Option<TlsIngestStage> = try step_tls_ingest(move live, mut ingest)
+                continue(move stepped)
+            }
+            .None => {
+                if settled {
+                    break
+                }
+                continue(Option<TlsIngestStage>.None)
+            }
+        }
+    }
+    phase
+}
+
+priv fn connect_over_tls(url: str, mut trust: TrustCache, listener: std.os.Fd, identity: tls.TlsServer) -> (PublisherPhase, bool)
+    needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock, std.test.Asserts }
+    fails { NetError } {
+    let publisher = open_trusted_publisher(url, mut trust)?
+    let phase = settle_over_tls(mut publisher, listener, identity)
+    let refused = publisher.certificate_refused()
+    let _ = publisher.close()
+    (phase, refused)
+}
+
+test "a warm trust cache reconnects over tls without reading the system store again" {
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Test, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        std.sys.DnsTable.set(TLS_HOST, ["127.0.0.1"])
+        std.sys.TlsRoots.TestControl.set_der([std.text.from_hex(TLS_ROOT_HEX) ?? []])
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "rtmps://$TLS_HOST:${port_of(listener)}/live"
+        let identity = ingest_identity()?
+        defer identity.close()
+        let trust = TrustCache.new()
+        assert connect_over_tls(url, mut trust, listener, identity)?.0 == .Publishing
+
+        std.sys.TlsRoots.TestControl.set_error(.NotFound, "system roots")
+        for _ in 0u64..20u64 {
+            assert connect_over_tls(url, mut trust, listener, identity)?.0 == .Publishing
+        }
+        let cold = TrustCache.new()
+        match try open_trusted_publisher(url, mut cold) {
+            .Ok(publisher) => {
+                close_publisher(move publisher)
+                assert false
+            }
+            .Err(error) => assert error == .TlsFailed
+        }
+    }
+}
+
+test "a warm trust cache still refuses a wrong host name and an untrusted certificate" {
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Test, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        std.sys.DnsTable.set(TLS_HOST, ["127.0.0.1"])
+        std.sys.DnsTable.set("impostor.test", ["127.0.0.1"])
+        std.sys.TlsRoots.TestControl.set_der([std.text.from_hex(TLS_ROOT_HEX) ?? []])
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let trusted = ingest_identity()?
+        defer trusted.close()
+        let rogue = rogue_identity()?
+        defer rogue.close()
+        let trust = TrustCache.new()
+        let url = "rtmps://$TLS_HOST:$port/live"
+        let first = connect_over_tls(url, mut trust, listener, trusted)?
+        assert first.0 == .Publishing && !first.1
+
+        let misnamed = connect_over_tls("rtmps://impostor.test:$port/live", mut trust, listener, trusted)?
+        assert misnamed.0 == .Failed && misnamed.1
+        let forged = connect_over_tls(url, mut trust, listener, rogue)?
+        assert forged.0 == .Failed && forged.1
+
+        let hung_up = open_trusted_publisher(url, mut trust)?
+        match move try accept_within(listener) {
+            .Ok(server) => std.sys.Net.close_quiet(move server)
+            .Err(_) => assert false
+        }
+        let waited = std.sys.Clock.now()
+        while hung_up.poll_once() != .Failed && still_waiting(waited) {}
+        assert hung_up.needs_reconnect() && !hung_up.certificate_refused()
+        close_publisher(move hung_up)
+
+        let again = connect_over_tls(url, mut trust, listener, trusted)?
+        assert again.0 == .Publishing && !again.1
+    }
+}
+
+test "the trust cache reloads by age, after a certificate refusal and never keeps a failed load" {
+    provide { std.sys.TlsRoots.Test, std.sys.Clock.Test } {
+        let root = std.text.from_hex(TLS_ROOT_HEX) ?? []
+        let other = std.text.from_hex(ROGUE_LEAF_HEX) ?? []
+        std.sys.TlsRoots.TestControl.set_der([root.clone()])
+        let trust = TrustCache.new()
+        assert trust.roots()?.len() == 1u64
+
+        std.sys.TlsRoots.TestControl.set_der([root.clone(), other.clone()])
+        std.sys.Clock.TestControl.advance(std.time.millis(299_999i64))
+        assert trust.roots()?.len() == 1u64
+        std.sys.Clock.TestControl.advance(std.time.millis(1i64))
+        assert trust.roots()?.len() == 2u64
+
+        std.sys.TlsRoots.TestControl.set_der([other.clone()])
+        trust.note_certificate_refusal()
+        std.sys.Clock.TestControl.advance(std.time.millis(29_999i64))
+        assert trust.roots()?.len() == 2u64
+        std.sys.Clock.TestControl.advance(std.time.millis(1i64))
+        assert trust.roots()?.len() == 1u64
+
+        std.sys.TlsRoots.TestControl.set_der([root.clone(), other.clone()])
+        std.sys.Clock.TestControl.advance(std.time.millis(30_000i64))
+        assert trust.roots()?.len() == 1u64
+        std.sys.Clock.TestControl.reset()
+        assert trust.roots()?.len() == 2u64
+
+        std.sys.TlsRoots.TestControl.set_error(.NotFound, "system roots")
+        std.sys.Clock.TestControl.advance(std.time.millis(300_000i64))
+        assert (try trust.roots()).is_err()
+        assert (try trust.roots()).is_err()
+        std.sys.TlsRoots.TestControl.set_der([])
+        assert trust.roots()?.len() == 0u64
+        std.sys.TlsRoots.TestControl.set_der([root])
+        assert trust.roots()?.len() == 1u64
     }
 }
 
@@ -1294,7 +1459,8 @@ test "a tls link fails loudly when no handshake seed can be drawn" {
         std.sys.TlsRoots.TestControl.set_der([std.text.from_hex(TLS_ROOT_HEX) ?? []])
         let listener = loopback_listener()?
         defer std.sys.Net.close_quiet(move listener)
-        let security = Option<tls.ClientConfig>.Some(client_security(TLS_HOST)?)
+        let trust = TrustCache.new()
+        let security = Option<tls.ClientConfig>.Some(client_security(mut trust, TLS_HOST)?)
         let fd = dial_socket(port_of(listener))?
         let established = try link_established(mut security, move fd)
         match move established {
