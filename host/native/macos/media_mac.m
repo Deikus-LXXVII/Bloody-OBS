@@ -224,10 +224,12 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
     uint64_t _anchorMediaNs;
     uint64_t _readFromNs;
     uint64_t _mediaEndNs;
+    uint64_t _passStartNs;
     double _speed;
     BOOL _running;
     BOOL _needsPoster;
     BOOL _delivered;
+    BOOL _soundFinished;
 }
 @end
 
@@ -264,8 +266,9 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
     _video = bh_mac_media_video_reader(_file, fromNs);
     _audio = bh_mac_media_audio_reader(_file, fromNs);
     _readFromNs = fromNs;
-    _mediaEndNs = fromNs;
+    _mediaEndNs = _passStartNs + fromNs;
     _delivered = NO;
+    _soundFinished = NO;
 }
 
 - (BOOL)takeRequests {
@@ -282,6 +285,7 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
     }
     if (reopen) {
         _file = requestedFile;
+        _passStartNs = 0u;
         seekRequested = NO;
         _needsPoster = YES;
     }
@@ -346,11 +350,7 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
 }
 
 - (void)restartLoop {
-    _anchorHostNs = MAX([self hostTimeOf:_mediaEndNs], _anchorHostNs);
-    _anchorMediaNs = 0u;
-    pthread_mutex_lock(&lock);
-    bh_mac_audio_pace_passive(audioPort, _anchorHostNs, 0u, _speed, false);
-    pthread_mutex_unlock(&lock);
+    _passStartNs = _mediaEndNs;
     [self openReadersFrom:0u];
 }
 
@@ -387,7 +387,7 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
     }
     BOOL posterFirst = _needsPoster && _video != nil && !_video->finished;
     CMSampleBufferRef sound = _running && !posterFirst ? [_audio peek] : NULL;
-    uint64_t soundNs = sound != NULL ? bh_mac_media_time_ns(CMSampleBufferGetPresentationTimeStamp(sound)) : 0u;
+    uint64_t soundNs = sound != NULL ? _passStartNs + bh_mac_media_time_ns(CMSampleBufferGetPresentationTimeStamp(sound)) : 0u;
     uint64_t readAhead = MAX(BH_MAC_MEDIA_AUDIO_READ_AHEAD_NS, (uint64_t)(BH_MAC_MEDIA_AUDIO_MIN_READ_AHEAD_NS * _speed));
     uint64_t soundWake = sound != NULL ? [self hostTimeOf:soundNs > readAhead ? soundNs - readAhead : 0u] : UINT64_MAX;
     if (soundWake <= bh_now_ns()) {
@@ -395,6 +395,10 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
         [self feedAudio:sound mediaNs:soundNs port:port];
         [_audio dropSample];
         return YES;
+    }
+    if (_audio != nil && _audio->finished && !_soundFinished) {
+        _soundFinished = YES;
+        bh_mac_audio_finish_passive(port);
     }
     CMSampleBufferRef picture = [_video peek];
     if (picture == NULL && (_video == nil || _video->finished)) {
@@ -420,7 +424,7 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
         }
         return YES;
     }
-    uint64_t pictureNs = picture != NULL ? bh_mac_media_time_ns(CMSampleBufferGetPresentationTimeStamp(picture)) : 0u;
+    uint64_t pictureNs = picture != NULL ? _passStartNs + bh_mac_media_time_ns(CMSampleBufferGetPresentationTimeStamp(picture)) : 0u;
     uint64_t pictureDue = picture != NULL ? [self hostTimeOf:pictureNs] : UINT64_MAX;
     uint64_t now = bh_now_ns();
     if (picture != NULL && (pictureDue <= now || _needsPoster)) {
