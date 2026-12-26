@@ -1979,26 +1979,30 @@ priv fn reference_event_frame(event: bobs.ctl.Event) -> std.bytes.Bytes {
 priv const SOCKET_QUIET_NS: u64 = 300_000_000u64
 priv const SECOND_NS: u64 = 1_000_000_000u64
 
-priv fn push_to_socket(mut peer: WsPeer) needs { std.sys.Net } {
-    let _ = try write_available(peer.fd, mut peer.outbox)
+priv fn push_to_socket(mut peer: WsPeer) -> bool needs { std.sys.Net } {
+    let written = try write_available(peer.fd, mut peer.outbox)
+    written is .Ok(_)
 }
 
-priv fn wedge_peer(mut server: WsServer, peer_index: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn wedge_peer(mut server: WsServer, peer_index: u64) needs { std.sys.Net, std.sys.Poll, std.test.Asserts } {
     loop {
-        push_to_socket(mut server.peers[peer_index])
+        if !push_to_socket(mut server.peers[peer_index]) {
+            std.test.fail_msg("wedge_peer: the write to the client failed, so the socket cannot fill")
+            break
+        }
         if server.peers[peer_index].outbox.is_empty() || !(ready_within(server.peers[peer_index].fd, std.sys.Interest.of(.Writable), SOCKET_QUIET_NS) ?? false) {
             break
         }
     }
 }
 
-priv fn fill_peer_outbox_until_blocked(mut server: WsServer, peer_index: u64, now: u64) -> u64 needs { std.sys.Net, std.sys.Poll } {
+priv fn fill_peer_outbox_until_blocked(mut server: WsServer, peer_index: u64, now: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.test.Asserts } {
     let chunk = repeated_letters(65_536u64)
     let queued: u64 = 0u64
     while queued < 256u64 && server.peers[peer_index].outbox.is_empty() {
         queue_text(mut server.peers[peer_index], chunk)
         queued += 1u64
-        push_to_socket(mut server.peers[peer_index])
+        let _ = push_to_socket(mut server.peers[peer_index])
         if !server.peers[peer_index].outbox.is_empty() {
             wedge_peer(mut server, peer_index)
         }
@@ -2209,10 +2213,23 @@ priv fn client_readable_within(client: SocketClient, timeout_ns: u64) -> bool ne
     false
 }
 
-priv fn drain_until_quiet(mut client: SocketClient) needs { std.sys.Net, std.sys.Poll } {
-    loop {
-        if !client_readable_within(client, SOCKET_QUIET_NS) || drain_socket(mut client) {
-            break
+priv fn drain_until_quiet(mut client: SocketClient) needs { std.sys.Net, std.sys.Poll, std.test.Asserts } {
+    while client_readable_within(client, SOCKET_QUIET_NS) {
+        if client.fd is .Some(socket) {
+            let received = try std.sys.Net.recv_upto(socket, mut client.inbound, 65_536u64)
+            match received {
+                .Ok(count) => {
+                    if count == 0u64 {
+                        break
+                    }
+                }
+                .Err(error) => {
+                    if !would_block(error) {
+                        std.test.fail_msg("drain_until_quiet: the read from the server failed")
+                        break
+                    }
+                }
+            }
         }
     }
 }
@@ -2460,11 +2477,12 @@ test "an unidentified peer that reads again after three seconds gets its data be
         let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 16_777_216u64 })?
         let client = greeted_client(mut server, mut state)
         assert server.peers[0u64].session.phase == bobs.ctl.Phase.AwaitingIdentify
-        queue_text(mut server.peers[0u64], repeated_letters(8_388_608u64))
-        wedge_peer(mut server, 0u64)
+        let admitted_ns = std.sys.Clock.now() + 3_600u64 * SECOND_NS
+        let deadline_ns = admitted_ns + millis_to_nanos(server.options.handshake_timeout_ms)
+        server.peers[0u64].deadline_ns = deadline_ns
+        let chunk = repeated_letters(65_536u64)
+        let queued = fill_peer_outbox_until_blocked(mut server, 0u64, admitted_ns)
         assert !server.peers[0u64].outbox.is_empty()
-        let deadline_ns = server.peers[0u64].deadline_ns
-        let admitted_ns = deadline_ns - millis_to_nanos(server.options.handshake_timeout_ms)
         let pauses_ms: [u64; 6] = [0u64, 100u64, 200u64, 400u64, 800u64, 1_600u64]
         let now = admitted_ns
         for pause_ms in pauses_ms {
@@ -2483,6 +2501,12 @@ test "an unidentified peer that reads again after three seconds gets its data be
             flush_and_reap(mut server.peers, server.options, now)
         }
         assert server.peers[0u64].outbox.is_empty()
+        drain_until_quiet(mut client)
+        let frames = take_frames(mut client)
+        assert frames.len() == queued
+        for index in 0u64..queued {
+            assert frames[index].text == chunk
+        }
         send_json(client, r#"{"op":1,"d":{"rpcVersion":1}}"#)
         assert readable_within_patience(server.peers[0u64].fd) ?? false
         let _ = server.poll_once(mut state)
