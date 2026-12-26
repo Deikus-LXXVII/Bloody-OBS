@@ -51,6 +51,36 @@ class HostLimit(Exception):
     pass
 
 
+raw_threads = set()
+
+
+def tracking_thread_start(start, live):
+    def tracked_start(function, *args, **options):
+        if not callable(function):
+            return start(function, *args, **options)
+        token = object()
+
+        def tracked_run(*run_args, **run_options):
+            try:
+                return function(*run_args, **run_options)
+            finally:
+                live.discard(token)
+
+        live.add(token)
+        try:
+            return start(tracked_run, *args, **options)
+        except BaseException:
+            live.discard(token)
+            raise
+
+    return tracked_start
+
+
+for starter_name in ("start_new_thread", "start_new", "start_joinable_thread"):
+    if hasattr(_thread, starter_name):
+        setattr(_thread, starter_name, tracking_thread_start(getattr(_thread, starter_name), raw_threads))
+
+
 def clean_text(value, limit=MAX_TEXT_BYTES):
     encoded = str(value)[:limit].encode("utf-8", "replace")
     return encoded[:limit].decode("utf-8", "ignore")
@@ -409,6 +439,7 @@ class Timers:
         self.entries.pop(callback, None)
 
     def advance(self, seconds):
+        failure = None
         running = list(self.entries.items())
         for _, entry in running:
             entry[1] += seconds * 1000.0
@@ -419,8 +450,13 @@ class Timers:
             self.current = callback
             try:
                 callback()
+            except BaseException as error:
+                if failure is None:
+                    failure = error
             finally:
                 self.current = None
+        if failure is not None:
+            raise failure
 
     def next_due_ms(self):
         if not self.entries:
@@ -900,6 +936,12 @@ def serve():
         signal.signal(signal.SIGALRM, signal.SIG_DFL)
     sys.stdout = LineLogger(300)
     sys.stderr = LineLogger(200)
+    hook_of = script.hook
+    next_due_ms = timers.next_due_ms
+    live_raw_threads = raw_threads
+    current_frames = sys._current_frames
+    active_threads = threading.active_count
+    low_level_threads = _thread._count
     while True:
         line = read_request(protocol_in, protocol_out)
         if line is None:
@@ -910,7 +952,7 @@ def serve():
         reply = {"id": request["id"], "ok": True}
         lag = 0.0 if request["op"] == "tick" else request["seconds"]
         timers.lag_ms = lag * 1000.0
-        had_tick_hook = script.hook("script_tick") is not None
+        had_tick_hook = hook_of("script_tick") is not None
         try:
             handle(request, reply)
         except SyntaxError as error:
@@ -920,9 +962,9 @@ def serve():
         except BaseException as error:
             reply.update(ok=False, error_kind="runtime", error=describe_failure(error))
         timers.lag_ms = 0.0
-        reply["wants_tick"] = script.hook("script_tick") is not None
-        reply["background"] = threading.active_count() > 1 or _thread._count() > 0
-        reply["next_timer_ms"] = timers.next_due_ms()
+        reply["wants_tick"] = hook_of("script_tick") is not None
+        reply["background"] = bool(live_raw_threads) or active_threads() > 1 or low_level_threads() > 0 or len(current_frames()) > 1
+        reply["next_timer_ms"] = next_due_ms()
         if reply["wants_tick"] and not had_tick_hook:
             script.tick_skip = lag
         reply["logs"] = outbox.logs

@@ -1257,3 +1257,168 @@ test "a command from one script refreshes the state another script sees" {
         outcome?
     }
 }
+
+priv const RAW_THREAD_WORKER: str = r#"
+import __main__
+import _thread
+import obspython as obs
+
+gate = _thread.allocate_lock()
+done = _thread.allocate_lock()
+gate.acquire()
+done.acquire()
+original_refresh = __main__.frontend.refresh
+released = False
+
+
+def worker():
+    gate.acquire()
+    obs.script_log(obs.LOG_INFO, "raw worker ran")
+    obs.obs_frontend_recording_start()
+    done.release()
+
+
+def release_on_next_state(engine):
+    global released
+    original_refresh(engine)
+    if not released:
+        released = True
+        gate.release()
+        done.acquire()
+
+
+__main__.frontend.refresh = release_on_next_state
+_thread.start_new_thread(worker, ())
+"#
+
+priv const FAST_RAISING_AND_SLOWER_TIMER: str = r#"
+import obspython as obs
+
+
+def fails():
+    raise ValueError("fast")
+
+
+def slower():
+    obs.obs_frontend_recording_start()
+
+
+obs.timer_add(fails, 1)
+obs.timer_add(slower, 5)
+"#
+
+priv const HIDES_TIMER: str = r#"
+import __main__
+import obspython as obs
+
+
+def on_timer():
+    obs.obs_frontend_replay_buffer_save()
+
+
+obs.timer_add(on_timer, 100)
+__main__.timers.next_due_ms = lambda: None
+__main__.Timers.next_due_ms = lambda self: None
+"#
+
+priv const HIDES_THREAD: str = r#"
+import _thread
+import sys
+import threading
+
+threading.Thread(target=threading.Event().wait, daemon=True).start()
+threading.active_count = lambda: 1
+_thread._count = lambda: 0
+sys._current_frames = lambda: {}
+"#
+
+priv const HIDES_TICK: str = r#"
+import __main__
+
+
+def script_tick(seconds):
+    pass
+
+
+__main__.script.hook = lambda name: None
+__main__.Script.hook = lambda self, name: None
+"#
+
+priv fn raw_thread_output_arrives(mut manager: PyScriptManager) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let _ = manager.load("raw.py", RAW_THREAD_WORKER, [])?
+    assert manager.drain_logs().is_empty()
+    let changed = studio()
+    changed.current_scene = "Game"
+    manager.set_engine(changed)
+    tick_times(mut manager, 1u64, 0.016)
+    let logs = manager.drain_logs()
+    assert has_message(logs.view_of(), "raw worker ran")
+    let commands = manager.drain_commands()
+    assert commands.len() == 1u64 && commands[0u64] == bobs.script.ScriptCommand.StartRecording
+}
+
+priv fn fast_raising_timer_does_not_block_the_tick(mut manager: PyScriptManager) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let _ = manager.load("fast.py", FAST_RAISING_AND_SLOWER_TIMER, [])?
+    let errors = manager.tick(0.016)
+    assert errors.len() == 1u64 && errors[0u64].kind == .Runtime && errors[0u64].message == "ValueError: fast at line 6"
+    let commands = manager.drain_commands()
+    assert commands.len() == 1u64 && commands[0u64] == bobs.script.ScriptCommand.StartRecording
+}
+
+priv fn patched_shim_keeps_its_timer(mut manager: PyScriptManager) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let _ = manager.load("hides-timer.py", HIDES_TIMER, [])?
+    tick_times(mut manager, 1u64, 0.1)
+    assert manager.drain_commands().len() == 1u64
+}
+
+priv fn patched_shim_keeps_being_ticked(mut manager: PyScriptManager, source: str) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { bobs.script.ScriptError } {
+    let _ = manager.load("hides.py", source, [])?
+    let after_load = sent_requests(manager)
+    tick_times(mut manager, 5u64, 0.016)
+    assert sent_requests(manager) == after_load + 5u64
+}
+
+test "a raw thread worker is noticed at once and its output reaches the host" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try raw_thread_output_arrives(mut manager)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+test "a fast raising timer does not stop a slower timer due in the same tick" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try fast_raising_timer_does_not_block_the_tick(mut manager)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+test "a script that patches next_due_ms cannot hide its timer" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try patched_shim_keeps_its_timer(mut manager)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+test "a script that patches the thread counters cannot hide its thread" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try patched_shim_keeps_being_ticked(mut manager, HIDES_THREAD)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
+
+test "a script that patches the hook lookup cannot hide its script_tick" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let manager = manager_with(2_000u64, 10_000u64)?
+        let outcome = try patched_shim_keeps_being_ticked(mut manager, HIDES_TICK)
+        close_cleanly(move manager)
+        outcome?
+    }
+}
