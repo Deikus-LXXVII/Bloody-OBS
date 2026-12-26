@@ -2539,7 +2539,8 @@ test "a keyframe that the packager refuses does not remove the keyframe that wai
     }
 }
 
-priv const LARGE_KEYFRAME_FRAMES_WITHOUT_DROPS: u64 = 486u64
+priv const LARGE_KEYFRAME_FRAMES_WITHOUT_DROPS: u64 = 817u64
+priv const LARGE_KEYFRAME_FRAMES_WITH_A_FIXED_LIMIT: u64 = 58u64
 
 test "keyframes that need longer than the drop threshold do not remove the frames behind them" {
     provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
@@ -2555,13 +2556,14 @@ test "keyframes that need longer than the drop threshold do not remove the frame
         let show = broadcast(1_000_000u64, 12_000u64)
         let oldest_ms: u64 = 0u64
         provide { std.sys.Net.Metered(10_000u64) } {
-            for _ in 0u64..1_562u64 {
+            for _ in 0u64..3_625u64 {
                 play(mut show, mut publisher, server, mut ingest, 1u64)
                 oldest_ms = std.num.max(oldest_ms, publisher.stats().backlog_ms)
             }
         }
         let tally = assert_video_is_decodable(ingest, show)
-        assert tally.frames * 5u64 >= LARGE_KEYFRAME_FRAMES_WITHOUT_DROPS * 4u64
+        assert tally.frames * 100u64 >= LARGE_KEYFRAME_FRAMES_WITHOUT_DROPS * 60u64
+        assert tally.frames >= LARGE_KEYFRAME_FRAMES_WITH_A_FIXED_LIMIT * 5u64
         assert oldest_ms < 4_000u64
     }
 }
@@ -2588,5 +2590,96 @@ test "separate stalls on a healthy link leave the bitrate alone" {
         }
         phases.push(LinkPhase { bytes_per_tick: HEALTHY, ticks: 380u64 })
         assert govern_link(KEYFRAME_TICKS, phases.view_of())?.steps.is_empty()
+    }
+}
+
+priv fn keyframe_stamps(ingest: MockIngest) -> Vec<u32> {
+    let stamps: Vec<u32> = []
+    for message in ingest.media {
+        if message.message_type == bobs.mux.RTMP_VIDEO && message.payload.byte(0u64) == 0x17u8 && message.payload.byte(1u64) == 1u8 {
+            stamps.push(message.timestamp_ms)
+        }
+    }
+    stamps
+}
+
+test "large keyframes on a slow link are never skipped twice in a row" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let publisher = open_publisher("rtmp://127.0.0.1:$port/live", PublisherOptions {})?
+        defer discard_publisher(move publisher)
+        let server = accept_within(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let ingest = mock_ingest(false)
+        assert drive_publisher(mut publisher, server, mut ingest, .Publishing) == .Publishing
+        let show = broadcast(1_000_000u64, 12_000u64)
+        provide { std.sys.Net.Metered(9_800u64) } {
+            play(mut show, mut publisher, server, mut ingest, 3_625u64)
+        }
+        let stamps = keyframe_stamps(ingest)
+        for index in 1u64..stamps.len() {
+            assert stamps[index] - stamps[index - 1u64] <= 4_000u32
+        }
+        assert stamps.len() >= 14u64
+    }
+}
+
+test "a stall in the middle of a keyframe loses no other group and keeps the bitrate" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let publisher = open_publisher("rtmp://127.0.0.1:$port/live", PublisherOptions {})?
+        defer discard_publisher(move publisher)
+        let server = accept_within(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let ingest = mock_ingest(false)
+        assert drive_publisher(mut publisher, server, mut ingest, .Publishing) == .Publishing
+        let governed = governed_show(6_000u32)
+        let keyframes: u64 = 0u64
+        for tick in 0u64..1_375u64 {
+            let bytes_per_tick: u64 = if tick > 250u64 && tick <= 325u64 { 0u64 } else { 14_000u64 }
+            provide { std.sys.Net.Metered(bytes_per_tick) } {
+                play(mut governed.show, mut publisher, server, mut ingest, 1u64)
+            }
+            keyframes += keyframe_stamps(ingest).len()
+            ingest.media.clear()
+            govern(mut governed, publisher)
+        }
+        assert governed.steps.is_empty()
+        assert keyframes == 11u64
+    }
+}
+
+test "a stall in the middle of a keyframe does not raise the backlog on the slow link after it" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let publisher = open_publisher("rtmp://127.0.0.1:$port/live", PublisherOptions {})?
+        defer discard_publisher(move publisher)
+        let server = accept_within(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let ingest = mock_ingest(false)
+        assert drive_publisher(mut publisher, server, mut ingest, .Publishing) == .Publishing
+        let show = frames_at(6_000u32, 625u64, 0u64)
+        provide { std.sys.Net.Metered(HEALTHY) } {
+            play(mut show, mut publisher, server, mut ingest, 625u64)
+        }
+        provide { std.sys.Net.Metered(14_000u64) } {
+            play(mut show, mut publisher, server, mut ingest, 1u64)
+        }
+        provide { std.sys.Net.Metered(0u64) } {
+            play(mut show, mut publisher, server, mut ingest, 188u64)
+        }
+        provide { std.sys.Net.Metered(3_000u64) } {
+            play(mut show, mut publisher, server, mut ingest, 63u64)
+            for _ in 0u64..1_250u64 {
+                play(mut show, mut publisher, server, mut ingest, 1u64)
+                assert publisher.stats().backlog_ms < 1_500u64
+            }
+        }
     }
 }
