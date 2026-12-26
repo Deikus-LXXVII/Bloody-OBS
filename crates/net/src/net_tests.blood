@@ -1554,18 +1554,22 @@ test "broadcasts between polls cannot grow a congested peer past the backlog lim
     }
 }
 
-priv fn readable_within_patience(fd: std.os.Fd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+priv fn ready_within(fd: std.os.Fd, interest: std.sys.Interest, timeout_ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     let events: Vec<std.sys.PollEvent> = []
     let outcome = try {
-        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
-        std.sys.Poll.wait(mut poller, mut events, .Some(PATIENCE_NS))?
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, interest)?
+        std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))?
     }
     std.sys.Poll.close(mut poller) ?? ()
     match outcome {
         .Ok(ready) => ready > 0u64
         .Err(error) => fail error
     }
+}
+
+priv fn readable_within_patience(fd: std.os.Fd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    ready_within(fd, std.sys.Interest.of(.Readable), PATIENCE_NS)?
 }
 
 test "a closing peer is no longer drained" {
@@ -2378,29 +2382,30 @@ priv fn reference_event_frame(event: bobs.ctl.Event) -> std.bytes.Bytes {
 priv const SOCKET_QUIET_NS: u64 = 300_000_000u64
 priv const SECOND_NS: u64 = 1_000_000_000u64
 
-priv fn push_to_socket(mut peer: WsPeer) needs { std.sys.Net } {
-    let _ = try write_available(peer.fd, mut peer.outbox)
+priv fn push_to_socket(mut peer: WsPeer) -> bool needs { std.sys.Net } {
+    let written = try write_available(peer.fd, mut peer.outbox)
+    written is .Ok(_)
 }
 
-priv fn wedge_peer(mut server: WsServer, peer_index: u64) needs { std.sys.Net, std.sys.Clock } {
-    let quiet_since = std.sys.Clock.now()
-    while std.sys.Clock.now() - quiet_since < SOCKET_QUIET_NS {
-        let queued = server.peers[peer_index].outbox.len()
-        push_to_socket(mut server.peers[peer_index])
-        if server.peers[peer_index].outbox.len() != queued {
-            quiet_since = std.sys.Clock.now()
+priv fn wedge_peer(mut server: WsServer, peer_index: u64) needs { std.sys.Net, std.sys.Poll, std.test.Asserts } {
+    loop {
+        if !push_to_socket(mut server.peers[peer_index]) {
+            std.test.fail_msg("wedge_peer: the write to the client failed, so the socket cannot fill")
+            break
         }
-        std.sys.Clock.sleep(std.time.millis(1i64))
+        if server.peers[peer_index].outbox.is_empty() || !(ready_within(server.peers[peer_index].fd, std.sys.Interest.of(.Writable), SOCKET_QUIET_NS) ?? false) {
+            break
+        }
     }
 }
 
-priv fn fill_peer_outbox_until_blocked(mut server: WsServer, peer_index: u64, now: u64) -> u64 needs { std.sys.Net, std.sys.Clock } {
+priv fn fill_peer_outbox_until_blocked(mut server: WsServer, peer_index: u64, now: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.test.Asserts } {
     let chunk = repeated_letters(65_536u64)
     let queued: u64 = 0u64
     while queued < 256u64 && server.peers[peer_index].outbox.is_empty() {
         queue_text(mut server.peers[peer_index], chunk)
         queued += 1u64
-        push_to_socket(mut server.peers[peer_index])
+        let _ = push_to_socket(mut server.peers[peer_index])
         if !server.peers[peer_index].outbox.is_empty() {
             wedge_peer(mut server, peer_index)
         }
@@ -2496,7 +2501,7 @@ test "zero subscribers skip event encoding" {
 }
 
 test "blocked peer backs off instead of keeping has_pending_writes true" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let state = studio_state()
         let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 16_777_216u64 })?
         let client = identified_client(mut server, mut state)
@@ -2513,7 +2518,7 @@ test "blocked peer backs off instead of keeping has_pending_writes true" {
 }
 
 test "write backoff doubles to cap and resets on progress without dropping a quiet reader" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let state = studio_state()
         let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 16_777_216u64 })?
         let client = identified_client(mut server, mut state)
@@ -2604,15 +2609,31 @@ priv fn back_off_to_cap(mut server: WsServer, peer_index: u64) needs { std.sys.N
     }
 }
 
-priv fn drain_until_quiet(mut client: SocketClient) needs { std.sys.Net, std.sys.Clock } {
-    let quiet_since = std.sys.Clock.now()
-    while std.sys.Clock.now() - quiet_since < SOCKET_QUIET_NS {
-        let held = client.inbound.len()
-        let _ = drain_socket(mut client)
-        if client.inbound.len() != held {
-            quiet_since = std.sys.Clock.now()
+priv fn client_readable_within(client: SocketClient, timeout_ns: u64) -> bool needs { std.sys.Poll } {
+    if client.fd is .Some(socket) {
+        return ready_within(socket, std.sys.Interest.of(.Readable), timeout_ns) ?? false
+    }
+    false
+}
+
+priv fn drain_until_quiet(mut client: SocketClient) needs { std.sys.Net, std.sys.Poll, std.test.Asserts } {
+    while client_readable_within(client, SOCKET_QUIET_NS) {
+        if client.fd is .Some(socket) {
+            let received = try std.sys.Net.recv_upto(socket, mut client.inbound, 65_536u64)
+            match received {
+                .Ok(count) => {
+                    if count == 0u64 {
+                        break
+                    }
+                }
+                .Err(error) => {
+                    if !would_block(error) {
+                        std.test.fail_msg("drain_until_quiet: the read from the server failed")
+                        break
+                    }
+                }
+            }
         }
-        std.sys.Clock.sleep(std.time.millis(1i64))
     }
 }
 
@@ -2678,7 +2699,7 @@ test "the total backlog limit keeps a reading peer and a newly queued peer" {
 }
 
 test "the total backlog limit closes the largest stalled peer, not the peer that just got a frame" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let state = studio_state()
         let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 16_777_216u64, max_total_backlog_bytes: 6_291_456u64 })?
         let large = identified_client(mut server, mut state)
@@ -2710,7 +2731,7 @@ test "the total backlog limit closes the largest stalled peer, not the peer that
 }
 
 test "the total backlog limit keeps a stalled peer that reads again before its retry time" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let state = studio_state()
         let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 16_777_216u64, max_total_backlog_bytes: 4_194_304u64 })?
         let resumed = identified_client(mut server, mut state)
@@ -2738,7 +2759,7 @@ test "the total backlog limit keeps a stalled peer that reads again before its r
 }
 
 test "a backed off peer that starts closing still receives its replies and close frame" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let state = studio_state()
         let normal: [u8; 2] = [0x03u8, 0xe8u8]
         let halves: Vec<bool> = [false, true]
@@ -2773,7 +2794,7 @@ test "a backed off peer that starts closing still receives its replies and close
 }
 
 test "server stop sends queued data and the close reason to a backed off peer that resumed" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let state = studio_state()
         let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions {})?
         let client = identified_client(mut server, mut state)
@@ -2795,7 +2816,7 @@ test "server stop sends queued data and the close reason to a backed off peer th
 }
 
 test "a peer that drains one byte per poll is still shed after the stall window" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let state = studio_state()
         let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 16_777_216u64, max_total_backlog_bytes: 4_194_304u64 })?
         let trickling = identified_client(mut server, mut state)
@@ -2822,7 +2843,7 @@ test "a peer that drains one byte per poll is still shed after the stall window"
 }
 
 test "the total backlog limit leaves retry times alone until a peer has stalled long enough to shed" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let state = studio_state()
         let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 16_777_216u64, max_total_backlog_bytes: 4_194_304u64 })?
         let first = identified_client(mut server, mut state)
@@ -2849,6 +2870,83 @@ test "the total backlog limit leaves retry times alone until a peer has stalled 
         }
         hang_up(move first)
         hang_up(move second)
+        server.close()
+    }
+}
+
+test "an unidentified peer that reads again after three seconds gets its data before the handshake deadline" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 16_777_216u64 })?
+        let client = greeted_client(mut server, mut state)
+        assert server.peers[0u64].session.phase == bobs.ctl.Phase.AwaitingIdentify
+        let admitted_ns = std.sys.Clock.now() + 3_600u64 * SECOND_NS
+        let deadline_ns = admitted_ns + millis_to_nanos(server.options.handshake_timeout_ms)
+        server.peers[0u64].deadline_ns = deadline_ns
+        let chunk = repeated_letters(65_536u64)
+        let queued = fill_peer_outbox_until_blocked(mut server, 0u64, admitted_ns)
+        assert !server.peers[0u64].outbox.is_empty()
+        let pauses_ms: [u64; 6] = [0u64, 100u64, 200u64, 400u64, 800u64, 1_600u64]
+        let now = admitted_ns
+        for pause_ms in pauses_ms {
+            now += millis_to_nanos(pause_ms)
+            flush_and_reap(mut server.peers, server.options, now)
+        }
+        drain_until_quiet(mut client)
+        now += millis_to_nanos(WRITE_PROGRESS_RETRY_MS)
+        let held = server.peers[0u64].outbox.len()
+        flush_and_reap(mut server.peers, server.options, now)
+        assert server.peers[0u64].outbox.len() < held
+        while !server.peers[0u64].outbox.is_empty() && now < deadline_ns - millis_to_nanos(WRITE_PROGRESS_RETRY_MS) {
+            let _ = client_readable_within(client, SOCKET_QUIET_NS)
+            let _ = drain_socket(mut client)
+            now += millis_to_nanos(WRITE_PROGRESS_RETRY_MS)
+            flush_and_reap(mut server.peers, server.options, now)
+        }
+        assert server.peers[0u64].outbox.is_empty()
+        drain_until_quiet(mut client)
+        let frames = take_frames(mut client)
+        assert frames.len() == queued
+        for index in 0u64..queued {
+            assert frames[index].text == chunk
+        }
+        send_json(client, r#"{"op":1,"d":{"rpcVersion":1}}"#)
+        assert readable_within_patience(server.peers[0u64].fd) ?? false
+        let _ = server.poll_once(mut state)
+        assert server.peers[0u64].session.phase == bobs.ctl.Phase.Identified
+        hang_up(move client)
+        server.close()
+    }
+}
+
+test "stuck peers are kept one nanosecond under the stall limit and the largest ones close together at it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 33_554_432u64, max_total_backlog_bytes: 6_291_456u64 })?
+        let largest = identified_client(mut server, mut state)
+        let larger = identified_client(mut server, mut state)
+        let smallest = identified_client(mut server, mut state)
+        queue_text(mut server.peers[0u64], repeated_letters(16_777_216u64))
+        queue_text(mut server.peers[1u64], repeated_letters(12_582_912u64))
+        queue_text(mut server.peers[2u64], repeated_letters(5_242_880u64))
+        for index in 0u64..3u64 {
+            wedge_peer(mut server, index)
+            assert !server.peers[index].outbox.is_empty()
+        }
+        assert server.peers[2u64].outbox.len() <= server.options.max_total_backlog_bytes
+        assert server.peers[1u64].outbox.len() + server.peers[2u64].outbox.len() > server.options.max_total_backlog_bytes
+        let smallest_id = server.peers[2u64].id
+        let stalled_ns = std.sys.Clock.now()
+        flush_and_reap(mut server.peers, server.options, stalled_ns)
+        let limit_ns = stalled_ns + 5u64 * SECOND_NS
+        flush_and_reap(mut server.peers, server.options, limit_ns - 1u64)
+        assert server.client_count() == 3u64
+        flush_and_reap(mut server.peers, server.options, limit_ns)
+        assert server.client_count() == 1u64
+        assert server.peers[0u64].id == smallest_id
+        hang_up(move largest)
+        hang_up(move larger)
+        hang_up(move smallest)
         server.close()
     }
 }
