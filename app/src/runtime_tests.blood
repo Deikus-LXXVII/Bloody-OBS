@@ -3262,3 +3262,234 @@ test "HLS pause and resume produces a valid ended playlist with complete segment
         assert seg_count >= 2u64
     }
 }
+
+priv const INGEST_HOST: str = "example.test"
+priv const INGEST_ROOT_HEX: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+priv const INGEST_LEAF_HEX: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+priv const INGEST_KEY_HEX: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+priv const STRANGER_LEAF_HEX: str = "308201413081f4a00302010202147cd5f385f13ec3ea823bc9e7bc6a632e01dd3e88300506032b6570301b3119301706035504030c105365636f6e64205465737420526f6f74301e170d3236313231303030303030305a170d3336313230373030303030305a30173115301306035504030c0c6578616d706c652e74657374302a300506032b6570032100906a904a572c5efb2a6820ba81d3d7ba3202515643c9bfde1b807c03a9d536f1a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b65700341006154e49929e40f0933e2c19bcec94aaf1080abdca693885d6166a6f09fcefc6ff239860cd4bdba96eb1349c818a037b75d6052ed1ae0a4bbd77b593721b15a02"
+priv const STRANGER_KEY_HEX: str = "a00fee1740bdab07c571ce08d3a77e155fba9dc82484ba3391b6cd692326407e"
+priv const INGEST_PATIENCE_NS: u64 = 5_000_000_000u64
+
+priv layer std.sys.TlsRoots.Counted(reads: Atomic<u64>): std.sys.TlsRoots needs { std.sys.TlsRoots } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let _ = reads.fetch_add(1u64, .SeqCst)
+        std.sys.TlsRoots.system_roots()?
+    }
+}
+
+priv fn ingest_server(leaf_hex: str, key_hex: str) -> tls.TlsServer fails { tls.ServerConfigError } {
+    let raw_key = std.text.from_hex(key_hex) ?? []
+    let key = tls.ServerKey.ed25519(tls.array32(raw_key.view_of()))
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [std.text.from_hex(leaf_hex) ?? []], key, names: [INGEST_HOST] }],
+        fallback: .Some(0),
+    })?
+}
+
+priv fn accept_publisher(listener: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    loop {
+        match move try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(server) => break Option<std.os.Fd>.Some(move server)
+            .Err(_) => {
+                if std.sys.Clock.now() - started > INGEST_PATIENCE_NS {
+                    break Option<std.os.Fd>.None
+                }
+                std.sys.Clock.sleep(std.time.millis(1i64))
+            }
+        }
+    }
+}
+
+priv linear enum IngestStage {
+    Shaking { handshake: tls.io.Handshake },
+    Listening { stream: tls.io.Stream },
+    Gone,
+}
+
+priv fn close_ingest(move stage: IngestStage) needs { std.sys.Net } {
+    match move stage {
+        .Shaking { handshake } => handshake.close()
+        .Listening { stream } => stream.close()
+        .Gone => ()
+    }
+}
+
+priv fn publisher_is_gone(manager: OutputManager) -> bool {
+    manager.streams.is_empty() || manager.streams[0u64].publisher.is_empty()
+}
+
+priv fn client_sends_over_tls(mut manager: OutputManager, listener: std.os.Fd, identity: tls.TlsServer, now_ns: u64) -> bool needs { bobs.port.Encoders, bobs.port.Packets, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock, std.test.Asserts } {
+    let initial = match move accept_publisher(listener) {
+        .Some(server) => IngestStage.Shaking { handshake: tls.io.Handshake.server_manual(identity, move server, [7u8; 32]) }
+        .None => {
+            assert false
+            IngestStage.Gone
+        }
+    }
+    let received = std.bytes.Bytes.new()
+    let started = std.sys.Clock.now()
+    let sent = false
+    loop (current: IngestStage = move initial) {
+        manager.pump(now_ns)
+        sent = !received.is_empty()
+        if sent || publisher_is_gone(manager) || std.sys.Clock.now() - started > INGEST_PATIENCE_NS {
+            close_ingest(move current)
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+        match move current {
+            .Shaking { handshake } => {
+                match move try handshake.advance() {
+                    .Ok(drive) => match move drive {
+                        .Waiting { hs } => continue(IngestStage.Shaking { handshake: hs })
+                        .Open { stream } => continue(IngestStage.Listening { stream })
+                    }
+                    .Err(_) => continue(IngestStage.Gone)
+                }
+            }
+            .Listening { stream } => {
+                let (reading, _) = stream.read(mut received)
+                continue(IngestStage.Listening { stream: reading })
+            }
+            .Gone => continue(IngestStage.Gone)
+        }
+    }
+    sent
+}
+
+struct RefusedRun {
+    warm_accepted: bool
+    stranger_accepted: bool
+    attempts: u64
+    reads_before_refusal: u64
+    reads: u64
+    notices: Vec<str>
+}
+
+priv fn reconnect_to_a_stranger(reads: Atomic<u64>) -> RefusedRun needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.DnsTable, std.sys.Poll, std.sys.Random, std.sys.Clock, std.test.Asserts } {
+    let run = RefusedRun { warm_accepted: false, stranger_accepted: false, attempts: 0u64, reads_before_refusal: 0u64, reads: 0u64, notices: [] }
+    provide { bobs.port.Encoders.Scripted(100_000u64, true), bobs.port.VirtualCam.Sim, std.sys.TlsRoots.Test } {
+        std.sys.TlsRoots.TestControl.set_der([std.text.from_hex(INGEST_ROOT_HEX) ?? []])
+        provide { std.sys.TlsRoots.Counted(reads) } {
+            std.sys.DnsTable.set(INGEST_HOST, ["127.0.0.1"])
+            match move try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {}) {
+                .Err(_) => assert false
+                .Ok(listener) => {
+                    let bound: Option<u16> = try std.sys.Net.local_port(listener)
+                    let port = bound ?? 0u16
+                    let trusted = try ingest_server(INGEST_LEAF_HEX, INGEST_KEY_HEX)
+                    let stranger = try ingest_server(STRANGER_LEAF_HEX, STRANGER_KEY_HEX)
+                    match move trusted {
+                        .Err(_) => assert false
+                        .Ok(known) => match move stranger {
+                            .Err(_) => assert false
+                            .Ok(unknown) => {
+                                let manager = OutputManager.new(.MacOs)
+                                let shell = bobs.shell.ShellState.new()
+                                let now = 1_000_000_000u64
+                                let started = try manager.start_streaming(shell.profile, "rtmps://$INGEST_HOST:$port/live", "key", now)
+                                assert started.is_ok()
+                                run.warm_accepted = client_sends_over_tls(mut manager, listener, known, now)
+                                manager.streams[0u64].state = bobs.engine.OutputState.step(manager.streams[0u64].state, .Connected, now, manager.streams[0u64].policy)
+                                manager.streams[0u64].publish_failed = true
+                                manager.pump(now)
+                                run.reads_before_refusal = reads.load(.SeqCst)
+                                while !manager.streams.is_empty() && run.attempts < 40u64 {
+                                    now += 40_000_000_000u64
+                                    manager.pump(now)
+                                    if !publisher_is_gone(manager) {
+                                        run.attempts += 1u64
+                                        if client_sends_over_tls(mut manager, listener, unknown, now) {
+                                            run.stranger_accepted = true
+                                        }
+                                    }
+                                }
+                                run.reads = reads.load(.SeqCst)
+                                for notice in manager.take_notices() {
+                                    run.notices.push(notice.clone())
+                                }
+                                let _ = close_manager(move manager)
+                                unknown.close()
+                                known.close()
+                            }
+                        }
+                    }
+                    std.sys.Net.close_quiet(move listener)
+                }
+            }
+        }
+    }
+    run
+}
+
+test "an rtmps reconnect that the kept store refuses loads the store once and ends with an error" {
+    provide { std.sys.Host } {
+        provide { std.sys.Dns.Memory } {
+            let reads: Atomic<u64> = Atomic.new(0u64)
+            let run = reconnect_to_a_stranger(reads)
+            assert run.warm_accepted
+            assert !run.stranger_accepted
+            assert run.attempts == 20u64
+            assert run.reads_before_refusal == 1u64
+            assert run.reads == 2u64
+            assert run.notices.contains("Streaming stopped: the server connection was lost")
+        }
+    }
+}
+
+@derive(Copy)
+struct KeptRun {
+    reconnected: bool
+    restarted: bool
+}
+
+priv fn reconnect_and_restart_without_a_store(os: bobs.base.Os) -> KeptRun needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.Clock, std.test.Asserts } {
+    let run = KeptRun { reconnected: false, restarted: false }
+    provide { bobs.port.Encoders.Scripted(30u64, true), bobs.port.VirtualCam.Sim, std.sys.TlsRoots.Test } {
+        std.sys.TlsRoots.TestControl.set_der([std.text.from_hex(INGEST_ROOT_HEX) ?? []])
+        match move try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {}) {
+            .Err(_) => assert false
+            .Ok(listener) => {
+                let bound: Option<u16> = try std.sys.Net.local_port(listener)
+                let port = bound ?? 0u16
+                let url = "rtmps://127.0.0.1:$port/live"
+                let manager = OutputManager.new(os)
+                let shell = bobs.shell.ShellState.new()
+                let second = 1_000_000_000u64
+                let started = try manager.start_streaming(shell.profile, url, "key", second)
+                assert started.is_ok()
+                std.sys.TlsRoots.TestControl.set_error(.NotFound, "system roots")
+                manager.streams[0u64].state = bobs.engine.OutputState.step(manager.streams[0u64].state, .Connected, second, manager.streams[0u64].policy)
+                manager.streams[0u64].publish_failed = true
+                manager.pump(second)
+                manager.pump(4u64 * second)
+                run.reconnected = !publisher_is_gone(manager)
+                manager.stop_streaming()
+                let again = try manager.start_streaming(shell.profile, url, "key", 5u64 * second)
+                run.restarted = again is .Ok(_)
+                manager.stop_streaming()
+                let _ = close_manager(move manager)
+                std.sys.Net.close_quiet(move listener)
+            }
+        }
+    }
+    run
+}
+
+test "an rtmps reconnect keeps the trust store of its stream and a new stream loads it again" {
+    provide { std.sys.Host } {
+        let run = reconnect_and_restart_without_a_store(.MacOs)
+        assert run.reconnected
+        assert !run.restarted
+    }
+}
+
+test "an rtmps reconnect on windows loads the trust store as before" {
+    provide { std.sys.Host } {
+        let run = reconnect_and_restart_without_a_store(.Windows)
+        assert !run.reconnected
+        assert !run.restarted
+    }
+}

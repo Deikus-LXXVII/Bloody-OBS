@@ -193,10 +193,11 @@ priv linear struct ClientLink {
     outbox: Outbox
     bytes_sent: u64
     peer_closed: bool
+    certificate_refused: bool
 }
 
 priv fn link_idle() -> ClientLink {
-    ClientLink { stage: LinkStage.Down, security: Option<tls.ClientConfig>.None, outbox: Outbox.new(), bytes_sent: 0u64, peer_closed: false }
+    ClientLink { stage: LinkStage.Down, security: Option<tls.ClientConfig>.None, outbox: Outbox.new(), bytes_sent: 0u64, peer_closed: false, certificate_refused: false }
 }
 
 priv fn resolve_address(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { NetError } {
@@ -221,20 +222,17 @@ priv fn resolve_address(host: str, port: u16) -> std.sys.SocketAddr needs { std.
     std.sys.SocketAddr.from_ip(ip, port)
 }
 
-priv fn client_security(host: str) -> tls.ClientConfig needs { std.sys.TlsRoots } fails { NetError } {
+priv fn client_security(mut trust: TrustCache, host: str) -> tls.ClientConfig needs { std.sys.TlsRoots, std.sys.Clock } fails { NetError } {
     let named = try tls.ServerName.parse(host)
     let .Ok(server_name) = named else { fail .InvalidUrl }
-    let loaded = try tls.TrustStore.system()
-    match move loaded {
-        .Ok(roots) => tls.ClientConfig { server_name, roots }
-        .Err(_) => fail .TlsFailed
-    }
+    let roots = trust.roots()?
+    tls.ClientConfig { server_name, roots }
 }
 
-priv fn link_dial(host: str, port: u16, secure: bool) -> ClientLink needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } fails { NetError } {
+priv fn link_dial(mut trust: TrustCache, host: str, port: u16, secure: bool) -> ClientLink needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } fails { NetError } {
     let security: Option<tls.ClientConfig> = .None
     if secure {
-        security = .Some(client_security(host)?)
+        security = .Some(client_security(mut trust, host)?)
     }
     let address = resolve_address(host, port)?
     let started = try std.sys.Net.connect_start(address)
@@ -299,7 +297,7 @@ priv fn link_drop_connection(mut link: ClientLink) needs { std.sys.Net } {
 }
 
 priv fn link_close(move link: ClientLink) needs { std.sys.Net } {
-    let ClientLink { stage, security: _, outbox: _, bytes_sent: _, peer_closed: _ } = move link
+    let ClientLink { stage, security: _, outbox: _, bytes_sent: _, peer_closed: _, certificate_refused: _ } = move link
     discard_stage(move stage)
 }
 
@@ -478,7 +476,10 @@ priv fn link_pump(mut link: ClientLink, mut inbound: std.bytes.Bytes) needs { st
                     .Waiting { hs } => link_store(mut link, LinkStage.Handshaking { handshake: hs })
                     .Open { stream } => link_store(mut link, LinkStage.Encrypted { stream })
                 }
-                .Err(_) => fail .TlsFailed
+                .Err(refused) => {
+                    link.certificate_refused = refused is .Cert { .. }
+                    fail .TlsFailed
+                }
             }
         }
         .Encrypted { stream } => pump_encrypted(mut link, move stream, mut inbound)?
@@ -532,6 +533,7 @@ pub fn RtmpPublisher.open(
     video: bobs.mux.VideoConfig,
     audio: Option<bobs.mux.AudioConfig>,
     options: PublisherOptions,
+    mut trust: TrustCache,
 ) -> RtmpPublisher
     needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Random, std.sys.Clock }
     fails { NetError } {
@@ -549,7 +551,7 @@ pub fn RtmpPublisher.open(
     let outbound = std.bytes.Bytes.new()
     let now = std.sys.Clock.now()
     session.start(((now / NANOS_PER_MILLI) & 0xffff_ffffu64).to_u32(), seed, mut outbound)
-    let link = link_dial(target.host, target.port, target.secure)?
+    let link = link_dial(mut trust, target.host, target.port, target.secure)?
     link.outbox.push_bytes(outbound.view_of())
     RtmpPublisher {
         link,
@@ -680,6 +682,10 @@ pub fn RtmpPublisher.stats(publisher: RtmpPublisher) -> PublisherStats {
         congestion: std.num.min(pending, limit).to_f64() / limit.to_f64(),
         failure: publisher.failure,
     }
+}
+
+pub fn RtmpPublisher.certificate_refused(publisher: RtmpPublisher) -> bool {
+    publisher.link.certificate_refused
 }
 
 pub fn RtmpPublisher.needs_reconnect(publisher: RtmpPublisher) -> bool {
