@@ -1,13 +1,63 @@
-use super::{CompletionStatus, GlContext};
+use super::{context_attributes, CompletionStatus, GlContext};
 use crate::backend::SurfaceRing;
-use crate::servo_live::dxgi::{with_producer_gpu, GlTexture, Gpu};
+use crate::servo_live::dxgi::{devices_host_adapter_first, with_producer_gpu, GlTexture, Gpu};
 use crate::surface::SharedSurface;
 use servo::{DeviceIntRect, DeviceIntSize};
+use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
+use surfman::wgl::device::NativeDevice;
+use surfman::{Connection, Device, Error};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
 const COMPLETION_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+type OpenInteropDevice = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
+
+thread_local! {
+    static OPEN_INTEROP_DEVICE: Option<OpenInteropDevice> = load_open_interop_device();
+}
+
+fn adopt_device(device: &ID3D11Device, interop: *mut c_void) -> Result<Device, Error> {
+    let native = NativeDevice {
+        d3d11_device: device.as_raw().cast(),
+        gl_dx_interop_device: interop.cast(),
+    };
+    unsafe { Connection::new()?.create_device_from_native_device(native) }
+}
+
+fn load_open_interop_device() -> Option<OpenInteropDevice> {
+    let any_device = devices_host_adapter_first().next()?;
+    let loader = ManuallyDrop::new(adopt_device(&any_device, std::ptr::null_mut()).ok()?);
+    let descriptor = loader
+        .create_context_descriptor(&context_attributes())
+        .ok()?;
+    let mut context = loader.create_context(&descriptor, None).ok()?;
+    let address = loader
+        .make_context_current(&context)
+        .map(|()| loader.get_proc_address(&context, "wglDXOpenDeviceNV"));
+    let _ = loader.destroy_context(&mut context);
+    let address = address.ok().filter(|address| !address.is_null())?;
+    Some(unsafe { std::mem::transmute::<*const c_void, OpenInteropDevice>(address) })
+}
+
+fn open_device_among(candidates: impl Iterator<Item = ID3D11Device>) -> Result<Device, Error> {
+    let open_interop_device = OPEN_INTEROP_DEVICE
+        .with(|open| *open)
+        .ok_or(Error::RequiredExtensionUnavailable)?;
+    for device in candidates {
+        let interop = unsafe { open_interop_device(device.as_raw()) };
+        if !interop.is_null() {
+            return adopt_device(&device, interop);
+        }
+    }
+    Err(Error::DeviceOpenFailed)
+}
+
+pub fn open_device() -> Result<Device, Error> {
+    open_device_among(devices_host_adapter_first())
+}
 
 pub struct Completion;
 
@@ -134,3 +184,7 @@ impl Presenter {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "interop_tests.rs"]
+mod tests;
