@@ -564,8 +564,10 @@ priv struct LoadedScript {
 pub linear struct ControlRuntime {
     servers: Vec<bobs.net.WsServer>
     mirror: bobs.ctl.State
-    mirrored_rev: u64
-    mirrored_edits: u64
+    mirrored_at: DesktopMark
+    canvas_rev: u64
+    mirror_builds: u64
+    traffic: bool
     pub progress: OutputProgress
     virtual_cam_driver: bool
     scripts: Vec<bobs.script.ScriptManager>
@@ -623,8 +625,10 @@ pub fn ControlRuntime.new(doc: bobs.doc.Document, policy: bobs.studio.SafeModePo
     ControlRuntime {
         servers: Vec.new_linear<bobs.net.WsServer>()
         mirror: control_state(doc)
-        mirrored_rev: doc.rev
-        mirrored_edits: 0u64
+        mirrored_at: DesktopMark { rev: doc.rev, edits: 0u64 }
+        canvas_rev: doc.rev
+        mirror_builds: 0u64
+        traffic: false
         progress: OutputProgress {}
         virtual_cam_driver: false
         scripts: []
@@ -665,7 +669,34 @@ pub fn ControlRuntime.script_count(control: ControlRuntime) -> u64 {
 }
 
 pub fn ControlRuntime.is_live(control: ControlRuntime) -> bool {
-    !control.servers.is_empty() || !control.loaded.is_empty() || !control.py_loaded.is_empty() || !control.slideshows.is_empty() || control.switcher.is_active() || control.timer.stream_remaining_ms().is_some() || control.timer.record_remaining_ms().is_some()
+    !control.loaded.is_empty() || !control.py_loaded.is_empty() || !control.slideshows.is_empty() || control.switcher.is_active() || control.timer.stream_remaining_ms().is_some() || control.timer.record_remaining_ms().is_some()
+}
+
+priv fn ControlRuntime.needs_mirror(control: ControlRuntime) -> bool {
+    !control.servers.is_empty() || !control.loaded.is_empty() || !control.py_loaded.is_empty()
+}
+
+priv fn ControlRuntime.mirrors(control: ControlRuntime, desktop: Desktop, flags: OutputFlags) -> bool {
+    !control.mirror_stale && control.mirrored_at == desktop.mark() && flags == shown_flags(control.mirror)
+}
+
+fn ControlRuntime.is_behind(control: ControlRuntime, desktop: Desktop, flags: OutputFlags) -> bool {
+    !control.servers.is_empty() && control.servers[0u64].has_peers() && !control.mirrors(desktop, flags)
+}
+
+fn ControlRuntime.had_traffic(control: ControlRuntime) -> bool {
+    control.traffic
+}
+
+fn ControlRuntime.websocket_fds(control: ControlRuntime) -> Vec<i32> {
+    if control.servers.is_empty() { [] } else { control.servers[0u64].raw_fds() }
+}
+
+fn ControlRuntime.websocket_activity(control: ControlRuntime, has_traffic: bool) -> Option<WebsocketActivity> {
+    if control.servers.is_empty() {
+        return .None
+    }
+    .Some(WebsocketActivity { has_peers: control.servers[0u64].has_peers(), has_pending_writes: control.servers[0u64].has_pending_writes(), has_traffic, deadline_ns: control.servers[0u64].next_deadline_ns() })
 }
 
 pub fn ControlRuntime.listen(mut control: ControlRuntime, port: u16, password: Option<str>) needs { std.sys.Net } fails { OutputError } {
@@ -813,7 +844,17 @@ pub fn ControlRuntime.set_virtual_cam_driver(mut control: ControlRuntime, presen
 
 priv fn ControlRuntime.refresh(mut control: ControlRuntime, desktop: Desktop, store: SettingsStore, rules: HostRules, flags: OutputFlags) needs { std.sys.Fs } {
     let doc = desktop.shell.doc
-    if !control.mirror_stale && doc.rev == control.mirrored_rev && desktop.edits == control.mirrored_edits && flags == shown_flags(control.mirror) {
+    if doc.rev != control.canvas_rev {
+        control.canvas_rev = doc.rev
+        if sync_main_canvas_scenes(mut control.canvases, doc.program_scene, doc.preview_scene) is .Some(why) {
+            control.notices.push("Canvas sync failed: $why")
+        }
+    }
+    if !control.needs_mirror() {
+        control.mirror_stale = true
+        return
+    }
+    if control.mirrors(desktop, flags) {
         return
     }
     let next = host_state(desktop.shell, store, rules)
@@ -826,9 +867,6 @@ priv fn ControlRuntime.refresh(mut control: ControlRuntime, desktop: Desktop, st
     next.virtual_cam_available = control.virtual_cam_driver
     next.record_file_splitting = flags.splittable
     next.record_chapters = flags.chaptered
-    if sync_main_canvas_scenes(mut control.canvases, doc.program_scene, doc.preview_scene) is .Some(why) {
-        control.notices.push("Canvas sync failed: $why")
-    }
     mirror_progress(mut next, control.progress)
     if !control.servers.is_empty() {
         for action in changed_actions(control.mirror, next) {
@@ -838,8 +876,8 @@ priv fn ControlRuntime.refresh(mut control: ControlRuntime, desktop: Desktop, st
         }
     }
     control.mirror = move next
-    control.mirrored_rev = doc.rev
-    control.mirrored_edits = desktop.edits
+    control.mirrored_at = desktop.mark()
+    control.mirror_builds += 1u64
     control.mirror_stale = false
 }
 
@@ -902,13 +940,19 @@ pub fn ControlRuntime.poll(mut control: ControlRuntime, mut desktop: Desktop, mu
     let requests: Vec<OutputRequest> = []
     control.refresh(desktop, store, rules, flags)
     control.observe_outputs(flags)
-    mirror_progress(mut control.mirror, control.progress)
+    if control.needs_mirror() {
+        mirror_progress(mut control.mirror, control.progress)
+    }
     control.announce_saved_replay()
+    control.traffic = false
     if !control.servers.is_empty() {
+        let peers_before = control.servers[0u64].client_count()
         let actions = control.servers[0u64].poll_with(mut control.mirror, { mut mirror, action => try perform_action(mut mirror, mut desktop, mut store, rules, action, run_output, take_shot) })
         if !actions.is_empty() {
-            control.mirror_stale = true
+            control.mirrored_at = desktop.mark()
+            control.mirror_stale = desktop.mirrored_at != Option<DesktopMark>.Some(desktop.mark())
         }
+        control.traffic = !actions.is_empty() || control.servers[0u64].client_count() != peers_before
     }
     let state_changed = control.engine_stale || control.engine_rev != desktop.shell.doc.rev || control.engine_flags != flags
     if state_changed && (!control.loaded.is_empty() || !control.py_loaded.is_empty()) {

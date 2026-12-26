@@ -1,0 +1,487 @@
+namespace bobs.app;
+
+priv const TEST_SECOND_NS: u64 = 1_000_000_000u64
+
+layer bobs.port.AudioIo.Signalled: bobs.port.AudioIo needs { bobs.port.AudioIo, WaitTape, std.sys.Clock } {
+    fn wait(deadline_ns: u64) -> bool {
+        let _ = deadline_ns
+        WaitTape.waited(0u32)
+        let started = std.sys.Clock.now()
+        while !WaitTape.take_wake() {
+            if std.sys.Clock.now() - started > SOCKET_WAIT_NS {
+                return false
+            }
+            std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+        true
+    }
+
+    fn wake() {
+        WaitTape.woken()
+    }
+    ..
+}
+
+shareable service StatsTape {
+    fn sampled();
+    fn samples() -> u64;
+}
+
+layer StatsTape.Counted: StatsTape {
+    let total: Atomic<u64> = Atomic.new(0u64)
+
+    fn sampled() {
+        let _ = total.fetch_add(1u64, .AcqRel)
+    }
+
+    fn samples() -> u64 {
+        total.load(.Acquire)
+    }
+}
+
+layer bobs.port.Gfx.CountedStats: bobs.port.Gfx needs { bobs.port.Gfx, StatsTape } {
+    fn stats() -> bobs.hostabi.BhGfxStats {
+        StatsTape.sampled()
+        let stats = bobs.port.Gfx.stats()
+        stats.skipped = 5u64
+        stats.late = 2u64
+        stats
+    }
+    ..
+}
+
+layer bobs.port.VirtualCam.Refusing: bobs.port.VirtualCam {
+    fn open(desc: bobs.hostabi.BhTargetDesc) -> bobs.port.Handle fails { bobs.port.HostError } {
+        let _ = desc
+        fail bobs.port.HostError { code: 9u32 }
+    }
+
+    fn close(vcam: bobs.port.Handle) {
+        let _ = vcam
+    }
+}
+
+fn wait_for_idle_wait(count: u64) -> bool needs { WaitTape, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    while WaitTape.waits(0u32) < count {
+        if std.sys.Clock.now() - started > SOCKET_WAIT_NS {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    true
+}
+
+test "the output worker sleeps until a command wakes it and closes every file it started" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Clock.Sim, bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.AudioPlugins.Sim, bobs.port.Encoders.Scripted(60u64, true), WaitTape.Counted, bobs.port.Packets.Signalled, bobs.port.VirtualCam.Sim } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-worker-")?
+        defer folder.close_quiet()
+        let links = OutputLinks.open(folder.path())
+        let bench = OutputBench.open()
+        let slept = false
+        let packet_waits_before: u64 = 1u64
+        let started = false
+        let saved = false
+        let stopped = false
+        let slept_again = false
+        let restarted = false
+        let notices: Vec<str> = []
+        scope {
+            let mixing = fork { audio_thread(links.audio, bobs.studio.SafeModePolicy.normal()) }
+            let encoding = fork { output_loop(.MacOs, links.outputs, links.audio, links.control_loop, links.places) }
+            slept = wait_for_idle_wait(1u64)
+            packet_waits_before = WaitTape.waits(3u32)
+            started = bench.request(links, .StartRecord) && bench.request(links, .StartReplay) && bench.panel.flags() == OutputFlags { recording: true, replaying: true, splittable: true, chaptered: true }
+            bench.record_for(links, 900u64)
+            saved = bench.request(links, .SaveReplay) && bench.panel.shown.progress.replay_saves == 1u64
+            let idle_waits_before = WaitTape.waits(0u32)
+            stopped = bench.request(links, .StopRecord) && bench.request(links, .StopReplay) && bench.panel.flags() == OutputFlags {}
+            slept_again = wait_for_idle_wait(idle_waits_before + 1u64)
+            restarted = bench.request(links, .StartRecord)
+            links.audio.request_stop()
+            let _ = mixing.join_ok()
+            let _ = links.outputs.send(.Shutdown)
+            notices = encoding.join_ok()
+        }
+        let packet_waits = WaitTape.waits(3u32)
+        let idle_waits = WaitTape.waits(0u32)
+        let wakes = WaitTape.wakes()
+        let record_path = bench.panel.shown.progress.record_path.clone()
+        let replay_path = bench.panel.shown.progress.last_replay_path.clone()
+        links.close()
+        assert slept && packet_waits_before == 0u64
+        assert started && saved && stopped && slept_again && restarted
+        assert notices.is_empty()
+        assert packet_waits > 0u64 && wakes >= 6u64 && idle_waits <= wakes + 1u64
+        assert !record_path.is_empty() && is_matroska(std.sys.Fs.read(replay_path)?.view_of())
+        let kept: u64 = 0u64
+        for entry in std.sys.Fs.list(folder.path())? {
+            assert !entry.name.ends_with(".ring")
+            if entry.name.starts_with("bloody-obs-") {
+                kept += 1u64
+                let file = std.sys.Fs.read("${folder.path()}/${entry.name}")?
+                match move bobs.mux.remux_to_mp4(file.view_of(), .Mkv) {
+                    .Ok(remuxed) => assert remuxed.report.video_packets > 50u64
+                    .Err(_) => assert false
+                }
+            }
+        }
+        assert kept == 1u64
+    }
+}
+
+test "queues are watched only while packets are expected" {
+    let recording = OutputFlags { recording: true }
+    let streaming = OutputFlags { recording: true, streaming: true }
+    for os in [bobs.base.Os.MacOs, bobs.base.Os.Windows] {
+        assert output_wait(os, OutputFlags {}, false) == OutputWait { queue_mask: 0u32, span_ns: IDLE_OUTPUT_WAIT_NS }
+        assert output_wait(os, OutputFlags { virtual_cam: true }, false) == OutputWait { queue_mask: 0u32, span_ns: IDLE_OUTPUT_WAIT_NS }
+        assert output_wait(os, OutputFlags {}, true) == OutputWait { queue_mask: 0u32, span_ns: SETTLE_WAIT_NS }
+        assert output_wait(os, OutputFlags { replaying: true }, false).queue_mask == 3u32
+        assert output_wait(os, streaming, false) == OutputWait { queue_mask: 3u32, span_ns: NETWORK_POLL_NS }
+    }
+    assert output_wait(.MacOs, recording, false).span_ns == PACKET_WAIT_NS
+    assert output_wait(.Windows, recording, false).span_ns == WINDOWS_PACKET_WAIT_NS
+}
+
+fn take_next_command(mut worker: OutputWorker, links: OutputLinks) needs { bobs.port.Clock, bobs.port.Packets } {
+    worker.sleep(links.outputs)
+}
+
+test "an idle Windows worker waits on its commands instead of the packet queues" {
+    provide { std.sys.Host, bobs.port.Clock.Sim, bobs.port.Encoders.Scripted(0u64, true), WaitTape.Counted, bobs.port.Packets.Signalled, bobs.port.VirtualCam.Sim } {
+        let links = OutputLinks.open(".")
+        let panel = OutputPanel {}
+        let worker = OutputWorker.open(.Windows)
+        let sent = try panel.submit(links.outputs, bobs.shell.ShellState.new().profile, .StartVirtualCam, [])
+        take_next_command(mut worker, links)
+        let taken = worker.orders.len() == 1u64 && WaitTape.waits(0u32) == 0u64
+        worker.step(links.outputs, links.audio, links.places, 0u64, 1u64)
+        let _ = panel.receive(links.outputs)
+        let active = panel.flags().virtual_cam && !panel.is_pending()
+        let notices = worker.close(links.audio, links.places, 2u64)
+        links.close()
+        assert sent.is_ok() && taken && active && notices.is_empty()
+    }
+}
+
+test "refused outputs correct the shown state once and say why" {
+    provide { std.sys.Host, bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.Encoders.Scripted(0u64, true), bobs.port.VirtualCam.Refusing } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-refused-")?
+        defer folder.close_quiet()
+        let links = OutputLinks.open(folder.path())
+        let bench = OutputBench.open()
+        let worker = OutputWorker.open(.MacOs)
+        for wrong in [OutputRequest.PauseRecord, OutputRequest.SplitRecord, OutputRequest.Chapter { name: .None }, OutputRequest.SaveReplay, OutputRequest.StartStream] {
+            assert (try submit_output(mut bench.panel, links.outputs, mut bench.desktop, wrong, [])).is_err()
+        }
+        let refused_early = !bench.panel.is_pending()
+        bench.desktop.shell.virtual_cam_available = true
+        let cmds = ui.Cmds.new<bobs.shell.ShellMsg>()
+        update_window(mut bench.desktop, .ToggleVirtualCamera, mut cmds)
+        let wanted = doc_wants_virtual_cam(bench.desktop.shell.doc)
+        bench.desktop.requests.push(OutputRequest.StartVirtualCam)
+        bench.turn(links)
+        let expected = bench.panel.flags().virtual_cam && bench.desktop.shell.virtual_cam_active && bench.panel.is_active()
+        worker.step(links.outputs, links.audio, links.places, 0u64, TEST_SECOND_NS)
+        let changed = receive_outputs(mut bench.panel, links.outputs, mut bench.desktop.shell)
+        let corrected = !bench.panel.is_pending() && !bench.panel.is_active() && !bench.desktop.shell.virtual_cam_active && !doc_wants_virtual_cam(bench.desktop.shell.doc)
+        let settled = !receive_outputs(mut bench.panel, links.outputs, mut bench.desktop.shell)
+        let notices = worker.close(links.audio, links.places, 2u64 * TEST_SECOND_NS)
+        links.close()
+        assert refused_early && wanted && expected && changed && corrected && settled
+        assert bench.desktop.shell.status_notice.contains("Virtual camera could not start")
+        assert notices.is_empty()
+    }
+}
+
+test "an encoder closes only after the stage published a picture without it" {
+    provide { std.sys.Host, bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.Encoders.Scripted(0u64, true), bobs.port.VirtualCam.Sim } {
+        let links = OutputLinks.open(".")
+        let bench = OutputBench.open()
+        let worker = OutputWorker.open(.MacOs)
+        assert (try submit_output(mut bench.panel, links.outputs, mut bench.desktop, .StartVirtualCam, [])).is_ok()
+        worker.step(links.outputs, links.audio, links.places, 0u64, 1u64)
+        let _ = receive_outputs(mut bench.panel, links.outputs, mut bench.desktop.shell)
+        let started = bench.panel.shown.targets.len() == 1u64
+        let old_generation = bench.panel.shown.generation
+        assert (try submit_output(mut bench.panel, links.outputs, mut bench.desktop, .StopVirtualCam, [])).is_ok()
+        worker.step(links.outputs, links.audio, links.places, 0u64, 2u64)
+        let _ = links.outputs.send(.Follow { feedback: StageFeedback { generation: old_generation, published_rev: .Some(7u64), plan_sequence: 0u64, plan_encoder: 0u64 } })
+        worker.step(links.outputs, links.audio, links.places, 100u64, 3u64)
+        let kept_for_old_picture = worker.manager.awaits_release_marks()
+        let _ = receive_outputs(mut bench.panel, links.outputs, mut bench.desktop.shell)
+        let asks = bench.panel.shown.awaits_stage && bench.panel.shown.targets.is_empty()
+        bench.panel.follow(links.outputs, .Some(9u64), 0u64, 0u64)
+        worker.step(links.outputs, links.audio, links.places, 8u64, 4u64)
+        let kept_until_seen = worker.manager.awaits_release() && !worker.manager.awaits_release_marks()
+        worker.step(links.outputs, links.audio, links.places, 9u64, 5u64)
+        let released = !worker.manager.awaits_release()
+        let notices = worker.close(links.audio, links.places, 6u64)
+        links.close()
+        assert started && kept_for_old_picture && asks && kept_until_seen && released && notices.is_empty()
+    }
+}
+
+test "the websocket wait follows sockets on macOS and quiet tiers on Windows" {
+    let now_ns = 5u64 * TEST_SECOND_NS
+    let empty = WebsocketActivity {}
+    let quiet = WebsocketActivity { has_peers: true }
+    let writing = WebsocketActivity { has_peers: true, has_pending_writes: true }
+    let busy = WebsocketActivity { has_peers: true, has_traffic: true }
+    let soon = WebsocketActivity { has_peers: true, deadline_ns: .Some(now_ns + 40_000_001u64) }
+    let overdue = WebsocketActivity { has_peers: true, deadline_ns: .Some(now_ns - 1u64) }
+    let later = WebsocketActivity { has_peers: true, deadline_ns: .Some(now_ns + 10u64 * TEST_SECOND_NS) }
+    for os in [bobs.base.Os.MacOs, bobs.base.Os.Windows] {
+        assert websocket_wait_ms(os, writing, now_ns) == 16u64 && websocket_wait_ms(os, busy, now_ns) == 16u64
+        assert websocket_wait_ms(os, soon, now_ns) == 41u64 && websocket_wait_ms(os, overdue, now_ns) == 1u64
+    }
+    assert websocket_wait_ms(.MacOs, empty, now_ns) == ui.app.DEFAULT_IDLE_WAIT_MS && websocket_wait_ms(.Windows, empty, now_ns) == 250u64
+    assert websocket_wait_ms(.MacOs, quiet, now_ns) == ui.app.DEFAULT_IDLE_WAIT_MS && websocket_wait_ms(.Windows, quiet, now_ns) == 100u64
+    assert websocket_wait_ms(.MacOs, later, now_ns) == 10_000u64 && websocket_wait_ms(.Windows, later, now_ns) == 100u64
+}
+
+test "the window waits for the most urgent activity" {
+    for os in [bobs.base.Os.MacOs, bobs.base.Os.Windows] {
+        assert window_wait_ms(os, WindowActivity {}, 0u64) == ui.app.DEFAULT_IDLE_WAIT_MS
+        assert window_wait_ms(os, WindowActivity { outputs_active: true }, 0u64) == 250u64
+        assert window_wait_ms(os, WindowActivity { outputs_active: true, outputs_pending: true }, 0u64) == 16u64
+        assert window_wait_ms(os, WindowActivity { outputs_active: true, has_meters: true }, 0u64) == 50u64
+        assert window_wait_ms(os, WindowActivity { events_polling: true, has_meters: true }, 0u64) == 33u64
+        assert window_wait_ms(os, WindowActivity { follows_targets: true }, 0u64) == 2_000u64
+        assert window_wait_ms(os, WindowActivity { has_meters: true, websocket: .Some(WebsocketActivity { has_pending_writes: true }) }, 0u64) == 16u64
+    }
+    assert window_wait_ms(.Windows, WindowActivity { websocket: .Some(WebsocketActivity {}) }, 0u64) == 250u64
+    assert window_wait_ms(.MacOs, WindowActivity { websocket: .Some(WebsocketActivity {}) }, 0u64) == ui.app.DEFAULT_IDLE_WAIT_MS
+}
+
+test "a ready socket wakes the window without counting as an edit" {
+    let desktop = Desktop.new(bobs.shell.ShellState.new())
+    let cmds = ui.Cmds.new<WindowMsg>()
+    handle_window_message(mut desktop, WindowMsg.WsReady, mut cmds)
+    assert desktop.websocket_ready && desktop.edits == 0u64 && cmds.is_empty()
+    handle_window_message(mut desktop, WindowMsg.Shell { msg: .ToggleRecording }, mut cmds)
+    assert desktop.edits == 1u64 && desktop.requests.len() == 1u64
+    handle_window_message(mut desktop, WindowMsg.Shell { msg: .Quit }, mut cmds)
+    assert cmds.pop() is .Some(ui.Effect.Quit)
+    let declared = ui.app.Shell.new<ui.app.Main, WindowMsg>()
+    declare_window(desktop, mut declared)
+    assert declared.fd_len() == 0u64
+    desktop.websocket_fds = [7i32, 9i32]
+    let with_sockets = ui.app.Shell.new<ui.app.Main, WindowMsg>()
+    declare_window(desktop, mut with_sockets)
+    assert with_sockets.fd_len() == 2u64
+}
+
+test "audio plans are sent only for audio changes and wake the audio thread" {
+    provide { bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), WaitTape.Counted, std.sys.Host, bobs.port.AudioIo.Signalled } {
+        let link = AudioLink.new()
+        let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+        let desktop = Desktop.new(bobs.shell.ShellState.new())
+        let mic = add_source(mut desktop.shell, "Mic", .AudioInput { device: "mic" })
+        push_audio_plan(mut marks, desktop, 0u64, link)
+        let first = latest_plan(link).is_some() && WaitTape.wakes() == 1u64
+        desktop.edits += 1u64
+        assert (try desktop.shell.doc.apply(.AddScene { name: "Unrelated" })).is_ok()
+        push_audio_plan(mut marks, desktop, 0u64, link)
+        let ignored = latest_plan(link).is_none() && WaitTape.wakes() == 1u64 && marks.plan_sequence == 1u64
+        let relevant: u64 = 0u64
+        assert (try desktop.shell.doc.apply(.SetStrip { source: mic, gain_db: -6.0f32, muted: false, tracks: 1u8, sync_ns: 0i64 })).is_ok()
+        push_audio_plan(mut marks, desktop, 0u64, link)
+        relevant += if latest_plan(link) is .Some(plan) && plan.sequence == 2u64 { 1u64 } else { 0u64 }
+        let _ = add_filter_to(mut desktop.shell, mic, "gain", [filter_param("db", "3")])
+        push_audio_plan(mut marks, desktop, 0u64, link)
+        relevant += if latest_plan(link) is .Some(plan) && plan.sequence == 3u64 { 1u64 } else { 0u64 }
+        desktop.held.held_ptt_strips.push(mic)
+        desktop.edits += 1u64
+        push_audio_plan(mut marks, desktop, 0u64, link)
+        relevant += if latest_plan(link) is .Some(plan) && plan.sequence == 4u64 { 1u64 } else { 0u64 }
+        desktop.shell.profile.channel_layout = .FivePointOne
+        desktop.edits += 1u64
+        push_audio_plan(mut marks, desktop, 0u64, link)
+        relevant += if latest_plan(link) is .Some(plan) && plan.sequence == 5u64 { 1u64 } else { 0u64 }
+        push_audio_plan(mut marks, desktop, 44u64, link)
+        relevant += if latest_plan(link) is .Some(plan) && plan.encoder == 44u64 { 1u64 } else { 0u64 }
+        link.request_stop()
+        let wakes = WaitTape.wakes()
+        let stopping = link.stop.load(.Acquire)
+        link.close()
+        assert first && ignored && relevant == 5u64
+        assert stopping && wakes == 7u64
+    }
+}
+
+test "an idle audio thread sleeps through its deadline and stops as soon as it is asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Clock.Sim, bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), WaitTape.Counted, bobs.port.AudioIo.Signalled, bobs.port.AudioPlugins.Sim, bobs.port.Encoders.Scripted(0u64, false) } {
+        let link = AudioLink.new()
+        let slept = false
+        let stopping_ns: u64 = 0u64
+        scope {
+            let mixing = fork { audio_thread(link, bobs.studio.SafeModePolicy.normal()) }
+            slept = wait_for_idle_wait(1u64)
+            let asked_ns = std.sys.Clock.now()
+            link.request_stop()
+            let _ = mixing.join_ok()
+            stopping_ns = std.sys.Clock.now() - asked_ns
+        }
+        link.close()
+        assert slept && WaitTape.waits(0u32) == 1u64
+        assert stopping_ns < TEST_SECOND_NS
+        assert idle_audio_wait_ns(.MacOs) == 5_000_000_000u64 && idle_audio_wait_ns(.Windows) == 100_000_000u64
+    }
+}
+
+fn meter_at(level_db: f32) -> bobs.shell.StripMeter {
+    bobs.shell.StripMeter { source: bobs.base.SourceId { raw: 4u32 }, peak_db: level_db, rms_db: level_db, peak_hold_db: level_db, magnitude_db: level_db }
+}
+
+test "meters redraw for a visible change and once for the decay to silence" {
+    let silence: Vec<bobs.shell.StripMeter> = [meter_at(-200.0f32)]
+    assert shows_same_meter(meter_at(-60.0f32), silence[0u64]) && shows_same_meter(meter_at(std.f32.from_bits(0xff80_0000u32)), silence[0u64])
+    assert shows_same_meter(meter_at(-20.4f32), meter_at(-20.1f32))
+    assert !shows_same_meter(meter_at(-20.4f32), meter_at(-19.9f32))
+    assert !shows_same_meter(meter_at(-59.4f32), silence[0u64]) && !shows_same_meters([], silence)
+    let clipped = meter_at(-3.0f32)
+    clipped.clipped = true
+    assert !shows_same_meter(clipped, meter_at(-3.0f32))
+    let loud = meter_at(-3.0f32)
+    loud.integrated_lufs = .Some(-14.0f32)
+    let louder = meter_at(-3.0f32)
+    louder.integrated_lufs = .Some(-13.8f32)
+    assert !shows_same_meter(loud, louder) && !shows_same_meter(loud, meter_at(-3.0f32)) && shows_same_meter(loud, loud)
+    let runtime = AudioRuntime.new()?
+    let link = AudioLink.new()
+    let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+    let shell = bobs.shell.ShellState.new()
+    runtime.publish_meters(link.meters)
+    let nothing_metered = !receive_meters(mut marks, mut shell, link)
+    link.meters.count.store(1u32, .Release)
+    let redraws: Vec<bool> = []
+    for level_db in [-12.0f32, -11.9f32, -30.0f32, -59.0f32, -60.0f32, -70.0f32, -200.0f32] {
+        store_board_slot(link.meters.peak[0u64], std.f32.to_bits(level_db))
+        store_board_slot(link.meters.peak_hold[0u64], std.f32.to_bits(level_db))
+        store_board_slot(link.meters.magnitude[0u64], std.f32.to_bits(level_db))
+        let _ = link.meters.updates.fetch_add(1u64, .Release)
+        redraws.push(receive_meters(mut marks, mut shell, link))
+    }
+    link.close()
+    assert nothing_metered
+    assert redraws == [true, false, true, true, true, false, false]
+    assert shell.meters[0u64].peak_db == -60.0f32
+}
+
+test "the statistics redraw when a shown number changes" {
+    let shell = bobs.shell.ShellState.new()
+    let control_loop = bobs.engine.LoopControl.new()
+    let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+    let stats = OutputStats { record_kbps: 0u32, record_seconds: 0u32, stream_kbps: 0u32, stream_seconds: 0u32 }
+    assert !update_stats(mut marks, mut shell, stats, control_loop, TEST_SECOND_NS)
+    stats.record_seconds = 1u32
+    assert update_stats(mut marks, mut shell, stats, control_loop, TEST_SECOND_NS) && shell.stats.record_seconds == 1u32
+    assert !update_stats(mut marks, mut shell, stats, control_loop, TEST_SECOND_NS + 1u64)
+    shell.active_panel = .Stats
+    assert update_stats(mut marks, mut shell, stats, control_loop, 2u64 * TEST_SECOND_NS)
+}
+
+test "one window turn samples the GPU statistics once" {
+    provide { std.sys.Host, bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.Sim, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim, StatsTape.Counted, bobs.port.Gfx.CountedStats, bobs.port.Telemetry.Sim } {
+        let shell = bobs.shell.ShellState.new()
+        let stage = Stage.open(shell.doc)?
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let control_loop = bobs.engine.LoopControl.new()
+        let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+        let progress = measure_progress(mut marks, mut shell, OutputSnapshot { stream_dropped: 3u64 }, OutputFlags { streaming: true }, ".", TEST_SECOND_NS)
+        let _ = sync_stage(mut stage, mut shell, link, control_loop, 0u64, ui.Size { w: WINDOW_W, h: WINDOW_H }, 2.0f32, 0u64, .MacOs, false)
+        stage.release_all()
+        assert StatsTape.samples() == 1u64
+        assert shell.stats.dropped_frames == 7u64
+        assert progress.frames.render_skipped == 2u64 && progress.frames.output_skipped == 3u64
+    }
+}
+
+fn poll_desktop(mut control: ControlRuntime, mut desktop: Desktop, mut store: SettingsStore) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let _ = control.poll(
+        mut desktop,
+        mut store,
+        HostRules { os: .MacOs, record_dir: ".", catalogs: [] },
+        OutputFlags {},
+        1u64,
+        "",
+        { mut _, _ => Result<OutputDone, OutputError>.Ok(OutputDone {}) },
+        { mut _, _ => Result<Vec<u8>, ShotError>.Err(shot_error("No screen")) }
+    )
+}
+
+fn answer_from(mut control: ControlRuntime, mut desktop: Desktop, mut store: SettingsStore, socket: std.os.Fd, mut client: SocketClient, marker: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < SOCKET_WAIT_NS {
+        poll_desktop(mut control, mut desktop, mut store)
+        let _ = try std.sys.Net.recv_upto(socket, mut client.inbound, 65_536u64)
+        if marker == "101" {
+            if head_length(client.inbound.view_of()) is .Some(length) {
+                client.inbound.consume(length)
+                return true
+            }
+        } else {
+            while take_frame(mut client) is .Some(text) {
+                if text.contains(marker) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+test "the control mirror is rebuilt only for a listener and once per change" {
+    provide { std.sys.Host } {
+        let desktop = Desktop.new(bobs.shell.ShellState.new())
+        let _ = desktop.shell.doc.apply(.AddScene { name: "Second" })?
+        let second = bobs.base.SceneId { raw: desktop.shell.doc.last_created }
+        let store = SettingsStore.open("", false)
+        let control = ControlRuntime.new(desktop.shell.doc, bobs.studio.SafeModePolicy.normal())
+        for _ in 0u64..3u64 {
+            desktop.edits += 1u64
+            switch_program(mut desktop.shell, second)
+            poll_desktop(mut control, mut desktop, mut store)
+        }
+        assert control.mirror_builds == 0u64 && control.canvas_rev == desktop.shell.doc.rev
+        assert !control.is_live() && control.websocket_activity(false).is_none() && control.websocket_fds().is_empty()
+        assert (try control.listen(0u16, .None)).is_ok()
+        assert !control.is_live() && control.websocket_fds().len() == 1u64
+        poll_desktop(mut control, mut desktop, mut store)
+        poll_desktop(mut control, mut desktop, mut store)
+        assert control.mirror_builds == 1u64 && control.mirror.program == second
+        assert !control.is_behind(desktop, OutputFlags { recording: true })
+        let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(control.ws_port() ?? 0u16), Option<std.os.Timespec>.Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))
+        match move dialed {
+            .Ok(socket) => {
+                let configured: Option<()> = try std.sys.Net.set_nonblocking(socket, true)
+                let client = SocketClient { inbound: std.bytes.Bytes.new(), requests: [] }
+                let upgraded: Option<()> = try std.sys.Net.send(socket, std.bytes.of_str("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: obswebsocket.json\r\n\r\n"))
+                let opened = answer_from(mut control, mut desktop, mut store, socket, mut client, "101")
+                send_text(socket, "{\"op\":1,\"d\":{\"rpcVersion\":1}}")
+                let identified = answer_from(mut control, mut desktop, mut store, socket, mut client, "\"op\":2")
+                let builds_before = control.mirror_builds
+                send_text(socket, "{\"op\":6,\"d\":{\"requestType\":\"CreateScene\",\"requestId\":\"made\",\"requestData\":{\"sceneName\":\"Third\"}}}")
+                let made = answer_from(mut control, mut desktop, mut store, socket, mut client, "\"requestId\":\"made\"")
+                for _ in 0u64..3u64 {
+                    poll_desktop(mut control, mut desktop, mut store)
+                }
+                let quiet = control.mirror_builds == builds_before && control.mirror.scenes.len() == 3u64 && !control.is_behind(desktop, OutputFlags {}) && !control.had_traffic()
+                let watched = control.websocket_fds().len() == 2u64
+                let behind = control.is_behind(desktop, OutputFlags { recording: true })
+                desktop.edits += 1u64
+                let behind_edit = control.is_behind(desktop, OutputFlags {})
+                poll_desktop(mut control, mut desktop, mut store)
+                let caught_up = control.mirror_builds == builds_before + 1u64
+                std.sys.Net.close_quiet(move socket)
+                assert configured.is_some() && upgraded.is_some() && opened && identified && made
+                assert quiet && watched && behind && behind_edit && caught_up
+            }
+            .Err(_) => assert false
+        }
+        control.close()
+    }
+}
