@@ -1216,8 +1216,6 @@ pub struct Desktop {
     pub audio_apps: Vec<ResolvedApp> = []
     audio_apps_rev: Option<u64> = .None
     mirrored_at: Option<DesktopMark> = .None
-    websocket_fds: Vec<bobs.net.WatchedFd> = []
-    websocket_ready: bool = false
 }
 
 @derive(Copy, Eq)
@@ -1232,7 +1230,6 @@ fn Desktop.mark(desktop: Desktop) -> DesktopMark {
 
 enum WindowMsg {
     Shell { msg: bobs.shell.ShellMsg }
-    WsReady
 }
 
 fn wrap_shell(move msg: bobs.shell.ShellMsg) -> WindowMsg {
@@ -1272,41 +1269,11 @@ fn handle_window_message(mut desktop: Desktop, move msg: WindowMsg, mut cmds: ui
             update_window(mut desktop, move shell_msg, mut shell_cmds)
             shell_cmds.drain { move effect => cmds.push(wrap_effect(move effect)) }
         }
-        .WsReady => desktop.websocket_ready = true
     }
 }
 
 fn declare_window(desktop: Desktop, mut shell: ui.app.Shell<ui.app.Main, WindowMsg>) {
     shell.window(ui.app.MAIN, "Bloody OBS", WINDOW_W, WINDOW_H)
-    for watched in desktop.websocket_fds {
-        shell.fd(watched.fd, WindowMsg.WsReady)
-    }
-}
-
-struct WatchTurn {
-    declared: Vec<bobs.net.WatchedFd>
-    rewatch_pending: bool
-}
-
-priv fn is_reused(declared: Vec<bobs.net.WatchedFd>, wanted: bobs.net.WatchedFd) -> bool {
-    for watched in declared {
-        if watched.fd == wanted.fd && watched.id != wanted.id {
-            return true
-        }
-    }
-    false
-}
-
-fn plan_watches(declared: Vec<bobs.net.WatchedFd>, active: Vec<bobs.net.WatchedFd>) -> WatchTurn {
-    let turn = WatchTurn { declared: [], rewatch_pending: false }
-    for wanted in active {
-        if is_reused(declared, wanted) {
-            turn.rewatch_pending = true
-        } else {
-            turn.declared.push(wanted)
-        }
-    }
-    turn
 }
 
 priv fn draw_window(window: ui.app.Main, desktop: Desktop, mut view: ui.View<WindowMsg>) {
@@ -2161,6 +2128,7 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
     let started_ns = std.sys.Clock.now()
     let panel = OutputPanel {}
     let traffic_until_ns: u64 = 0u64
+    let watches = SocketWatches {}
     let marks = LoopMarks { last_ns: started_ns, fps_since_ns: started_ns }
     let rules = HostRules { os, record_dir: places.record_dir.clone(), catalogs: service_catalog_paths(os, places.state_dir) }
     while runner.next(mut desktop, declare_window, draw_window, handle_window_message) {
@@ -2268,6 +2236,7 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         if desktop.shell.status_notice != marks.noted {
             marks.noted = desktop.shell.status_notice.clone()
             safety.note(marks.noted)
+            redraw = true
         }
         if redraw {
             runner.invalidate(ui.app.MAIN)
@@ -2275,14 +2244,13 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         if stage.stale && !stage.unfit {
             runner.wake_now()
         }
-        if std.mem.replace(mut desktop.websocket_ready, false) || control.had_traffic() {
+        if control.had_traffic() {
             traffic_until_ns = now_ns + WEBSOCKET_TRAFFIC_NS
         }
-        let watching = plan_watches(desktop.websocket_fds, if os == bobs.base.Os.MacOs { control.websocket_fds() } else { [] })
-        desktop.websocket_fds = watching.declared.clone()
-        if watching.rewatch_pending {
+        if control.has_unserved_requests() {
             runner.wake_now()
         }
+        let all_watched = os != bobs.base.Os.MacOs || watches.follow(runner.window_handle(ui.app.MAIN), control.websocket_fds())
         let activity = WindowActivity {
             outputs_pending: panel.is_pending() || panel.shown.awaits_stage
             outputs_active: panel.is_active()
@@ -2293,9 +2261,10 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             follows_targets: stage.sources.awaits_targets(desktop.shell.doc) || follows_audio_apps(desktop.shell.doc)
             websocket: control.websocket_activity(now_ns < traffic_until_ns)
         }
-        let wait_ms = window_wait_ms(os, activity, now_ns)
+        let wait_ms = std.num.min(window_wait_ms(os, activity, now_ns), if all_watched { ui.app.DEFAULT_IDLE_WAIT_MS } else { ui.app.DEGRADED_FD_WAIT_MS })
         runner.set_idle_wait_ms(std.num.min(wait_ms, size_watch_ms(mut stage.sources, desk, now_ns) ?? wait_ms))
     }
+    watches.close()
     if stage.preview is .Some(preview) {
         bobs.port.Preview.close(preview)
     }

@@ -321,6 +321,7 @@ pub linear struct WsServer {
     priv options: WsServerOptions
     priv peers: Vec<WsPeer>
     priv last_peer_id: u64
+    priv frames_left: bool
 }
 
 @derive(Copy, Eq)
@@ -359,6 +360,7 @@ pub fn WsServer.listen(port: u16, password: Option<str>, options: WsServerOption
                     options,
                     peers: Vec.new_linear<WsPeer>(),
                     last_peer_id: LISTENER_WATCH_ID,
+                    frames_left: false,
                 }
                 .Err(_) => {
                     std.sys.Net.close_quiet(move listener)
@@ -378,11 +380,15 @@ pub fn WsServer.client_count(server: WsServer) -> u64 {
     server.peers.len()
 }
 
+priv fn reads_socket(peer: WsPeer) -> bool {
+    peer.stage != .Dead && !peer.peer_closed && (peer.stage != .Closing || peer.outbox.is_empty())
+}
+
 pub fn WsServer.watched_fds(server: WsServer) -> Vec<WatchedFd> {
     let watched: Vec<WatchedFd> = Vec.with_capacity(1u64 + server.peers.len())
     watched.push(WatchedFd { fd: server.listener.borrow().raw_fd(), id: LISTENER_WATCH_ID })
     for index in 0u64..server.peers.len() {
-        if server.peers[index].stage != .Dead {
+        if reads_socket(server.peers[index]) {
             watched.push(WatchedFd { fd: server.peers[index].fd.borrow().raw_fd(), id: server.peers[index].id })
         }
     }
@@ -399,6 +405,10 @@ pub fn WsServer.raw_fds(server: WsServer) -> Vec<i32> {
 
 pub fn WsServer.has_peers(server: WsServer) -> bool {
     !server.peers.is_empty()
+}
+
+pub fn WsServer.has_unserved_frames(server: WsServer) -> bool {
+    server.frames_left
 }
 
 pub fn WsServer.has_pending_writes(server: WsServer) -> bool {
@@ -900,14 +910,20 @@ pub fn WsServer.poll_with(mut server: WsServer, mut state: bobs.ctl.State, perfo
     let actions: Vec<bobs.ctl.Action> = []
     let now = std.sys.Clock.now()
     accept_pending(mut server, state.platform, now)
+    server.frames_left = false
     for index in 0u64..server.peers.len() {
         read_peer(mut server.peers[index], server.options)
-        for _ in 0u64..FRAMES_PER_POLL {
+        let drained = for _ in 0u64..FRAMES_PER_POLL {
             let served = serve_frame(mut server.peers[index], mut state, mut actions, server.options, now, perform)
             publish_to(mut server.peers, served.events)
             if !served.advanced {
-                break
+                break true
             }
+        } else {
+            false
+        }
+        if !drained {
+            server.frames_left = true
         }
         for _ in 0u64..FRAMES_PER_POLL {
             let resumed = resume_due(mut server.peers[index], mut state, mut actions, server.options, now, perform)
@@ -927,7 +943,7 @@ pub fn WsServer.broadcast(mut server: WsServer, event: bobs.ctl.Event) {
 }
 
 pub fn WsServer.close(move server: WsServer) needs { std.sys.Net, std.sys.Clock } {
-    let WsServer { listener, port: _, password: _, options, peers, last_peer_id: _ } = move server
+    let WsServer { listener, port: _, password: _, options, peers, last_peer_id: _, frames_left: _ } = move server
     let now = std.sys.Clock.now()
     peers.drain_with() { move peer =>
         if peer.stage == .Open {
