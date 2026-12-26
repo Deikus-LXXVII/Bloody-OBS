@@ -6,8 +6,6 @@ priv const LINK_READ_BUDGET: u64 = 262_144u64
 priv const LINK_READ_CHUNK: u64 = 65_536u64
 priv const LINK_WRITE_CHUNK: u64 = 65_536u64
 priv const NANOS_PER_MILLI: u64 = 1_000_000u64
-priv const SLOWEST_LIVE_BYTES_PER_SECOND: u64 = 8_192u64
-priv const KEYFRAME_ALLOWANCE_MS: u64 = 3_000u64
 
 @derive(Copy, Eq, Show)
 pub enum NetError {
@@ -329,13 +327,6 @@ priv fn link_pending(link: ClientLink) -> u64 {
     }
 }
 
-priv fn link_written(link: ClientLink) -> u64 {
-    match link.stage {
-        .Encrypted { stream } => std.u64.saturating_sub(link.bytes_sent, stream.pending_write())
-        .Dialing { .. } | .Plain { .. } | .Handshaking { .. } | .Down => link.bytes_sent
-    }
-}
-
 priv fn probe_writable(fd: std.os.Fd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     let events: Vec<std.sys.PollEvent> = []
@@ -509,7 +500,7 @@ pub struct PublisherOptions {
     pub connect_timeout_ms: u64 = 5_000u64
     pub stall_timeout_ms: u64 = 10_000u64
     pub congestion_limit_bytes: u64 = 4_194_304u64
-    pub drop_threshold_ms: u64 = 900u64
+    pub late_video_ms: u64 = 900u64
 }
 
 @derive(Copy, Eq, Show)
@@ -523,22 +514,16 @@ pub struct PublisherStats {
     pub packets_sent: u64
     pub dropped_frames: u64
     pub pending_bytes: u64
-    pub backlog_ms: u64
-    pub congested_drops: u64
+    pub late_video_drops: u64
     pub congestion: f64
     pub failure: Option<NetError>
 }
 
-@derive(Copy, Eq)
-priv enum MediaKind { Opening, Key, Delta, Audio }
-
 @derive(Copy)
-priv struct QueuedMedia {
-    kind: MediaKind
+priv struct QueuedVideo {
     start: u64
     end: u64
     queued_ns: u64
-    wait_limit_ms: u64
 }
 
 pub linear struct RtmpPublisher {
@@ -546,7 +531,6 @@ pub linear struct RtmpPublisher {
     priv session: bobs.mux.RtmpSession
     priv packager: bobs.mux.FlvPackager
     priv video_codec: bobs.mux.VideoCodec
-    priv video_kbps: u64
     priv options: PublisherOptions
     priv phase: PublisherPhase
     priv failure: Option<NetError>
@@ -554,16 +538,14 @@ pub linear struct RtmpPublisher {
     priv outbound: std.bytes.Bytes
     priv opened_ns: u64
     priv progressed_ns: u64
-    priv progressed_bytes: u64
-    priv driven_ns: u64
-    priv queued: std.VecDeque<QueuedMedia>
-    priv moved_ns: u64
-    priv congested_drops: u64
+    priv observed_bytes_sent: u64
+    priv observed_pending: u64
     priv packets_sent: u64
     priv dropped_frames: u64
     priv awaiting_keyframe: bool
-    priv previous_group_lost: bool
-    priv keyframe_allowance_ms: u64
+    priv unsent_video: std.VecDeque<QueuedVideo>
+    priv late_at_last_keyframe: bool
+    priv late_video_drops: u64
 }
 
 pub fn RtmpPublisher.open(
@@ -596,7 +578,6 @@ pub fn RtmpPublisher.open(
         session,
         packager: bobs.mux.FlvPackager.new(video, audio),
         video_codec: video.codec,
-        video_kbps: video.bitrate_kbps.to_u64(),
         options,
         phase: .Connecting,
         failure: Option<NetError>.None,
@@ -604,16 +585,14 @@ pub fn RtmpPublisher.open(
         outbound,
         opened_ns: now,
         progressed_ns: now,
-        progressed_bytes: 0u64,
-        driven_ns: now,
-        queued: std.VecDeque.new(),
-        moved_ns: now,
-        congested_drops: 0u64,
+        observed_bytes_sent: 0u64,
+        observed_pending: 0u64,
         packets_sent: 0u64,
         dropped_frames: 0u64,
         awaiting_keyframe: false,
-        previous_group_lost: false,
-        keyframe_allowance_ms: 0u64,
+        unsent_video: std.VecDeque.new(),
+        late_at_last_keyframe: false,
+        late_video_drops: 0u64,
     }
 }
 
@@ -642,15 +621,12 @@ priv fn publisher_drive(mut publisher: RtmpPublisher) needs { std.sys.Net, std.s
         fail .TimedOut
     }
     let pending = link_pending(publisher.link)
-    publisher.driven_ns = now
-    let written = std.num.max(link_written(publisher.link), publisher.progressed_bytes)
-    if written > publisher.progressed_bytes {
-        publisher.moved_ns = now
-    }
-    let earned_ns = std.u64.saturating_mul(written - publisher.progressed_bytes, NANOS_PER_SECOND) / SLOWEST_LIVE_BYTES_PER_SECOND
-    publisher.progressed_bytes = written
-    publisher.progressed_ns = if pending == 0u64 { now } else { std.num.min(now, std.u64.saturating_add(publisher.progressed_ns, earned_ns)) }
-    if now - publisher.progressed_ns > millis_to_nanos(publisher.options.stall_timeout_ms) {
+    let advanced = pending == 0u64 || pending < publisher.observed_pending || publisher.link.bytes_sent != publisher.observed_bytes_sent
+    publisher.observed_pending = pending
+    publisher.observed_bytes_sent = publisher.link.bytes_sent
+    if advanced {
+        publisher.progressed_ns = now
+    } else if now - publisher.progressed_ns > millis_to_nanos(publisher.options.stall_timeout_ms) {
         fail .Stalled
     }
 }
@@ -674,100 +650,53 @@ priv fn require_live(publisher: RtmpPublisher) fails { NetError } {
     }
 }
 
-priv fn forget_sent_media(mut publisher: RtmpPublisher) {
-    while publisher.queued.front() is .Some(oldest) && oldest.end <= publisher.link.bytes_sent {
-        let _ = publisher.queued.pop_front()
+priv fn forget_sent_video(mut publisher: RtmpPublisher) {
+    while publisher.unsent_video.front() is .Some(oldest) && oldest.start < publisher.link.bytes_sent {
+        let _ = publisher.unsent_video.pop_front()
     }
 }
 
-priv fn oldest_unsent_ns(publisher: RtmpPublisher, kind: MediaKind) -> Option<u64> {
-    for index in 0u64..publisher.queued.len() {
-        if publisher.queued.get(index) is .Some(media) && media.kind == kind && media.start >= publisher.link.bytes_sent {
-            return .Some(media.queued_ns)
-        }
-    }
-    .None
-}
-
-priv fn waited_too_long(publisher: RtmpPublisher, kind: MediaKind, now: u64) -> bool {
-    for index in 0u64..publisher.queued.len() {
-        if publisher.queued.get(index) is .Some(media) && media.kind == kind && media.start >= publisher.link.bytes_sent && now - media.queued_ns > millis_to_nanos(media.wait_limit_ms) {
-            return true
-        }
-    }
-    false
-}
-
-priv fn keyframe_allowance_ms(keyframe_bytes: u64, video_kbps: u64) -> u64 {
-    if video_kbps == 0u64 {
-        return 0u64
-    }
-    std.num.min(keyframe_bytes * 8u64 / video_kbps, KEYFRAME_ALLOWANCE_MS)
-}
-
-priv fn link_is_moving(publisher: RtmpPublisher) -> bool {
-    let waiting_ns = std.num.min(oldest_unsent_ns(publisher, .Delta) ?? std.u64.MAX, oldest_unsent_ns(publisher, .Key) ?? std.u64.MAX)
-    std.u64.saturating_sub(publisher.moved_ns, waiting_ns) > millis_to_nanos(publisher.options.drop_threshold_ms) / 4u64
-}
-
-priv fn shed_unsent(mut publisher: RtmpPublisher, kind: MediaKind, kept_frames: u64) -> u64 {
+priv fn drop_unsent_video(mut publisher: RtmpPublisher) {
     let first_unsent = publisher.link.bytes_sent
-    let unsent_bytes = publisher.link.outbox.len()
+    let end_of_queue = first_unsent + publisher.link.outbox.len()
     let settled = first_unsent
     let removed: u64 = 0u64
-    let shed: u64 = 0u64
-    let kept: u64 = 0u64
-    for _ in 0u64..publisher.queued.len() {
-        let .Some(media) = publisher.queued.pop_front() else { break }
-        let unsent = media.kind == kind && media.start >= first_unsent
-        if unsent && kept >= kept_frames {
-            publisher.link.outbox.shift_back(settled - first_unsent, media.start - settled, removed)
-            settled = media.end
-            removed += media.end - media.start
-            shed += 1u64
-        } else {
-            if unsent {
-                kept += 1u64
-            }
-            publisher.queued.push_back(QueuedMedia { kind: media.kind, start: media.start - removed, end: media.end - removed, queued_ns: media.queued_ns, wait_limit_ms: media.wait_limit_ms })
-        }
+    while publisher.unsent_video.pop_front() is .Some(video) {
+        publisher.link.outbox.shift_back(settled - first_unsent, video.start - settled, removed)
+        settled = video.end
+        removed += video.end - video.start
+        publisher.dropped_frames += 1u64
     }
-    publisher.link.outbox.shift_back(settled - first_unsent, first_unsent + unsent_bytes - settled, removed)
+    publisher.link.outbox.shift_back(settled - first_unsent, end_of_queue - settled, removed)
     publisher.link.outbox.drop_tail(removed)
-    shed
+    publisher.observed_pending = std.u64.saturating_sub(publisher.observed_pending, removed)
 }
 
-priv fn start_dropping(mut publisher: RtmpPublisher) {
-    if !publisher.awaiting_keyframe && (link_is_moving(publisher) || publisher.previous_group_lost) {
-        publisher.congested_drops += 1u64
+priv fn make_room_for_keyframe(mut publisher: RtmpPublisher, now: u64, full: bool) {
+    let late = publisher.unsent_video.front() is .Some(oldest) && now - oldest.queued_ns > millis_to_nanos(publisher.options.late_video_ms)
+    let stays_late = late && publisher.late_at_last_keyframe
+    if stays_late {
+        publisher.late_video_drops += 1u64
     }
-    publisher.awaiting_keyframe = true
+    if stays_late || full {
+        drop_unsent_video(mut publisher)
+    }
+    publisher.late_at_last_keyframe = late
+    publisher.awaiting_keyframe = false
 }
 
-priv fn queue_media(mut publisher: RtmpPublisher, kind: MediaKind, now: u64, wait_limit_ms: u64) {
+priv fn queue_media(mut publisher: RtmpPublisher) {
     if !publisher.outbound.is_empty() {
-        let start = publisher.link.bytes_sent + publisher.link.outbox.len()
-        publisher.queued.push_back(QueuedMedia { kind, start, end: start + publisher.outbound.len(), queued_ns: now, wait_limit_ms })
         publisher.link.outbox.push_bytes(publisher.outbound.view_of())
         publisher.packets_sent += 1u64
     }
 }
 
-pub fn RtmpPublisher.live_video_kbps(publisher: RtmpPublisher) -> u64 {
-    publisher.video_kbps
-}
-
-pub fn RtmpPublisher.set_video_kbps(mut publisher: RtmpPublisher, kbps: u32) {
-    publisher.video_kbps = kbps.to_u64()
-}
-
 pub fn RtmpPublisher.publish_video(mut publisher: RtmpPublisher, data: [u8], dts_ns: i64, pts_ns: i64) -> bool needs { std.sys.Clock } fails { NetError, bobs.mux.MuxError } {
     require_live(publisher)?
-    let now = std.sys.Clock.now()
-    forget_sent_media(mut publisher)
-    if link_pending(publisher.link) >= publisher.options.congestion_limit_bytes || waited_too_long(publisher, .Delta, now) || waited_too_long(publisher, .Key, now) {
-        start_dropping(mut publisher)
-        publisher.dropped_frames += shed_unsent(mut publisher, .Delta, 1u64)
+    let full = link_pending(publisher.link) >= publisher.options.congestion_limit_bytes
+    if full {
+        publisher.awaiting_keyframe = true
     }
     if publisher.awaiting_keyframe && !bobs.mux.may_package_as_keyframe(publisher.video_codec, data) {
         publisher.dropped_frames += 1u64
@@ -775,65 +704,40 @@ pub fn RtmpPublisher.publish_video(mut publisher: RtmpPublisher, data: [u8], dts
     }
     publisher.outbound.clear()
     publisher.session.publish_video(mut publisher.packager, data, dts_ns, pts_ns, mut publisher.outbound)?
+    let now = std.sys.Clock.now()
+    forget_sent_video(mut publisher)
     if publisher.session.published_keyframe() {
-        if publisher.awaiting_keyframe {
-            publisher.dropped_frames += shed_unsent(mut publisher, .Delta, 0u64) + shed_unsent(mut publisher, .Key, 0u64)
-        }
-        publisher.previous_group_lost = publisher.awaiting_keyframe
-        publisher.awaiting_keyframe = false
-        publisher.keyframe_allowance_ms = keyframe_allowance_ms(data.len(), publisher.video_kbps)
+        make_room_for_keyframe(mut publisher, now, full)
     } else if publisher.awaiting_keyframe {
         publisher.dropped_frames += 1u64
         return false
     }
-    let threshold_ms = publisher.options.drop_threshold_ms
-    if publisher.packets_sent == 0u64 {
-        queue_media(mut publisher, .Opening, now, threshold_ms)
-    } else if publisher.session.published_keyframe() {
-        queue_media(mut publisher, .Key, now, threshold_ms)
-    } else {
-        let limit_ms = std.u64.saturating_add(threshold_ms, publisher.keyframe_allowance_ms)
-        queue_media(mut publisher, .Delta, now, limit_ms)
+    if publisher.packets_sent > 0u64 {
+        let start = publisher.link.bytes_sent + publisher.link.outbox.len()
+        publisher.unsent_video.push_back(QueuedVideo { start, end: start + publisher.outbound.len(), queued_ns: now })
     }
+    queue_media(mut publisher)
     true
 }
 
-pub fn RtmpPublisher.publish_audio(mut publisher: RtmpPublisher, frame: [u8], pts_ns: i64) needs { std.sys.Clock } fails { NetError, bobs.mux.MuxError } {
+pub fn RtmpPublisher.publish_audio(mut publisher: RtmpPublisher, frame: [u8], pts_ns: i64) fails { NetError, bobs.mux.MuxError } {
     require_live(publisher)?
-    let now = std.sys.Clock.now()
-    forget_sent_media(mut publisher)
-    if waited_too_long(publisher, .Audio, now) {
-        let _ = shed_unsent(mut publisher, .Audio, 0u64)
-    }
     if link_pending(publisher.link) >= std.u64.saturating_mul(publisher.options.congestion_limit_bytes, 2u64) {
         return
     }
     publisher.outbound.clear()
     publisher.session.publish_audio(publisher.packager, frame, pts_ns, mut publisher.outbound)?
-    let limit_ms = publisher.options.stall_timeout_ms
-    queue_media(mut publisher, .Audio, now, limit_ms)
-}
-
-priv fn backlog_ns(publisher: RtmpPublisher) -> u64 {
-    for index in 0u64..publisher.queued.len() {
-        if publisher.queued.get(index) is .Some(media) && media.end > publisher.link.bytes_sent {
-            return std.u64.saturating_sub(publisher.driven_ns, media.queued_ns)
-        }
-    }
-    0u64
+    queue_media(mut publisher)
 }
 
 pub fn PublisherStats.network_sample(stats: PublisherStats, now_ns: u64, kbps: u32) -> bobs.mux.NetworkSample {
-    let pending_ms = stats.pending_bytes * 8u64 / std.num.max(kbps, 1u32).to_u64()
-    let queued_ms = std.num.min(std.num.max(pending_ms, stats.backlog_ms), std.u32.MAX.to_u64()).to_u32()
-    bobs.mux.NetworkSample { now_ns: now_ns.to_i64(), queued_ms, congested_drops: stats.congested_drops }
+    let queued_ms = (stats.pending_bytes * 8u64 / std.num.max(kbps, 1u32).to_u64()).to_u32()
+    bobs.mux.NetworkSample { now_ns: now_ns.to_i64(), queued_ms, congested_drops: stats.late_video_drops }
 }
 
 pub fn RtmpPublisher.stats(publisher: RtmpPublisher) -> PublisherStats {
     let pending = link_pending(publisher.link)
     let limit = std.num.max(publisher.options.congestion_limit_bytes, 1u64)
-    let backlog_ms = backlog_ns(publisher) / NANOS_PER_MILLI
-    let threshold_ms = std.num.max(publisher.options.drop_threshold_ms, 1u64)
     PublisherStats {
         phase: publisher.phase,
         connected: publisher.phase == .Publishing,
@@ -841,9 +745,8 @@ pub fn RtmpPublisher.stats(publisher: RtmpPublisher) -> PublisherStats {
         packets_sent: publisher.packets_sent,
         dropped_frames: publisher.dropped_frames,
         pending_bytes: pending,
-        backlog_ms,
-        congested_drops: publisher.congested_drops,
-        congestion: std.num.max(std.num.min(pending, limit).to_f64() / limit.to_f64(), std.num.min(backlog_ms, threshold_ms).to_f64() / threshold_ms.to_f64()),
+        late_video_drops: publisher.late_video_drops,
+        congestion: if publisher.late_at_last_keyframe { 1.0 } else { std.num.min(pending, limit).to_f64() / limit.to_f64() },
         failure: publisher.failure,
     }
 }
@@ -866,7 +769,7 @@ pub fn RtmpPublisher.close(move publisher: RtmpPublisher) -> bool needs { std.sy
         let farewell: Option<()> = try publisher_farewell(mut publisher)
         unpublished = farewell.is_some() && !publisher.link.peer_closed && link_pending(publisher.link) == 0u64
     }
-    let RtmpPublisher { link, session: _, packager: _, options: _, phase: _, failure: _, inbound: _, outbound: _, opened_ns: _, progressed_ns: _, progressed_bytes: _, driven_ns: _, queued: _, moved_ns: _, congested_drops: _, video_codec: _, video_kbps: _, packets_sent: _, dropped_frames: _, awaiting_keyframe: _, previous_group_lost: _, keyframe_allowance_ms: _ } = move publisher
+    let RtmpPublisher { link, session: _, packager: _, options: _, phase: _, failure: _, inbound: _, outbound: _, opened_ns: _, progressed_ns: _, observed_bytes_sent: _, observed_pending: _, packets_sent: _, dropped_frames: _, awaiting_keyframe: _, video_codec: _, unsent_video: _, late_at_last_keyframe: _, late_video_drops: _ } = move publisher
     link_close(move link)
     unpublished
 }
