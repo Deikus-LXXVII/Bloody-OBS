@@ -1,23 +1,24 @@
 use crate::abi::{self, BhInput};
+use crate::browser::{BrowserEvent, BrowserHub, Lease};
+use crate::cdp::{lost, End, Message};
 use crate::input::InputKind;
-use crate::process::BrowserProcess;
 use crate::surface::{FrameMailbox, SharedSurface};
-use crate::websocket::{self, Endpoint, Incoming, SocketReader};
-use serde_json::Value;
 use session::Session;
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::ChildStderr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod pacing;
 mod session;
 
-const LAUNCH_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(test)]
+pub use pacing::CapturePacer;
+
+const READY_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct ViewSpec {
     pub executable: PathBuf,
@@ -66,19 +67,13 @@ impl Request {
 
 enum Signal {
     Request(Request),
-    Endpoint(u64, Endpoint),
-    Protocol(u64, Value),
-    Ping(u64, Vec<u8>),
-    Disconnected(u64),
+    Browser(u64, BrowserEvent),
 }
 
-enum End {
-    Closed,
-    Lost(String),
-}
-
-fn lost(reason: impl std::fmt::Display) -> End {
-    End::Lost(reason.to_string())
+enum Inbound {
+    Request(Request),
+    BrowserReady,
+    Message(Message),
 }
 
 pub struct State {
@@ -89,20 +84,8 @@ pub struct State {
 
 #[derive(Default)]
 struct Shared {
-    browser: Mutex<Option<BrowserProcess>>,
     closing: AtomicBool,
     frames: FrameMailbox,
-}
-
-impl Shared {
-    fn browser(&self) -> MutexGuard<'_, Option<BrowserProcess>> {
-        self.browser.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn stop_browser(&self) {
-        let running = self.browser().take();
-        drop(running);
-    }
 }
 
 pub struct View {
@@ -114,13 +97,14 @@ pub struct View {
 }
 
 impl View {
-    pub fn open(spec: ViewSpec) -> Option<Self> {
+    pub fn open(spec: ViewSpec, hub: &Arc<BrowserHub>) -> Option<Self> {
         let shared = Arc::new(Shared::default());
         let (inbox, signals) = mpsc::channel();
         let (reports, states) = mpsc::channel();
         let worker = Worker {
             url: spec.url.clone(),
             spec,
+            hub: Arc::clone(hub),
             shared: Arc::clone(&shared),
             signals,
             sender: inbox.clone(),
@@ -177,24 +161,23 @@ impl View {
 impl Drop for View {
     fn drop(&mut self) {
         self.shared.closing.store(true, Ordering::Release);
-        self.shared.stop_browser();
         let _worker_already_gone = self.inbox.send(Signal::Request(Request::Close));
         if let Some(worker) = self.worker.take() {
             if worker.join().is_err() {
                 eprintln!("bloody_chrome_bridge: a view worker panicked");
             }
         }
-        self.shared.stop_browser();
     }
 }
 
 struct Worker {
     spec: ViewSpec,
+    hub: Arc<BrowserHub>,
     shared: Arc<Shared>,
     signals: Receiver<Signal>,
     sender: Sender<Signal>,
     states: Sender<State>,
-    backlog: VecDeque<Signal>,
+    backlog: VecDeque<Inbound>,
     url: String,
     css: String,
     muted: bool,
@@ -211,7 +194,6 @@ impl Worker {
                 Ok(mut session) => (abi::WEB_STATE_CRASHED, session.serve()),
                 Err(end) => (abi::WEB_STATE_FAILED, end),
             };
-            self.shared.stop_browser();
             self.shared.frames.take();
             let End::Lost(reason) = end else { return };
             if self.shared.closing.load(Ordering::Acquire) {
@@ -246,72 +228,60 @@ impl Worker {
         self.report(code, self.url.clone().into_bytes());
     }
 
-    fn receive(&mut self, deadline: Instant) -> Result<Option<Signal>, End> {
-        let wait = deadline.saturating_duration_since(Instant::now());
-        match self.signals.recv_timeout(wait) {
-            Ok(Signal::Disconnected(generation)) if generation == self.generation => {
-                Err(lost("the browser connection closed"))
-            }
-            Ok(Signal::Request(Request::Close)) | Err(RecvTimeoutError::Disconnected) => {
-                Err(End::Closed)
-            }
-            Ok(signal) => Ok(Some(signal)),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
-        }
-    }
-
-    fn launch(&self) -> Result<ChildStderr, End> {
-        let mut slot = self.shared.browser();
-        if self.shared.closing.load(Ordering::Acquire) {
-            return Err(End::Closed);
-        }
-        let (process, stderr) = BrowserProcess::launch(&self.spec.executable)
-            .map_err(|error| lost(format!("could not launch the browser: {error}")))?;
-        *slot = Some(process);
-        Ok(stderr)
-    }
-
-    fn await_endpoint(&mut self) -> Result<Endpoint, End> {
-        let deadline = Instant::now() + LAUNCH_TIMEOUT;
+    fn receive(&mut self, deadline: Instant) -> Result<Option<Inbound>, End> {
         loop {
-            match self.receive(deadline)? {
-                Some(Signal::Endpoint(generation, endpoint)) if generation == self.generation => {
-                    return Ok(endpoint);
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let (generation, event) = match self.signals.recv_timeout(wait) {
+                Ok(Signal::Request(Request::Close)) | Err(RecvTimeoutError::Disconnected) => {
+                    return Err(End::Closed);
                 }
-                Some(signal) => self.backlog.push_back(signal),
-                None => return Err(lost("the browser did not open its DevTools port")),
+                Ok(Signal::Request(request)) => return Ok(Some(Inbound::Request(request))),
+                Ok(Signal::Browser(generation, event)) => (generation, event),
+                Err(RecvTimeoutError::Timeout) => return Ok(None),
+            };
+            if generation != self.generation {
+                continue;
             }
+            return match event {
+                BrowserEvent::Ready => Ok(Some(Inbound::BrowserReady)),
+                BrowserEvent::Message(message) => Ok(Some(Inbound::Message(message))),
+                BrowserEvent::Lost(reason) => Err(lost(reason)),
+            };
         }
     }
 
-    fn connect(&mut self) -> Result<(websocket::MessageWriter, JoinHandle<()>), End> {
-        let stderr = self.launch()?;
+    fn forget_messages(&mut self) {
+        self.backlog
+            .retain(|inbound| matches!(inbound, Inbound::Request(_)));
+    }
+
+    fn lease_browser(&mut self) -> Result<Lease, End> {
+        self.forget_messages();
         let generation = self.generation;
         let sender = self.sender.clone();
-        spawn_named("bloody-chrome-stderr", move || {
-            watch_stderr(stderr, generation, &sender);
+        let lease = self.hub.lease(&self.spec.executable, move |event| {
+            let _view_already_closed = sender.send(Signal::Browser(generation, event));
         })?;
-        let endpoint = self.await_endpoint()?;
-        let (writer, reader) = websocket::connect(&endpoint)
-            .map_err(|error| lost(format!("could not reach DevTools: {error}")))?;
-        let sender = self.sender.clone();
-        let pump = spawn_named("bloody-chrome-cdp", move || {
-            pump_messages(reader, generation, &sender);
-        })?;
-        Ok((writer, pump))
+        let patience = Instant::now() + READY_TIMEOUT;
+        loop {
+            match self.receive(patience)? {
+                Some(Inbound::BrowserReady) => return Ok(lease),
+                Some(inbound) => self.backlog.push_back(inbound),
+                None => return Err(lost("the browser did not become ready")),
+            }
+        }
     }
 
     fn await_restart(&mut self) -> bool {
         loop {
-            let Some(signal) = self
-                .backlog
-                .pop_front()
-                .or_else(|| self.signals.recv().ok())
-            else {
-                return false;
-            };
-            let Signal::Request(request) = signal else {
-                continue;
+            let request = match self.backlog.pop_front() {
+                Some(Inbound::Request(request)) => request,
+                Some(_) => continue,
+                None => match self.signals.recv() {
+                    Ok(Signal::Request(request)) => request,
+                    Ok(Signal::Browser(..)) => continue,
+                    Err(_) => return false,
+                },
             };
             match request {
                 Request::Close => return false,
@@ -327,44 +297,4 @@ impl Worker {
             }
         }
     }
-}
-
-fn spawn_named(name: &str, body: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, End> {
-    thread::Builder::new()
-        .name(name.to_owned())
-        .spawn(body)
-        .map_err(|error| lost(format!("could not start a thread: {error}")))
-}
-
-fn watch_stderr(stderr: ChildStderr, generation: u64, sender: &Sender<Signal>) {
-    let mut announced = false;
-    for line in BufReader::new(stderr).split(b'\n') {
-        let Ok(line) = line else { break };
-        if announced {
-            continue;
-        }
-        if let Some(endpoint) = Endpoint::parse(&String::from_utf8_lossy(&line)) {
-            announced = sender.send(Signal::Endpoint(generation, endpoint)).is_ok();
-        }
-    }
-    if !announced {
-        let _view_already_closed = sender.send(Signal::Disconnected(generation));
-    }
-}
-
-fn pump_messages(mut reader: SocketReader, generation: u64, sender: &Sender<Signal>) {
-    loop {
-        let signal = match reader.next_message() {
-            Ok(Incoming::Text(bytes)) => match serde_json::from_slice(&bytes) {
-                Ok(message) => Signal::Protocol(generation, message),
-                Err(_) => continue,
-            },
-            Ok(Incoming::Ping(payload)) => Signal::Ping(generation, payload),
-            Ok(Incoming::Closed) | Err(_) => break,
-        };
-        if sender.send(signal).is_err() {
-            return;
-        }
-    }
-    let _view_already_closed = sender.send(Signal::Disconnected(generation));
 }

@@ -5,11 +5,12 @@ use super::harness::{
 use super::site::Site;
 use crate::abi::*;
 use crate::bh_web_engine_entry;
+use crate::browser::BrowserHub;
 use crate::view::{Request, State, View, ViewSpec};
 use std::mem::MaybeUninit;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -271,7 +272,7 @@ fn a_transparent_overlay_renders_to_iosurfaces_and_follows_commands_and_input() 
         .map(|leader| leader.group)
         .collect();
     assert_eq!((groups.len(), profiles().len()), (1, 1));
-    harness.close(view);
+    harness.close_and_reap(view);
     assert_nothing_left(&groups);
     assert_eq!(harness.tick(view), 0);
     assert_eq!(harness.command(view, WEB_CMD_RELOAD, b""), 0);
@@ -370,11 +371,7 @@ fn a_lost_browser_is_reported_once_and_reload_relaunches_it() {
     harness.wait_pixel(view, 30, 30, RED);
     let first = browser_leaders();
     assert_eq!(first.len(), 1);
-    assert!(Command::new("kill")
-        .args(["-9", &first[0].pid.to_string()])
-        .status()
-        .expect("kill")
-        .success());
+    stop_process(first[0].pid);
     harness.wait(view, "crashed", |log| {
         log.codes(view).contains(&WEB_STATE_CRASHED)
     });
@@ -416,7 +413,7 @@ fn close_during_launch_and_shutdown_leave_no_browser_or_profile() {
     for delay in [0, 20, 80, 200] {
         let view = harness.open(&site.url("/"));
         thread::sleep(Duration::from_millis(delay));
-        harness.close(view);
+        harness.close_and_reap(view);
         assert_nothing_left(&[]);
     }
     let first = harness.open(&site.url("/"));
@@ -428,7 +425,7 @@ fn close_during_launch_and_shutdown_leave_no_browser_or_profile() {
         .iter()
         .map(|leader| leader.group)
         .collect();
-    assert_eq!((groups.len(), profiles().len()), (2, 2));
+    assert_eq!((groups.len(), profiles().len()), (1, 1));
     harness.shutdown();
     assert_nothing_left(&groups);
     assert_eq!(harness.tick(first), 0);
@@ -444,14 +441,15 @@ fn a_browser_that_never_opens_devtools_reports_failed() {
     let script = std::env::temp_dir().join(format!("bobs-silent-browser-{}", std::process::id()));
     std::fs::write(&script, "#!/bin/sh\nexit 3\n").expect("script");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).expect("mode");
-    let view = View::open(ViewSpec {
+    let hub = Arc::new(BrowserHub::default());
+    let spec = ViewSpec {
         executable: script.clone(),
         width: 16,
         height: 16,
         frames_per_second: 30,
         url: "about:blank".to_owned(),
-    })
-    .expect("view");
+    };
+    let view = View::open(spec, &hub).expect("view");
     let mut states: Vec<State> = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
     while view.drain(&mut states).1 {
@@ -463,6 +461,108 @@ fn a_browser_that_never_opens_devtools_reports_failed() {
     assert_eq!(codes, [WEB_STATE_LOADING, WEB_STATE_FAILED]);
     assert!(!view.request(Request::ProbeAlpha));
     drop(view);
+    hub.shutdown();
     std::fs::remove_file(&script).expect("cleanup");
     assert_nothing_left(&[]);
+}
+
+fn stop_process(pid: u32) {
+    assert!(Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .expect("kill")
+        .success());
+}
+
+#[test]
+fn views_share_one_browser_process_and_recover_together() {
+    let site = Site::start();
+    let mut harness = Harness::start();
+    let first = harness.open(&site.url("/"));
+    let second = harness.open(&site.url("/second"));
+    harness.wait_pixel(first, 30, 30, RED);
+    harness.wait_pixel(second, 30, 30, CYAN);
+    let shared = browser_leaders();
+    assert_eq!((shared.len(), profiles().len()), (1, 1));
+
+    let store = b"document.cookie='seen=1';localStorage.setItem('seen','1')";
+    assert_eq!(harness.command(first, WEB_CMD_EVAL_JS, store), 1);
+    let isolated = b"document.getElementById('opaque').style.background=\
+        (document.cookie||localStorage.length)?'rgb(255,0,0)':'rgb(0,255,0)'";
+    assert_eq!(harness.command(second, WEB_CMD_EVAL_JS, isolated), 1);
+    harness.wait_pixel(second, 30, 30, GREEN);
+
+    stop_process(shared[0].pid);
+    for view in [first, second] {
+        harness.wait(view, "crashed", |log| {
+            log.codes(view).contains(&WEB_STATE_CRASHED)
+        });
+        assert_eq!(harness.tick(view), 0);
+    }
+    assert_nothing_left(&[shared[0].group]);
+    for view in [first, second] {
+        assert_eq!(harness.command(view, WEB_CMD_RELOAD, b""), 1);
+    }
+    harness.log().pixels.clear();
+    harness.wait_pixel(first, 30, 30, RED);
+    harness.wait_pixel(second, 30, 30, CYAN);
+    let replacement = browser_leaders();
+    assert_eq!((replacement.len(), profiles().len()), (1, 1));
+    assert_ne!(replacement[0].pid, shared[0].pid);
+
+    harness.close(first);
+    harness.log().pixels.clear();
+    let repaint = b"document.getElementById('opaque').style.background='rgb(255,255,0)'";
+    assert_eq!(harness.command(second, WEB_CMD_EVAL_JS, repaint), 1);
+    harness.wait_pixel(second, 30, 30, YELLOW);
+    assert_eq!(browser_leaders().len(), 1);
+    harness.close(second);
+    harness.shutdown();
+    assert_nothing_left(&[replacement[0].group]);
+}
+
+#[test]
+fn a_slow_source_shows_every_settled_repaint_and_is_paced_in_motion() {
+    const FRAMES_PER_SECOND: u32 = 30;
+    let site = Site::start();
+    let mut harness = Harness::start();
+    let desc = BhWebDesc {
+        fps: FRAMES_PER_SECOND,
+        ..description()
+    };
+    let view = harness.open_described(&desc, site.url("/").as_bytes());
+    harness.wait_pixel(view, 30, 30, RED);
+    for (color, expected) in [
+        ("rgb(0,255,0)", GREEN),
+        ("rgb(0,0,255)", BLUE),
+        ("rgb(255,255,0)", YELLOW),
+        ("rgb(0,255,255)", CYAN),
+    ] {
+        harness.tick_for(view, Duration::from_millis(200));
+        let repaint = format!("document.getElementById('opaque').style.background='{color}'");
+        assert_eq!(
+            harness.command(view, WEB_CMD_EVAL_JS, repaint.as_bytes()),
+            1
+        );
+        harness.wait_pixel(view, 30, 30, expected);
+    }
+    for (steps, green) in [(40, 250), (41, 251), (42, 252)] {
+        let animate = format!(
+            "(()=>{{const box=document.getElementById('opaque');let step=0;\
+             const paint=()=>{{const last=step++>={steps};\
+             box.style.background=last?'rgb(0,{green},0)':`rgb(${{step}},0,9)`;\
+             if(!last)requestAnimationFrame(paint);}};paint();}})()"
+        );
+        let before = harness.log().frames;
+        assert_eq!(
+            harness.command(view, WEB_CMD_EVAL_JS, animate.as_bytes()),
+            1
+        );
+        harness.wait_pixel(view, 30, 30, [0, green, 0, 255]);
+        let presented = harness.log().frames - before;
+        assert!(
+            presented <= steps as usize * 3 / 4,
+            "{presented} frames for {steps} repaints"
+        );
+    }
 }

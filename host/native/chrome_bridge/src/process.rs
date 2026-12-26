@@ -6,7 +6,7 @@ use std::{fs, io, thread};
 
 pub const PROFILE_PREFIX: &str = "bobs-chrome-";
 
-const BROWSER_FLAGS: [&str; 9] = [
+pub const BROWSER_FLAGS: [&str; 15] = [
     "--headless=new",
     "--use-mock-keychain",
     "--password-store=basic",
@@ -16,6 +16,12 @@ const BROWSER_FLAGS: [&str; 9] = [
     "--disable-background-timer-throttling",
     "--disable-renderer-backgrounding",
     "--disable-gpu-sandbox",
+    "--disable-extensions",
+    "--disable-component-update",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--disable-breakpad",
+    "--disable-features=Translate,MediaRouter,OptimizationHints",
 ];
 const REMOVAL_ATTEMPTS: u32 = 80;
 const REMOVAL_PAUSE: Duration = Duration::from_millis(25);
