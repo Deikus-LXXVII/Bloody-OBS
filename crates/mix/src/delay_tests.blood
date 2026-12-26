@@ -1,0 +1,307 @@
+namespace bobs.mix;
+
+priv const RANDOM_MAX_SYNC_FRAMES: u64 = 120_000u64
+priv const RANDOM_HISTORY_FRAMES: u64 = 240_480u64
+priv const RANDOM_HISTORY_SAMPLES: u64 = 480_960u64
+priv const RANDOM_SETTLE_QUANTA: u64 = 504u64
+priv const RANDOM_ROUNDS: u64 = 9u64
+priv const RANDOM_EDIT_QUANTA: u64 = 700u64
+priv const RANDOM_PRIMING_QUANTA: u64 = 4u64
+
+@derive(Copy)
+priv struct Dice {
+    state: u64
+}
+
+priv fn Dice.below(mut dice: Dice, bound: u64) -> u64 {
+    dice.state = dice.state ^ (dice.state << 13u64)
+    dice.state = dice.state ^ (dice.state >> 7u64)
+    dice.state = dice.state ^ (dice.state << 17u64)
+    dice.state % bound
+}
+
+priv fn Dice.offset(mut dice: Dice) -> i64 {
+    let full_range = RANDOM_MAX_SYNC_FRAMES.to_i64()
+    match dice.below(10u64) {
+        0u64 => full_range,
+        1u64 => -full_range,
+        2u64 => dice.below(960u64).to_i64() - 480i64,
+        3u64 => dice.below(RANDOM_MAX_SYNC_FRAMES + 1u64).to_i64(),
+        4u64 => -dice.below(RANDOM_MAX_SYNC_FRAMES + 1u64).to_i64(),
+        _ => 0i64,
+    }
+}
+
+@derive(Copy)
+priv struct Coverage {
+    waits: u64 = 0u64
+    growths: u64 = 0u64
+    releases: u64 = 0u64
+    monitored_frames: u64 = 0u64
+}
+
+priv struct Differential {
+    subject: Mixer
+    undelayed: Mixer
+    fader_gains: Mixer
+    meters: MeterBank
+    requested: Vec<StripControls>
+    offsets_in_use: Vec<i64>
+    stopped_quanta: Vec<u64>
+    capacities: Vec<u64>
+    history: Vec<f32>
+    chunk: Vec<f32>
+    ones: Vec<f32>
+    coverage: Coverage
+    quanta: u64 = 0u64
+}
+
+priv fn differential(strips: u64, controls: [StripControls], coverage: Coverage) -> Differential fails { MixError } {
+    let requested: Vec<StripControls> = Vec.with_capacity(strips)
+    let offsets_in_use: Vec<i64> = Vec.with_capacity(strips)
+    let stopped_quanta: Vec<u64> = Vec.with_capacity(strips)
+    let capacities: Vec<u64> = Vec.with_capacity(strips)
+    for strip in 0u64..strips {
+        let kept: StripControls = if strip < controls.len() { controls[strip] } else { StripControls { track_mask: (1u64 << strip).to_u8() } }
+        requested.push(kept)
+        offsets_in_use.push(0i64)
+        stopped_quanta.push(0u64)
+        capacities.push(QUANTUM_FRAMES)
+    }
+    let rig = Differential {
+        subject: Mixer.new(strips, RANDOM_MAX_SYNC_FRAMES, JitterPolicy {})?,
+        undelayed: Mixer.new(strips, 0u64, JitterPolicy {})?,
+        fader_gains: Mixer.new(strips, 0u64, JitterPolicy {})?,
+        meters: MeterBank.new(strips),
+        requested,
+        offsets_in_use,
+        stopped_quanta,
+        capacities,
+        history: Vec.filled(strips * RANDOM_HISTORY_SAMPLES, 0.0f32),
+        chunk: Vec.filled(QUANTUM_SAMPLES, 0.0f32),
+        ones: Vec.filled(QUANTUM_SAMPLES, 1.0f32),
+        coverage,
+    }
+    for _ in 0u64..RANDOM_PRIMING_QUANTA {
+        for strip in 0u64..strips {
+            rig.fader_gains.push(strip, rig.ones.view_of())?
+        }
+        rig.fader_gains.mix_quantum(rig.meters)
+    }
+    for strip in 0u64..strips {
+        rig.undelayed.set_controls(strip, StripControls { track_mask: (1u64 << strip).to_u8() })?
+    }
+    rig.apply_all()?
+    for strip in 0u64..strips {
+        assert rig.offsets_in_use[strip] == rig.requested[strip].sync_offset_signed_frames
+    }
+    rig
+}
+
+priv fn without_offset(controls: StripControls) -> StripControls {
+    let gains = controls
+    gains.sync_offset_signed_frames = 0i64
+    gains
+}
+
+priv fn Differential.apply_one(mut rig: Differential, strip: u64) fails { MixError } {
+    rig.subject.set_controls(strip, rig.requested[strip])?
+    rig.fader_gains.set_controls(strip, without_offset(rig.requested[strip]))?
+    rig.check_delays()
+}
+
+priv fn Differential.apply_without_offset_change(mut rig: Differential, strip: u64) fails { MixError } {
+    let before = std.perf.heap_allocs()
+    rig.subject.set_controls(strip, rig.requested[strip])?
+    assert std.perf.heap_allocs() == before
+    rig.fader_gains.set_controls(strip, without_offset(rig.requested[strip]))?
+    rig.check_delays()
+}
+
+priv fn Differential.apply_all(mut rig: Differential) fails { MixError } {
+    rig.subject.set_all_controls(rig.requested.view_of())?
+    for strip in 0u64..rig.requested.len() {
+        rig.fader_gains.set_controls(strip, without_offset(rig.requested[strip]))?
+    }
+    rig.check_delays()
+}
+
+priv fn Differential.check_delays(mut rig: Differential) {
+    let advance = rig.subject.applied_advance_frames.to_i64()
+    let earliest = 0i64
+    for strip in 0u64..rig.requested.len() {
+        let offset = rig.subject.strips[strip].delay.applied_frames.to_i64() - advance
+        let wanted = rig.requested[strip].sync_offset_signed_frames
+        assert offset == rig.offsets_in_use[strip] || offset == wanted
+        rig.offsets_in_use[strip] = offset
+        earliest = std.num.min(earliest, offset)
+        if offset != wanted {
+            rig.coverage.waits += 1u64
+        }
+        let capacity = rig.subject.strips[strip].delay.capacity_frames
+        assert capacity <= RANDOM_HISTORY_FRAMES
+        assert rig.subject.strips[strip].delay.ring.len() == capacity * CHANNEL_COUNT
+        assert rig.subject.strips[strip].delay.parked_ring.len() <= QUANTUM_SAMPLES
+        if capacity > rig.capacities[strip] {
+            rig.coverage.growths += 1u64
+        }
+        if capacity < rig.capacities[strip] {
+            rig.coverage.releases += 1u64
+        }
+        rig.capacities[strip] = capacity
+    }
+    assert advance == -earliest
+}
+
+priv fn Differential.random_edit(mut rig: Differential, mut dice: Dice, offsets_may_change: bool) fails { MixError } {
+    let strips = rig.requested.len()
+    let strip = dice.below(strips)
+    let roll = dice.below(100u64)
+    if roll < 6u64 {
+        if offsets_may_change {
+            rig.requested[strip].sync_offset_signed_frames = dice.offset()
+            rig.apply_one(strip)?
+        }
+    } else if roll < 8u64 {
+        if offsets_may_change {
+            let all_neutral = dice.below(3u64) == 0u64
+            for each in 0u64..strips {
+                rig.requested[each].sync_offset_signed_frames = if all_neutral { 0i64 } else { dice.offset() }
+            }
+            rig.apply_all()?
+        }
+    } else if roll < 9u64 {
+        if offsets_may_change {
+            let target = dice.offset()
+            let start = rig.requested[strip].sync_offset_signed_frames
+            for step in 1i64..9i64 {
+                rig.requested[strip].sync_offset_signed_frames = start + (target - start) * step / 8i64
+                rig.apply_one(strip)?
+            }
+        }
+    } else if roll < 12u64 {
+        rig.requested[strip].muted = !rig.requested[strip].muted
+        rig.apply_without_offset_change(strip)?
+    } else if roll < 16u64 {
+        rig.requested[strip].ptt_enabled = dice.below(4u64) != 0u64
+        rig.requested[strip].ptt_active = !rig.requested[strip].ptt_active
+        rig.requested[strip].ptt_delay_ms = dice.below(200u64).to_u32()
+        rig.apply_without_offset_change(strip)?
+    } else if roll < 17u64 {
+        rig.stopped_quanta[strip] = 1u64 + dice.below(120u64)
+    } else if roll < 19u64 {
+        rig.requested[strip].balance = dice.below(21u64).to_f32() / 10.0 - 1.0
+        rig.apply_without_offset_change(strip)?
+    } else if roll < 21u64 {
+        rig.requested[strip].mono_downmix = !rig.requested[strip].mono_downmix
+        rig.apply_without_offset_change(strip)?
+    } else if roll < 23u64 {
+        rig.requested[0u64].monitor_mode = match dice.below(3u64) {
+            0u64 => MonitorMode.Off,
+            1u64 => MonitorMode.MonitorOnly,
+            _ => MonitorMode.MonitorAndOutput,
+        }
+        rig.apply_without_offset_change(0u64)?
+    }
+}
+
+priv fn Differential.step(mut rig: Differential) fails { MixError } {
+    let strips = rig.requested.len()
+    for strip in 0u64..strips {
+        rig.fader_gains.push(strip, rig.ones.view_of())?
+        if rig.stopped_quanta[strip] > 0u64 {
+            rig.stopped_quanta[strip] -= 1u64
+            continue
+        }
+        fill_stamped(mut rig.chunk.items.slice_mut(0u64, QUANTUM_SAMPLES), rig.quanta * QUANTUM_FRAMES + strip * 7u64)
+        rig.subject.push(strip, rig.chunk.view_of())?
+        rig.undelayed.push(strip, rig.chunk.view_of())?
+    }
+    rig.undelayed.mix_quantum(rig.meters)
+    rig.fader_gains.mix_quantum(rig.meters)
+    let before = std.perf.heap_allocs()
+    rig.subject.mix_quantum(rig.meters)
+    assert std.perf.heap_allocs() == before
+    rig.check_delays()
+    let first_frame = rig.quanta * QUANTUM_FRAMES
+    for strip in 0u64..strips {
+        let base = strip * RANDOM_HISTORY_SAMPLES
+        let source = rig.undelayed.track_output(strip)
+        for frame in 0u64..QUANTUM_FRAMES {
+            let slot = base + (first_frame + frame) % RANDOM_HISTORY_FRAMES * CHANNEL_COUNT
+            rig.history[slot] = source[frame * CHANNEL_COUNT]
+            rig.history[slot + 1u64] = source[frame * CHANNEL_COUNT + 1u64]
+        }
+        let delay_frames = rig.subject.strips[strip].delay.applied_frames
+        assert rig.subject.latency_frames(strip)? == rig.undelayed.latency_frames(strip)? + delay_frames
+        let downmixed = rig.requested[strip].mono_downmix
+        let output = rig.subject.track_output(strip)
+        let gains = rig.fader_gains.track_output(strip)
+        for frame in 0u64..QUANTUM_FRAMES {
+            let position = first_frame + frame
+            let left: f32 = 0.0
+            let right: f32 = 0.0
+            if position >= delay_frames {
+                let slot = base + (position - delay_frames) % RANDOM_HISTORY_FRAMES * CHANNEL_COUNT
+                left = rig.history[slot]
+                right = rig.history[slot + 1u64]
+            }
+            if downmixed {
+                let mono = (left + right) * 0.5
+                left = mono
+                right = mono
+            }
+            assert output[frame * CHANNEL_COUNT] == left * gains[frame * CHANNEL_COUNT]
+            assert output[frame * CHANNEL_COUNT + 1u64] == right * gains[frame * CHANNEL_COUNT + 1u64]
+            if strip == 0u64 {
+                let monitor = rig.subject.monitor_output()
+                let monitor_gains = rig.fader_gains.monitor_output()
+                assert monitor[frame * CHANNEL_COUNT] == left * monitor_gains[frame * CHANNEL_COUNT]
+                assert monitor[frame * CHANNEL_COUNT + 1u64] == right * monitor_gains[frame * CHANNEL_COUNT + 1u64]
+                if monitor[frame * CHANNEL_COUNT] != 0.0f32 {
+                    rig.coverage.monitored_frames += 1u64
+                }
+            }
+        }
+    }
+    rig.quanta += 1u64
+}
+
+test "random offset, gain, monitor, device and strip changes always play real audio at a requested delay" {
+    let dice = Dice { state: 0x9E3779B97F4A7C15u64 }
+    let none: Vec<StripControls> = []
+    let rig = differential(4u64, none.view_of(), Coverage {})?
+    for round in 0u64..RANDOM_ROUNDS {
+        if round % 3u64 == 2u64 {
+            let strips = 2u64 + dice.below(3u64)
+            rig = differential(strips, rig.requested.view_of(), rig.coverage)?
+        }
+        for _ in 0u64..RANDOM_EDIT_QUANTA {
+            rig.random_edit(mut dice, true)?
+            rig.step()?
+        }
+        for _ in 0u64..RANDOM_SETTLE_QUANTA {
+            rig.random_edit(mut dice, false)?
+            rig.step()?
+        }
+        for strip in 0u64..rig.requested.len() {
+            assert rig.offsets_in_use[strip] == rig.requested[strip].sync_offset_signed_frames
+        }
+    }
+    for strip in 0u64..rig.requested.len() {
+        rig.requested[strip].sync_offset_signed_frames = 0i64
+    }
+    rig.apply_all()?
+    for _ in 0u64..RANDOM_SETTLE_QUANTA {
+        rig.step()?
+    }
+    rig.apply_all()?
+    for strip in 0u64..rig.requested.len() {
+        assert rig.subject.strips[strip].delay.capacity_frames == QUANTUM_FRAMES
+        assert rig.subject.strips[strip].delay.parked_ring.is_empty()
+    }
+    assert rig.coverage.waits > 100u64
+    assert rig.coverage.growths > 50u64
+    assert rig.coverage.releases > 20u64
+    assert rig.coverage.monitored_frames > 10_000u64
+}

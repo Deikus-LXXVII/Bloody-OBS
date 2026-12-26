@@ -301,9 +301,14 @@ priv fn assert_same_plan(expected: SceneSnapshot, actual: SceneSnapshot, frames:
     let wanted = empty_plan()
     let got = empty_plan()
     assert plan_frame(expected, frames, tick_at(0u64, 0u64), mut expected_state, mut wanted) == plan_frame(actual, frames, tick_at(0u64, 0u64), mut actual_state, mut got)
+    assert_same_draws(wanted, got)
+}
+
+priv fn assert_same_draws(wanted: FramePlan, got: FramePlan) {
     assert wanted.passes.len() == got.passes.len() && wanted.items.len() == got.items.len()
     for at in 0u64..wanted.passes.len() {
         assert same_pass_geometry(wanted.passes[at], got.passes[at], wanted.passes[at].pts_ns)
+        assert wanted.passes[at].first_item == got.passes[at].first_item
     }
     for at in 0u64..wanted.items.len() {
         let a = wanted.items[at]
@@ -493,4 +498,183 @@ test "planning a frame copies the snapshot uniforms in one block" {
     let frames = screen_frames()
     assert plan_within_budget(snap, frames.view_of(), mut state, mut plan) == PlanOutcome.Render
     assert plan.uniforms.len() >= snap.uniforms.len()
+}
+
+priv const DUPLICATE_ID_SEED: u64 = 7u64
+priv const CACHED_PLAN_SEED: u64 = 11u64
+priv const EXTRA_DOCUMENTS: u64 = 80u64
+priv const LARGEST_PLANNED_DOCUMENT: u64 = 2000u64
+
+priv fn duplicate_source_ids(mut doc: bobs.doc.Document, mut dice: Dice) {
+    if doc.sources.is_empty() {
+        return
+    }
+    for turn in 0u64..3u64 {
+        let original = doc.sources[dice.below(doc.sources.len())].id
+        doc.sources.push(bobs.doc.Source { id: original, name: "Twin $turn", kind: bobs.doc.SourceKind.Color { rgba: 0x102030ffu32 } })
+        if dice.one_in(2u64) {
+            doc.sources.swap(0u64, doc.sources.len() - 1u64)
+        }
+        doc.filters.push(bobs.doc.Filter { id: bobs.base.FilterId { raw: 5000u32 + turn.to_u32() }, source: original, effect: "sharpen", enabled: true, params: [] })
+    }
+}
+
+priv fn is_twinned(doc: bobs.doc.Document, source: bobs.base.SourceId) -> bool {
+    let matches: u64 = 0u64
+    for candidate in doc.sources {
+        if candidate.id == source {
+            matches += 1u64
+        }
+    }
+    matches > 1u64
+}
+
+test "the indexed build resolves duplicate source ids to the same source as the scanning build" {
+    let dice = Dice { state: DUPLICATE_ID_SEED }
+    let reused = SceneSnapshot.with_capacity(SnapshotCapacity {})
+    let twinned_items: u64 = 0u64
+    for _ in 0u64..EXTRA_DOCUMENTS {
+        let doc = random_document(mut dice)?
+        duplicate_source_ids(mut doc, mut dice)
+        let expected = reference_snapshot(doc)
+        if expected.items.len() > LARGEST_PLANNED_DOCUMENT {
+            continue
+        }
+        build_snapshot(doc, mut reused)
+        assert_same_snapshot(expected, reused)
+        for placed in expected.items {
+            if is_twinned(doc, placed.source) {
+                twinned_items += 1u64
+            }
+        }
+        assert_same_plans(doc, mut expected, mut reused)
+    }
+    assert twinned_items > 100u64
+}
+
+priv struct CacheRun {
+    expected_state: PlannerState
+    actual_state: PlannerState
+    wanted: FramePlan
+    got: FramePlan
+    next_texture: u64
+    supplied: u64
+    reused_results: u64
+}
+
+priv fn CacheRun.tick(mut run: CacheRun, expected: SceneSnapshot, actual: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], index: u64, now_ns: u64) -> u64 {
+    let outcome = plan_frame(expected, frames, tick_at(index, now_ns), mut run.expected_state, mut run.wanted)
+    assert outcome == plan_frame(actual, frames, tick_at(index, now_ns), mut run.actual_state, mut run.got)
+    while run.expected_state.filters.missing() is .Some(wanted_texture) {
+        let .Some(got_texture) = run.actual_state.filters.missing() else {
+            assert false
+            break
+        }
+        assert wanted_texture.w == got_texture.w && wanted_texture.h == got_texture.h
+        run.expected_state.filters.supply(run.next_texture, mut run.wanted)
+        run.actual_state.filters.supply(run.next_texture, mut run.got)
+        run.next_texture += 1u64
+        run.supplied += 1u64
+    }
+    assert run.actual_state.filters.missing().is_none()
+    assert_same_draws(run.wanted, run.got)
+    run.expected_state.filters.age()
+    run.actual_state.filters.age()
+    run.wanted.items.len()
+}
+
+priv fn CacheRun.scene(mut run: CacheRun, expected: SceneSnapshot, actual: SceneSnapshot) {
+    let frames = random_frames()
+    run.expected_state = planner()
+    run.actual_state = planner()
+    let painted = run.tick(expected, actual, frames.view_of(), 0u64, 0u64)
+    run.expected_state.damage.invalidate()
+    run.actual_state.damage.invalidate()
+    if run.tick(expected, actual, frames.view_of(), 1u64, 16u64) < painted {
+        run.reused_results += 1u64
+    }
+    for at in 0u64..frames.len() {
+        frames[at].seq = 2u64
+    }
+    let _ = run.tick(expected, actual, frames.view_of(), 2u64, 32u64)
+    run.expected_state.damage.invalidate()
+    run.actual_state.damage.invalidate()
+    let _ = run.tick(expected, actual, frames.view_of(), 3u64, 3000000000u64)
+    run.expected_state.filters.refuse()
+    run.actual_state.filters.refuse()
+    run.expected_state.invalidate()
+    run.actual_state.invalidate()
+    let _ = run.tick(expected, actual, frames.view_of(), 4u64, 3000000016u64)
+}
+
+test "cached filter chains read the shared filter ranges like the ranges of the scanning build across ticks" {
+    let dice = Dice { state: CACHED_PLAN_SEED }
+    let reused = SceneSnapshot.with_capacity(SnapshotCapacity {})
+    let run = CacheRun { expected_state: planner(), actual_state: planner(), wanted: empty_plan(), got: empty_plan(), next_texture: 900u64, supplied: 0u64, reused_results: 0u64 }
+    let shared_ranges: u64 = 0u64
+    for _ in 0u64..EXTRA_DOCUMENTS {
+        let doc = random_document(mut dice)?
+        let expected = reference_snapshot(doc)
+        if expected.items.len() > LARGEST_PLANNED_DOCUMENT {
+            continue
+        }
+        build_snapshot(doc, mut reused)
+        shared_ranges += expected.filters.len() - reused.filters.len()
+        wire_outputs(doc, mut expected)
+        wire_outputs(doc, mut reused)
+        for scene in doc.scenes {
+            expected.program_scene = scene.id
+            reused.program_scene = scene.id
+            run.scene(expected, reused)
+        }
+    }
+    assert shared_ranges > 50u64 && run.supplied > 100u64 && run.reused_results > 20u64
+}
+
+priv fn hide_every_other_item(mut doc: bobs.doc.Document) fails { bobs.doc.Rejected } {
+    for at in 0u64..doc.items.len() {
+        if at % 2u64 == 0u64 {
+            let _ = apply(mut doc, bobs.doc.Cmd.SetItemVisible { item: doc.items[at].id, visible: false })?
+        }
+    }
+}
+
+priv fn assert_rebuild_matches(doc: bobs.doc.Document, mut snap: SceneSnapshot) {
+    build_snapshot(doc, mut snap)
+    assert_same_snapshot(reference_snapshot(doc), snap)
+    assert snap.index.item_next.len() == doc.items.len() && snap.index.filter_next.len() == doc.filters.len() && snap.index.source_filters.len() == doc.sources.len()
+}
+
+test "one reused buffer follows held edits, undo, a collection load and a reused source id" {
+    let doc = crowded_document(3u64, 5u64, 4u64, 2u64)?
+    let snap = SceneSnapshot.with_capacity(SnapshotCapacity {})
+    assert_rebuild_matches(doc, mut snap)
+
+    let first_source = doc.sources[0u64].id
+    let _ = apply(mut doc, bobs.doc.Cmd.RemoveItem { item: doc.items[0u64].id })?
+    let _ = apply(mut doc, bobs.doc.Cmd.AddFilter { source: first_source, effect: "sharpen" })?
+    let _ = apply(mut doc, bobs.doc.Cmd.SetItemVisible { item: doc.items[3u64].id, visible: false })?
+    let _ = apply(mut doc, bobs.doc.Cmd.AddItem { scene: doc.scenes[1u64].id, source: first_source })?
+    assert_rebuild_matches(doc, mut snap)
+
+    for _ in 0u64..3u64 {
+        let _ = apply(mut doc, bobs.doc.Cmd.Undo)?
+        assert_rebuild_matches(doc, mut snap)
+    }
+    let _ = apply(mut doc, bobs.doc.Cmd.Redo)?
+    assert_rebuild_matches(doc, mut snap)
+
+    let other = crowded_document(2u64, 7u64, 5u64, 1u64)?
+    hide_every_other_item(mut other)?
+    let loaded = bobs.doc.Document.from_json(other.to_json())?
+    assert_rebuild_matches(loaded, mut snap)
+    assert_rebuild_matches(doc, mut snap)
+
+    let reused_id = doc.sources[1u64].id
+    let _ = apply(mut doc, bobs.doc.Cmd.RemoveSource { source: reused_id })?
+    assert_rebuild_matches(doc, mut snap)
+    doc.sources.push(bobs.doc.Source { id: reused_id, name: "Reborn", kind: bobs.doc.SourceKind.Color { rgba: 0x405060ffu32 } })
+    let _ = apply(mut doc, bobs.doc.Cmd.AddItem { scene: doc.scenes[0u64].id, source: reused_id })?
+    let _ = apply(mut doc, bobs.doc.Cmd.AddFilter { source: reused_id, effect: "chroma_key" })?
+    assert_rebuild_matches(doc, mut snap)
 }
