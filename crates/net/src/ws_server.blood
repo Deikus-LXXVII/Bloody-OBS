@@ -17,6 +17,7 @@ priv const LISTENER_WATCH_ID: u64 = 0u64
 priv const WRITE_PROGRESS_RETRY_MS: u64 = 16u64
 priv const WRITE_BACKOFF_BASE_MS: u64 = 100u64
 priv const WRITE_BACKOFF_CAP_MS: u64 = 2_000u64
+priv const SHED_AFTER_STALL_MS: u64 = 5_000u64
 
 priv const FINAL_TEXT_HEADER: u8 = 0x81u8
 priv const FINAL_CLOSE_HEADER: u8 = 0x88u8
@@ -289,7 +290,6 @@ pub struct WsServerOptions {
     pub max_total_backlog_bytes: u64 = 67_108_864u64
     pub handshake_timeout_ms: u64 = 5_000u64
     pub close_timeout_ms: u64 = 1_000u64
-    pub write_stall_timeout_ms: u64 = 30_000u64
 }
 
 @derive(Copy, Eq)
@@ -554,7 +554,7 @@ priv fn clear_write_backoff(mut peer: WsPeer) {
     peer.write_stall_since_ns = Option<u64>.None
 }
 
-priv fn record_write_blocked(mut peer: WsPeer, options: WsServerOptions, now: u64, made_progress: bool) {
+priv fn record_write_blocked(mut peer: WsPeer, now: u64, made_progress: bool) {
     if made_progress {
         peer.write_backoff_ms = 0u64
         peer.write_stall_since_ns = Option<u64>.Some(now)
@@ -570,8 +570,7 @@ priv fn record_write_blocked(mut peer: WsPeer, options: WsServerOptions, now: u6
         std.num.min(std.u64.saturating_mul(peer.write_backoff_ms, 2u64), WRITE_BACKOFF_CAP_MS)
     }
     peer.write_backoff_ms = next_backoff
-    let stall_deadline = deadline_after(peer.write_stall_since_ns ?? now, options.write_stall_timeout_ms)
-    peer.write_retry_ns = Option<u64>.Some(std.num.min(deadline_after(now, next_backoff), stall_deadline))
+    peer.write_retry_ns = Option<u64>.Some(deadline_after(now, next_backoff))
 }
 
 priv fn condemn(mut peer: WsPeer) {
@@ -605,6 +604,7 @@ priv fn enter_closing(mut peer: WsPeer, options: WsServerOptions, now: u64) {
     peer.deadline_ns = deadline_after(now, options.close_timeout_ms)
     peer.inbound.clear()
     peer.fragments.clear()
+    clear_write_backoff(mut peer)
 }
 
 priv fn start_close(mut peer: WsPeer, code: u16, reason: str, options: WsServerOptions, now: u64) {
@@ -864,74 +864,34 @@ priv fn total_outbox_bytes(peers: Vec<WsPeer>) -> u64 {
     total
 }
 
-priv fn evict_largest_blocked_peer(mut peers: Vec<WsPeer>, skip_index: u64) -> Option<u64> {
-    let best_index: Option<u64> = Option<u64>.None
-    let best_bytes: u64 = 0u64
+priv fn largest_stalled_peer(peers: Vec<WsPeer>, now: u64) -> Option<u64> {
+    let largest: Option<u64> = Option<u64>.None
+    let largest_bytes: u64 = 0u64
     for index in 0u64..peers.len() {
-        if index == skip_index || peers[index].stage == .Dead || peers[index].write_backoff_ms == 0u64 {
+        if peers[index].stage == .Dead || peers[index].outbox.len() <= largest_bytes {
             continue
         }
-        let queued = peers[index].outbox.len()
-        if queued > best_bytes {
-            best_bytes = queued
-            best_index = Option<u64>.Some(index)
+        if peers[index].write_stall_since_ns is .Some(since_ns) && std.u64.saturating_sub(now, since_ns) >= millis_to_nanos(SHED_AFTER_STALL_MS) {
+            largest = Option<u64>.Some(index)
+            largest_bytes = peers[index].outbox.len()
         }
     }
-    let .Some(victim) = best_index else { return Option<u64>.None }
-    condemn(mut peers[victim])
-    Option<u64>.Some(best_bytes)
+    largest
 }
 
-priv fn make_backlog_room(mut peers: Vec<WsPeer>, target_index: u64, needed: u64, total_bytes: u64, max_total_backlog_bytes: u64) -> u64 {
-    let total = total_bytes
-    if needed > max_total_backlog_bytes {
-        let dropped = peers[target_index].outbox.len()
-        condemn(mut peers[target_index])
-        return std.u64.saturating_sub(total, dropped)
+priv fn shed_stalled_backlog(mut peers: Vec<WsPeer>, max_total_backlog_bytes: u64, now: u64) {
+    while total_outbox_bytes(peers) > max_total_backlog_bytes {
+        let .Some(victim) = largest_stalled_peer(peers, now) else { break }
+        condemn(mut peers[victim])
     }
-    while std.u64.saturating_add(total, needed) > max_total_backlog_bytes {
-        if peers[target_index].write_backoff_ms > 0u64 {
-            let dropped = peers[target_index].outbox.len()
-            condemn(mut peers[target_index])
-            return std.u64.saturating_sub(total, dropped)
-        }
-        let .Some(freed) = evict_largest_blocked_peer(mut peers, target_index) else {
-            let dropped = peers[target_index].outbox.len()
-            condemn(mut peers[target_index])
-            return std.u64.saturating_sub(total, dropped)
-        }
-        total = std.u64.saturating_sub(total, freed)
-    }
-    total
 }
 
-priv fn enforce_total_backlog(mut peers: Vec<WsPeer>, target_index: u64, max_total_backlog_bytes: u64) {
-    if peers[target_index].stage == .Dead {
+priv fn queue_encoded_frame(mut peer: WsPeer, frame: [u8]) {
+    if std.u64.saturating_add(peer.outbox.len(), frame.len()) > peer.backlog_limit {
+        condemn(mut peer)
         return
     }
-    let total = total_outbox_bytes(peers)
-    if total <= max_total_backlog_bytes {
-        return
-    }
-    let _ = make_backlog_room(mut peers, target_index, 0u64, total, max_total_backlog_bytes)
-}
-
-priv fn queue_encoded_frame(mut peers: Vec<WsPeer>, target_index: u64, frame: [u8], total_bytes: u64, max_total_backlog_bytes: u64) -> u64 {
-    if peers[target_index].stage == .Dead {
-        return total_bytes
-    }
-    let total = total_bytes
-    if std.u64.saturating_add(peers[target_index].outbox.len(), frame.len()) > peers[target_index].backlog_limit {
-        let dropped = peers[target_index].outbox.len()
-        condemn(mut peers[target_index])
-        return std.u64.saturating_sub(total, dropped)
-    }
-    total = make_backlog_room(mut peers, target_index, frame.len(), total, max_total_backlog_bytes)
-    if peers[target_index].stage == .Dead {
-        return total
-    }
-    peers[target_index].outbox.push_bytes(frame)
-    std.u64.saturating_add(total, frame.len())
+    peer.outbox.push_bytes(frame)
 }
 
 priv fn encode_event_frame(event: bobs.ctl.Event, mut payload: std.bytes.Bytes, mut frame: std.bytes.Bytes) {
@@ -943,40 +903,38 @@ priv fn encode_event_frame(event: bobs.ctl.Event, mut payload: std.bytes.Bytes, 
     http.ws_encode_frame_into(mut frame, true, OPCODE_TEXT, payload.view_of(), Option<[u8; 4]>.None)
 }
 
-priv fn publish_with_scratch(mut peers: Vec<WsPeer>, event: bobs.ctl.Event, max_total_backlog_bytes: u64, mut payload: std.bytes.Bytes, mut frame: std.bytes.Bytes) {
+priv fn publish_with_scratch(mut peers: Vec<WsPeer>, event: bobs.ctl.Event, mut payload: std.bytes.Bytes, mut frame: std.bytes.Bytes) {
     let encoded = false
-    let total_bytes: u64 = 0u64
     for index in 0u64..peers.len() {
         if peers[index].stage != .Open || !peers[index].session.wants_event(event.intent) {
             continue
         }
         if !encoded {
             encode_event_frame(event, mut payload, mut frame)
-            total_bytes = total_outbox_bytes(peers)
             encoded = true
         }
         peers[index].session.record_event()
-        total_bytes = queue_encoded_frame(mut peers, index, frame.view_of(), total_bytes, max_total_backlog_bytes)
+        queue_encoded_frame(mut peers[index], frame.view_of())
     }
 }
 
-priv fn publish_one(mut peers: Vec<WsPeer>, event: bobs.ctl.Event, max_total_backlog_bytes: u64) {
+priv fn publish_one(mut peers: Vec<WsPeer>, event: bobs.ctl.Event) {
     if peers.is_empty() {
         return
     }
     let payload = std.bytes.Bytes.new()
     let frame = std.bytes.Bytes.new()
-    publish_with_scratch(mut peers, event, max_total_backlog_bytes, mut payload, mut frame)
+    publish_with_scratch(mut peers, event, mut payload, mut frame)
 }
 
-priv fn publish_to(mut peers: Vec<WsPeer>, events: Vec<bobs.ctl.Event>, max_total_backlog_bytes: u64) {
+priv fn publish_to(mut peers: Vec<WsPeer>, events: Vec<bobs.ctl.Event>) {
     if events.is_empty() || peers.is_empty() {
         return
     }
     let payload = std.bytes.Bytes.new()
     let frame = std.bytes.Bytes.new()
     for event_index in 0u64..events.len() {
-        publish_with_scratch(mut peers, events[event_index], max_total_backlog_bytes, mut payload, mut frame)
+        publish_with_scratch(mut peers, events[event_index], mut payload, mut frame)
     }
 }
 
@@ -1007,7 +965,6 @@ priv fn flush_peer(mut peer: WsPeer, options: WsServerOptions, now: u64) needs {
     if peer.stage == .Dead {
         return
     }
-    let made_progress = false
     let should_write = if peer.outbox.is_empty() {
         false
     } else if peer.write_retry_ns is .Some(retry_ns) {
@@ -1023,10 +980,9 @@ priv fn flush_peer(mut peer: WsPeer, options: WsServerOptions, now: u64) needs {
         }
         if peer.outbox.is_empty() {
             clear_write_backoff(mut peer)
-        } else {
+        } else if peer.stage != .Closing {
             let moved = if written is .Ok(count) { count } else { 0u64 }
-            made_progress = moved > 0u64
-            record_write_blocked(mut peer, options, now, made_progress)
+            record_write_blocked(mut peer, now, moved > 0u64)
         }
     } else if peer.outbox.is_empty() {
         clear_write_backoff(mut peer)
@@ -1040,9 +996,8 @@ priv fn flush_peer(mut peer: WsPeer, options: WsServerOptions, now: u64) needs {
         }
     }
     let unidentified = peer.stage == .Open && peer.session.phase == bobs.ctl.Phase.AwaitingIdentify
-    let stalled = !made_progress && !peer.outbox.is_empty() && peer.write_stall_since_ns is .Some(since_ns) && std.u64.saturating_sub(now, since_ns) >= millis_to_nanos(options.write_stall_timeout_ms)
     let expired = (peer.stage == .Upgrading || peer.stage == .Closing || unidentified) && now > peer.deadline_ns
-    if stalled || expired || (peer.peer_closed && peer.outbox.is_empty()) {
+    if expired || (peer.peer_closed && peer.outbox.is_empty()) {
         condemn(mut peer)
     } else if peer.peer_closed && peer.stage != .Closing {
         enter_closing(mut peer, options, now)
@@ -1055,9 +1010,16 @@ priv fn close_peer(move peer: WsPeer) needs { std.sys.Net } {
 }
 
 priv fn flush_and_reap(mut peers: Vec<WsPeer>, options: WsServerOptions, now: u64) needs { std.sys.Net } {
+    let over_total_limit = total_outbox_bytes(peers) > options.max_total_backlog_bytes
+    for peer in mut peers {
+        if over_total_limit {
+            peer.write_retry_ns = Option<u64>.None
+        }
+        flush_peer(mut peer, options, now)
+    }
+    shed_stalled_backlog(mut peers, options.max_total_backlog_bytes, now)
     let index: u64 = 0u64
     while index < peers.len() {
-        flush_peer(mut peers[index], options, now)
         if peers[index].stage != .Dead {
             index += 1u64
             continue
@@ -1082,16 +1044,14 @@ pub fn WsServer.poll_with(mut server: WsServer, mut state: bobs.ctl.State, perfo
         read_peer(mut server.peers[index], server.options)
         for _ in 0u64..FRAMES_PER_POLL {
             let served = serve_frame(mut server.peers[index], mut state, mut actions, server.options, now, perform)
-            enforce_total_backlog(mut server.peers, index, server.options.max_total_backlog_bytes)
-            publish_to(mut server.peers, served.events, server.options.max_total_backlog_bytes)
+            publish_to(mut server.peers, served.events)
             if !served.advanced {
                 break
             }
         }
         for _ in 0u64..FRAMES_PER_POLL {
             let resumed = resume_due(mut server.peers[index], mut state, mut actions, server.options, now, perform)
-            enforce_total_backlog(mut server.peers, index, server.options.max_total_backlog_bytes)
-            publish_to(mut server.peers, resumed.events, server.options.max_total_backlog_bytes)
+            publish_to(mut server.peers, resumed.events)
             if !resumed.advanced {
                 break
             }
@@ -1102,7 +1062,7 @@ pub fn WsServer.poll_with(mut server: WsServer, mut state: bobs.ctl.State, perfo
 }
 
 pub fn WsServer.broadcast(mut server: WsServer, event: bobs.ctl.Event) {
-    publish_one(mut server.peers, event, server.options.max_total_backlog_bytes)
+    publish_one(mut server.peers, event)
 }
 
 pub fn WsServer.close(move server: WsServer) needs { std.sys.Net, std.sys.Clock } {
