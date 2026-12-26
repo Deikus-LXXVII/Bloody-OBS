@@ -589,6 +589,7 @@ priv fn record_stages(frames: u64, width: u32, height: u32, os: bobs.base.Os, fo
 
     let card_frame = bobs.hostabi.BhSourceFrame { source: CARD_SOURCE_HANDLE, texture: card_texture.raw, pts_ns: 0u64, seq: 0u64, width: card_side, height: card_side, format: 0u32, color: 0u32, flags: bobs.hostabi.FRAME_PREMULTIPLIED, rotation: 0u32 }
     let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity {})
+    defer renderer.release_filter_textures()
     let tone = ToneTrack.new()?
     let priming_samples = aac_priming_samples(os)
     let container = Container.new(format, codec, width, height, priming_samples)
@@ -1897,15 +1898,10 @@ pub struct Stage {
     switch_seen_ns: u64 = 0u64
     finished_switch: Option<u64> = .None
     transition_due_ns: Option<u64> = .None
-    filters_due_ns: Option<u64> = .None
 }
 
 priv fn create_canvas(width: u32, height: u32) -> u64 needs { bobs.port.Gfx } fails { bobs.port.HostError } {
     bobs.port.Gfx.create_target(canvas_description(bobs.hostabi.TARGET_CANVAS, width, height))?.raw
-}
-
-priv fn create_scratch(width: u32, height: u32) -> u64 needs { bobs.port.Gfx } fails { bobs.port.HostError } {
-    bobs.port.Gfx.create_target(canvas_description(bobs.hostabi.TARGET_SCRATCH, width, height))?.raw
 }
 
 pub fn Stage.open(doc: bobs.doc.Document) -> Stage needs { bobs.port.Gfx } fails { bobs.port.HostError } {
@@ -1916,15 +1912,6 @@ pub fn Stage.open(doc: bobs.doc.Document) -> Stage needs { bobs.port.Gfx } fails
 
 priv fn animates(switch: bobs.doc.ProgramSwitch) -> bool {
     switch.kind != bobs.doc.TransitionKind.Cut && switch.dur_ns > 0u64
-}
-
-priv fn has_enabled_video_filters(doc: bobs.doc.Document) -> bool {
-    for filter in doc.filters {
-        if filter.enabled && filter_kind(filter.effect).is_some() {
-            return true
-        }
-    }
-    false
 }
 
 priv fn retire_target(mut retired: Vec<RetiredTarget>, handle: u64) {
@@ -1948,19 +1935,8 @@ priv fn Stage.retire_transition_targets(mut stage: Stage) {
     stage.targets.transition_to = 0u64
 }
 
-priv fn Stage.retire_filter_targets(mut stage: Stage) {
-    retire_target(mut stage.retired_targets, stage.targets.filter_scratch_a)
-    retire_target(mut stage.retired_targets, stage.targets.filter_scratch_b)
-    stage.targets.filter_scratch_a = 0u64
-    stage.targets.filter_scratch_b = 0u64
-}
-
 priv fn Stage.holds_transition_targets(stage: Stage) -> bool {
     stage.targets.transition_from != 0u64 || stage.targets.transition_to != 0u64
-}
-
-priv fn Stage.holds_filter_targets(stage: Stage) -> bool {
-    stage.targets.filter_scratch_a != 0u64 || stage.targets.filter_scratch_b != 0u64
 }
 
 fn Stage.retire_idle_targets(mut stage: Stage, doc: bobs.doc.Document, now_ns: u64) {
@@ -1980,22 +1956,11 @@ fn Stage.retire_idle_targets(mut stage: Stage, doc: bobs.doc.Document, now_ns: u
             stage.transition_due_ns = .Some(due_ns)
         }
     }
-    if !stage.holds_filter_targets() || has_enabled_video_filters(doc) {
-        stage.filters_due_ns = .None
-        return
-    }
-    let due_ns = stage.filters_due_ns ?? (now_ns + TARGET_IDLE_NS)
-    stage.filters_due_ns = .Some(due_ns)
-    if now_ns >= due_ns {
-        stage.filters_due_ns = .None
-        stage.retire_filter_targets()
-        stage.stale = true
-    }
 }
 
 fn Stage.idle_targets_due_ns(stage: Stage, now_ns: u64) -> Option<u64> {
     let release_due_ns = if stage.retired_targets.is_empty() { Option<u64>.None } else { Option<u64>.Some(now_ns + RETIRED_RECHECK_NS) }
-    earliest(release_due_ns, earliest(stage.transition_due_ns, stage.filters_due_ns))
+    earliest(release_due_ns, stage.transition_due_ns)
 }
 
 priv fn Stage.fit_targets(mut stage: Stage, doc: bobs.doc.Document) needs { bobs.port.Gfx } fails { bobs.port.HostError } {
@@ -2004,7 +1969,6 @@ priv fn Stage.fit_targets(mut stage: Stage, doc: bobs.doc.Document) needs { bobs
         retire_target(mut stage.retired_targets, stage.targets.canvas)
         retire_target(mut stage.retired_targets, stage.targets.studio_canvas)
         stage.retire_transition_targets()
-        stage.retire_filter_targets()
         stage.targets.canvas = next_canvas
         stage.targets.studio_canvas = 0u64
         stage.canvas_w = doc.canvas_w
@@ -2024,14 +1988,6 @@ priv fn Stage.fit_targets(mut stage: Stage, doc: bobs.doc.Document) needs { bobs
         }
         if stage.targets.transition_to == 0u64 {
             stage.targets.transition_to = create_canvas(doc.canvas_w, doc.canvas_h)?
-        }
-    }
-    if has_enabled_video_filters(doc) {
-        if stage.targets.filter_scratch_a == 0u64 {
-            stage.targets.filter_scratch_a = create_scratch(doc.canvas_w, doc.canvas_h)?
-        }
-        if stage.targets.filter_scratch_b == 0u64 {
-            stage.targets.filter_scratch_b = create_scratch(doc.canvas_w, doc.canvas_h)?
         }
     }
 }
@@ -2067,14 +2023,10 @@ fn Stage.release_all(mut stage: Stage) needs { bobs.port.Gfx, bobs.port.Sources 
     release_if_nonzero(stage.targets.studio_canvas)
     release_if_nonzero(stage.targets.transition_from)
     release_if_nonzero(stage.targets.transition_to)
-    release_if_nonzero(stage.targets.filter_scratch_a)
-    release_if_nonzero(stage.targets.filter_scratch_b)
     stage.targets.canvas = 0u64
     stage.targets.studio_canvas = 0u64
     stage.targets.transition_from = 0u64
     stage.targets.transition_to = 0u64
-    stage.targets.filter_scratch_a = 0u64
-    stage.targets.filter_scratch_b = 0u64
 }
 
 fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, seen_rev: u64, os: bobs.base.Os, servo_installed: bool) -> bool needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx } {
