@@ -42,6 +42,8 @@ priv const CONTROL_WAIT_MS: u64 = 16u64
 priv const EVENT_WAIT_MS: u64 = 33u64
 priv const METER_WAIT_MS: u64 = 50u64
 const TARGET_RECHECK_NS: u64 = 2_000_000_000u64
+priv const TARGET_IDLE_NS: u64 = 5_000_000_000u64
+priv const RETIRED_RECHECK_NS: u64 = 100_000_000u64
 priv const WEBSOCKET_TRAFFIC_NS: u64 = 250_000_000u64
 priv const WINDOWS_LISTEN_WAIT_MS: u64 = 250u64
 priv const WINDOWS_QUIET_PEER_WAIT_MS: u64 = 100u64
@@ -1487,9 +1489,10 @@ priv fn perform_request(mut manager: OutputManager, profile: bobs.doc.Profile, r
             return OutputDone { path: manager.progress(now_ns).record_path.clone() }
         }
         .StopRecord => {
+            let was_recording = manager.is_recording()
             manager.stop_recording()?
             let path = manager.finished_record_path.clone()
-            let notice = if path.is_empty() || path_exists(path) { "" } else { "The recording had no video, so no file was kept" }
+            let notice = if was_recording && path.is_empty() { "The recording had no video, so no file was kept" } else { "" }
             return OutputDone { notice, path }
         }
         .StartStream => {
@@ -1863,6 +1866,21 @@ struct WebsocketActivity {
     deadline_ns: Option<u64> = .None
 }
 
+fn wait_until_ms(longest_ms: u64, deadline_ns: Option<u64>, now_ns: u64) -> u64 {
+    let .Some(due_ns) = deadline_ns else {
+        return longest_ms
+    }
+    let remaining_ns = std.u64.saturating_sub(due_ns, now_ns)
+    std.num.min(longest_ms, std.num.max((remaining_ns + NANOS_PER_MILLI - 1u64) / NANOS_PER_MILLI, 1u64))
+}
+
+fn earliest(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    if left is .Some(first) && right is .Some(second) {
+        return .Some(std.num.min(first, second))
+    }
+    if left.is_some() { left } else { right }
+}
+
 fn websocket_wait_ms(os: bobs.base.Os, activity: WebsocketActivity, now_ns: u64) -> u64 {
     if activity.has_pending_writes || activity.has_traffic {
         return CONTROL_WAIT_MS
@@ -1874,11 +1892,7 @@ fn websocket_wait_ms(os: bobs.base.Os, activity: WebsocketActivity, now_ns: u64)
     } else {
         WINDOWS_LISTEN_WAIT_MS
     }
-    if activity.deadline_ns is .Some(deadline_ns) {
-        let remaining_ns = std.u64.saturating_sub(deadline_ns, now_ns)
-        return std.num.min(quiet_ms, std.num.max((remaining_ns + NANOS_PER_MILLI - 1u64) / NANOS_PER_MILLI, 1u64))
-    }
-    quiet_ms
+    wait_until_ms(quiet_ms, activity.deadline_ns, now_ns)
 }
 
 @derive(Copy)
@@ -1891,6 +1905,7 @@ struct WindowActivity {
     has_meters: bool = false
     follows_targets: bool = false
     websocket: Option<WebsocketActivity> = .None
+    deadline_ns: Option<u64> = .None
 }
 
 fn window_wait_ms(os: bobs.base.Os, activity: WindowActivity, now_ns: u64) -> u64 {
@@ -1907,7 +1922,8 @@ fn window_wait_ms(os: bobs.base.Os, activity: WindowActivity, now_ns: u64) -> u6
     } else {
         ui.app.DEFAULT_IDLE_WAIT_MS
     }
-    if activity.websocket is .Some(websocket) { std.num.min(wait_ms, websocket_wait_ms(os, websocket, now_ns)) } else { wait_ms }
+    let due_ms = wait_until_ms(wait_ms, activity.deadline_ns, now_ns)
+    if activity.websocket is .Some(websocket) { std.num.min(due_ms, websocket_wait_ms(os, websocket, now_ns)) } else { due_ms }
 }
 
 @derive(Copy)
@@ -1931,6 +1947,11 @@ pub struct Stage {
     targets_published: bool
     rebind_due: bool
     shot_view: Option<bobs.compose.ProjectorView> = .None
+    timed_switch: u64 = 0u64
+    switch_seen_ns: u64 = 0u64
+    finished_switch: Option<u64> = .None
+    transition_due_ns: Option<u64> = .None
+    filters_due_ns: Option<u64> = .None
 }
 
 priv fn create_canvas(width: u32, height: u32) -> u64 needs { bobs.port.Gfx } fails { bobs.port.HostError } {
@@ -1951,9 +1972,9 @@ priv fn animates(switch: bobs.doc.ProgramSwitch) -> bool {
     switch.kind != bobs.doc.TransitionKind.Cut && switch.dur_ns > 0u64
 }
 
-priv fn has_enabled_filters(doc: bobs.doc.Document) -> bool {
+priv fn has_enabled_video_filters(doc: bobs.doc.Document) -> bool {
     for filter in doc.filters {
-        if filter.enabled {
+        if filter.enabled && filter_kind(filter.effect).is_some() {
             return true
         }
     }
@@ -1974,21 +1995,72 @@ priv fn Stage.mark_retired(mut stage: Stage, rev: u64) {
     }
 }
 
+priv fn Stage.retire_transition_targets(mut stage: Stage) {
+    retire_target(mut stage.retired_targets, stage.targets.transition_from)
+    retire_target(mut stage.retired_targets, stage.targets.transition_to)
+    stage.targets.transition_from = 0u64
+    stage.targets.transition_to = 0u64
+}
+
+priv fn Stage.retire_filter_targets(mut stage: Stage) {
+    retire_target(mut stage.retired_targets, stage.targets.filter_scratch_a)
+    retire_target(mut stage.retired_targets, stage.targets.filter_scratch_b)
+    stage.targets.filter_scratch_a = 0u64
+    stage.targets.filter_scratch_b = 0u64
+}
+
+priv fn Stage.holds_transition_targets(stage: Stage) -> bool {
+    stage.targets.transition_from != 0u64 || stage.targets.transition_to != 0u64
+}
+
+priv fn Stage.holds_filter_targets(stage: Stage) -> bool {
+    stage.targets.filter_scratch_a != 0u64 || stage.targets.filter_scratch_b != 0u64
+}
+
+fn Stage.retire_idle_targets(mut stage: Stage, doc: bobs.doc.Document, now_ns: u64) {
+    if doc.program_switch.serial != stage.timed_switch {
+        stage.timed_switch = doc.program_switch.serial
+        stage.switch_seen_ns = now_ns
+        stage.finished_switch = .None
+    }
+    stage.transition_due_ns = .None
+    if stage.holds_transition_targets() {
+        let due_ns = stage.switch_seen_ns + doc.program_switch.dur_ns + TARGET_IDLE_NS
+        if now_ns >= due_ns {
+            stage.finished_switch = .Some(doc.program_switch.serial)
+            stage.retire_transition_targets()
+            stage.stale = true
+        } else {
+            stage.transition_due_ns = .Some(due_ns)
+        }
+    }
+    if !stage.holds_filter_targets() || has_enabled_video_filters(doc) {
+        stage.filters_due_ns = .None
+        return
+    }
+    let due_ns = stage.filters_due_ns ?? (now_ns + TARGET_IDLE_NS)
+    stage.filters_due_ns = .Some(due_ns)
+    if now_ns >= due_ns {
+        stage.filters_due_ns = .None
+        stage.retire_filter_targets()
+        stage.stale = true
+    }
+}
+
+fn Stage.idle_targets_due_ns(stage: Stage, now_ns: u64) -> Option<u64> {
+    let release_due_ns = if stage.retired_targets.is_empty() { Option<u64>.None } else { Option<u64>.Some(now_ns + RETIRED_RECHECK_NS) }
+    earliest(release_due_ns, earliest(stage.transition_due_ns, stage.filters_due_ns))
+}
+
 priv fn Stage.fit_targets(mut stage: Stage, doc: bobs.doc.Document) needs { bobs.port.Gfx } fails { bobs.port.HostError } {
     if stage.canvas_w != doc.canvas_w || stage.canvas_h != doc.canvas_h {
         let next_canvas = create_canvas(doc.canvas_w, doc.canvas_h)?
         retire_target(mut stage.retired_targets, stage.targets.canvas)
         retire_target(mut stage.retired_targets, stage.targets.studio_canvas)
-        retire_target(mut stage.retired_targets, stage.targets.transition_from)
-        retire_target(mut stage.retired_targets, stage.targets.transition_to)
-        retire_target(mut stage.retired_targets, stage.targets.filter_scratch_a)
-        retire_target(mut stage.retired_targets, stage.targets.filter_scratch_b)
+        stage.retire_transition_targets()
+        stage.retire_filter_targets()
         stage.targets.canvas = next_canvas
         stage.targets.studio_canvas = 0u64
-        stage.targets.transition_from = 0u64
-        stage.targets.transition_to = 0u64
-        stage.targets.filter_scratch_a = 0u64
-        stage.targets.filter_scratch_b = 0u64
         stage.canvas_w = doc.canvas_w
         stage.canvas_h = doc.canvas_h
     }
@@ -2000,7 +2072,7 @@ priv fn Stage.fit_targets(mut stage: Stage, doc: bobs.doc.Document) needs { bobs
     } else if stage.targets.studio_canvas == 0u64 {
         stage.targets.studio_canvas = create_canvas(doc.canvas_w, doc.canvas_h)?
     }
-    if animates(doc.program_switch) {
+    if animates(doc.program_switch) && doc.program_switch.from != doc.program_scene && stage.finished_switch != Option<u64>.Some(doc.program_switch.serial) {
         if stage.targets.transition_from == 0u64 {
             stage.targets.transition_from = create_canvas(doc.canvas_w, doc.canvas_h)?
         }
@@ -2008,7 +2080,7 @@ priv fn Stage.fit_targets(mut stage: Stage, doc: bobs.doc.Document) needs { bobs
             stage.targets.transition_to = create_canvas(doc.canvas_w, doc.canvas_h)?
         }
     }
-    if has_enabled_filters(doc) {
+    if has_enabled_video_filters(doc) {
         if stage.targets.filter_scratch_a == 0u64 {
             stage.targets.filter_scratch_a = create_scratch(doc.canvas_w, doc.canvas_h)?
         }
@@ -2153,7 +2225,7 @@ priv fn output_worker(os: bobs.base.Os, link: OutputLink, audio: AudioLink, cont
     output_loop(os, link, audio, control_loop, places)
 }
 
-priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, audio: AudioLink, mut desktop: Desktop, outputs: OutputLink, mut control: ControlRuntime, mut store: SettingsStore, desk: Shared<CaptureDesk>, remux: RemuxLink, mut filters: FxCache, mut safety: SafetySession, mut events: HostEvents, places: OutputPlaces, os: bobs.base.Os, servo_installed: bool) needs { bobs.port.Devices, bobs.port.Events, bobs.port.Hotkeys, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx, bobs.port.AudioIo, bobs.port.Packets, bobs.port.Snapshots, bobs.port.Telemetry, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { AppError } {
+priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, audio: AudioLink, mut desktop: Desktop, outputs: OutputLink, mut control: ControlRuntime, mut store: SettingsStore, saves: SaveLink, desk: Shared<CaptureDesk>, remux: RemuxLink, mut filters: FxCache, mut safety: SafetySession, mut events: HostEvents, places: OutputPlaces, os: bobs.base.Os, servo_installed: bool) needs { bobs.port.Devices, bobs.port.Events, bobs.port.Hotkeys, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx, bobs.port.AudioIo, bobs.port.Packets, bobs.port.Snapshots, bobs.port.Telemetry, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { AppError } {
     let runner = ui.app.Runner.open<ui.app.Main, WindowMsg>()
     defer runner.close()
     runner.wake_now()
@@ -2252,6 +2324,7 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
                 stage.unfit = false
                 stage.targets_published = false
             }
+            stage.retire_idle_targets(desktop.shell.doc, now_ns)
             let size = ui.Size { w: info.w, h: info.h }
             let seen_rev = control_loop.seen_rev.load(.Acquire)
             if sync_stage(mut stage, mut desktop.shell, link, control_loop, seen_rev, size, info.scale, runner.window_handle(ui.app.MAIN), os, servo_installed) {
@@ -2262,7 +2335,7 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             }
         }
         panel.follow(outputs, if opened && stage.targets_published { .Some(stage.published_rev) } else { .None }, marks.plan_sequence, marks.plan_encoder)
-        if store.autosave(mut desktop.shell, now_ns) {
+        if store.autosave(mut desktop.shell, desktop.edits, saves, now_ns) {
             redraw = true
         }
         if desktop.shell.status_notice != marks.noted {
@@ -2292,6 +2365,7 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             has_meters: !desktop.shell.meters.is_empty()
             follows_targets: stage.sources.awaits_targets(desktop.shell.doc) || follows_audio_apps(desktop.shell.doc)
             websocket: control.websocket_activity(now_ns < traffic_until_ns)
+            deadline_ns: earliest(store.save_due_ns(now_ns), stage.idle_targets_due_ns(now_ns))
         }
         let wait_ms = window_wait_ms(os, activity, now_ns)
         runner.set_idle_wait_ms(std.num.min(wait_ms, size_watch_ms(mut stage.sources, desk, now_ns) ?? wait_ms))
@@ -2503,6 +2577,7 @@ fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.Sys, 
     defer Shared.release(move desk)
     let audio = AudioLink.new()
     let remux = RemuxLink.new()
+    let saves = SaveLink.new()
     let platform = match os {
         .MacOs => "macos"
         .Windows => "windows"
@@ -2529,14 +2604,17 @@ fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.Sys, 
         let render = fork { render_thread(link, control_loop, desk) }
         let mixing = fork { audio_worker(audio, audio_policy) }
         let remuxing = fork { remux_worker(remux) }
+        let saving = fork { save_worker(saves) }
         let encoding = fork { output_worker(os, outputs, audio, control_loop, places) }
-        let driven = try drive_window(mut stage, link, control_loop, audio, mut desktop, outputs, mut control, mut store, desk, remux, mut filters, mut safety, mut events, places, os, servo_installed)
+        let driven = try drive_window(mut stage, link, control_loop, audio, mut desktop, outputs, mut control, mut store, saves, desk, remux, mut filters, mut safety, mut events, places, os, servo_installed)
         control_loop.request_stop()
         audio.request_stop()
         remux.stop_accepting()
         let finished = render.join_ok()
         let _ = mixing.join_ok()
-        if (try store.save(mut desktop.shell)) is .Err(refused) {
+        saves.stop_accepting()
+        saving.join_ok()
+        if (try store.finish_saving(mut desktop.shell, saves, std.sys.Clock.now())) is .Err(refused) {
             std.sys.Stdio.eprintln("bloody-obs: ${refused.why}")
         }
         let _ = outputs.send(.Shutdown)
@@ -2555,6 +2633,7 @@ fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.Sys, 
         std.sys.Stdio.eprintln("bloody-obs: $notice")
     }
     remux.close()
+    saves.close()
     events.close()
     control.close()
     filters.release_all()
