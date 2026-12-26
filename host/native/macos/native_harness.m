@@ -1616,10 +1616,17 @@ static void harness_check_held_picture(void) {
     NSData *config = [[NSString stringWithFormat:@"path=%@\nloop=1", path] dataUsingEncoding:NSUTF8StringEncoding];
     BhSourceDesc desc = {.kind = BH_SRC_MEDIA};
     uint64_t source = bh_source_open(&desc, config.bytes, config.length);
-    EXPECT(harness_announced_port(source) != 0u);
+    uint64_t port = harness_announced_port(source);
+    EXPECT(port != 0u);
     uint64_t deadline = bh_now_ns() + HARNESS_EVENT_TIMEOUT_NS;
     while (atomic_load(&g_held_reads) == 0u) {
         EXPECT(bh_now_ns() < deadline);
+        usleep(500);
+    }
+    BhAudioStamp stamp = {0};
+    uint64_t silent_until = bh_now_ns() + HARNESS_PROMPT_NS;
+    while (bh_now_ns() < silent_until) {
+        EXPECT(bh_audio_read(port, g_harness_sound, HARNESS_RING_FRAMES * 2u, &stamp) == 0u);
         usleep(500);
     }
     uint64_t released = bh_now_ns();
@@ -1627,6 +1634,10 @@ static void harness_check_held_picture(void) {
     harness_wait_for_picture(source, 1u);
     BhSourceFrame shown = harness_latched(source);
     EXPECT(shown.pts_ns - (shown.seq - 1u) * BH_MAC_NS_PER_SECOND / HARNESS_CLIP_FPS >= released);
+    while (bh_audio_read(port, g_harness_sound, HARNESS_RING_FRAMES * 2u, &stamp) == 0u) {
+        EXPECT(bh_now_ns() < deadline);
+        usleep(500);
+    }
     [NSFileManager.defaultManager removeItemAtPath:path error:nil];
     bh_source_close(source);
     bh_shutdown();
