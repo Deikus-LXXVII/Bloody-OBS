@@ -993,7 +993,7 @@ priv struct RetiredSource {
     kind_tag: u8
     signature: str
     retired_at_rev: u64
-    published_ns: u64 = 0u64
+    published_ns: u64 = std.u64.MAX
 }
 
 @derive(Copy)
@@ -1085,9 +1085,9 @@ pub fn SourceSet.update_image_path(mut set: SourceSet, source: bobs.base.SourceI
     false
 }
 
-priv fn silence_page(kind_tag: u8, signature: str, handle: bobs.port.Handle, silent: bool) needs { bobs.port.Web } {
-    if kind_tag == bobs.hostabi.SRC_WEB.to_u8() && signature.split(":")[2u64] == "${bobs.hostabi.ENGINE_WEBKIT}" {
-        let _ = bobs.port.Web.command(handle, bobs.hostabi.WEB_CMD_SET_MUTED, std.bytes.of_str(if silent { "1" } else { "0" }))
+priv fn silence_page(kind_tag: u8, handle: bobs.port.Handle, silent: bool) needs { bobs.port.Web } {
+    if kind_tag == bobs.hostabi.SRC_WEB.to_u8() {
+        let _ = bobs.port.Web.command(handle, bobs.hostabi.WEB_CMD_SET_MUTED, [if silent { 1u8 } else { 0u8 }])
     }
 }
 
@@ -1098,7 +1098,7 @@ priv fn retire_source(mut retired: Vec<RetiredSource>, live: LiveSource, os: bob
     if os == bobs.base.Os.Windows {
         bobs.port.Sources.close(live.handle)
     } else {
-        silence_page(live.kind_tag, live.signature, live.handle, true)
+        silence_page(live.kind_tag, live.handle, true)
         retired.push(RetiredSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, signature: live.signature.clone(), retired_at_rev: std.u64.MAX })
     }
 }
@@ -1109,7 +1109,7 @@ priv fn SourceSet.revive(mut set: SourceSet, index: u64) needs { bobs.port.Web }
         if unpublished && set.retired[at].source == set.open[index].source && set.retired[at].kind_tag == set.open[index].kind_tag && set.retired[at].signature == set.open[index].signature {
             let handle = set.retired[at].handle
             set.open[index].handle = handle
-            silence_page(set.open[index].kind_tag, set.open[index].signature, handle, false)
+            silence_page(set.open[index].kind_tag, handle, false)
             set.retired.retain { retired => retired.handle != handle }
             return
         }
@@ -1158,8 +1158,16 @@ priv fn SourceSet.close_retired(mut set: SourceSet, seen_rev: u64) needs { bobs.
     set.retired.retain { retired => seen_rev < retired.retired_at_rev }
 }
 
+priv fn SourceSet.mark_refused(mut set: SourceSet, now_ns: u64) {
+    for retired in mut set.retired {
+        if retired.published_ns == std.u64.MAX {
+            retired.published_ns = now_ns
+        }
+    }
+}
+
 priv fn RetiredSource.is_overdue(retired: RetiredSource, now_ns: u64) -> bool {
-    retired.retired_at_rev != std.u64.MAX && now_ns >= retired.published_ns + CAPTURE_WAIT_NS
+    retired.published_ns != std.u64.MAX && now_ns >= retired.published_ns + CAPTURE_START_WAIT_NS
 }
 
 priv fn SourceSet.close_overdue(mut set: SourceSet, now_ns: u64) needs { bobs.port.Sources } {
@@ -1169,6 +1177,16 @@ priv fn SourceSet.close_overdue(mut set: SourceSet, now_ns: u64) needs { bobs.po
         }
     }
     set.retired.retain { retired => !retired.is_overdue(now_ns) }
+}
+
+fn SourceSet.overdue_ns(set: SourceSet) -> Option<u64> {
+    let due_ns = Option<u64>.None
+    for retired in set.retired {
+        if retired.published_ns != std.u64.MAX {
+            due_ns = earliest(due_ns, .Some(retired.published_ns + CAPTURE_START_WAIT_NS))
+        }
+    }
+    due_ns
 }
 
 fn SourceSet.keeps_retired(set: SourceSet, handle: u64) -> bool {
@@ -1182,7 +1200,7 @@ fn SourceSet.keeps_retired(set: SourceSet, handle: u64) -> bool {
 
 priv fn SourceSet.awaits_render(set: SourceSet, now_ns: u64) -> bool {
     for retired in set.retired {
-        if retired.retired_at_rev != std.u64.MAX && !retired.is_overdue(now_ns) {
+        if retired.retired_at_rev != std.u64.MAX && now_ns < retired.published_ns + CAPTURE_WAIT_NS {
             return true
         }
     }
@@ -1281,9 +1299,11 @@ priv fn SourceSet.program_is_starting(mut set: SourceSet, doc: bobs.doc.Document
     false
 }
 
-priv fn SourceSet.stop_awaiting(mut set: SourceSet) {
-    for live in mut set.open {
-        live.awaits_start = false
+priv fn SourceSet.stop_awaiting(mut set: SourceSet, doc: bobs.doc.Document) {
+    for index in 0u64..set.open.len() {
+        if set.activity.program_shows(doc, set.open[index].source) {
+            set.open[index].awaits_start = false
+        }
     }
 }
 
@@ -2140,7 +2160,7 @@ priv fn Stage.holds_publish(mut stage: Stage, doc: bobs.doc.Document) -> bool ne
     let holds = now_ns < held.since_ns + limit_ns
     stage.held = if holds { .Some(held) } else { .None }
     if !holds {
-        stage.sources.stop_awaiting()
+        stage.sources.stop_awaiting(doc)
     }
     holds
 }
@@ -2187,6 +2207,8 @@ fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.
                 stage.targets_published = true
                 stage.mark_retired(state.doc.rev)
                 stage.stale = !fitted
+            } else {
+                stage.sources.mark_refused(bobs.port.Clock.now_ns())
             }
         }
     }
@@ -2195,10 +2217,7 @@ fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.
 
 priv fn sync_stage(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, seen_rev: u64, window: ui.Size, scale: f32, ui_host: u64, os: bobs.base.Os, servo_installed: bool) -> bool needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx } {
     stage.reclaim_retired(seen_rev)
-    let renderer_is_gone = control_loop.clock.load(.Acquire) == 0u64
-    if renderer_is_gone {
-        stage.sources.close_overdue(bobs.port.Clock.now_ns())
-    }
+    stage.sources.close_overdue(bobs.port.Clock.now_ns())
     let redraw = false
     let moved = state.place_preview(window, scale)
     if stage.preview is .Some(preview) {
@@ -2396,7 +2415,7 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             has_meters: !desktop.shell.meters.is_empty()
             follows_targets: stage.sources.awaits_targets(desktop.shell.doc) || follows_audio_apps(desktop.shell.doc)
             websocket: control.websocket_activity(now_ns < traffic_until_ns)
-            deadline_ns: earliest(store.save_due_ns(now_ns), stage.idle_targets_due_ns(now_ns))
+            deadline_ns: earliest(earliest(store.save_due_ns(now_ns), stage.idle_targets_due_ns(now_ns)), stage.sources.overdue_ns())
         }
         let base_wait_ms = stage.handover_wait_ms(bobs.port.Clock.now_ns()) ?? window_wait_ms(os, activity, now_ns)
         let wait_ms = std.num.min(base_wait_ms, socket_wait_ms)

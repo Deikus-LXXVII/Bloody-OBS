@@ -181,14 +181,15 @@ static void harness_check_muted_sound(void) {
     EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
         return harness_picture(source).sequence != 0u && harness_plays_audio(web);
     }));
+    EXPECT(bh_web_command(source, BH_WEB_CMD_SET_MUTED, (const uint8_t *)"1", 1u) == 0u);
     for (uint32_t round = 0u; round < 2u; ++round) {
-        EXPECT(bh_web_command(source, BH_WEB_CMD_SET_MUTED, (const uint8_t *)"1", 1u) == 1u);
+        EXPECT(bh_web_command(source, BH_WEB_CMD_SET_MUTED, &(uint8_t){1u}, 1u) == 1u);
         EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
             return !harness_plays_audio(web);
         }));
         harness_run(0.3);
         EXPECT(!harness_plays_audio(web) && harness_picture(source).sequence != 0u);
-        EXPECT(bh_web_command(source, BH_WEB_CMD_SET_MUTED, (const uint8_t *)"0", 1u) == 1u);
+        EXPECT(bh_web_command(source, BH_WEB_CMD_SET_MUTED, &(uint8_t){0u}, 1u) == 1u);
         EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
             return harness_plays_audio(web);
         }));

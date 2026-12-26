@@ -14,7 +14,8 @@ typedef void (^BhMacCaptureChange)(BOOL active, void (^finished)(NSError *error)
 @interface BhMacCaptureSwitch : NSObject {
     BhMacCaptureChange _change;
     dispatch_queue_t _changes;
-    dispatch_group_t _closings;
+    dispatch_group_t _stopped;
+    dispatch_group_t _predecessor;
     uint64_t _source;
     uint64_t _request;
     uint64_t _requestedNs;
@@ -24,23 +25,51 @@ typedef void (^BhMacCaptureChange)(BOOL active, void (^finished)(NSError *error)
     BOOL _failed;
     BOOL _closed;
 }
-- (instancetype)initWithSource:(uint64_t)source closings:(dispatch_group_t)closings change:(BhMacCaptureChange)change;
+- (instancetype)initWithSource:(uint64_t)source
+                       stopped:(dispatch_group_t)stopped
+                   predecessor:(dispatch_group_t)predecessor
+                        change:(BhMacCaptureChange)change;
 - (void)setActive:(BOOL)active;
 - (BOOL)isStarting;
 - (void)close;
 @end
 
+static dispatch_group_t bh_mac_closing_captures(void) {
+    static dispatch_group_t closings;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        closings = dispatch_group_create();
+    });
+    return closings;
+}
+
+static dispatch_time_t bh_mac_capture_deadline(void) {
+    return dispatch_time(DISPATCH_TIME_NOW, (int64_t)BH_MAC_CAPTURE_TIMEOUT_NS);
+}
+
+void bh_mac_captures_wait_closed(void) {
+    dispatch_group_wait(bh_mac_closing_captures(), bh_mac_capture_deadline());
+}
+
 @implementation BhMacCaptureSwitch
-- (instancetype)initWithSource:(uint64_t)source closings:(dispatch_group_t)closings change:(BhMacCaptureChange)change {
+- (instancetype)initWithSource:(uint64_t)source
+                       stopped:(dispatch_group_t)stopped
+                   predecessor:(dispatch_group_t)predecessor
+                        change:(BhMacCaptureChange)change {
     self = [super init];
     if (self != nil) {
         _source = source;
         _change = change;
         _changes = dispatch_queue_create("bloody.capture.switch", dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL_WITH_AUTORELEASE_POOL, QOS_CLASS_USER_INITIATED, 0));
-        _closings = closings;
+        _stopped = stopped;
+        _predecessor = predecessor;
         _wanted = YES;
-        _running = YES;
+        _running = predecessor == nil;
+        if (predecessor != nil) {
+            dispatch_group_enter(stopped);
+            [self requestLocked:YES];
+        }
     }
     return self;
 }
@@ -58,9 +87,11 @@ typedef void (^BhMacCaptureChange)(BOOL active, void (^finished)(NSError *error)
         return;
     }
     if (_wanted == _running || _failed) {
-        if (_closed && _closings != nil) {
-            dispatch_group_leave(_closings);
-            _closings = nil;
+        if (_closed && _stopped != nil) {
+            bh_mac_activity_release();
+            dispatch_group_leave(_stopped);
+            dispatch_group_leave(bh_mac_closing_captures());
+            _stopped = nil;
         }
         return;
     }
@@ -68,10 +99,26 @@ typedef void (^BhMacCaptureChange)(BOOL active, void (^finished)(NSError *error)
     uint64_t request = _request;
     _changing = YES;
     dispatch_async(_changes, ^{
+        if (![self isWantedAfterPredecessor]) {
+            [self finishChange:NO request:request error:nil];
+            return;
+        }
         self->_change(active, ^(NSError *error) {
             [self finishChange:active request:request error:error];
         });
     });
+}
+
+- (BOOL)isWantedAfterPredecessor {
+    if (_predecessor == nil) {
+        return YES;
+    }
+    dispatch_group_wait(_predecessor, bh_mac_capture_deadline());
+    _predecessor = nil;
+    @synchronized(self) {
+        dispatch_group_leave(_stopped);
+        return _wanted;
+    }
 }
 
 - (void)finishChange:(BOOL)active request:(uint64_t)request error:(NSError *)error {
@@ -107,33 +154,34 @@ typedef void (^BhMacCaptureChange)(BOOL active, void (^finished)(NSError *error)
             return;
         }
         _closed = YES;
-        dispatch_group_enter(_closings);
+        dispatch_group_enter(bh_mac_closing_captures());
+        dispatch_group_enter(_stopped);
         [self requestLocked:NO];
     }
-    bh_mac_activity_release();
 }
 @end
 
-static dispatch_group_t bh_mac_closing_captures(uint32_t kind) {
-    static dispatch_group_t screens;
-    static dispatch_group_t cameras;
+static NSMutableDictionary<NSString *, dispatch_group_t> *bh_mac_camera_stops(void) {
+    static NSMutableDictionary<NSString *, dispatch_group_t> *stops;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        screens = dispatch_group_create();
-        cameras = dispatch_group_create();
+        stops = [NSMutableDictionary dictionary];
     });
-    return kind == BH_SRC_CAMERA ? cameras : screens;
+    return stops;
 }
 
-void bh_mac_captures_wait_closed(void) {
-    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)BH_MAC_CAPTURE_TIMEOUT_NS);
-    dispatch_group_wait(bh_mac_closing_captures(BH_SRC_DISPLAY), deadline);
-    dispatch_group_wait(bh_mac_closing_captures(BH_SRC_CAMERA), deadline);
+static dispatch_group_t bh_mac_stopping_camera(NSString *camera) {
+    NSMutableDictionary<NSString *, dispatch_group_t> *stops = bh_mac_camera_stops();
+    @synchronized(stops) {
+        dispatch_group_t stopped = stops[camera];
+        return stopped != nil && dispatch_group_wait(stopped, DISPATCH_TIME_NOW) != 0 ? stopped : nil;
+    }
 }
 
-static bool bh_mac_install_switch(BhMacSource *source, BhMacCaptureChange change) {
+static bool bh_mac_install_switch(BhMacSource *source, dispatch_group_t stopped, dispatch_group_t predecessor, BhMacCaptureChange change) {
     BhMacCaptureSwitch *control = [[BhMacCaptureSwitch alloc] initWithSource:source->handle
-                                                                     closings:bh_mac_closing_captures(source->kind)
+                                                                      stopped:stopped
+                                                                  predecessor:predecessor
                                                                        change:change];
     bh_mac_activity_retain();
     bool installed = bh_mac_source_install(source, ^(BOOL active) {
@@ -145,6 +193,15 @@ static bool bh_mac_install_switch(BhMacSource *source, BhMacCaptureChange change
         return [control isStarting];
     });
     return installed;
+}
+
+static bool bh_mac_install_camera(BhMacSource *source, NSString *camera, dispatch_group_t predecessor, BhMacCaptureChange change) {
+    dispatch_group_t stopped = dispatch_group_create();
+    NSMutableDictionary<NSString *, dispatch_group_t> *stops = bh_mac_camera_stops();
+    @synchronized(stops) {
+        stops[camera] = stopped;
+    }
+    return bh_mac_install_switch(source, stopped, predecessor, change);
 }
 
 static bool bh_mac_packed_float_audio(CMSampleBufferRef sample) {
@@ -492,7 +549,7 @@ bool bh_mac_capture_attach(BhMacSource *source, const BhSourceDesc *desc, NSStri
         bh_common_set_error("ScreenCaptureKit could not start the stream");
         return false;
     }
-    return bh_mac_install_switch(source, ^(BOOL active, void (^finished)(NSError *)) {
+    return bh_mac_install_switch(source, dispatch_group_create(), nil, ^(BOOL active, void (^finished)(NSError *)) {
         if (active) {
             [screen->stream startCaptureWithCompletionHandler:finished];
         } else {
@@ -664,7 +721,6 @@ bool bh_mac_camera_attach(BhMacSource *source, const BhSourceDesc *desc, NSStrin
         bh_common_set_error("requested camera does not exist or cannot be opened");
         return false;
     }
-    dispatch_group_wait(bh_mac_closing_captures(BH_SRC_CAMERA), dispatch_time(DISPATCH_TIME_NOW, (int64_t)BH_MAC_CAPTURE_TIMEOUT_NS));
     BhMacCameraStream *stream = [[BhMacCameraStream alloc] init];
     stream->source = source;
     stream->frames = dispatch_queue_create("bloody.camera", DISPATCH_QUEUE_SERIAL);
@@ -689,12 +745,15 @@ bool bh_mac_camera_attach(BhMacSource *source, const BhSourceDesc *desc, NSStrin
     [stream->session addInput:input];
     [stream->session addOutput:output];
     bh_mac_camera_frame_rate(camera, desc);
-    [stream->session startRunning];
-    if (!stream->session.isRunning) {
-        bh_common_set_error("AVFoundation could not start the camera");
-        return false;
+    dispatch_group_t predecessor = bh_mac_stopping_camera(camera.uniqueID);
+    if (predecessor == nil) {
+        [stream->session startRunning];
+        if (!stream->session.isRunning) {
+            bh_common_set_error("AVFoundation could not start the camera");
+            return false;
+        }
     }
-    return bh_mac_install_switch(source, ^(BOOL active, void (^finished)(NSError *)) {
+    return bh_mac_install_camera(source, camera.uniqueID, predecessor, ^(BOOL active, void (^finished)(NSError *)) {
         if (active) {
             [stream->session startRunning];
         } else {
