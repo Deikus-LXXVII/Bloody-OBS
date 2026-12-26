@@ -29,19 +29,26 @@ static void bh_mac_preview_sighted(BhMacPreview *preview, bool seen) {
     }
 }
 
+static void bh_mac_preview_look(BhMacPreview *preview) {
+    NSWindow *window = preview->window;
+    if (window != nil) {
+        bh_mac_preview_sighted(preview, (window.occlusionState & NSWindowOcclusionStateVisible) != 0u);
+    }
+}
+
 static void bh_mac_preview_follow_window(BhMacPreview *preview) {
     __weak BhMacPreview *followed = preview;
     preview->occlusionObserver = [NSNotificationCenter.defaultCenter
         addObserverForName:NSWindowDidChangeOcclusionStateNotification
                     object:preview->window
                      queue:nil
-                usingBlock:^(NSNotification *note) {
+                usingBlock:^(__unused NSNotification *note) {
                     BhMacPreview *current = followed;
                     if (current != nil) {
-                        NSWindow *window = note.object;
-                        bh_mac_preview_sighted(current, (window.occlusionState & NSWindowOcclusionStateVisible) != 0u);
+                        bh_mac_preview_look(current);
                     }
                 }];
+    bh_mac_preview_look(preview);
 }
 
 static void bh_mac_preview_detach(BhMacPreview *preview) {
@@ -129,8 +136,16 @@ uint32_t bh_preview_place(uint64_t preview, const BhRect *rect_px, uint32_t visi
 }
 
 uint32_t bh_preview_seen(uint64_t preview) {
-    BhMacPreview *found = bh_mac_lookup(preview, BhMacPreview.class);
-    return found != nil && atomic_load_explicit(&found->unseen, memory_order_acquire) != 0u ? 0u : 1u;
+    @autoreleasepool {
+        BhMacPreview *found = bh_mac_lookup(preview, BhMacPreview.class);
+        if (found == nil || atomic_load_explicit(&found->unseen, memory_order_acquire) == 0u) {
+            return 1u;
+        }
+        bh_mac_on_main(^{
+            bh_mac_preview_look(found);
+        });
+        return atomic_load_explicit(&found->unseen, memory_order_acquire) != 0u ? 0u : 1u;
+    }
 }
 
 void bh_preview_close(uint64_t preview) {

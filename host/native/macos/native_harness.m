@@ -618,13 +618,25 @@ static void harness_check_unseen_preview(void) {
     EXPECT(dispatch_semaphore_wait(woke, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC)) == 0);
     EXPECT(bh_gfx_take_preview_return() == 1u);
 
+    harness_show(main_window, false);
+    EXPECT(bh_preview_seen(preview) == 0u && bh_gfx_take_preview_return() == 0u);
+    main_window->shown = NSWindowOcclusionStateVisible;
+    EXPECT(harness_draws(both, 2u, items, 2u, 1u));
+    EXPECT(bh_preview_seen(preview) == 1u && bh_gfx_take_preview_return() == 1u);
+    EXPECT(harness_draws(both, 2u, items, 2u, 2u));
+
     bh_preview_close(preview);
     harness_show(main_window, false);
     harness_show(main_window, true);
     EXPECT(bh_gfx_take_preview_return() == 0u);
     main_window->shown = 0;
     preview = bh_preview_open(1u, &rect);
-    EXPECT(bh_preview_seen(preview) == 1u);
+    both[0].target = preview;
+    EXPECT(bh_preview_seen(preview) == 0u && bh_gfx_take_preview_return() == 0u);
+    EXPECT(harness_draws(both, 2u, items, 2u, 1u));
+    harness_show(main_window, true);
+    EXPECT(bh_preview_seen(preview) == 1u && bh_gfx_take_preview_return() == 1u);
+    EXPECT(harness_draws(both, 2u, items, 2u, 2u));
 
     bh_preview_close(preview);
     bh_preview_close(projector);
@@ -1275,6 +1287,7 @@ static void *harness_preview_place_thread(void *context) {
             previews[index] = bh_mac_lookup(preview, BhMacPreview.class);
         }
         EXPECT(bh_preview_place(preview, &rect, 1u) == 1u);
+        EXPECT(bh_preview_seen(preview) == 1u);
         bh_preview_close(preview);
     }
     arg->live = harness_count_live(previews, HARNESS_RELEASE_CYCLES);
