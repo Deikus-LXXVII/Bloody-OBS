@@ -13,6 +13,7 @@ priv const LOCAL_ORIGIN_HOSTS: [str; 3] = ["localhost", "127.0.0.1", "[::1]"]
 priv const REG_NAME_PUNCTUATION: str = r"-._~!$&'()*+,;="
 priv const SINGLE_VALUE_HEADERS: [str; 3] = ["Upgrade", "Sec-WebSocket-Key", "Sec-WebSocket-Version"]
 priv const HANG_UP_PROBE_BYTES: u64 = 4_096u64
+priv const LISTENER_WATCH_ID: u64 = 0u64
 
 priv const FINAL_TEXT_HEADER: u8 = 0x81u8
 priv const FINAL_CLOSE_HEADER: u8 = 0x88u8
@@ -297,6 +298,7 @@ priv struct PendingPause {
 
 priv linear struct WsPeer {
     fd: std.os.Fd
+    id: u64
     session: bobs.ctl.Session
     hello: str
     stage: PeerStage
@@ -318,6 +320,13 @@ pub linear struct WsServer {
     priv password: Option<str>
     priv options: WsServerOptions
     priv peers: Vec<WsPeer>
+    priv last_peer_id: u64
+}
+
+@derive(Copy, Eq)
+pub struct WatchedFd {
+    pub fd: i32
+    pub id: u64
 }
 
 priv struct Served {
@@ -349,6 +358,7 @@ pub fn WsServer.listen(port: u16, password: Option<str>, options: WsServerOption
                     password: password.clone(),
                     options,
                     peers: Vec.new_linear<WsPeer>(),
+                    last_peer_id: LISTENER_WATCH_ID,
                 }
                 .Err(_) => {
                     std.sys.Net.close_quiet(move listener)
@@ -368,13 +378,21 @@ pub fn WsServer.client_count(server: WsServer) -> u64 {
     server.peers.len()
 }
 
-pub fn WsServer.raw_fds(server: WsServer) -> Vec<i32> {
-    let fds: Vec<i32> = Vec.with_capacity(1u64 + server.peers.len())
-    fds.push(server.listener.borrow().raw_fd())
+pub fn WsServer.watched_fds(server: WsServer) -> Vec<WatchedFd> {
+    let watched: Vec<WatchedFd> = Vec.with_capacity(1u64 + server.peers.len())
+    watched.push(WatchedFd { fd: server.listener.borrow().raw_fd(), id: LISTENER_WATCH_ID })
     for index in 0u64..server.peers.len() {
         if server.peers[index].stage != .Dead {
-            fds.push(server.peers[index].fd.borrow().raw_fd())
+            watched.push(WatchedFd { fd: server.peers[index].fd.borrow().raw_fd(), id: server.peers[index].id })
         }
+    }
+    watched
+}
+
+pub fn WsServer.raw_fds(server: WsServer) -> Vec<i32> {
+    let fds: Vec<i32> = []
+    for watched in server.watched_fds() {
+        fds.push(watched.fd)
     }
     fds
 }
@@ -444,8 +462,10 @@ priv fn admit(mut server: WsServer, platform: bobs.ctl.Platform, move fd: std.os
         .Ok(credentials) => {
             let greeting = bobs.ctl.Session.open(platform, credentials)
             let bobs.ctl.Greeting { session, hello } = move greeting
+            server.last_peer_id += 1u64
             server.peers.push_linear(WsPeer {
                 fd,
+                id: server.last_peer_id,
                 session,
                 hello,
                 stage: .Upgrading,
@@ -852,7 +872,7 @@ priv fn flush_peer(mut peer: WsPeer, options: WsServerOptions, now: u64) needs {
 }
 
 priv fn close_peer(move peer: WsPeer) needs { std.sys.Net } {
-    let WsPeer { fd, session: _, hello: _, stage: _, inbound: _, outbox: _, fragments: _, fragmented: _, peer_closed: _, write_closed: _, deadline_ns: _, backlog_limit: _, local_origins_only: _, pauses: _ } = move peer
+    let WsPeer { fd, id: _, session: _, hello: _, stage: _, inbound: _, outbox: _, fragments: _, fragmented: _, peer_closed: _, write_closed: _, deadline_ns: _, backlog_limit: _, local_origins_only: _, pauses: _ } = move peer
     std.sys.Net.close_quiet(move fd)
 }
 
@@ -907,7 +927,7 @@ pub fn WsServer.broadcast(mut server: WsServer, event: bobs.ctl.Event) {
 }
 
 pub fn WsServer.close(move server: WsServer) needs { std.sys.Net, std.sys.Clock } {
-    let WsServer { listener, port: _, password: _, options, peers } = move server
+    let WsServer { listener, port: _, password: _, options, peers, last_peer_id: _ } = move server
     let now = std.sys.Clock.now()
     peers.drain_with() { move peer =>
         if peer.stage == .Open {

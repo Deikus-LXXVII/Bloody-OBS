@@ -133,35 +133,33 @@ test "the output worker sleeps until a command wakes it and closes every file it
 test "queues are watched only while packets are expected" {
     let recording = OutputFlags { recording: true }
     let streaming = OutputFlags { recording: true, streaming: true }
+    assert output_wait(OutputFlags {}, false) == OutputWait { queue_mask: 0u32, span_ns: IDLE_OUTPUT_WAIT_NS }
+    assert output_wait(OutputFlags { virtual_cam: true }, false) == OutputWait { queue_mask: 0u32, span_ns: IDLE_OUTPUT_WAIT_NS }
+    assert output_wait(OutputFlags {}, true) == OutputWait { queue_mask: 0u32, span_ns: SETTLE_WAIT_NS }
+    assert output_wait(OutputFlags { replaying: true }, false).queue_mask == 3u32
+    assert output_wait(streaming, false) == OutputWait { queue_mask: 3u32, span_ns: NETWORK_POLL_NS }
+    assert output_wait(recording, false) == OutputWait { queue_mask: 3u32, span_ns: 100_000_000u64 }
+}
+
+fn sleeps_until_woken(worker: OutputWorker) -> bool needs { bobs.port.Clock, bobs.port.Packets } {
+    worker.sleep()
+}
+
+test "an idle worker on either system sleeps in the packet wait until a command wakes it" {
     for os in [bobs.base.Os.MacOs, bobs.base.Os.Windows] {
-        assert output_wait(os, OutputFlags {}, false) == OutputWait { queue_mask: 0u32, span_ns: IDLE_OUTPUT_WAIT_NS }
-        assert output_wait(os, OutputFlags { virtual_cam: true }, false) == OutputWait { queue_mask: 0u32, span_ns: IDLE_OUTPUT_WAIT_NS }
-        assert output_wait(os, OutputFlags {}, true) == OutputWait { queue_mask: 0u32, span_ns: SETTLE_WAIT_NS }
-        assert output_wait(os, OutputFlags { replaying: true }, false).queue_mask == 3u32
-        assert output_wait(os, streaming, false) == OutputWait { queue_mask: 3u32, span_ns: NETWORK_POLL_NS }
-    }
-    assert output_wait(.MacOs, recording, false).span_ns == PACKET_WAIT_NS
-    assert output_wait(.Windows, recording, false).span_ns == WINDOWS_PACKET_WAIT_NS
-}
-
-fn take_next_command(mut worker: OutputWorker, links: OutputLinks) needs { bobs.port.Clock, bobs.port.Packets } {
-    worker.sleep(links.outputs)
-}
-
-test "an idle Windows worker waits on its commands instead of the packet queues" {
-    provide { std.sys.Host, bobs.port.Clock.Sim, bobs.port.Encoders.Scripted(0u64, true), WaitTape.Counted, bobs.port.Packets.Signalled, bobs.port.VirtualCam.Sim } {
-        let links = OutputLinks.open(".")
-        let panel = OutputPanel {}
-        let worker = OutputWorker.open(.Windows)
-        let sent = try panel.submit(links.outputs, bobs.shell.ShellState.new().profile, .StartVirtualCam, [])
-        take_next_command(mut worker, links)
-        let taken = worker.orders.len() == 1u64 && WaitTape.waits(0u32) == 0u64
-        worker.step(links.outputs, links.audio, links.places, 0u64, 1u64)
-        let _ = panel.receive(links.outputs)
-        let active = panel.flags().virtual_cam && !panel.is_pending()
-        let notices = worker.close(links.audio, links.places, 2u64)
-        links.close()
-        assert sent.is_ok() && taken && active && notices.is_empty()
+        provide { std.sys.Host, bobs.port.Clock.Sim, bobs.port.Encoders.Scripted(0u64, true), WaitTape.Counted, bobs.port.Packets.Signalled, bobs.port.VirtualCam.Sim } {
+            let links = OutputLinks.open(".")
+            let panel = OutputPanel {}
+            let worker = OutputWorker.open(os)
+            let sent = try panel.submit(links.outputs, bobs.shell.ShellState.new().profile, .StartVirtualCam, [])
+            let woken = sleeps_until_woken(worker) && WaitTape.waits(0u32) == 1u64 && WaitTape.waits(3u32) == 0u64
+            worker.step(links.outputs, links.audio, links.places, 0u64, 1u64)
+            let _ = panel.receive(links.outputs)
+            let active = panel.flags().virtual_cam && !panel.is_pending()
+            let notices = worker.close()
+            links.close()
+            assert sent.is_ok() && woken && active && notices.is_empty()
+        }
     }
 }
 
@@ -187,7 +185,7 @@ test "refused outputs correct the shown state once and say why" {
         let changed = receive_outputs(mut bench.panel, links.outputs, mut bench.desktop.shell)
         let corrected = !bench.panel.is_pending() && !bench.panel.is_active() && !bench.desktop.shell.virtual_cam_active && !doc_wants_virtual_cam(bench.desktop.shell.doc)
         let settled = !receive_outputs(mut bench.panel, links.outputs, mut bench.desktop.shell)
-        let notices = worker.close(links.audio, links.places, 2u64 * TEST_SECOND_NS)
+        let notices = worker.close()
         links.close()
         assert refused_early && wanted && expected && changed && corrected && settled
         assert bench.desktop.shell.status_notice.contains("Virtual camera could not start")
@@ -217,7 +215,7 @@ test "an encoder closes only after the stage published a picture without it" {
         let kept_until_seen = worker.manager.awaits_release() && !worker.manager.awaits_release_marks()
         worker.step(links.outputs, links.audio, links.places, 9u64, 5u64)
         let released = !worker.manager.awaits_release()
-        let notices = worker.close(links.audio, links.places, 6u64)
+        let notices = worker.close()
         links.close()
         assert started && kept_for_old_picture && asks && kept_until_seen && released && notices.is_empty()
     }
@@ -267,7 +265,7 @@ test "a ready socket wakes the window without counting as an edit" {
     let declared = ui.app.Shell.new<ui.app.Main, WindowMsg>()
     declare_window(desktop, mut declared)
     assert declared.fd_len() == 0u64
-    desktop.websocket_fds = [7i32, 9i32]
+    desktop.websocket_fds = [bobs.net.WatchedFd { fd: 7i32, id: 0u64 }, bobs.net.WatchedFd { fd: 9i32, id: 1u64 }]
     let with_sockets = ui.app.Shell.new<ui.app.Main, WindowMsg>()
     declare_window(desktop, mut with_sockets)
     assert with_sockets.fd_len() == 2u64
@@ -327,7 +325,7 @@ test "an idle audio thread sleeps through its deadline and stops as soon as it i
         link.close()
         assert slept && WaitTape.waits(0u32) == 1u64
         assert stopping_ns < TEST_SECOND_NS
-        assert idle_audio_wait_ns(.MacOs) == 5_000_000_000u64 && idle_audio_wait_ns(.Windows) == 100_000_000u64
+        assert IDLE_AUDIO_WAIT_NS == 5_000_000_000u64
     }
 }
 

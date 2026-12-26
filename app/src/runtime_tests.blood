@@ -2,6 +2,7 @@ namespace bobs.app;
 
 priv const TEST_PASSWORD: str = "local-test-password"
 priv const SOCKET_WAIT_NS: u64 = 5_000_000_000u64
+priv const LAST_PUSHED_NS: u64 = 900_000_000u64
 priv const SAMPLES_PER_TICK: u64 = 960u64
 
 layer bobs.port.AudioIo.Steady(level: f32, refused_kind: u32): bobs.port.AudioIo {
@@ -2384,11 +2385,77 @@ test "an audio thread that never acknowledges the detach gets no tail pushed beh
         worker.step(links.outputs, links.audio, links.places, 0u64, 4_000_000_000u64)
         bench.turn(links)
         let stopped = !worker.manager.is_recording() && !bench.panel.is_pending()
-        let notices = worker.close(links.audio, links.places, 4_000_000_001u64)
+        let notices = worker.close()
         links.close()
         assert notices.is_empty()
         assert started && waited && stopped && fed > 0u64
         assert FeedTape.tail_pts() == 0u64
+    }
+}
+
+test "a shutdown keeps waiting for the audio tail of the recording it closes" {
+    for stop_asked in [true, false] {
+        for audio_finishes in [true, false] {
+            provide { std.sys.Host, bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.Encoders.Scripted(30u64, true), FeedTape.Recorded, bobs.port.Encoders.Recorded, bobs.port.VirtualCam.Sim } {
+                let folder = std.r#test.TempDir.with_prefix("bobs-shutdown-")?
+                defer folder.close_quiet()
+                let links = OutputLinks.open(folder.path())
+                let bench = OutputBench.open()
+                let worker = OutputWorker.open(.MacOs)
+                bench.desktop.requests.push(OutputRequest.StartRecord)
+                bench.turn(links)
+                worker.step(links.outputs, links.audio, links.places, 0u64, 1u64)
+                bench.turn(links)
+                feed_frames(mut worker.manager, 30u64)
+                let path = worker.manager.progress(1u64).record_path.clone()
+                if stop_asked {
+                    bench.desktop.requests.push(OutputRequest.StopRecord)
+                    bench.turn(links)
+                    worker.step(links.outputs, links.audio, links.places, 0u64, 3u64 * TEST_SECOND_NS)
+                }
+                let _ = links.outputs.send(.Shutdown)
+                worker.step(links.outputs, links.audio, links.places, 0u64, 3u64 * TEST_SECOND_NS)
+                worker.step(links.outputs, links.audio, links.places, 0u64, 4u64 * TEST_SECOND_NS - 1u64)
+                let waited = worker.stopping && !worker.finished && worker.manager.is_recording() && FeedTape.tail_pts() == 0u64
+                let detached = worker.manager.audio_encoder() == 0u64
+                links.audio.pushed_pts_ns.store(LAST_PUSHED_NS, .Release)
+                links.audio.finished.store(audio_finishes, .Release)
+                worker.step(links.outputs, links.audio, links.places, 0u64, if audio_finishes { 4u64 * TEST_SECOND_NS - 1u64 } else { 4u64 * TEST_SECOND_NS })
+                let finished = worker.finished
+                let notices = worker.close()
+                links.close()
+                assert waited && detached && finished && notices.is_empty()
+                assert FeedTape.tail_pts() == if audio_finishes { LAST_PUSHED_NS + bobs.engine.AUDIO_QUANTUM_NS } else { 0u64 }
+                assert is_matroska(std.sys.Fs.read(path)?.view_of())
+            }
+        }
+    }
+}
+
+test "a shutdown sent while audio still runs puts the tail after the last live audio" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Clock.Sim, bobs.port.Clock.Stepping, bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.AudioPlugins.Sim, bobs.port.Encoders.Scripted(30u64, true), FeedTape.Recorded, bobs.port.Encoders.Recorded, WaitTape.Counted, bobs.port.Packets.Signalled, bobs.port.VirtualCam.Sim } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-late-audio-")?
+        defer folder.close_quiet()
+        let links = OutputLinks.open(folder.path())
+        let bench = OutputBench.open()
+        let live = false
+        let notices: Vec<str> = []
+        scope {
+            let mixing = fork { audio_thread(links.audio, bobs.studio.SafeModePolicy.normal()) }
+            let encoding = fork { output_loop(.MacOs, links.outputs, links.audio, links.control_loop, links.places) }
+            live = bench.request(links, .StartRecord) && wait_for_live_pushes(50u64)
+            bench.desktop.requests.push(OutputRequest.StopRecord)
+            let _ = submit_requests(mut bench.panel, links.outputs, mut bench.desktop, [])
+            let _ = links.outputs.send(.Shutdown)
+            live = live && wait_for_live_pushes(FeedTape.live_pushes() + 10u64)
+            links.audio.request_stop()
+            let _ = mixing.join_ok()
+            notices = encoding.join_ok()
+        }
+        links.close()
+        assert live && notices.is_empty()
+        assert FeedTape.live_after_tail() == 0u64
+        assert FeedTape.tail_pts() == FeedTape.latest_live_pts() + bobs.engine.AUDIO_QUANTUM_NS
     }
 }
 

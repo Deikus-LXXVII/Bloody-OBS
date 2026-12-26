@@ -1,0 +1,315 @@
+namespace bobs.app;
+
+priv const UPGRADE_REQUEST: str = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: obswebsocket.json\r\n\r\n"
+
+linear struct RemoteDesk {
+    panel: OutputPanel
+    marks: LoopMarks
+    desktop: Desktop
+    store: SettingsStore
+    control: ControlRuntime
+    socket: std.os.Fd
+    client: SocketClient
+    seen: Vec<str>
+}
+
+fn RemoteDesk.open() -> RemoteDesk needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let OutputBench { panel, marks, desktop } = OutputBench.open()
+    let control = ControlRuntime.new(desktop.shell.doc, bobs.studio.SafeModePolicy.normal())
+    let listening = try control.listen(0u16, .None)
+    assert listening.is_ok()
+    let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(control.ws_port() ?? 0u16), Option<std.os.Timespec>.Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))
+    match move dialed {
+        .Ok(socket) => {
+            let _ = try std.sys.Net.set_nonblocking(socket, true)
+            let _ = try std.sys.Net.send(socket, std.bytes.of_str(UPGRADE_REQUEST))
+            RemoteDesk { panel, marks, desktop, store: SettingsStore.open("", false), control, socket, client: SocketClient { inbound: std.bytes.Bytes.new(), requests: [] }, seen: [] }
+        }
+        .Err(refused) => {
+            control.close()
+            fail refused
+        }
+    }
+}
+
+fn RemoteDesk.close(move remote: RemoteDesk) needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
+    let RemoteDesk { control, socket, .. } = remote
+    std.sys.Net.close_quiet(move socket)
+    control.close()
+}
+
+fn poll_control(mut control: ControlRuntime, mut desktop: Desktop, mut store: SettingsStore, mut panel: OutputPanel, mut marks: LoopMarks, links: OutputLinks) needs { bobs.port.AudioIo, bobs.port.Packets, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let _ = receive_outputs(mut panel, links.outputs, mut desktop.shell)
+    control.progress = panel.shown.progress.clone()
+    let _ = control.poll(
+        mut desktop,
+        mut store,
+        HostRules { os: .MacOs, record_dir: links.places.record_dir.clone(), catalogs: [] },
+        panel.confirmed_flags(),
+        1u64,
+        "",
+        { mut shown, request => try run_output(mut panel, links.outputs, mut marks, links.audio, mut shown, request, []) },
+        { mut _, _ => Result<Vec<u8>, ShotError>.Err(shot_error("No screen")) }
+    )
+    let _ = submit_requests(mut panel, links.outputs, mut desktop, [])
+    push_audio_plan(mut marks, desktop, panel.shown.audio_encoder, links.audio)
+    let rev = desktop.shell.doc.rev
+    links.control_loop.seen_rev.store(rev, .Release)
+    panel.follow(links.outputs, .Some(rev), marks.plan_sequence, marks.plan_encoder)
+}
+
+fn RemoteDesk.poll(mut remote: RemoteDesk, links: OutputLinks) needs { bobs.port.AudioIo, bobs.port.Packets, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    poll_control(mut remote.control, mut remote.desktop, mut remote.store, mut remote.panel, mut remote.marks, links)
+}
+
+fn RemoteDesk.expect(mut remote: RemoteDesk, links: OutputLinks, marker: str) -> str needs { bobs.port.AudioIo, bobs.port.Packets, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < SOCKET_WAIT_NS {
+        remote.poll(links)
+        let _ = try std.sys.Net.recv_upto(remote.socket, mut remote.client.inbound, 65_536u64)
+        if marker == "101" {
+            if head_length(remote.client.inbound.view_of()) is .Some(length) {
+                remote.client.inbound.consume(length)
+                return marker.clone()
+            }
+            continue
+        }
+        while take_frame(mut remote.client) is .Some(text) {
+            remote.seen.push(text.clone())
+            if text.contains(marker) {
+                return text
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    ""
+}
+
+fn RemoteDesk.identify(mut remote: RemoteDesk, links: OutputLinks) -> bool needs { bobs.port.AudioIo, bobs.port.Packets, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.test.Asserts } {
+    let upgraded = !remote.expect(links, "101").is_empty()
+    send_text(remote.socket, "{\"op\":1,\"d\":{\"rpcVersion\":1}}")
+    upgraded && !remote.expect(links, "\"op\":2").is_empty()
+}
+
+fn RemoteDesk.ask(mut remote: RemoteDesk, links: OutputLinks, request_type: str) -> str needs { bobs.port.AudioIo, bobs.port.Packets, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.test.Asserts } {
+    send_text(remote.socket, "{\"op\":6,\"d\":{\"requestType\":\"$request_type\",\"requestId\":\"$request_type\"}}")
+    remote.expect(links, "\"requestId\":\"$request_type\"")
+}
+
+fn RemoteDesk.ask_both(mut remote: RemoteDesk, links: OutputLinks, first: str, second: str) -> str needs { bobs.port.AudioIo, bobs.port.Packets, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.test.Asserts } {
+    send_text(remote.socket, "{\"op\":8,\"d\":{\"requestId\":\"$first+$second\",\"executionType\":0,\"requests\":[{\"requestType\":\"$first\"},{\"requestType\":\"$second\"}]}}")
+    remote.expect(links, "\"requestId\":\"$first+$second\"")
+}
+
+fn RemoteDesk.events(remote: RemoteDesk, kind: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for text in remote.seen {
+        if text.contains("\"eventType\":\"$kind\"") {
+            found.push(text.clone())
+        }
+    }
+    found
+}
+
+fn all_name_path(events: Vec<str>, path: str) -> bool {
+    for event in events {
+        if json_text_field(event, "outputPath") != path {
+            return false
+        }
+    }
+    !events.is_empty() && !path.is_empty()
+}
+
+fn finish_threads(links: OutputLinks) needs { bobs.port.AudioIo, bobs.port.Packets } {
+    links.audio.request_stop()
+    let _ = links.outputs.send(.Shutdown)
+}
+
+test "a recording started and stopped in one batch answers with the path of the real file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Clock.Sim, bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.AudioPlugins.Sim, bobs.port.Encoders.Scripted(60u64, true), WaitTape.Counted, bobs.port.Packets.Signalled, bobs.port.VirtualCam.Sim } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-batch-")?
+        defer folder.close_quiet()
+        let remote = RemoteDesk.open()?
+        let links = OutputLinks.open(folder.path())
+        let identified = false
+        let answer = ""
+        let status = ""
+        let notices: Vec<str> = []
+        scope {
+            let mixing = fork { audio_thread(links.audio, bobs.studio.SafeModePolicy.normal()) }
+            let encoding = fork { output_loop(.MacOs, links.outputs, links.audio, links.control_loop, links.places) }
+            identified = remote.identify(links)
+            answer = remote.ask_both(links, "StartRecord", "StopRecord")
+            status = remote.ask(links, "GetRecordStatus")
+            finish_threads(links)
+            let _ = mixing.join_ok()
+            notices = encoding.join_ok()
+        }
+        let events = remote.events("RecordStateChanged")
+        let path = json_text_field(answer, "outputPath")
+        remote.close()
+        links.close()
+        assert identified && notices.is_empty()
+        assert !answer.contains("\"result\":false") && path.starts_with(folder.path())
+        assert all_name_path(events, path)
+        assert status.contains("\"outputActive\":false")
+        assert is_matroska(std.sys.Fs.read(path)?.view_of())
+    }
+}
+
+test "separate start and stop requests each report the real recording path" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Clock.Sim, bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.AudioPlugins.Sim, bobs.port.Encoders.Scripted(0u64, true), WaitTape.Counted, bobs.port.Packets.Signalled, bobs.port.VirtualCam.Sim } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-pair-")?
+        defer folder.close_quiet()
+        let remote = RemoteDesk.open()?
+        let links = OutputLinks.open(folder.path())
+        let identified = false
+        let started = ""
+        let started_events: Vec<str> = []
+        let stopped = ""
+        scope {
+            let mixing = fork { audio_thread(links.audio, bobs.studio.SafeModePolicy.normal()) }
+            let encoding = fork { output_loop(.MacOs, links.outputs, links.audio, links.control_loop, links.places) }
+            identified = remote.identify(links)
+            started = remote.ask(links, "StartRecord")
+            let _ = remote.ask(links, "GetRecordStatus")
+            started_events = remote.events("RecordStateChanged")
+            stopped = remote.ask(links, "StopRecord")
+            let _ = remote.ask(links, "GetRecordStatus")
+            finish_threads(links)
+            let _ = mixing.join_ok()
+            let _ = encoding.join_ok()
+        }
+        let events = remote.events("RecordStateChanged")
+        remote.close()
+        links.close()
+        let path = json_text_field(stopped, "outputPath")
+        assert identified && started.contains("\"result\":true") && stopped.contains("\"result\":true")
+        assert path.starts_with(folder.path())
+        assert started_events.len() == 1u64 && events.len() == 2u64 && all_name_path(events, path)
+        assert events[0u64].contains("\"outputActive\":true") && events[1u64].contains("\"outputActive\":false")
+    }
+}
+
+test "saving a replay without a keyframe fails and saving one with a keyframe names the written file" {
+    for frames in [0u64, 60u64] {
+        provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Clock.Sim, bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.AudioPlugins.Sim, bobs.port.Encoders.Scripted(frames, true), WaitTape.Counted, bobs.port.Packets.Signalled, bobs.port.VirtualCam.Sim } {
+            let folder = std.r#test.TempDir.with_prefix("bobs-saved-")?
+            defer folder.close_quiet()
+            let remote = RemoteDesk.open()?
+            let links = OutputLinks.open(folder.path())
+            let identified = false
+            let started = ""
+            let saved = ""
+            let announced = ""
+            scope {
+                let mixing = fork { audio_thread(links.audio, bobs.studio.SafeModePolicy.normal()) }
+                let encoding = fork { output_loop(.MacOs, links.outputs, links.audio, links.control_loop, links.places) }
+                identified = remote.identify(links)
+                started = remote.ask(links, "StartReplayBuffer")
+                saved = remote.ask_both(links, "SaveReplayBuffer", "GetLastReplayBufferReplay")
+                if frames != 0u64 {
+                    announced = remote.expect(links, "\"eventType\":\"ReplayBufferSaved\"")
+                }
+                finish_threads(links)
+                let _ = mixing.join_ok()
+                let _ = encoding.join_ok()
+            }
+            remote.close()
+            links.close()
+            let path = json_text_field(saved, "savedReplayPath")
+            assert identified && started.contains("\"result\":true")
+            if frames == 0u64 {
+                assert saved.contains("\"result\":false") && saved.contains("no complete keyframe") && path.is_empty()
+            } else {
+                assert !saved.contains("\"result\":false") && path.starts_with(folder.path())
+                assert json_text_field(announced, "savedReplayPath") == path
+                assert is_matroska(std.sys.Fs.read(path)?.view_of())
+            }
+        }
+    }
+}
+
+test "a stream that cannot start answers with its real reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.Clock.Sim, bobs.port.Encoders.Scripted(0u64, true), WaitTape.Counted, bobs.port.Packets.Signalled, bobs.port.VirtualCam.Sim } {
+        let remote = RemoteDesk.open()?
+        let links = OutputLinks.open(".")
+        let identified = false
+        let missing = ""
+        let refused = ""
+        let failed_opening = ""
+        let status = ""
+        scope {
+            let encoding = fork { output_loop(.MacOs, links.outputs, links.audio, links.control_loop, links.places) }
+            identified = remote.identify(links)
+            missing = remote.ask(links, "StartStream")
+            remote.desktop.shell.profile.stream.server = "srt://127.0.0.1:9?passphrase=0123456789"
+            refused = remote.ask(links, "StartStream")
+            remote.desktop.shell.profile.stream.server = "srt://127.0.0.1:9"
+            remote.desktop.shell.profile.stream.encoder = .Av1Hw
+            failed_opening = remote.ask(links, "StartStream")
+            status = remote.ask(links, "GetStreamStatus")
+            let _ = links.outputs.send(.Shutdown)
+            let _ = encoding.join_ok()
+        }
+        let events = remote.events("StreamStateChanged")
+        remote.close()
+        links.close()
+        assert identified
+        assert missing.contains("\"result\":false") && missing.contains("Set the stream URL in Settings first")
+        assert refused.contains("\"result\":false") && refused.contains("SRT encryption is not supported yet")
+        assert failed_opening.contains("\"result\":false") && failed_opening.contains("do not support AV1 video yet")
+        assert status.contains("\"outputActive\":false") && events.is_empty()
+    }
+}
+
+test "a recording toggled in the window is announced only with its real path" {
+    provide { std.sys.Host, bobs.port.AudioIo.Steady(0.5f32, bobs.hostabi.AUDIO_APP_TAP), bobs.port.Encoders.Scripted(30u64, true), bobs.port.VirtualCam.Sim } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-toggle-")?
+        defer folder.close_quiet()
+        let remote = RemoteDesk.open()?
+        let links = OutputLinks.open(folder.path())
+        let worker = OutputWorker.open(.MacOs)
+        let identified = remote.identify(links)
+        let cmds = ui.Cmds.new<bobs.shell.ShellMsg>()
+        update_window(mut remote.desktop, .ToggleRecording, mut cmds)
+        let _ = remote.ask(links, "GetRecordStatus")
+        let before = remote.ask(links, "GetRecordStatus")
+        let shown_at_once = remote.desktop.shell.recording && remote.panel.is_pending()
+        let early = remote.events("RecordStateChanged").len()
+        worker.step(links.outputs, links.audio, links.places, 0u64, TEST_SECOND_NS)
+        let started = remote.expect(links, "\"eventType\":\"RecordStateChanged\"")
+        let path = remote.panel.shown.progress.record_path.clone()
+        let events = remote.events("RecordStateChanged")
+        let notices = worker.close()
+        remote.close()
+        links.close()
+        assert identified && notices.is_empty()
+        assert shown_at_once && before.contains("\"outputActive\":false") && early == 0u64
+        assert started.contains("\"outputActive\":true") && path.starts_with(folder.path()) && all_name_path(events, path)
+    }
+}
+
+test "a reused descriptor is left out for one turn and then watched with its new id" {
+    let listener = bobs.net.WatchedFd { fd: 5i32, id: 0u64 }
+    let gone = bobs.net.WatchedFd { fd: 9i32, id: 1u64 }
+    let fresh = bobs.net.WatchedFd { fd: 9i32, id: 2u64 }
+    let other = bobs.net.WatchedFd { fd: 11i32, id: 3u64 }
+    let steady = plan_watches([listener, gone], [listener, gone])
+    assert steady.declared == [listener, gone] && !steady.rewatch_pending
+    let reused = plan_watches(steady.declared, [listener, fresh, other])
+    assert reused.declared == [listener, other] && reused.rewatch_pending
+    let settled = plan_watches(reused.declared, [listener, fresh, other])
+    assert settled.declared == [listener, fresh, other] && !settled.rewatch_pending
+    let closed = plan_watches(settled.declared, [listener])
+    assert closed.declared == [listener] && !closed.rewatch_pending
+    let desktop = Desktop.new(bobs.shell.ShellState.new())
+    let counts: Vec<u64> = []
+    for turn in [steady, reused, settled] {
+        desktop.websocket_fds = turn.declared.clone()
+        let declared = ui.app.Shell.new<ui.app.Main, WindowMsg>()
+        declare_window(desktop, mut declared)
+        counts.push(declared.fd_len())
+    }
+    assert counts == [2u64, 2u64, 3u64]
+}
