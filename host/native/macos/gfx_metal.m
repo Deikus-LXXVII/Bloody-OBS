@@ -74,7 +74,7 @@ static NSString *const BH_MAC_SHADERS = @""
     "    return float4(saturate(rgb), 1.0) * item.opacity;\n"
     "}\n"
     "fragment float4 bh_solid(Fragment in [[stage_in]], constant Item &item [[buffer(0)]]) {\n"
-    "    return float4(item.color.rgb * item.color.a, item.color.a) * item.opacity;\n"
+    "    return float4(item.premultiplied != 0 ? item.color.rgb : item.color.rgb * item.color.a, item.color.a) * item.opacity;\n"
     "}\n"
     "fragment float4 bh_straight(Fragment in [[stage_in]], constant Item &item [[buffer(0)]], texture2d<float> source [[texture(0)]], sampler filtering [[sampler(0)]]) {\n"
     "    float4 color = source.sample(filtering, in.uv);\n"
@@ -522,7 +522,7 @@ uint64_t bh_gfx_target(const BhTargetDesc *desc) {
         }
         id<MTLTexture> texture = bh_mac_new_color_texture(desc->w, desc->h, MTLPixelFormatBGRA8Unorm,
                                                           MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
-        return bh_mac_register_owned(texture, desc->w, desc->h, YES);
+        return bh_mac_register_owned(texture, desc->w, desc->h, desc->kind == BH_TARGET_CANVAS);
     }
 }
 
@@ -777,7 +777,8 @@ static void bh_mac_draw_item(
     id<MTLRenderCommandEncoder> render,
     id<MTLTexture> target,
     const BhDrawItem *item,
-    BhMacTexture *filtered
+    BhMacTexture *filtered,
+    bool keeps_straight
 ) {
     const BhMacUniformBytes uniform_bytes = work->uniforms;
     bool solid = item->effect == BH_EFFECT_SOLID
@@ -794,7 +795,8 @@ static void bh_mac_draw_item(
         .source_size = {source_width * (item->uv[2] - item->uv[0]), source_height * (item->uv[3] - item->uv[1])},
         .uv = {item->uv[0], item->uv[1], item->uv[2], item->uv[3]},
         .target_size = {(float)target.width, (float)target.height},
-        .opacity = item->opacity
+        .opacity = item->opacity,
+        .premultiplied = keeps_straight || (!solid && texture->premultiplied) ? 1u : 0u
     };
     uint32_t mode = item->blend < BH_MAC_BLEND_MODES ? item->blend : 0u;
     if (solid) {
@@ -803,7 +805,6 @@ static void bh_mac_draw_item(
         }
         [render setRenderPipelineState:g_solid_pipelines[mode]];
     } else {
-        uniforms.premultiplied = texture->premultiplied ? 1u : 0u;
         uniforms.flipped = texture->flippedVertically ? 1u : 0u;
         [render setRenderPipelineState:texture->chroma != nil ? g_nv12_pipelines[mode] : g_rgba_pipelines[mode]];
         [render setFragmentTexture:texture->primary atIndex:0];
@@ -817,7 +818,7 @@ static void bh_mac_draw_item(
     [render drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 }
 
-static void bh_mac_render_pass(BhMacFrameWork *work, id<MTLTexture> target, const BhTargetPass *pass) {
+static void bh_mac_render_pass(BhMacFrameWork *work, id<MTLTexture> target, const BhTargetPass *pass, bool keeps_straight) {
     [work->scratch recycleAll];
     BhMacEffectDraw *direct = bh_mac_direct_effect(work, target, pass);
     BhMacTexture *directInput = direct != nil ? bh_mac_straight_input(work, direct->source) : nil;
@@ -837,14 +838,14 @@ static void bh_mac_render_pass(BhMacFrameWork *work, id<MTLTexture> target, cons
         MTLClearColorMake(pass->clear[0], pass->clear[1], pass->clear[2], pass->clear[3]);
     id<MTLRenderCommandEncoder> render = [work->commands renderCommandEncoderWithDescriptor:descriptor];
     if (directInput != nil) {
-        bh_mac_encode_effect(work, render, direct->effect->compositePipeline, direct, directInput);
+        bh_mac_encode_effect(work, render, keeps_straight ? direct->effect->pipeline : direct->effect->compositePipeline, direct, directInput);
         [render endEncoding];
         return;
     }
     for (uint32_t offset = 0; offset < pass->item_count; ++offset) {
         id result = filtered[@(offset)];
         if (result != NSNull.null) {
-            bh_mac_draw_item(work, render, target, &work->items[pass->first_item + offset], result);
+            bh_mac_draw_item(work, render, target, &work->items[pass->first_item + offset], result, keeps_straight);
         }
     }
     [render endEncoding];
@@ -948,7 +949,7 @@ static BhMacEncodeJob *bh_mac_encode_pass(BhMacFrameWork *work, BhMacVideoEncode
             encoder->composite = bh_mac_owned_texture(primary, encoder->width, encoder->height, YES);
         }
         source = encoder->composite->primary;
-        bh_mac_render_pass(work, source, pass);
+        bh_mac_render_pass(work, source, pass, false);
     }
 
     BhMacConvertUniforms convert = {
@@ -1201,7 +1202,7 @@ static void bh_mac_encode_target(BhMacFrameWork *work, const BhTargetPass *pass,
     if (preview != nil) {
         BhMacPreviewFrame *frame = presenting ? bh_mac_preview_frame(preview, work->previews) : nil;
         if (frame != nil && frame->drawable != nil) {
-            bh_mac_render_pass(work, frame->drawable.texture, pass);
+            bh_mac_render_pass(work, frame->drawable.texture, pass, false);
         }
         return;
     }
@@ -1210,7 +1211,7 @@ static void bh_mac_encode_target(BhMacFrameWork *work, const BhTargetPass *pass,
         BhMacCameraFrame *frame = bh_mac_camera_frame(camera, work->cameras);
         if (frame->texture != nil) {
             frame->ptsNs = pass->pts_ns;
-            bh_mac_render_pass(work, frame->texture, pass);
+            bh_mac_render_pass(work, frame->texture, pass, false);
         }
         return;
     }
@@ -1220,7 +1221,7 @@ static void bh_mac_encode_target(BhMacFrameWork *work, const BhTargetPass *pass,
     }
     [work->held addObject:target];
     bh_mac_forget_conversions(work, target);
-    bh_mac_render_pass(work, target->primary, pass);
+    bh_mac_render_pass(work, target->primary, pass, !target->premultiplied);
     if ((pass->flags & BH_PASS_PROBE_TEXEL) != 0u) {
         BhMacTexelProbe *probe = bh_mac_schedule_texel_probe(work->commands, target, pass);
         if (probe != nil) {
