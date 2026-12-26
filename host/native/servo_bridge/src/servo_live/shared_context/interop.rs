@@ -38,7 +38,9 @@ fn load_open_interop_device() -> Option<OpenInteropDevice> {
         .make_context_current(&context)
         .map(|()| loader.get_proc_address(&context, "wglDXOpenDeviceNV"));
     let _ = loader.destroy_context(&mut context);
-    let address = address.ok().filter(|address| !address.is_null())?;
+    let address = address
+        .ok()
+        .filter(|address| !matches!(*address as isize, -1 | 0..=3))?;
     Some(unsafe { std::mem::transmute::<*const c_void, OpenInteropDevice>(address) })
 }
 
