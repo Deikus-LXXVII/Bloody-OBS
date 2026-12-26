@@ -1267,7 +1267,9 @@ mod engine_tests {
     use crate::abi::*;
     use crate::backend::{Backend, BrowserView, Command, Emission, InputKind, ViewSpec};
     use crate::deterministic::DeterministicBackend;
-    use crate::test_harness::{CapturedFrame, Harness, ENGINE_IN_USE, TICK_NS};
+    #[cfg(target_os = "macos")]
+    use crate::test_harness::{CapturedFrame, TICK_NS};
+    use crate::test_harness::{Harness, ENGINE_IN_USE};
     use crate::{bh_web_engine_entry, engine_slot};
     use std::mem::MaybeUninit;
     use std::sync::mpsc::{self, Receiver, Sender};

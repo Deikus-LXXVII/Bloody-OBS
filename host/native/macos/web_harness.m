@@ -33,6 +33,15 @@ static NSString *const HARNESS_PAGE = @"data:text/html,<html><body style='margin
 static NSString *const HARNESS_MOVING_PAGE = @"data:text/html,<html><body style='margin:0'><script>let n=0;"
     "function f(){n++;document.body.style.background=`rgb(200,${n&127},0)`;requestAnimationFrame(f)}f()</script></body></html>";
 
+static NSString *const HARNESS_SOUND_PAGE = @"data:text/html,<html><body style='margin:0;background:rgb(0,64,0)'><script>"
+    "let c=new AudioContext(),o=c.createOscillator(),g=c.createGain();g.gain.value=0.0005;o.connect(g);g.connect(c.destination);"
+    "o.start();c.resume();function f(){requestAnimationFrame(f)}f()</script></body></html>";
+
+static NSString *const HARNESS_HELD_PAGE = @"data:text/html,<html><body style='margin:0;background:rgb(0,64,0)'><script>"
+    "let c=new AudioContext(),o=c.createOscillator(),g=c.createGain();g.gain.value=0.0005;o.connect(g);g.connect(c.destination);"
+    "o.start();c.resume();let n=0;function f(){n++;document.body.style.background=`rgb(200,${n&127},0)`;requestAnimationFrame(f)}f();"
+    "window.obsstudio.onVisibilityChange=v=>window.webkit.messageHandlers.bloody.postMessage(v?'shown':'hide')</script></body></html>";
+
 static HarnessPicture harness_picture(uint64_t source) {
     BhSourceFrame frames[8];
     uint64_t count = bh_sources_latch(frames, 8u);
@@ -246,6 +255,93 @@ static void harness_check_occupied_surfaces(void) {
     EXPECT(harness_picture(source).bgra == HARNESS_PAGE_BGRA);
 }
 
+static BOOL harness_plays_audio(WKWebView *web) {
+    SEL playing = NSSelectorFromString(@"_isPlayingAudio");
+    EXPECT([web respondsToSelector:playing]);
+    return ((BOOL (*)(id, SEL))[web methodForSelector:playing])(web, playing);
+}
+
+static void harness_check_muted_sound(void) {
+    WKWebView *web = nil;
+    uint64_t source = harness_open(HARNESS_SOUND_PAGE, &web);
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return harness_picture(source).sequence != 0u && harness_plays_audio(web);
+    }));
+    EXPECT(bh_web_command(source, BH_WEB_CMD_SET_MUTED, (const uint8_t *)"1", 1u) == 0u);
+    for (uint32_t round = 0u; round < 2u; ++round) {
+        EXPECT(bh_web_command(source, BH_WEB_CMD_SET_MUTED, &(uint8_t){1u}, 1u) == 1u);
+        EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+            return !harness_plays_audio(web);
+        }));
+        harness_run(0.3);
+        EXPECT(!harness_plays_audio(web) && harness_picture(source).sequence != 0u);
+        EXPECT(bh_web_command(source, BH_WEB_CMD_SET_MUTED, &(uint8_t){0u}, 1u) == 1u);
+        EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+            return harness_plays_audio(web);
+        }));
+    }
+    bh_source_close(source);
+}
+
+static NSString *harness_visibility_changes(double seconds) {
+    NSMutableString *changes = [NSMutableString string];
+    harness_wait(seconds, ^BOOL {
+        BhEvent events[32];
+        uint64_t count = bh_events_poll(events, 32u);
+        for (uint64_t index = 0u; index < count; ++index) {
+            if (events[index].kind == BH_EV_WEB_STATE && events[index].code == BH_WEB_STATE_MESSAGE) {
+                [changes appendString:events[index].a == 5u ? @"shown " : @"hidden "];
+            }
+        }
+        return NO;
+    });
+    return changes;
+}
+
+static void harness_mute(uint64_t source, WKWebView *web, uint8_t muted) {
+    EXPECT(bh_web_command(source, BH_WEB_CMD_SET_MUTED, &muted, 1u) == 1u);
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return harness_plays_audio(web) == (muted == 0u);
+    }));
+}
+
+static BOOL harness_shows_held_page(uint64_t source) {
+    uint32_t bgra = harness_picture(source).bgra;
+    return (bgra & 0xfff000fcu) == 0xffc00000u;
+}
+
+static void harness_check_muted_hold(void) {
+    WKWebView *web = nil;
+    uint64_t source = harness_open(HARNESS_HELD_PAGE, &web);
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return harness_shows_held_page(source) && harness_plays_audio(web);
+    }));
+    for (uint32_t round = 0u; round < 2u; ++round) {
+        harness_mute(source, web, 1u);
+        uint64_t held = harness_picture(source).sequence;
+        EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+            EXPECT(!web.hidden && harness_shows_held_page(source));
+            return harness_picture(source).sequence >= held + 60u;
+        }));
+        EXPECT(bh_source_active(source, 1u) == 1u);
+        harness_mute(source, web, 0u);
+        EXPECT([harness_visibility_changes(0.5) isEqualToString:@""]);
+
+        harness_mute(source, web, 1u);
+        EXPECT(bh_source_active(source, 0u) == 1u);
+        EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+            EXPECT(harness_shows_held_page(source));
+            return web.hidden;
+        }));
+        uint64_t rested = harness_picture(source).sequence;
+        EXPECT(bh_source_active(source, 1u) == 1u);
+        harness_mute(source, web, 0u);
+        EXPECT([harness_visibility_changes(1.0) isEqualToString:@"hidden shown "]);
+        EXPECT(harness_shows_held_page(source) && harness_picture(source).sequence > rested);
+    }
+    bh_source_close(source);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         signal(SIGPIPE, SIG_IGN);
@@ -257,6 +353,10 @@ int main(int argc, char **argv) {
             harness_check_hidden_work_limit();
         } else if (strcmp(argv[1], "occupied-surfaces") == 0) {
             harness_check_occupied_surfaces();
+        } else if (strcmp(argv[1], "muted-sound") == 0) {
+            harness_check_muted_sound();
+        } else if (strcmp(argv[1], "muted-hold") == 0) {
+            harness_check_muted_hold();
         } else {
             return 2;
         }
