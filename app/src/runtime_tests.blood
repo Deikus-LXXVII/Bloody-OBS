@@ -3086,3 +3086,159 @@ test "FLV delta frames never rewrite the remembered parameter sets" {
         assert last_after_delta == 0xb0u8
     }
 }
+
+test "HLS playlist publishing keeps per-segment heap bytes constant" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-hls-scale-")?
+        defer folder.close_quiet()
+        let take = HlsTake.new(folder.join("rec.mp4")?)
+        let init_bytes: [u8; 16] = [0u8; 16]
+        let empty_seg: [u8; 0] = []
+        write_new_output_file(take.playlist_path, std.bytes.of_str(take.rendered()))?
+        take.write_initialization(init_bytes)?
+        let before_first = std.perf.heap_bytes()
+        for _ in 0u64..300u64 {
+            take.commit_segment(empty_seg, 2_000_000_000i64)?
+        }
+        let first_bytes = std.perf.heap_bytes() - before_first
+        let before_second = std.perf.heap_bytes()
+        for _ in 0u64..300u64 {
+            take.commit_segment(empty_seg, 2_000_000_000i64)?
+        }
+        let second_bytes = std.perf.heap_bytes() - before_second
+        take.end()?
+        assert second_bytes * 2u64 <= first_bytes * 3u64
+    }
+}
+
+priv shareable service HlsRenameGate {
+    fn allow_playlist_rename(to: str) -> bool;
+}
+
+priv layer HlsRenameGate.FailAtSecond: HlsRenameGate {
+    let seen: Atomic<u64> = Atomic.new(0u64)
+    fn allow_playlist_rename(to: str) -> bool {
+        if !to.ends_with(".m3u8") {
+            return true
+        }
+        seen.fetch_add(1u64, .Relaxed) != 1u64
+    }
+}
+
+priv layer std.sys.Fs.FailSecondPlaylistRename: std.sys.Fs needs { std.sys.Fs, HlsRenameGate } {
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } {
+        if !HlsRenameGate.allow_playlist_rename(to) {
+            fail std.sys.IoError { kind: .Other { code: 28i32 }, path: to.clone() }
+        }
+        std.sys.Fs.rename(r#from, to)?
+    }
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let dest = to.to_str_lossy()
+        if !HlsRenameGate.allow_playlist_rename(dest) {
+            fail std.sys.IoError { kind: .Other { code: 28i32 }, path: dest }
+        }
+        std.sys.Fs.rename_os(r#from, to)?
+    }
+    ..
+}
+
+test "HLS playlist write failure leaves the previous complete playlist intact" {
+    provide { std.sys.Host, HlsRenameGate.FailAtSecond, std.sys.Fs.FailSecondPlaylistRename } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-hls-err-")?
+        defer folder.close_quiet()
+        let take = HlsTake.new(folder.join("rec.mp4")?)
+        let init_bytes: [u8; 16] = [0u8; 16]
+        let seg_bytes: [u8; 32] = [0x42u8; 32]
+        write_new_output_file(take.playlist_path, std.bytes.of_str(take.rendered()))?
+        take.write_initialization(init_bytes)?
+        take.commit_segment(seg_bytes, 2_000_000_000i64)?
+        let after_first = std.sys.Fs.read_text(take.playlist_path)?
+        let failed = try take.commit_segment(seg_bytes, 2_000_000_000i64)
+        let after_failure = std.sys.Fs.read_text(take.playlist_path)?
+        let entries = std.sys.Fs.list(folder.path())?
+        assert failed.is_err()
+        assert after_failure == after_first
+        assert after_failure.contains("rec_00001.m4s")
+        assert !after_failure.contains("rec_00002.m4s")
+        assert !after_failure.contains("#EXT-X-ENDLIST")
+        assert after_failure.ends_with("\n")
+        assert entries.len() == 4u64
+    }
+}
+
+test "HLS handles late target duration growth and an orphan segment after a crash" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-hls-var-")?
+        defer folder.close_quiet()
+        let take = HlsTake.new(folder.join("rec.mp4")?)
+        let init_bytes: [u8; 16] = [0u8; 16]
+        let seg_bytes: [u8; 32] = [0x55u8; 32]
+        write_new_output_file(take.playlist_path, std.bytes.of_str(take.rendered()))?
+        take.write_initialization(init_bytes)?
+        take.commit_segment(seg_bytes, 2_000_000_000i64)?
+        let before_growth = std.sys.Fs.read_text(take.playlist_path)?
+        assert before_growth.contains("#EXT-X-TARGETDURATION:2\n")
+        take.commit_segment(seg_bytes, 5_400_000_000i64)?
+        let after_five = std.sys.Fs.read_text(take.playlist_path)?
+        assert after_five.contains("#EXT-X-TARGETDURATION:5\n")
+        take.commit_segment(seg_bytes, 12_600_000_000i64)?
+        let after_thirteen = std.sys.Fs.read_text(take.playlist_path)?
+        assert after_thirteen.contains("#EXT-X-TARGETDURATION:13\n")
+        assert after_thirteen.contains("rec_00001.m4s") && after_thirteen.contains("rec_00002.m4s") && after_thirteen.contains("rec_00003.m4s")
+        write_new_output_file(folder.join("rec_00004.m4s")?, seg_bytes)?
+        let after_orphan = std.sys.Fs.read_text(take.playlist_path)?
+        assert after_orphan == after_thirteen
+        assert !after_orphan.contains("rec_00004.m4s")
+        take.end()?
+        let final_text = std.sys.Fs.read_text(take.playlist_path)?
+        assert final_text == "${after_thirteen}#EXT-X-ENDLIST\n"
+    }
+}
+
+priv fn feed_frames_from(mut manager: OutputManager, start: u64, frames: u64) needs { bobs.port.Encoders, bobs.port.Packets, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let silence: Vec<f32> = Vec.filled(1_600u64, 0.0f32)
+    for offset in 0u64..frames {
+        let frame = start + offset
+        if manager.audio_encoder() != 0u64 {
+            let _ = bobs.port.Encoders.push_audio(bobs.port.Handle { raw: manager.audio_encoder() }, silence.view_of(), frame * 16_666_667u64)
+        }
+        manager.pump(1_000_000_000u64 + frame * 16_666_667u64)
+    }
+}
+
+test "HLS pause and resume produces a valid ended playlist with complete segments" {
+    provide { std.sys.Host, bobs.port.Encoders.Scripted(120u64, true), bobs.port.VirtualCam.Sim } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-hls-pause-")?
+        defer folder.close_quiet()
+        let requested = folder.join("take.mp4")?
+        let playlist_path = folder.join("take.m3u8")?
+        let manager = OutputManager.new(.MacOs)
+        let shell = bobs.shell.ShellState.new()
+        shell.profile.record.hls = true
+        let started = try manager.start_recording(shell.profile, requested)
+        feed_frames_from(mut manager, 0u64, 70u64)
+        manager.pause_recording()
+        feed_frames_from(mut manager, 70u64, 40u64)
+        manager.resume_recording()
+        feed_frames_from(mut manager, 110u64, 70u64)
+        let stopped = try manager.stop_recording()
+        assert close_manager(move manager).is_empty()
+        assert started.is_ok() && stopped.is_ok()
+        let text = std.sys.Fs.read_text(playlist_path)?
+        assert text.starts_with("#EXTM3U\n")
+        assert text.ends_with("#EXT-X-ENDLIST\n")
+        let lines = text.lines()
+        let endlist_count: u64 = 0u64
+        let seg_count: u64 = 0u64
+        for line in lines {
+            if line == "#EXT-X-ENDLIST" {
+                endlist_count += 1u64
+            } else if line.ends_with(".m4s") {
+                seg_count += 1u64
+                assert std.sys.Fs.exists(folder.join(line)?)?
+            }
+        }
+        assert endlist_count == 1u64
+        assert seg_count >= 2u64
+    }
+}
