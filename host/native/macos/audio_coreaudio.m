@@ -11,6 +11,8 @@
 #define BH_MAC_AUDIO_RATE_MAX 384000u
 #define BH_MAC_AUDIO_CHANNELS_MAX 8u
 
+static _Atomic uint32_t g_audio_wake_pending;
+
 static dispatch_semaphore_t bh_mac_audio_signal(void) {
     static dispatch_semaphore_t signal;
     static dispatch_once_t once;
@@ -172,7 +174,6 @@ static void bh_mac_audio_store(BhMacAudioPort *port, const float *pcm, uint64_t 
     if (written / port->channels < frames) {
         bh_mac_push_event(BH_EV_XRUN, 0u, port->handle, frames - written / port->channels, 0u);
     }
-    dispatch_semaphore_signal(bh_mac_audio_signal());
 }
 
 static void bh_mac_audio_requeue(AudioQueueRef queue, AudioQueueBufferRef buffer, _Atomic uint32_t *closed, uint64_t handle) {
@@ -456,20 +457,16 @@ uint32_t bh_audio_wait(uint64_t deadline_ns) {
     if (deadline_ns <= now) {
         return 1u;
     }
-    if (bh_mac_objects(BhMacAudioPort.class).count == 0u) {
-        bh_mac_sleep_until(deadline_ns);
-    } else {
-        dispatch_semaphore_t signal = bh_mac_audio_signal();
-        if (bh_mac_wait_semaphore(signal, (double)(deadline_ns - now) / 1e9)) {
-            while (dispatch_semaphore_wait(signal, DISPATCH_TIME_NOW) == 0) {
-            }
-        }
+    if (bh_mac_wait_semaphore(bh_mac_audio_signal(), (double)(deadline_ns - now) / 1e9)) {
+        atomic_exchange_explicit(&g_audio_wake_pending, 0u, memory_order_acq_rel);
     }
     return 1u;
 }
 
 void bh_audio_wake(void) {
-    dispatch_semaphore_signal(bh_mac_audio_signal());
+    if (atomic_exchange_explicit(&g_audio_wake_pending, 1u, memory_order_acq_rel) == 0u) {
+        dispatch_semaphore_signal(bh_mac_audio_signal());
+    }
 }
 
 void bh_audio_close(uint64_t port) {

@@ -17,15 +17,47 @@ typedef struct BhMacPacketSlot {
     uint8_t *data;
 } BhMacPacketSlot;
 
-static dispatch_semaphore_t bh_mac_queue_signal(uint32_t queue) {
-    static dispatch_semaphore_t signals[BH_MAC_MAX_PACKET_QUEUES];
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        for (uint32_t index = 0; index < BH_MAC_MAX_PACKET_QUEUES; ++index) {
-            signals[index] = dispatch_semaphore_create(0);
+@interface BhMacPacketWaiter : NSObject {
+@public
+    uint32_t queueMask;
+    BOOL interruptible;
+    dispatch_semaphore_t arrival;
+}
+@end
+
+@implementation BhMacPacketWaiter
+@end
+
+static os_unfair_lock g_waiter_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray<BhMacPacketWaiter *> *g_waiters;
+static _Atomic uint32_t g_wake_pending;
+
+static void bh_mac_signal_waiters(uint32_t queue_mask, BOOL interrupting) {
+    os_unfair_lock_lock(&g_waiter_lock);
+    for (BhMacPacketWaiter *waiter in g_waiters) {
+        if ((waiter->queueMask & queue_mask) != 0u || (interrupting && waiter->interruptible)) {
+            dispatch_semaphore_signal(waiter->arrival);
         }
-    });
-    return signals[queue];
+    }
+    os_unfair_lock_unlock(&g_waiter_lock);
+}
+
+static BhMacPacketWaiter *bh_mac_add_waiter(uint32_t queue_mask, BOOL interruptible) {
+    BhMacPacketWaiter *waiter = [[BhMacPacketWaiter alloc] init];
+    waiter->queueMask = queue_mask;
+    waiter->interruptible = interruptible;
+    waiter->arrival = dispatch_semaphore_create(0);
+    os_unfair_lock_lock(&g_waiter_lock);
+    g_waiters = g_waiters ?: [NSMutableArray array];
+    [g_waiters addObject:waiter];
+    os_unfair_lock_unlock(&g_waiter_lock);
+    return waiter;
+}
+
+static void bh_mac_remove_waiter(BhMacPacketWaiter *waiter) {
+    os_unfair_lock_lock(&g_waiter_lock);
+    [g_waiters removeObjectIdenticalTo:waiter];
+    os_unfair_lock_unlock(&g_waiter_lock);
 }
 
 @interface BhMacPacketRing : NSObject {
@@ -53,7 +85,7 @@ static dispatch_semaphore_t bh_mac_queue_signal(uint32_t queue) {
     slot->head = packet;
     slot->data = data;
     atomic_store_explicit(&tail, write + 1u, memory_order_release);
-    dispatch_semaphore_signal(bh_mac_queue_signal(queue));
+    bh_mac_signal_waiters(1u << queue, NO);
 }
 
 - (BhMacPacketSlot *)front {
@@ -153,36 +185,52 @@ uint64_t bh_packets_read(uint32_t queue, BhPacket *heads, size_t cap_heads, uint
     return count;
 }
 
-uint32_t bh_packets_wait(uint32_t queue, uint64_t deadline_ns) {
-    if (queue >= BH_MAC_MAX_PACKET_QUEUES) {
-        return 0u;
+static bool bh_mac_packets_ready(uint32_t queue_mask) {
+    bool ready = false;
+    os_unfair_lock_lock(&g_ring_lock);
+    for (uint32_t index = 0; index < BH_MAC_MAX_ENCODERS && !ready; ++index) {
+        BhMacPacketRing *ring = g_rings[index];
+        ready = ring != nil && (queue_mask & (1u << ring->queue)) != 0u && [ring front] != NULL;
     }
-    while (true) {
-        os_unfair_lock_lock(&g_ring_lock);
-        bool available = bh_mac_earliest_ring(queue) != nil;
-        os_unfair_lock_unlock(&g_ring_lock);
-        uint64_t now = bh_now_ns();
-        if (available || now >= deadline_ns) {
-            return available ? 1u : 0u;
+    os_unfair_lock_unlock(&g_ring_lock);
+    return ready;
+}
+
+static bool bh_mac_take_wake(BOOL interruptible) {
+    return interruptible && atomic_exchange_explicit(&g_wake_pending, 0u, memory_order_acq_rel) != 0u;
+}
+
+static uint32_t bh_mac_wait_for_packets(uint32_t queue_mask, uint64_t deadline_ns, BOOL interruptible) {
+    @autoreleasepool {
+        if (bh_mac_packets_ready(queue_mask)) {
+            return 1u;
         }
-        double seconds = MIN((double)(deadline_ns - now) / 1e9, 0.01);
-        bh_mac_wait_semaphore(bh_mac_queue_signal(queue), seconds);
+        BhMacPacketWaiter *waiter = bh_mac_add_waiter(queue_mask, interruptible);
+        bool ready = bh_mac_packets_ready(queue_mask);
+        while (!ready && !bh_mac_take_wake(interruptible)) {
+            uint64_t now = bh_now_ns();
+            if (now >= deadline_ns) {
+                break;
+            }
+            bh_mac_wait_semaphore(waiter->arrival, (double)(deadline_ns - now) / 1e9);
+            ready = bh_mac_packets_ready(queue_mask);
+        }
+        bh_mac_remove_waiter(waiter);
+        return ready ? 1u : 0u;
     }
+}
+
+uint32_t bh_packets_wait(uint32_t queue, uint64_t deadline_ns) {
+    return queue < BH_MAC_MAX_PACKET_QUEUES ? bh_mac_wait_for_packets(1u << queue, deadline_ns, NO) : 0u;
 }
 
 uint32_t bh_packets_wait_any(uint32_t queue_mask, uint64_t deadline_ns) {
-    for (uint32_t q = 0u; q < BH_MAC_MAX_PACKET_QUEUES; ++q) {
-        if ((queue_mask & (1u << q)) != 0u) {
-            return bh_packets_wait(q, deadline_ns);
-        }
-    }
-    return 0u;
+    return bh_mac_wait_for_packets(queue_mask, deadline_ns, YES);
 }
 
 void bh_packets_wake(void) {
-    for (uint32_t q = 0u; q < BH_MAC_MAX_PACKET_QUEUES; ++q) {
-        dispatch_semaphore_signal(bh_mac_queue_signal(q));
-    }
+    atomic_store_explicit(&g_wake_pending, 1u, memory_order_release);
+    bh_mac_signal_waiters(0u, YES);
 }
 
 static void bh_mac_finish_session(VTCompressionSessionRef session, BhMacPacketRing *ring) {
@@ -223,6 +271,16 @@ static void bh_mac_finish_session(VTCompressionSessionRef session, BhMacPacketRi
         dispatch_group_enter(gpuWork);
     }
     return buffer;
+}
+
+- (CVPixelBufferRef)joinGpuEncode:(CVPixelBufferRef)converted {
+    @synchronized(self) {
+        if (_closed || _session == NULL) {
+            return NULL;
+        }
+        dispatch_group_enter(gpuWork);
+        return CVPixelBufferRetain(converted);
+    }
 }
 
 - (void)encodePixelBuffer:(CVPixelBufferRef)buffer ptsNs:(uint64_t)ptsNs keyframe:(BOOL)keyframe {

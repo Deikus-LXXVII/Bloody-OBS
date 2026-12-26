@@ -101,6 +101,7 @@ enum {
     dispatch_queue_t encodeQueue;
 }
 - (CVPixelBufferRef)beginGpuEncode CF_RETURNS_RETAINED;
+- (CVPixelBufferRef)joinGpuEncode:(CVPixelBufferRef)converted CF_RETURNS_RETAINED;
 - (void)encodePixelBuffer:(CVPixelBufferRef)buffer ptsNs:(uint64_t)ptsNs keyframe:(BOOL)keyframe;
 - (void)close;
 @end
