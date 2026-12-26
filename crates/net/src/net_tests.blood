@@ -1845,3 +1845,238 @@ test "a peer that reuses a closed peer's descriptor number gets a new watch id" 
         server.close()
     }
 }
+
+@derive(Copy)
+priv struct LinkBudget {
+    served_ns: u64
+    spare_bytes: u64
+}
+
+priv layer std.sys.Net.Metered(bytes_per_tick: u64): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    let budget: std.sync.Shared<std.sync.Mutex<LinkBudget>> = std.sync.Shared.new_mutex<LinkBudget>(LinkBudget { served_ns: 0u64, spare_bytes: 0u64 })
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, r#from: u64) -> u64 fails { std.sys.IoError } {
+        let now = std.sys.Clock.now()
+        let wanted = tx.len() - from
+        let granted = std.sync.Shared.with_mutex<LinkBudget, u64>(budget, |mut link: LinkBudget| -> u64 {
+            if link.served_ns != now {
+                link.served_ns = now
+                link.spare_bytes = bytes_per_tick
+            }
+            let take = std.num.min(link.spare_bytes, wanted)
+            link.spare_bytes -= take
+            take
+        })
+        if granted == 0u64 {
+            fail std.sys.io_of(std.os.EAGAIN, "")
+        }
+        std.sys.Net.send(fd, tx.view_range(from, from + granted))?
+        granted
+    }
+    ..
+}
+
+priv const TICK_NS: u64 = 16_000_000u64
+priv const KEYFRAME_TICKS: u64 = 125u64
+
+priv fn padded(move frame: std.bytes.Bytes, size: u64) -> std.bytes.Bytes {
+    while frame.len() < size {
+        frame.push_byte(0x5au8)
+    }
+    frame
+}
+
+priv struct Broadcast {
+    key: std.bytes.Bytes
+    delta: std.bytes.Bytes
+    frame: u64 = 0u64
+    peak_pending: u64 = 0u64
+}
+
+priv fn broadcast(key_bytes: u64, delta_bytes: u64) -> Broadcast {
+    Broadcast { key: padded(key_frame(), key_bytes), delta: padded(delta_frame(), delta_bytes) }
+}
+
+priv fn publish_tick(mut show: Broadcast, mut publisher: RtmpPublisher) needs { std.sys.Clock, std.test.Asserts } {
+    let stamp = (show.frame * TICK_NS).to_i64()
+    let data = if show.frame % KEYFRAME_TICKS == 0u64 { show.key.view_of() } else { show.delta.view_of() }
+    let shown: Option<bool> = try publisher.publish_video(data, stamp, stamp)
+    assert shown.is_some()
+    let voiced: Option<()> = try publisher.publish_audio(AAC_FRAME, stamp)
+    assert voiced.is_some()
+    show.frame += 1u64
+}
+
+priv fn play(mut show: Broadcast, mut publisher: RtmpPublisher, server: std.os.Fd, mut ingest: MockIngest, ticks: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } {
+    for _ in 0u64..ticks {
+        publish_tick(mut show, mut publisher)
+        let _ = publisher.poll_once()
+        show.peak_pending = std.num.max(show.peak_pending, publisher.stats().pending_bytes)
+        serve_ingest(server, mut ingest)
+        std.sys.Clock.Test.advance(std.time.millis(16i64))
+    }
+}
+
+priv fn deliver_backlog(mut publisher: RtmpPublisher, server: std.os.Fd, mut ingest: MockIngest, audio_frames: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.test.Asserts } {
+    let started = std.sys.Clock.now()
+    while audio_stamps(ingest).len() < audio_frames && still_waiting(started) {
+        let _ = publisher.poll_once()
+        serve_ingest(server, mut ingest)
+    }
+    assert publisher.stats().pending_bytes == 0u64
+}
+
+priv fn audio_stamps(ingest: MockIngest) -> Vec<u32> {
+    let stamps: Vec<u32> = []
+    for message in ingest.media {
+        if message.message_type == bobs.mux.RTMP_AUDIO && message.payload.byte(1u64) == 1u8 {
+            stamps.push(message.timestamp_ms)
+        }
+    }
+    stamps
+}
+
+priv fn assert_audio_is_continuous(ingest: MockIngest, frames: u64) needs { std.test.Asserts } {
+    let stamps = audio_stamps(ingest)
+    assert stamps.len() == frames
+    for index in 0u64..stamps.len() {
+        assert stamps[index].to_u64() == index * 16u64
+    }
+}
+
+@derive(Copy)
+priv struct VideoTally {
+    frames: u64 = 0u64
+    keys: u64 = 0u64
+    last_ms: u64 = 0u64
+}
+
+priv fn assert_video_is_decodable(ingest: MockIngest, show: Broadcast) -> VideoTally needs { std.test.Asserts } {
+    let tally = VideoTally {}
+    for message in ingest.media {
+        if message.message_type != bobs.mux.RTMP_VIDEO || message.payload.byte(1u64) != 1u8 {
+            continue
+        }
+        let stamp = message.timestamp_ms.to_u64()
+        let frame = stamp / 16u64
+        let is_key = message.payload.byte(0u64) == 0x17u8
+        assert is_key == (frame % KEYFRAME_TICKS == 0u64)
+        assert is_key || stamp == tally.last_ms + 16u64
+        assert message.payload.len() == (if is_key { show.key.len() - 2u64 * (SEQUENCE_UNIT.len() + 4u64) } else { show.delta.len() }) + 5u64
+        tally.frames += 1u64
+        tally.last_ms = stamp
+        if is_key {
+            tally.keys += 1u64
+        }
+    }
+    tally
+}
+
+priv fn discard_publisher(move publisher: RtmpPublisher) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let _ = publisher.close()
+}
+
+test "a stalled link queues at most 900 ms of video and resumes from the newest keyframe with unbroken audio" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let publisher = open_publisher("rtmp://127.0.0.1:$port/live", PublisherOptions {})?
+        defer discard_publisher(move publisher)
+        let server = accept_within(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let ingest = mock_ingest(false)
+        assert drive_publisher(mut publisher, server, mut ingest, .Publishing) == .Publishing
+        let show = broadcast(3_000u64, 1_000u64)
+        play(mut show, mut publisher, server, mut ingest, 10u64)
+        assert publisher.stats().shed_ms == 0u64 && publisher.stats().congestion < 0.1
+        provide { std.sys.Net.Metered(0u64) } {
+            play(mut show, mut publisher, server, mut ingest, 300u64)
+        }
+        assert show.peak_pending < 58u64 * (show.delta.len() + 20u64) + show.key.len() + 300u64 * 24u64
+        assert publisher.stats().pending_bytes < 2u64 * show.key.len() + 300u64 * 40u64
+        assert publisher.stats().shed_ms == 900u64 && publisher.stats().congestion == 1.0
+        let dropped = publisher.stats().dropped_frames
+        play(mut show, mut publisher, server, mut ingest, 200u64)
+        deliver_backlog(mut publisher, server, mut ingest, 510u64)
+        assert_audio_is_continuous(ingest, 510u64)
+        let tally = assert_video_is_decodable(ingest, show)
+        assert tally.keys == 4u64 && tally.last_ms == 509u64 * 16u64
+        assert tally.frames + publisher.stats().dropped_frames == 510u64
+        assert dropped > 200u64 && publisher.stats().dropped_frames < 380u64
+        assert publisher.stats().shed_ms == 0u64
+    }
+}
+
+test "a slow link never cuts a message on the wire and keyframes longer than the drop threshold still arrive" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let publisher = open_publisher("rtmp://127.0.0.1:$port/live", PublisherOptions {})?
+        defer discard_publisher(move publisher)
+        let server = accept_within(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let ingest = mock_ingest(false)
+        assert drive_publisher(mut publisher, server, mut ingest, .Publishing) == .Publishing
+        let show = broadcast(100_000u64, 1_000u64)
+        provide { std.sys.Net.Metered(701u64) } {
+            play(mut show, mut publisher, server, mut ingest, 1_500u64)
+        }
+        assert show.peak_pending < 2u64 * show.key.len() + 58u64 * show.delta.len() + 40_000u64
+        deliver_backlog(mut publisher, server, mut ingest, 1_500u64)
+        assert_audio_is_continuous(ingest, 1_500u64)
+        let tally = assert_video_is_decodable(ingest, show)
+        assert tally.keys >= 8u64
+        assert tally.frames + publisher.stats().dropped_frames == 1_500u64
+    }
+}
+
+test "a link that only drips bytes is reported as stalled after ten seconds" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let publisher = open_publisher("rtmp://127.0.0.1:$port/live", PublisherOptions {})?
+        defer discard_publisher(move publisher)
+        let server = accept_within(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let ingest = mock_ingest(false)
+        assert drive_publisher(mut publisher, server, mut ingest, .Publishing) == .Publishing
+        let show = broadcast(3_000u64, 1_000u64)
+        provide { std.sys.Net.Metered(4u64) } {
+            play(mut show, mut publisher, server, mut ingest, 624u64)
+            assert publisher.stats().phase == .Publishing
+            for _ in 0u64..4u64 {
+                std.sys.Clock.Test.advance(std.time.millis(16i64))
+                let _ = publisher.poll_once()
+            }
+        }
+        assert publisher.needs_reconnect() && (publisher.stats().failure ?? .NotReady) == .Stalled
+    }
+}
+
+test "a good link drops nothing, even when a late worker publishes five seconds of media at once" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let publisher = open_publisher("rtmp://127.0.0.1:$port/live", PublisherOptions {})?
+        defer discard_publisher(move publisher)
+        let server = accept_within(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let ingest = mock_ingest(false)
+        assert drive_publisher(mut publisher, server, mut ingest, .Publishing) == .Publishing
+        let show = broadcast(3_000u64, 1_000u64)
+        play(mut show, mut publisher, server, mut ingest, 200u64)
+        std.sys.Clock.Test.advance(std.time.millis(5_000i64))
+        for _ in 0u64..312u64 {
+            publish_tick(mut show, mut publisher)
+        }
+        deliver_backlog(mut publisher, server, mut ingest, 512u64)
+        assert_audio_is_continuous(ingest, 512u64)
+        assert assert_video_is_decodable(ingest, show).frames == 512u64
+        assert publisher.stats().dropped_frames == 0u64 && publisher.stats().shed_ms == 0u64
+    }
+}
