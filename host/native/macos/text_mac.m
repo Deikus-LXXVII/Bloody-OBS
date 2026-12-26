@@ -497,10 +497,14 @@ static uint64_t bh_mac_animation_frame_bytes(CGImageSourceRef file, NSUInteger w
     return MAX(canvasWidth, (uint64_t)width) * MAX(canvasHeight, (uint64_t)height) * 4u;
 }
 
-static bool bh_mac_animation_streams(NSString *path, uint64_t frames, uint64_t frameBytes) {
-    struct stat status;
-    return stat(path.fileSystemRepresentation, &status) == 0
-        && frames / 2u * frameBytes >= BH_MAC_ANIMATION_STREAMING_OVERHEAD_FRAMES * frameBytes + (uint64_t)status.st_size;
+static bool bh_mac_animation_streams(uint64_t frames, uint64_t frameBytes, uint64_t fileBytes) {
+    return frames / 2u * frameBytes >= BH_MAC_ANIMATION_STREAMING_OVERHEAD_FRAMES * frameBytes + fileBytes;
+}
+
+static bool bh_mac_same_file(const struct stat *first, const struct stat *second) {
+    return first->st_dev == second->st_dev && first->st_ino == second->st_ino && first->st_size == second->st_size
+        && memcmp(&first->st_mtimespec, &second->st_mtimespec, sizeof(first->st_mtimespec)) == 0
+        && memcmp(&first->st_ctimespec, &second->st_ctimespec, sizeof(first->st_ctimespec)) == 0;
 }
 
 static size_t bh_mac_animation_frames(CGImageSourceRef file, NSUInteger width, NSUInteger height) {
@@ -616,6 +620,8 @@ static CVPixelBufferRef bh_mac_new_unpacked_buffer(NSData *packed, CVPixelBuffer
     self = [super init];
     lock = OS_UNFAIR_LOCK_INIT;
     ready = [NSMutableArray array];
+    struct stat checked = {0};
+    BOOL statted = stat(path.fileSystemRepresentation, &checked) == 0;
     file = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
     if (file == NULL) {
         return nil;
@@ -630,12 +636,13 @@ static CVPixelBufferRef bh_mac_new_unpacked_buffer(NSData *packed, CVPixelBuffer
     }
     [self measureFrames:bh_mac_animation_frames(file, width, height)];
     cache = count > 1u ? [NSMutableArray arrayWithCapacity:count] : nil;
-    streaming = cache != nil && bh_mac_animation_streams(path, count, bh_mac_animation_frame_bytes(file, width, height));
+    streaming = cache != nil && statted
+        && bh_mac_animation_streams(count, bh_mac_animation_frame_bytes(file, width, height), (uint64_t)checked.st_size);
     if (count == 0u || ![self decodeNext]) {
         return nil;
     }
     if (count > 1u) {
-        if (![cache[0] isKindOfClass:[NSData class]] || ![self holdContentsOfFile:path]) {
+        if (![cache[0] isKindOfClass:[NSData class]] || ![self holdContentsOfFile:path matching:&checked]) {
             [self decodeRemainingFrames];
         }
         [self startRefill];
@@ -645,9 +652,13 @@ static CVPixelBufferRef bh_mac_new_unpacked_buffer(NSData *packed, CVPixelBuffer
     return self;
 }
 
-- (BOOL)holdContentsOfFile:(NSString *)path {
-    NSData *contents = [NSData dataWithContentsOfFile:path];
-    CGImageSourceRef held = contents != nil ? CGImageSourceCreateWithData((__bridge CFDataRef)contents, NULL) : NULL;
+- (BOOL)holdContentsOfFile:(NSString *)path matching:(const struct stat *)checked {
+    NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:path];
+    NSData *contents = [handle readDataUpToLength:(NSUInteger)checked->st_size error:NULL];
+    struct stat opened;
+    bool unchanged = contents.length == (NSUInteger)checked->st_size && fstat(handle.fileDescriptor, &opened) == 0
+        && bh_mac_same_file(checked, &opened);
+    CGImageSourceRef held = unchanged ? CGImageSourceCreateWithData((__bridge CFDataRef)contents, NULL) : NULL;
     if (held == NULL) {
         return NO;
     }
