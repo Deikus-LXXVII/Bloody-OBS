@@ -679,6 +679,7 @@ static BhMacTexture *bh_mac_straighten(BhMacFrameWork *work, BhMacTexture *sourc
 @public
     BhMacEffect *effect;
     BhMacTexture *source;
+    BhMacTexture *input;
     BhMacTexture *aux;
     const BhDrawItem *item;
 }
@@ -759,17 +760,17 @@ static bool bh_mac_covers_target(const BhDrawItem *item, BhMacTexture *texture, 
         && fabsf(item->xform[3] * (float)texture->height - (float)height) < 0.5f;
 }
 
-static BhMacEffectDraw *bh_mac_direct_effect(BhMacFrameWork *work, id<MTLTexture> target, const BhTargetPass *pass) {
-    if (pass->item_count != 1u) {
+static BhMacEffectDraw *bh_mac_direct_effect(BhMacFrameWork *work, id<MTLTexture> target, const BhDrawItem *item) {
+    BhMacEffectDraw *draw = bh_mac_resolve_effect(work, item);
+    if (draw == nil) {
         return nil;
     }
-    const BhDrawItem *item = &work->items[pass->first_item];
-    BhMacEffectDraw *draw = bh_mac_resolve_effect(work, item);
-    bool direct = draw != nil && draw->source->width == target.width && draw->source->height == target.height
+    bool direct = draw->source->width == target.width && draw->source->height == target.height
         && item->xform[0] == 1.0f && item->xform[3] == 1.0f
         && bh_mac_covers_target(item, draw->source, draw->source->width, draw->source->height)
         && draw->source->primary != target && (draw->aux == nil || draw->aux->primary != target);
-    return direct ? draw : nil;
+    draw->input = direct ? bh_mac_straight_input(work, draw->source) : nil;
+    return draw->input != nil ? draw : nil;
 }
 
 static void bh_mac_draw_item(
@@ -820,11 +821,10 @@ static void bh_mac_draw_item(
 
 static void bh_mac_render_pass(BhMacFrameWork *work, id<MTLTexture> target, const BhTargetPass *pass, bool keeps_straight) {
     [work->scratch recycleAll];
-    BhMacEffectDraw *direct = bh_mac_direct_effect(work, target, pass);
-    BhMacTexture *directInput = direct != nil ? bh_mac_straight_input(work, direct->source) : nil;
     NSMutableDictionary<NSNumber *, id> *filtered = nil;
-    for (uint32_t offset = 0; directInput == nil && offset < pass->item_count; ++offset) {
-        id result = bh_mac_run_effect(work, &work->items[pass->first_item + offset]);
+    for (uint32_t offset = 0; offset < pass->item_count; ++offset) {
+        const BhDrawItem *item = &work->items[pass->first_item + offset];
+        id result = bh_mac_direct_effect(work, target, item) ?: bh_mac_run_effect(work, item);
         if (result != nil) {
             filtered = filtered ?: [NSMutableDictionary dictionary];
             filtered[@(offset)] = result;
@@ -837,15 +837,16 @@ static void bh_mac_render_pass(BhMacFrameWork *work, id<MTLTexture> target, cons
     descriptor.colorAttachments[0].clearColor =
         MTLClearColorMake(pass->clear[0], pass->clear[1], pass->clear[2], pass->clear[3]);
     id<MTLRenderCommandEncoder> render = [work->commands renderCommandEncoderWithDescriptor:descriptor];
-    if (directInput != nil) {
-        bh_mac_encode_effect(work, render, keeps_straight ? direct->effect->pipeline : direct->effect->compositePipeline, direct, directInput);
-        [render endEncoding];
-        return;
-    }
     for (uint32_t offset = 0; offset < pass->item_count; ++offset) {
+        const BhDrawItem *item = &work->items[pass->first_item + offset];
         id result = filtered[@(offset)];
-        if (result != NSNull.null) {
-            bh_mac_draw_item(work, render, target, &work->items[pass->first_item + offset], result, keeps_straight);
+        if ([result isKindOfClass:BhMacEffectDraw.class]) {
+            BhMacEffectDraw *direct = result;
+            if (bh_mac_apply_scissor(render, item->scissor, target.width, target.height)) {
+                bh_mac_encode_effect(work, render, keeps_straight ? direct->effect->pipeline : direct->effect->compositePipeline, direct, direct->input);
+            }
+        } else if (result != NSNull.null) {
+            bh_mac_draw_item(work, render, target, item, result, keeps_straight);
         }
     }
     [render endEncoding];

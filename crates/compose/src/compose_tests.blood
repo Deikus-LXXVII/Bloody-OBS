@@ -305,8 +305,11 @@ priv fn plan_filtered(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame],
     let outcome = plan_frame(snap, frames, tick, mut state, mut plan)
     while state.filters.missing().is_some() {
         let newest = FIRST_FILTER_TEXTURE - 1u64
-        for texture in state.filters.textures {
-            newest = std.num.max(newest, texture.handle)
+        for scratch in state.filters.scratches {
+            newest = std.num.max(newest, scratch.handle)
+        }
+        for result in state.filters.results {
+            newest = std.num.max(newest, result.handle)
         }
         state.filters.supply(newest + 1u64, mut plan)
     }
@@ -314,9 +317,14 @@ priv fn plan_filtered(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame],
 }
 
 priv fn filter_texture_size(state: PlannerState, handle: u64) -> (u32, u32) {
-    for texture in state.filters.textures {
-        if texture.handle == handle {
-            return (texture.size.w, texture.size.h)
+    for scratch in state.filters.scratches {
+        if scratch.handle == handle {
+            return (scratch.size.w, scratch.size.h)
+        }
+    }
+    for result in state.filters.results {
+        if result.handle == handle {
+            return (result.size.w, result.size.h)
         }
     }
     (0u32, 0u32)
@@ -811,24 +819,27 @@ priv fn reads_untouched_uniforms(snap: SceneSnapshot, draw: bobs.hostabi.BhDrawI
     draw.uniform_off == source.uniform_off && draw.uniform_len == source.uniform_len
 }
 
-test "a small source is filtered in scratch textures of its own size that every stage fills" {
+test "a small source is filtered in textures of its own size that every stage fills" {
     let stage = stage()?
     let snap = bleed_snapshot(mut stage)?
     let frames = camera_frames(640u32, 480u32)
     let state = planner()
     let plan = empty_plan()
     let _ = plan_filtered(snap, frames, tick_at(0u64, 0u64), mut state, mut plan)
-    assert plan.passes.len() == 4u64
+    assert plan.passes.len() == 5u64
+    let result = plan.passes[3u64].target
     assert filter_texture_size(state, 7u64) == (640u32, 480u32) && filter_texture_size(state, 8u64) == (640u32, 480u32)
-    for index in 0u64..3u64 {
+    for index in 0u64..4u64 {
         let drawn = item_in_pass(plan, index, 0u64)
-        assert plan.passes[index].target == 7u64 + index % 2u64
+        assert (plan.passes[index].target == result) == (index % 2u64 == 1u64)
+        assert index == 0u64 || drawn.texture == plan.passes[index - 1u64].target
         assert drawn.xform[0] == 1.0f32 && drawn.xform[3] == 1.0f32
         assert near_uv(drawn.uv, 0.0f32, 0.0f32, 1.0f32, 1.0f32)
         assert drawn.scissor[2] == 640u32 && drawn.scissor[3] == 480u32
     }
-    let composite = item_in_pass(plan, 3u64, 0u64)
-    assert composite.effect == effect_code("scaling_aspect")
+    assert item_in_pass(plan, 3u64, 0u64).effect == effect_code("scaling_aspect")
+    let composite = item_in_pass(plan, 4u64, 0u64)
+    assert composite.effect == bobs.hostabi.EFFECT_TEXTURE && composite.texture == result
     assert near_uv(composite.uv, 0.0f32, 0.0f32, 1.0f32, 1.0f32)
     assert plan.head.uniform_bytes == plan.uniforms.len().to_u32()
 }
@@ -884,31 +895,250 @@ priv fn planned_filter_texels(state: PlannerState, plan: FramePlan) -> u64 {
     texels
 }
 
-test "sixteen small filtered sources write their own texels and share two textures" {
+priv struct CameraWall {
+    stage: Stage
+    snap: SceneSnapshot
+    frames: Vec<bobs.hostabi.BhSourceFrame>
+    state: PlannerState
+    plan: FramePlan
+}
+
+priv fn camera_wall(cameras: u64, width: u32, height: u32, effects: [str]) -> CameraWall fails { bobs.doc.Rejected } {
     let stage = stage()?
+    let _ = apply(mut stage.doc, bobs.doc.Cmd.RemoveItem { item: stage.screen_item })?
     let frames: Vec<bobs.hostabi.BhSourceFrame> = []
     let bindings: Vec<SourceBinding> = []
-    for index in 0u64..16u64 {
+    for index in 0u64..cameras {
         let source = add_source(mut stage.doc, "Camera $index", bobs.doc.SourceKind.Display { display: "camera:$index", cursor: false })?
-        for effect in ["chroma_key", "color_correction", "sharpen", "scaling_aspect"] {
+        for effect in effects {
             let _ = apply(mut stage.doc, bobs.doc.Cmd.AddFilter { source, effect: effect.clone() })?
         }
         let _ = add_item(mut stage.doc, stage.main, source)?
         bindings.push(SourceBinding { source, handle: 300u64 + index, animated: false })
         let camera = frame(300u64 + index, 1u64)
-        camera.width = 320u32
-        camera.height = 180u32
+        camera.width = width
+        camera.height = height
         frames.push(camera)
     }
     let snap = snapshot_of(stage)
     for binding in bindings {
         snap.bindings.push(binding)
     }
-    let state = planner()
-    let plan = empty_plan()
-    let _ = plan_filtered(snap, frames, tick_at(0u64, 0u64), mut state, mut plan)
-    assert planned_filter_texels(state, plan) == 16u64 * 3u64 * 320u64 * 180u64
-    assert state.filters.textures.len() == 2u64
+    CameraWall { stage, snap, frames, state: planner(), plan: empty_plan() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn CameraWall.painted_texels(mut wall: CameraWall, tick: u64) -> u64 {
+    wall.state.damage.invalidate()
+    let _ = plan_filtered(wall.snap, wall.frames, tick_at(tick, tick * 16u64), mut wall.state, mut wall.plan)
+    let texels: u64 = 0u64
+    for pass in wall.plan.passes {
+        let size = filter_texture_size(wall.state, pass.target)
+        texels += size.0.to_u64() * size.1.to_u64()
+    }
+    wall.state.filters.age()
+    texels
+}
+
+priv fn CameraWall.rebuild(mut wall: CameraWall) {
+    build_snapshot(wall.stage.doc, mut wall.snap)
+}
+
+priv fn CameraWall.held_textures(wall: CameraWall) -> u64 {
+    let held: u64 = 0u64
+    for scratch in wall.state.filters.scratches {
+        held += if scratch.handle != 0u64 { 1u64 } else { 0u64 }
+    }
+    for result in wall.state.filters.results {
+        held += if result.handle != 0u64 { 1u64 } else { 0u64 }
+    }
+    held
+}
+
+priv const SMALL_STAGE: u64 = 57_600u64
+
+test "small filtered sources are painted at their own size, once, and again only when they change" {
+    let wall = camera_wall(16u64, 320u32, 180u32, ["chroma_key", "color_correction", "sharpen", "scaling_aspect"])?
+    assert wall.painted_texels(0u64) == 16u64 * 4u64 * SMALL_STAGE
+    assert wall.plan.passes[64u64].target == 1u64 && wall.plan.passes[64u64].item_count == 16u32
+    assert wall.painted_texels(1u64) == 0u64
+    wall.frames[5u64].seq = 2u64
+    assert wall.painted_texels(2u64) == 4u64 * SMALL_STAGE
+    assert wall.painted_texels(3u64) == 0u64
+    assert wall.held_textures() == 17u64
+}
+
+test "every input of a filter chain repaints it exactly once" {
+    let wall = camera_wall(1u64, 320u32, 180u32, ["chroma_key", "color_correction"])?
+    let whole = 2u64 * SMALL_STAGE
+    assert wall.painted_texels(0u64) == whole && wall.painted_texels(1u64) == 0u64
+    let tick: u64 = 2u64
+    for change in 0u64..11u64 {
+        let filter = wall.snap.items[0u64].filter_first.to_u64()
+        match change {
+            0u64 => wall.frames[0u64].seq += 1u64
+            1u64 => wall.frames[0u64].texture += 1u64
+            2u64 => wall.frames[0u64].flags ^= bobs.hostabi.FRAME_PREMULTIPLIED
+            3u64 => wall.snap.uniforms[wall.snap.filters[filter + 1u64].uniform_off.to_u64() + 3u64] ^= 0x80u8
+            4u64 => wall.snap.filters[filter].aux_texture = 77u64
+            5u64 => wall.snap.targets.effect_handles.push(EffectBinding { code: effect_code("chroma_key"), handle: 41u32 })
+            6u64 => wall.snap.items[0u64].scale = bobs.base.ScaleFilter.Point
+            7u64 => {
+                let first = wall.snap.filters[filter]
+                wall.snap.filters[filter] = wall.snap.filters[filter + 1u64]
+                wall.snap.filters[filter + 1u64] = first
+            }
+            8u64 => wall.snap.filters[filter].effect = effect_code("luma_key")
+            9u64 => wall.snap.bindings[wall.snap.bindings.len() - 1u64].handle = 100u64
+            _ => wall.state.invalidate()
+        }
+        if change == 9u64 {
+            wall.frames[0u64].source = 100u64
+        }
+        assert wall.painted_texels(tick) == whole
+        assert wall.painted_texels(tick + 1u64) == 0u64
+        tick += 2u64
+    }
+    assert wall.held_textures() == 2u64
+}
+
+test "sign flips in two uniforms of a chain never look like the same chain" {
+    let bytes: Vec<u8> = std.Vec.zeroed_u8(48u64)
+    let plain = mix_key_bytes(9u64, bytes)
+    for first in 0u64..12u64 {
+        for second in first + 1u64..12u64 {
+            bytes[first * 4u64 + 3u64] = 0x80u8
+            bytes[second * 4u64 + 3u64] = 0x80u8
+            assert mix_key_bytes(9u64, bytes) != plain
+            bytes[first * 4u64 + 3u64] = 0u8
+            bytes[second * 4u64 + 3u64] = 0u8
+        }
+    }
+    assert mix_key_bytes(9u64, bytes[0u64..40u64]) != plain
+}
+
+test "a filter that is toggled, dragged, added or removed is painted on the next plan" {
+    let wall = camera_wall(1u64, 320u32, 180u32, ["chroma_key", "color_correction", "sharpen"])?
+    assert wall.painted_texels(0u64) == 3u64 * SMALL_STAGE
+    let filter = wall.stage.doc.filters[1u64].id
+    let camera = wall.stage.doc.filters[1u64].source
+    for step in 1u64..40u64 {
+        let enabled = step % 2u64 == 0u64
+        let _ = apply(mut wall.stage.doc, bobs.doc.Cmd.SetFilterEnabled { filter, enabled })?
+        wall.rebuild()
+        assert wall.painted_texels(step) == if enabled { 3u64 * SMALL_STAGE } else { 2u64 * SMALL_STAGE }
+    }
+    let _ = apply(mut wall.stage.doc, bobs.doc.Cmd.SetFilterEnabled { filter, enabled: true })?
+    for step in 40u64..80u64 {
+        let value = step.to_f32() / 100.0f32
+        let _ = apply(mut wall.stage.doc, bobs.doc.Cmd.SetFilterParam { filter, name: "brightness", value: "$value" })?
+        wall.rebuild()
+        assert wall.painted_texels(step) == 3u64 * SMALL_STAGE
+        assert uniform_lane(wall.plan, item_in_pass(wall.plan, 1u64, 0u64), 0u64) == value
+    }
+    let _ = apply(mut wall.stage.doc, bobs.doc.Cmd.AddFilter { source: camera, effect: "luma_key" })?
+    wall.rebuild()
+    assert wall.painted_texels(80u64) == 4u64 * SMALL_STAGE && wall.painted_texels(81u64) == 0u64
+    assert wall.held_textures() == 2u64
+}
+
+test "a chain that reads time or an animated source is painted on every plan" {
+    let scrolling = camera_wall(1u64, 320u32, 180u32, ["chroma_key", "scroll"])?
+    let animated = camera_wall(1u64, 320u32, 180u32, ["chroma_key", "sharpen"])?
+    animated.snap.bindings[animated.snap.bindings.len() - 1u64].animated = true
+    for tick in 0u64..5u64 {
+        assert scrolling.painted_texels(tick) == 2u64 * SMALL_STAGE
+        assert animated.painted_texels(tick) == 2u64 * SMALL_STAGE
+    }
+}
+
+test "copies of a source in one scene, a nested view and the studio preview share one painted result" {
+    let wall = camera_wall(1u64, 320u32, 180u32, ["chroma_key", "color_correction"])?
+    let camera = wall.stage.doc.filters[0u64].source
+    let copy = add_item(mut wall.stage.doc, wall.stage.main, camera)?
+    let _ = apply(mut wall.stage.doc, bobs.doc.Cmd.SetItemCrop { item: copy, crop: bobs.doc.Crop { left: 0.5f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 } })?
+    let _ = add_item(mut wall.stage.doc, wall.stage.other, camera)?
+    let _ = apply(mut wall.stage.doc, bobs.doc.Cmd.SetPreview { scene: .Some(wall.stage.other) })?
+    wall.rebuild()
+    wall.snap.targets.projectors.push(EncodeTarget { target: 32u64, w: 960u32, h: 540u32, view: ProjectorView.Source { source: camera } })
+    for tick in 0u64..4u64 {
+        wall.frames[0u64].seq = tick + 1u64
+        assert wall.painted_texels(tick) == 2u64 * SMALL_STAGE
+    }
+    let result = wall.plan.passes[1u64].target
+    let shown: u64 = 0u64
+    for item in wall.plan.items {
+        shown += if item.texture == result { 1u64 } else { 0u64 }
+    }
+    assert shown == 4u64
+}
+
+test "a full canvas source that changes on each plan is never held and one that rests is" {
+    let wall = camera_wall(1u64, 1920u32, 1080u32, ["chroma_key", "color_correction", "sharpen", "scaling_aspect"])?
+    let stage_texels: u64 = 1920u64 * 1080u64
+    for tick in 0u64..40u64 {
+        wall.frames[0u64].seq = tick + 1u64
+        assert wall.painted_texels(tick) == 3u64 * stage_texels
+        assert item_in_pass(wall.plan, 3u64, 0u64).effect == effect_code("scaling_aspect")
+        assert wall.held_textures() == 2u64
+    }
+    assert wall.painted_texels(40u64) == 3u64 * stage_texels
+    assert wall.painted_texels(41u64) == 0u64
+    assert item_in_pass(wall.plan, 0u64, 0u64).effect == effect_code("scaling_aspect")
+    for tick in 42u64..82u64 {
+        wall.frames[0u64].seq = tick
+        let _ = wall.painted_texels(tick)
+    }
+    assert wall.painted_texels(82u64) == 3u64 * stage_texels
+    for tick in 83u64..123u64 {
+        assert wall.painted_texels(tick) == 0u64
+    }
+    assert wall.held_textures() == 1u64
+}
+
+test "a full canvas source at half the canvas rate is painted once for each of its frames" {
+    let wall = camera_wall(1u64, 1920u32, 1080u32, ["chroma_key", "color_correction"])?
+    let painted: u64 = 0u64
+    for tick in 0u64..60u64 {
+        wall.frames[0u64].seq = tick / 2u64 + 1u64
+        painted += wall.painted_texels(tick)
+    }
+    assert painted == 31u64 * 1920u64 * 1080u64
+}
+
+test "a source that is resized on each plan keeps a bounded number of textures" {
+    let wall = camera_wall(2u64, 640u32, 360u32, ["chroma_key", "color_correction", "sharpen"])?
+    let most: u64 = 0u64
+    for tick in 0u64..90u64 {
+        wall.frames[0u64].width = 640u32 - tick.to_u32()
+        assert wall.painted_texels(tick) > 0u64
+        assert item_in_pass(wall.plan, 0u64, 0u64).scissor[2] == 640u32 - tick.to_u32()
+        most = std.num.max(most, wall.held_textures())
+        while wall.state.filters.take_retired().is_some() {}
+    }
+    assert most <= 5u64
+}
+
+test "results leave with their scene and with their filters" {
+    let wall = camera_wall(3u64, 320u32, 180u32, ["chroma_key", "color_correction"])?
+    let _ = wall.painted_texels(0u64)
+    assert wall.held_textures() == 4u64
+    let camera = wall.stage.doc.filters[0u64].source
+    for index in 0u64..2u64 {
+        let _ = apply(mut wall.stage.doc, bobs.doc.Cmd.RemoveFilter { filter: wall.stage.doc.filters[0u64].id })?
+    }
+    assert wall.stage.doc.filters[0u64].source != camera
+    wall.rebuild()
+    for tick in 1u64..=1u64 + FILTER_TEXTURE_GRACE_TICKS.to_u64() {
+        assert wall.painted_texels(tick) == 0u64
+    }
+    assert wall.held_textures() == 2u64
+    let _ = apply(mut wall.stage.doc, bobs.doc.Cmd.SetProgram { scene: wall.stage.other, kind: bobs.doc.TransitionKind.Cut, dur_ns: 0u64 })?
+    wall.rebuild()
+    for tick in 40u64..=40u64 + FILTER_TEXTURE_GRACE_TICKS.to_u64() {
+        assert wall.painted_texels(tick) == 0u64
+    }
+    assert wall.held_textures() == 0u64
 }
 
 test "a source that fills the canvas keeps its filter uniforms untouched" {

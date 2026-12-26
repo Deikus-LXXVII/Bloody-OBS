@@ -1,12 +1,14 @@
 namespace bobs.compose;
 
 pub const PENDING_TEXTURE: u64 = 0x8000_0000_0000_0000u64
+priv const PENDING_RESULT: u64 = 0xc000_0000_0000_0000u64
 pub const FILTER_TEXTURE_GRACE_TICKS: u32 = 24u32
 priv const FILTER_TEXTURE_CAPACITY: u64 = 256u64
 priv const PLANS_BEFORE_TAKEOVER: u64 = 2u64
+priv const KEY_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15u64
 
 @derive(Copy)
-priv struct FilterTexture {
+priv struct ScratchTexture {
     handle: u64
     size: SourceSize
     lane: u32
@@ -14,15 +16,63 @@ priv struct FilterTexture {
     idle_ticks: u32
 }
 
+@derive(Copy)
+struct FilterChainInputs {
+    source: bobs.base.SourceId
+    size: SourceSize
+    key: u64
+    is_large: bool
+}
+
+@derive(Copy)
+priv struct FilterResult {
+    handle: u64
+    source: bobs.base.SourceId
+    size: SourceSize
+    key: u64
+    kept: bool
+    painted: bool
+    settled: bool
+    uses: u32
+    seen_plan: u64
+    idle_ticks: u32
+}
+
+@derive(Copy)
+priv struct PendingTexture {
+    id: u64
+    size: SourceSize
+}
+
 pub struct FilterTextures {
-    textures: Vec<FilterTexture>
+    scratches: Vec<ScratchTexture>
+    results: Vec<FilterResult>
     retired: Vec<u64>
     plan: u64
     refused: bool
 }
 
 fn FilterTextures.empty() -> FilterTextures {
-    FilterTextures { textures: Vec.with_capacity<FilterTexture>(FILTER_TEXTURE_CAPACITY), retired: Vec.with_capacity<u64>(FILTER_TEXTURE_CAPACITY), plan: 0u64, refused: false }
+    FilterTextures { scratches: Vec.with_capacity<ScratchTexture>(FILTER_TEXTURE_CAPACITY), results: Vec.with_capacity<FilterResult>(FILTER_TEXTURE_CAPACITY), retired: Vec.with_capacity<u64>(FILTER_TEXTURE_CAPACITY), plan: 0u64, refused: false }
+}
+
+@overflow(wrap)
+fn mix_key(key: u64, value: u64) -> u64 {
+    let mixed = (key ^ value) * KEY_MULTIPLIER
+    mixed ^ (mixed >> 32u32)
+}
+
+fn mix_key_bytes(key: u64, bytes: [u8]) -> u64 {
+    let mixed = mix_key(key, bytes.len())
+    let word: u64 = 0u64
+    for at in 0u64..bytes.len() {
+        word |= bytes[at].to_u64() << ((at % 8u64) * 8u64).to_u32()
+        if at % 8u64 == 7u64 || at + 1u64 == bytes.len() {
+            mixed = mix_key(mixed, word)
+            word = 0u64
+        }
+    }
+    mixed
 }
 
 priv fn FilterTextures.retire(mut filters: FilterTextures, handle: u64) {
@@ -32,68 +82,142 @@ priv fn FilterTextures.retire(mut filters: FilterTextures, handle: u64) {
 }
 
 priv fn FilterTextures.lent(mut filters: FilterTextures, at: u64) -> u64 {
-    filters.textures[at].used_plan = filters.plan
-    filters.textures[at].idle_ticks = 0u32
-    let handle = filters.textures[at].handle
+    filters.scratches[at].used_plan = filters.plan
+    filters.scratches[at].idle_ticks = 0u32
+    let handle = filters.scratches[at].handle
     if handle != 0u64 { handle } else { PENDING_TEXTURE | at }
 }
 
 fn FilterTextures.lend_scratch(mut filters: FilterTextures, size: SourceSize, lane: u32) -> u64 {
     let oldest: Option<u64> = .None
-    for at in 0u64..filters.textures.len() {
-        let texture = filters.textures[at]
+    for at in 0u64..filters.scratches.len() {
+        let texture = filters.scratches[at]
         if texture.lane == lane && texture.size == size {
             return filters.lent(at)
         }
         if texture.used_plan + PLANS_BEFORE_TAKEOVER > filters.plan {
             continue
         }
-        if oldest is .Some(known) && filters.textures[known].used_plan <= texture.used_plan {
+        if oldest is .Some(known) && filters.scratches[known].used_plan <= texture.used_plan {
             continue
         }
         oldest = .Some(at)
     }
-    let fresh = FilterTexture { handle: 0u64, size, lane, used_plan: filters.plan, idle_ticks: 0u32 }
+    let fresh = ScratchTexture { handle: 0u64, size, lane, used_plan: filters.plan, idle_ticks: 0u32 }
     if oldest is .Some(at) {
-        filters.retire(filters.textures[at].handle)
-        filters.textures[at] = fresh
+        filters.retire(filters.scratches[at].handle)
+        filters.scratches[at] = fresh
         return filters.lent(at)
     }
-    filters.textures.push(fresh)
-    filters.lent(filters.textures.len() - 1u64)
+    filters.scratches.push(fresh)
+    filters.lent(filters.scratches.len() - 1u64)
 }
 
-pub fn FilterTextures.missing(filters: FilterTextures) -> Option<bobs.hostabi.BhTargetDesc> {
-    for texture in filters.textures {
-        if texture.handle == 0u64 {
-            return .Some(bobs.hostabi.BhTargetDesc { kind: bobs.hostabi.TARGET_SCRATCH, format: 0u32, w: texture.size.w, h: texture.size.h, color: 0u32, flags: 0u32, owner: 0u64 })
+fn FilterTextures.result_of(mut filters: FilterTextures, chain: FilterChainInputs) -> u64 {
+    let outdated: Option<u64> = .None
+    for at in 0u64..filters.results.len() {
+        let result = filters.results[at]
+        if result.source != chain.source {
+            continue
+        }
+        let is_current = result.seen_plan == filters.plan
+        if result.key == chain.key && result.size == chain.size {
+            if !is_current {
+                filters.results[at].seen_plan = filters.plan
+                filters.results[at].uses = 0u32
+                filters.results[at].settled = true
+                filters.results[at].kept = true
+            }
+            return at
+        }
+        if !is_current {
+            outdated = .Some(at)
+        }
+    }
+    let fresh = FilterResult { handle: 0u64, source: chain.source, size: chain.size, key: chain.key, kept: !chain.is_large, painted: false, settled: false, uses: 0u32, seen_plan: filters.plan, idle_ticks: 0u32 }
+    let .Some(at) = outdated else {
+        filters.results.push(fresh)
+        return filters.results.len() - 1u64
+    }
+    let previous = filters.results[at]
+    fresh.kept = !chain.is_large || previous.settled || previous.uses > 1u32
+    fresh.idle_ticks = previous.idle_ticks
+    if previous.size == chain.size {
+        fresh.handle = previous.handle
+    } else {
+        filters.retire(previous.handle)
+    }
+    filters.results[at] = fresh
+    at
+}
+
+fn FilterTextures.is_kept(filters: FilterTextures, at: u64) -> bool {
+    filters.results[at].kept
+}
+
+fn FilterTextures.needs_paint(filters: FilterTextures, at: u64) -> bool {
+    filters.results[at].kept && !filters.results[at].painted
+}
+
+fn FilterTextures.mark_painted(mut filters: FilterTextures, at: u64) {
+    filters.results[at].painted = true
+}
+
+fn FilterTextures.count_use(mut filters: FilterTextures, at: u64) {
+    filters.results[at].uses += 1u32
+}
+
+fn FilterTextures.result_texture(filters: FilterTextures, at: u64) -> u64 {
+    let handle = filters.results[at].handle
+    if handle != 0u64 { handle } else { PENDING_RESULT | at }
+}
+
+priv fn FilterTextures.first_missing(filters: FilterTextures) -> Option<PendingTexture> {
+    for at in 0u64..filters.scratches.len() {
+        if filters.scratches[at].handle == 0u64 {
+            return .Some(PendingTexture { id: PENDING_TEXTURE | at, size: filters.scratches[at].size })
+        }
+    }
+    for at in 0u64..filters.results.len() {
+        if filters.results[at].kept && filters.results[at].handle == 0u64 {
+            return .Some(PendingTexture { id: PENDING_RESULT | at, size: filters.results[at].size })
         }
     }
     .None
 }
 
+pub fn FilterTextures.missing(filters: FilterTextures) -> Option<bobs.hostabi.BhTargetDesc> {
+    let .Some(pending) = filters.first_missing() else {
+        return .None
+    }
+    .Some(bobs.hostabi.BhTargetDesc { kind: bobs.hostabi.TARGET_SCRATCH, format: 0u32, w: pending.size.w, h: pending.size.h, color: 0u32, flags: 0u32, owner: 0u64 })
+}
+
 pub fn FilterTextures.supply(mut filters: FilterTextures, handle: u64, mut plan: FramePlan) {
-    for at in 0u64..filters.textures.len() {
-        if filters.textures[at].handle != 0u64 {
-            continue
-        }
-        filters.textures[at].handle = handle
-        for pass in mut plan.passes {
-            if pass.target == PENDING_TEXTURE | at {
-                pass.target = handle
-            }
-        }
-        for item in mut plan.items {
-            if item.texture == PENDING_TEXTURE | at {
-                item.texture = handle
-            }
-        }
+    let .Some(pending) = filters.first_missing() else {
+        filters.retire(handle)
         return
+    }
+    if pending.id >= PENDING_RESULT {
+        filters.results[pending.id ^ PENDING_RESULT].handle = handle
+    } else {
+        filters.scratches[pending.id ^ PENDING_TEXTURE].handle = handle
+    }
+    for pass in mut plan.passes {
+        if pass.target == pending.id {
+            pass.target = handle
+        }
+    }
+    for item in mut plan.items {
+        if item.texture == pending.id {
+            item.texture = handle
+        }
     }
 }
 
 pub fn FilterTextures.refuse(mut filters: FilterTextures) {
-    filters.textures.retain { texture => texture.handle != 0u64 }
+    filters.scratches.retain { texture => texture.handle != 0u64 }
+    filters.results.retain { result => result.handle != 0u64 }
     filters.refused = true
 }
 
@@ -101,18 +225,45 @@ pub fn FilterTextures.accept(mut filters: FilterTextures) {
     filters.refused = false
 }
 
+fn FilterTextures.forget_pixels(mut filters: FilterTextures) {
+    for result in mut filters.results {
+        result.painted = false
+    }
+}
+
 pub fn FilterTextures.age(mut filters: FilterTextures) {
     let at: u64 = 0u64
-    while at < filters.textures.len() {
-        filters.textures[at].idle_ticks += 1u32
-        if filters.textures[at].idle_ticks <= FILTER_TEXTURE_GRACE_TICKS {
+    while at < filters.scratches.len() {
+        filters.scratches[at].idle_ticks += 1u32
+        if filters.scratches[at].idle_ticks <= FILTER_TEXTURE_GRACE_TICKS {
             at += 1u64
             continue
         }
-        filters.retire(filters.textures[at].handle)
-        let last = filters.textures.len() - 1u64
-        filters.textures[at] = filters.textures[last]
-        filters.textures.truncate(last)
+        filters.retire(filters.scratches[at].handle)
+        filters.scratches[at] = filters.scratches[filters.scratches.len() - 1u64]
+        filters.scratches.truncate(filters.scratches.len() - 1u64)
+    }
+    filters.age_results()
+}
+
+priv fn FilterTextures.age_results(mut filters: FilterTextures) {
+    let at: u64 = 0u64
+    while at < filters.results.len() {
+        let result = filters.results[at]
+        let is_current = result.seen_plan == filters.plan
+        filters.results[at].idle_ticks = if is_current && result.kept { 0u32 } else { std.num.min(result.idle_ticks, FILTER_TEXTURE_GRACE_TICKS) + 1u32 }
+        if filters.results[at].idle_ticks <= FILTER_TEXTURE_GRACE_TICKS {
+            at += 1u64
+            continue
+        }
+        filters.retire(result.handle)
+        filters.results[at].handle = 0u64
+        if is_current {
+            at += 1u64
+            continue
+        }
+        filters.results[at] = filters.results[filters.results.len() - 1u64]
+        filters.results.truncate(filters.results.len() - 1u64)
     }
 }
 
@@ -121,8 +272,12 @@ pub fn FilterTextures.take_retired(mut filters: FilterTextures) -> Option<u64> {
 }
 
 pub fn FilterTextures.retire_all(mut filters: FilterTextures) {
-    for at in 0u64..filters.textures.len() {
-        filters.retire(filters.textures[at].handle)
+    for at in 0u64..filters.scratches.len() {
+        filters.retire(filters.scratches[at].handle)
     }
-    filters.textures.clear()
+    for at in 0u64..filters.results.len() {
+        filters.retire(filters.results[at].handle)
+    }
+    filters.scratches.clear()
+    filters.results.clear()
 }

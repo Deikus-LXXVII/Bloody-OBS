@@ -604,6 +604,7 @@ pub fn PlannerState.with_capacity(capacity: PlanCapacity) -> PlannerState {
 
 pub fn PlannerState.invalidate(mut state: PlannerState) {
     state.damage.invalidate()
+    state.filters.forget_pixels()
 }
 
 @derive(Copy)
@@ -657,6 +658,25 @@ priv struct SourceSize {
     w: u32
     h: u32
 }
+
+@derive(Copy)
+priv struct ItemInput {
+    texture: u64
+    flags: u32
+    live: Option<SourceSize>
+    size: SourceSize
+    version: u64
+    animated: bool
+}
+
+@derive(Copy)
+priv struct ScratchFit {
+    scale: f32
+    texels: SourceSize
+    is_canvas_sized: bool
+}
+
+priv const LARGE_CHAIN_CANVAS_SHARE: u64 = 4u64
 
 priv fn program_shot(snap: SceneSnapshot, transition: Transition, now_ns: u64) -> Shot {
     if snap.tbar_progress is .Some(position) && snap.preview_scene is .Some(preview) && preview != snap.program_scene {
@@ -862,6 +882,7 @@ priv fn canvas_viewport(snap: SceneSnapshot) -> Viewport {
 }
 
 priv fn plan_scene_pass(snap: SceneSnapshot, motions: ItemTransitions, frames: [bobs.hostabi.BhSourceFrame], scene: bobs.base.SceneId, target: u64, pts_ns: u64, mut filters: FilterTextures, mut plan: FramePlan) {
+    paint_scene_chains(snap, motions, frames, scene, pts_ns, mut filters, mut plan)
     let pass = open_pass(plan, target, pts_ns, bobs.hostabi.CONVERT_NONE, 0u32, CANVAS_CLEAR)
     append_scene_draws(snap, motions, frames, scene, canvas_viewport(snap), mut pass, mut filters, mut plan)
     finish_pass(mut plan, pass)
@@ -924,38 +945,164 @@ priv fn apply_filter(targets: RenderTargets, mut draw: bobs.hostabi.BhDrawItem, 
     draw.aux_texture = filter.aux_texture
 }
 
+priv fn item_input(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], item: SnapItem) -> Option<ItemInput> {
+    let canvas = SourceSize { w: snap.canvas_w, h: snap.canvas_h }
+    if item.solid {
+        return .Some(ItemInput { texture: 0u64, flags: 0u32, live: .None, size: canvas, version: mix_key_bytes(0u64, snap.uniforms[item.uniform_off.to_u64()..(item.uniform_off + item.uniform_len).to_u64()]), animated: false })
+    }
+    let .Some(binding) = snap.binding(item.source) else {
+        return .None
+    }
+    let .Some(frame) = latched_frame(frames, binding.handle) else {
+        return .None
+    }
+    let live: Option<SourceSize> = if frame.width > 0u32 && frame.height > 0u32 { .Some(SourceSize { w: frame.width, h: frame.height }) } else { .None }
+    let version = mix_key(mix_key(mix_key(binding.handle, frame.texture), frame.seq), frame.flags.to_u64())
+    .Some(ItemInput { texture: frame.texture, flags: frame.flags, live, size: live ?? canvas, version, animated: binding.animated })
+}
+
+priv fn scratch_fit(snap: SceneSnapshot, size: SourceSize) -> ScratchFit {
+    let scale = std.num.min(1.0f32, std.num.min(snap.canvas_w.to_f32() / size.w.to_f32(), snap.canvas_h.to_f32() / size.h.to_f32()))
+    let texels = SourceSize { w: covered_texels(size.w.to_f32() * scale), h: covered_texels(size.h.to_f32() * scale) }
+    ScratchFit { scale, texels, is_canvas_sized: texels.w == snap.canvas_w && texels.h == snap.canvas_h }
+}
+
+priv fn runs_last_filter_in_composite(snap: SceneSnapshot, chain: FilterChain, uv: [f32; 4]) -> bool {
+    is_uncropped(uv) || !is_geometry_effect(snap.filters[chain.last_at].effect)
+}
+
+priv fn stored_filters(snap: SceneSnapshot, chain: FilterChain, fit: ScratchFit, uv: [f32; 4]) -> u32 {
+    if fit.is_canvas_sized && runs_last_filter_in_composite(snap, chain, uv) { chain.count - 1u32 } else { chain.count }
+}
+
+priv fn effect_reads_time(effect: u32) -> bool {
+    let kinds = bobs.fx.EffectKind.all()
+    kinds[(effect - bobs.hostabi.EFFECT_FX_BASE).to_u64()].reads_time()
+}
+
+priv fn chain_inputs(snap: SceneSnapshot, item: SnapItem, input: ItemInput, fit: ScratchFit, stored: u32, plan_index: u64) -> FilterChainInputs {
+    let key = mix_key(mix_key(input.version, stored.to_u64()), (input.size.w.to_u64() << 32u32) | input.size.h.to_u64())
+    key = mix_key(key, (fit.scale.to_bits().to_u64() << 32u32) | if item.scale == bobs.base.ScaleFilter.Point { 1u64 } else { 0u64 })
+    let changes_by_itself = input.animated
+    for index in item.filter_first..item.filter_first + item.filter_count {
+        let filter = snap.filters[index.to_u64()]
+        if !is_video_effect(filter.effect) {
+            continue
+        }
+        changes_by_itself = changes_by_itself || effect_reads_time(filter.effect)
+        key = mix_key(key, (filter.effect.to_u64() << 32u32) | host_effect(snap.targets, filter.effect).to_u64())
+        key = mix_key(key, filter.aux_texture)
+        key = mix_key_bytes(key, snap.uniforms[filter.uniform_off.to_u64()..(filter.uniform_off + filter.uniform_len).to_u64()])
+    }
+    if changes_by_itself {
+        key = mix_key(key, plan_index)
+    }
+    let is_large = fit.texels.w.to_u64() * fit.texels.h.to_u64() * LARGE_CHAIN_CANVAS_SHARE >= snap.canvas_w.to_u64() * snap.canvas_h.to_u64()
+    FilterChainInputs { source: item.source, size: fit.texels, key, is_large }
+}
+
+priv fn paint_scene_chains(snap: SceneSnapshot, motions: ItemTransitions, frames: [bobs.hostabi.BhSourceFrame], scene: bobs.base.SceneId, pts_ns: u64, mut filters: FilterTextures, mut plan: FramePlan) {
+    let .Some(range) = snap.scene_range(scene) else {
+        return
+    }
+    if filters.refused {
+        return
+    }
+    for index in range.first_item..range.first_item + range.item_count {
+        let item = snap.items[index.to_u64()]
+        if !motions.draws(item) {
+            continue
+        }
+        let .Some(chain) = video_filter_chain(snap, item) else {
+            continue
+        }
+        if chain.count < 2u32 && !item.solid {
+            continue
+        }
+        let .Some(input) = item_input(snap, frames, item) else {
+            continue
+        }
+        let fit = scratch_fit(snap, input.size)
+        let placement = placement_of(resting_placement(item, input.live), input.size.w.to_f32(), motions.motion(item.item))
+        let stored = stored_filters(snap, chain, fit, placement.uv)
+        let result = filters.result_of(chain_inputs(snap, item, input, fit, stored, filters.plan))
+        if filters.needs_paint(result) {
+            paint_result(snap, item, input, fit, stored, result, pts_ns, mut filters, mut plan)
+        }
+    }
+}
+
+priv fn paint_result(snap: SceneSnapshot, item: SnapItem, input: ItemInput, fit: ScratchFit, stored: u32, result: u64, pts_ns: u64, mut filters: FilterTextures, mut plan: FramePlan) {
+    let _ = append_chain_passes(snap, item, input, fit, stored, .Some(filters.result_texture(result)), pts_ns, mut filters, mut plan)
+    filters.mark_painted(result)
+}
+
+priv fn append_chain_passes(snap: SceneSnapshot, item: SnapItem, input: ItemInput, fit: ScratchFit, stored: u32, result: Option<u64>, pts_ns: u64, mut filters: FilterTextures, mut plan: FramePlan) -> u64 {
+    let whole_scratch: [u32; 4] = [0u32, 0u32, fit.texels.w, fit.texels.h]
+    let passes_left = stored + if item.solid { 1u32 } else { 0u32 }
+    let texture = input.texture
+    let reads_source = true
+    if item.solid {
+        let fill = textured_quad(0u64, bobs.base.Affine.identity(), FULL_UV, whole_scratch)
+        fill.effect = bobs.hostabi.EFFECT_SOLID
+        fill.uniform_off = item.uniform_off
+        fill.uniform_len = item.uniform_len
+        passes_left -= 1u32
+        texture = append_scratch_pass(fill, chain_target(fit.texels, result, passes_left, mut filters), pts_ns, mut plan)
+        reads_source = false
+    }
+    for index in item.filter_first..item.filter_first + item.filter_count {
+        if passes_left == 0u32 {
+            break
+        }
+        let filter = snap.filters[index.to_u64()]
+        if !is_video_effect(filter.effect) {
+            continue
+        }
+        let stage = textured_quad(texture, bobs.base.Affine.identity(), FULL_UV, whole_scratch)
+        apply_filter(snap.targets, mut stage, filter)
+        if reads_source {
+            stage.xform = xform_lanes(affine_scale(fit.scale, fit.scale))
+            stage.flags = input.flags
+            stage.sampler = sampler_code(item.scale)
+        } else {
+            measure_scratch_input(mut stage, filter.effect, fit.texels, mut plan)
+        }
+        passes_left -= 1u32
+        texture = append_scratch_pass(stage, chain_target(fit.texels, result, passes_left, mut filters), pts_ns, mut plan)
+        reads_source = false
+    }
+    texture
+}
+
+priv fn chain_target(size: SourceSize, result: Option<u64>, passes_left: u32, mut filters: FilterTextures) -> u64 {
+    if result is .Some(texture) {
+        return if passes_left % 2u32 == 0u32 { texture } else { filters.lend_scratch(size, 0u32) }
+    }
+    filters.lend_scratch(size, passes_left % 2u32)
+}
+
 priv fn append_item_draw(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], item: SnapItem, motion: Option<ItemMotion>, view: Viewport, mut pass: OpenPass, mut filters: FilterTextures, mut plan: FramePlan) {
-    let draw = textured_quad(0u64, bobs.base.Affine.identity(), item.crop_uv, view.scissor)
+    if item.solid && (view.target_w == 0u32 || view.target_h == 0u32) {
+        return
+    }
+    let .Some(input) = item_input(snap, frames, item) else {
+        return
+    }
+    let draw = textured_quad(input.texture, bobs.base.Affine.identity(), item.crop_uv, view.scissor)
     draw.uniform_off = item.uniform_off
     draw.uniform_len = item.uniform_len
     draw.blend = blend_code(item.blend)
     draw.sampler = sampler_code(item.scale)
-    let live: Option<SourceSize> = .None
-    if item.solid {
-        if view.target_w == 0u32 || view.target_h == 0u32 {
-            return
-        }
-        draw.effect = bobs.hostabi.EFFECT_SOLID
-    } else {
-        let .Some(binding) = snap.binding(item.source) else {
-            return
-        }
-        let .Some(frame) = latched_frame(frames, binding.handle) else {
-            return
-        }
-        draw.texture = frame.texture
-        draw.flags = frame.flags
-        if frame.width > 0u32 && frame.height > 0u32 {
-            live = .Some(SourceSize { w: frame.width, h: frame.height })
-        }
-    }
-    let size = live ?? SourceSize { w: snap.canvas_w, h: snap.canvas_h }
-    let placement = placement_of(resting_placement(item, live), size.w.to_f32(), motion)
+    draw.flags = input.flags
+    let size = input.size
+    let placement = placement_of(resting_placement(item, input.live), size.w.to_f32(), motion)
     draw.opacity = placement.opacity
     let placed = affine_compose(view.place, placement.xform)
     if item.solid {
         let span_u = placement.uv[2] - placement.uv[0]
         let span_v = placement.uv[3] - placement.uv[1]
+        draw.effect = bobs.hostabi.EFFECT_SOLID
         draw.uv = FULL_UV
         draw.xform = xform_lanes(affine_compose(placed, affine_scale(snap.canvas_w.to_f32() / view.target_w.to_f32() * span_u, snap.canvas_h.to_f32() / view.target_h.to_f32() * span_v)))
     } else {
@@ -967,10 +1114,7 @@ priv fn append_item_draw(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFram
         return
     }
     let last = snap.filters[chain.last_at]
-    let last_in_composite = is_uncropped(placement.uv) || !is_geometry_effect(last.effect)
-    let filter_passes = if last_in_composite { chain.count - 1u32 } else { chain.count }
-    let scratch_writes = filter_passes + if item.solid { 1u32 } else { 0u32 }
-    if scratch_writes == 0u32 {
+    if chain.count == 1u32 && !item.solid && runs_last_filter_in_composite(snap, chain, placement.uv) {
         apply_filter(snap.targets, mut draw, last)
         plan.items.push(draw)
         return
@@ -982,57 +1126,35 @@ priv fn append_item_draw(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFram
         plan.items.push(draw)
         return
     }
-    let fit = std.num.min(1.0f32, std.num.min(snap.canvas_w.to_f32() / size.w.to_f32(), snap.canvas_h.to_f32() / size.h.to_f32()))
-    let scratch = SourceSize { w: covered_texels(size.w.to_f32() * fit), h: covered_texels(size.h.to_f32() * fit) }
-    let whole_scratch: [u32; 4] = [0u32, 0u32, scratch.w, scratch.h]
-    interrupt_pass(mut plan, mut pass)
-    let input = draw.texture
-    let written = 0u32
-    if item.solid {
-        let fill = textured_quad(0u64, bobs.base.Affine.identity(), FULL_UV, whole_scratch)
-        fill.effect = bobs.hostabi.EFFECT_SOLID
-        fill.uniform_off = item.uniform_off
-        fill.uniform_len = item.uniform_len
-        input = append_scratch_pass(fill, scratch, written, pass.pts_ns, mut filters, mut plan)
-        written += 1u32
+    let fit = scratch_fit(snap, size)
+    let stored = stored_filters(snap, chain, fit, placement.uv)
+    let result = filters.result_of(chain_inputs(snap, item, input, fit, stored, filters.plan))
+    filters.count_use(result)
+    if !filters.is_kept(result) || filters.needs_paint(result) {
+        interrupt_pass(mut plan, mut pass)
     }
-    let filters_left = filter_passes
-    for index in item.filter_first..item.filter_first + item.filter_count {
-        if filters_left == 0u32 {
-            break
-        }
-        let filter = snap.filters[index.to_u64()]
-        if !is_video_effect(filter.effect) {
-            continue
-        }
-        let stage = textured_quad(input, bobs.base.Affine.identity(), FULL_UV, whole_scratch)
-        if written == 0u32 {
-            stage.xform = xform_lanes(affine_scale(fit, fit))
-            stage.flags = draw.flags
-            stage.sampler = draw.sampler
-        }
-        apply_filter(snap.targets, mut stage, filter)
-        if written > 0u32 {
-            measure_scratch_input(mut stage, filter.effect, scratch, mut plan)
-        }
-        input = append_scratch_pass(stage, scratch, written, pass.pts_ns, mut filters, mut plan)
-        written += 1u32
-        filters_left -= 1u32
+    if filters.needs_paint(result) {
+        paint_result(snap, item, input, fit, stored, result, pass.pts_ns, mut filters, mut plan)
+        pass.first_item = plan.items.len().to_u32()
     }
-    draw.texture = input
+    if filters.is_kept(result) {
+        draw.texture = filters.result_texture(result)
+    } else {
+        draw.texture = append_chain_passes(snap, item, input, fit, stored, .None, pass.pts_ns, mut filters, mut plan)
+        pass.first_item = plan.items.len().to_u32()
+    }
     draw.flags = 0u32
     draw.effect = bobs.hostabi.EFFECT_TEXTURE
     draw.uniform_off = 0u32
     draw.uniform_len = 0u32
-    if last_in_composite {
+    if stored < chain.count {
         apply_filter(snap.targets, mut draw, last)
-        measure_scratch_input(mut draw, last.effect, scratch, mut plan)
+        measure_scratch_input(mut draw, last.effect, fit.texels, mut plan)
     }
-    let occupied_u = size.w.to_f32() * fit / scratch.w.to_f32()
-    let occupied_v = size.h.to_f32() * fit / scratch.h.to_f32()
+    let occupied_u = size.w.to_f32() * fit.scale / fit.texels.w.to_f32()
+    let occupied_v = size.h.to_f32() * fit.scale / fit.texels.h.to_f32()
     draw.uv = [placement.uv[0] * occupied_u, placement.uv[1] * occupied_v, placement.uv[2] * occupied_u, placement.uv[3] * occupied_v]
-    draw.xform = xform_lanes(affine_compose(placed, affine_scale(1.0f32 / fit, 1.0f32 / fit)))
-    pass.first_item = plan.items.len().to_u32()
+    draw.xform = xform_lanes(affine_compose(placed, affine_scale(1.0f32 / fit.scale, 1.0f32 / fit.scale)))
     plan.items.push(draw)
 }
 
@@ -1099,8 +1221,7 @@ priv fn lane_byte(lanes: [f32], at: u64) -> u8 {
     ((lanes[at / 4u64].to_bits() >> ((at % 4u64).to_u32() * 8u32)) & 0xffu32).to_u8()
 }
 
-priv fn append_scratch_pass(draw: bobs.hostabi.BhDrawItem, size: SourceSize, written: u32, pts_ns: u64, mut filters: FilterTextures, mut plan: FramePlan) -> u64 {
-    let target = filters.lend_scratch(size, written % 2u32)
+priv fn append_scratch_pass(draw: bobs.hostabi.BhDrawItem, target: u64, pts_ns: u64, mut plan: FramePlan) -> u64 {
     let pass = open_pass(plan, target, pts_ns, bobs.hostabi.CONVERT_NONE, 0u32, SCRATCH_CLEAR)
     plan.items.push(draw)
     close_pass(mut plan, pass)
