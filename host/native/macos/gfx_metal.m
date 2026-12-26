@@ -888,7 +888,9 @@ static BhMacTexture *bh_mac_passthrough_source(BhMacFrameWork *work, const BhMac
     }
     BhMacTexture *texture = bh_mac_hold_texture(item->texture, work->held);
     bool readable = texture != nil && texture->chroma == nil && texture->premultiplied;
-    return readable && bh_mac_covers_target(item, texture, encoder->width, encoder->height) ? texture : nil;
+    bool unscaled = texture != nil && bh_mac_logical_width(texture) == texture->width
+        && bh_mac_logical_height(texture) == texture->height;
+    return readable && unscaled && bh_mac_covers_target(item, texture, encoder->width, encoder->height) ? texture : nil;
 }
 
 static id<MTLTexture> bh_mac_cached_plane(CVPixelBufferRef buffer, MTLPixelFormat format, size_t plane) {
