@@ -66,6 +66,65 @@ priv fn peer_hung_up(connection: std.os.Fd) -> bool needs { std.sys.Net, std.sys
     }
 }
 
+priv fn amf_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte(2u8)
+    out.push_u16_be(text.len().to_u16())
+    out.push_str(text)
+}
+
+priv fn amf_double(mut out: std.bytes.Bytes, value: f64) {
+    out.push_byte(0u8)
+    out.push_u64_be(std.f64.to_bits(value))
+}
+
+priv fn amf_status_code(mut out: std.bytes.Bytes, code: str) {
+    out.push_byte(3u8)
+    out.push_u16_be(4u16)
+    out.push_str("code")
+    amf_text(mut out, code)
+    out.push_u16_be(0u16)
+    out.push_byte(9u8)
+}
+
+priv fn push_command(mut wire: std.bytes.Bytes, stream_id: u32, name: str, transaction: f64, status: str) fails { bobs.mux.MuxError } {
+    let payload = std.bytes.Bytes.new()
+    amf_text(mut payload, name)
+    amf_double(mut payload, transaction)
+    payload.push_byte(5u8)
+    if status.is_empty() {
+        amf_double(mut payload, 1.0)
+    } else {
+        amf_status_code(mut payload, status)
+    }
+    bobs.mux.push_rtmp_message(mut wire, 3u32, bobs.mux.RTMP_COMMAND_AMF0, stream_id, 0u32, payload.view_of(), 128u64)?
+}
+
+priv fn publish_accepted_script() -> std.bytes.Bytes fails { bobs.mux.MuxError } {
+    let wire = std.bytes.Bytes.new()
+    wire.push_byte(3u8)
+    for index in 0u64..2u64 * bobs.mux.RTMP_HANDSHAKE_BYTES {
+        wire.push_byte((index % 251u64).to_u8())
+    }
+    push_command(mut wire, 0u32, "_result", 1.0, "NetConnection.Connect.Success")?
+    push_command(mut wire, 0u32, "_result", 4.0, "")?
+    push_command(mut wire, 1u32, "onStatus", 0.0, "NetStream.Publish.Start")?
+    wire
+}
+
+priv fn queue_keyframes(mut manager: OutputManager, count: u64) -> bool {
+    let frame = access_unit(true)
+    for _ in 0u64..1_000_000u64 {
+        frame.push(0x55u8)
+    }
+    let queued = true
+    for index in 0u64..count {
+        let stamp_ns = index.to_i64() * 33_000_000i64
+        let sent: Option<bool> = try manager.streams[0u64].publisher[0u64].publish_video(frame.view_of(), stamp_ns, stamp_ns)
+        queued = queued && sent.is_some()
+    }
+    queued
+}
+
 priv fn mark_live(mut manager: OutputManager, now_ns: u64) {
     manager.streams[0u64].state = bobs.engine.OutputState.step(manager.streams[0u64].state, .Connected, now_ns, manager.streams[0u64].policy)
 }
@@ -198,6 +257,43 @@ test "a connection that goes silent keeps the full retry delay" {
             assert manager.streams[0u64].state == reconnecting(1u32, RETRY_AFTER_HEALTHY_DROP_NS, false)
             assert nobody_is_dialing(listener)
             hang_up_all(move held)
+            assert close_manager(move manager).is_empty()
+        }
+    }
+}
+
+test "a live publisher whose peer stops reading stalls out and keeps the full retry delay" {
+    provide { std.sys.Host, bobs.port.Encoders.Scripted(0u64, false), bobs.port.VirtualCam.Sim } {
+        provide { std.sys.Clock.Test } {
+            let script = publish_accepted_script()?
+            let listener = ingest_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let manager = OutputManager.new(.MacOs)
+            assert start_ingest_stream(mut manager, listener)
+            let deaf = Vec.new_linear<std.os.Fd>()
+            assert accept_ingest(listener, mut deaf)
+            let greeted: Option<()> = try std.sys.Net.send(deaf[0u64], script.view_of())
+            assert greeted.is_some()
+            for _ in 0u64..2_000u64 {
+                if manager.streams[0u64].state is .Live { .. } {
+                    break
+                }
+                manager.pump(LIVE_AT_NS)
+            }
+            assert manager.streams[0u64].state == bobs.engine.OutputState.Live { since_ns: LIVE_AT_NS }
+            assert queue_keyframes(mut manager, 6u64)
+            manager.pump(LIVE_AT_NS)
+            assert manager.streams[0u64].publisher[0u64].stats().pending_bytes > 0u64
+            for _ in 0u64..200u64 {
+                if !(manager.streams[0u64].state is .Live { .. }) {
+                    break
+                }
+                std.sys.Clock.Test.advance(std.time.millis(11_000i64))
+                manager.pump(HEALTHY_DROP_NS)
+            }
+            assert manager.streams[0u64].state == reconnecting(1u32, RETRY_AFTER_HEALTHY_DROP_NS, false)
+            assert nobody_is_dialing(listener)
+            hang_up_all(move deaf)
             assert close_manager(move manager).is_empty()
         }
     }

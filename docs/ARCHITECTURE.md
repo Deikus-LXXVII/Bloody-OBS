@@ -525,7 +525,7 @@ pub fn OutputState.step(s: OutputState, ev: OutputEvent, now_ns: u64, policy: Re
         (.Starting { .. }, .Connected) => OutputState.Live { since_ns: now_ns }
         (.Reconnecting { .. }, .Connected) => OutputState.Live { since_ns: now_ns }
         (.Starting { .. }, .Lost { code }) => OutputState.Failed { code }
-        (.Live { since_ns }, .Lost { .. }) => if now_ns - since_ns >= policy.early_retry_after_live_ns { OutputState.Reconnecting { attempt: 0, retry_at_ns: now_ns } } else { OutputState.Reconnecting { attempt: 1, retry_at_ns: now_ns + policy.base_delay_ns } }
+        (.Live { since_ns }, .Lost { .. }) => if now_ns >= since_ns && now_ns - since_ns >= policy.early_retry_after_live_ns { OutputState.Reconnecting { attempt: 0, retry_at_ns: now_ns } } else { OutputState.Reconnecting { attempt: 1, retry_at_ns: now_ns + policy.base_delay_ns } }
         (.Reconnecting { attempt: 0, retry_at_ns }, .Lost { .. }) => {
             let planned_ns = retry_at_ns + policy.base_delay_ns
             OutputState.Reconnecting { attempt: 1, retry_at_ns: if now_ns < planned_ns { planned_ns } else { now_ns + policy.base_delay_ns } }
