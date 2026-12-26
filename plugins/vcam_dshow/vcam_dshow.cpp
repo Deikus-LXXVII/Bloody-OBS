@@ -184,6 +184,22 @@ template <typename T> const T *map_for_reading(const wchar_t *name, size_t &byte
     return static_cast<const T *>(view);
 }
 
+BhVcamReader *map_reader_heartbeat() {
+    HANDLE mapping = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, BH_VCAM_READER_NAME);
+    if (mapping == nullptr) {
+        return nullptr;
+    }
+    auto *heartbeat =
+        static_cast<BhVcamReader *>(MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(BhVcamReader)));
+    CloseHandle(mapping);
+    if (heartbeat != nullptr && (heartbeat->magic.load(std::memory_order_acquire) != BH_VCAM_MAGIC ||
+                                 heartbeat->version != BH_VCAM_READER_VERSION)) {
+        UnmapViewOfFile(heartbeat);
+        heartbeat = nullptr;
+    }
+    return heartbeat;
+}
+
 struct ActiveCamera {
     uint32_t process;
     uint32_t width;
@@ -236,6 +252,7 @@ public:
                 return ReadOutcome::Unavailable;
             }
         }
+        heartbeat_->heartbeat_ms.store(GetTickCount64(), std::memory_order_release);
         LARGE_INTEGER frequency;
         LARGE_INTEGER now;
         QueryPerformanceFrequency(&frequency);
@@ -311,7 +328,8 @@ private:
                      width_ <= BH_VCAM_MAX_WIDTH && height_ <= BH_VCAM_MAX_HEIGHT && ring_->stride == width_ * 4u &&
                      buffer_bytes_ == width_ * height_ * 4u && bytes >= sizeof(BhVcamRing) + 2ull * buffer_bytes_;
         std::atomic_thread_fence(std::memory_order_acquire);
-        sound = sound && still_attached();
+        heartbeat_ = map_reader_heartbeat();
+        sound = sound && heartbeat_ != nullptr && still_attached();
         if (!sound) {
             detach();
         }
@@ -322,6 +340,10 @@ private:
         if (ring_ != nullptr) {
             UnmapViewOfFile(ring_);
             ring_ = nullptr;
+        }
+        if (heartbeat_ != nullptr) {
+            UnmapViewOfFile(heartbeat_);
+            heartbeat_ = nullptr;
         }
         close_handle(owner_);
     }
@@ -348,6 +370,7 @@ private:
     }
 
     const BhVcamRing *ring_ = nullptr;
+    BhVcamReader *heartbeat_ = nullptr;
     HANDLE owner_ = nullptr;
     uint32_t process_ = 0u;
     uint64_t generation_ = 0u;

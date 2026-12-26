@@ -1,23 +1,18 @@
-use super::{lost, End, Request, Signal, Worker};
+use super::pacing::CapturePacer;
+use super::{Inbound, Request, Worker};
 use crate::abi;
-use crate::image::{self, AlphaEncoding, Rgba};
+use crate::browser::Lease;
+use crate::cdp::{lost, Client, End, Message, ScreencastFrame};
+use crate::cdp::{ACKNOWLEDGE_FRAME, DETACHED, START_SCREENCAST, STOP_SCREENCAST};
+use crate::image::{AlphaEncoding, FrameDecoder};
 use crate::input::{self, HeldButtons};
 use crate::scripts;
 use crate::surface::SurfaceRing;
-use crate::websocket::MessageWriter;
 use serde_json::{json, Value};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const CALL_TIMEOUT: Duration = Duration::from_secs(10);
-const CALIBRATION_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_WAIT: Duration = Duration::from_secs(3600);
-const CALIBRATION_SIDE: u32 = 16;
-const CALIBRATION_ALPHA: std::ops::RangeInclusive<u8> = 112..=144;
-const CALIBRATION_STRAIGHT_RED: u8 = 192;
-const CALIBRATION_PAGE: &str = "data:text/html,<body style='margin:0'><div style='position:fixed;inset:0;background:rgba(255,255,255,0.5)'></div>";
 const MAXIMUM_SIGNALS_PER_STEP: usize = 64;
-const SCREENCAST_FRAME: &str = "Page.screencastFrame";
 
 #[derive(Clone, PartialEq, Eq)]
 enum LoadState {
@@ -26,15 +21,9 @@ enum LoadState {
     Failed(String),
 }
 
-fn frame_image(params: &Value) -> Option<Rgba> {
-    image::decode_base64(params["data"].as_str()?).and_then(|bytes| image::decode_png(&bytes))
-}
-
 pub(super) struct Session<'worker> {
     worker: &'worker mut Worker,
-    writer: MessageWriter,
-    pump: Option<JoinHandle<()>>,
-    next_id: u64,
+    lease: Lease,
     page: String,
     main_frame: String,
     encoding: AlphaEncoding,
@@ -44,25 +33,45 @@ pub(super) struct Session<'worker> {
     load: LoadState,
     committed: bool,
     held: HeldButtons,
-    received: Option<Value>,
-    pixels: Vec<u8>,
+    received: Option<ScreencastFrame>,
+    unacknowledged: Vec<i64>,
+    pacer: CapturePacer,
+    decoder: FrameDecoder,
+    suspended_alpha: Option<Vec<u8>>,
     unpublished: bool,
     surfaces: SurfaceRing,
     next_frame_due: Instant,
 }
 
+impl Client for Session<'_> {
+    fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> u64 {
+        self.lease.send(session, method, params)
+    }
+
+    fn await_reply(&mut self, awaited: u64, deadline: Instant) -> Result<Option<Value>, End> {
+        while let Some(inbound) = self.worker.receive(deadline)? {
+            match inbound {
+                Inbound::Message(Message::Reply { id, body }) if id == awaited => {
+                    return Ok(Some(body));
+                }
+                other => self.defer(other),
+            }
+        }
+        Ok(None)
+    }
+}
+
 impl<'worker> Session<'worker> {
     pub(super) fn start(worker: &'worker mut Worker) -> Result<Self, End> {
-        let (writer, pump) = worker.connect()?;
+        let lease = worker.lease_browser()?;
         let surfaces = SurfaceRing::new(worker.spec.width, worker.spec.height);
+        let pacer = CapturePacer::new(worker.spec.frames_per_second);
         let mut session = Self {
+            encoding: lease.encoding(),
             worker,
-            writer,
-            pump: Some(pump),
-            next_id: 0,
+            lease,
             page: String::new(),
             main_frame: String::new(),
-            encoding: AlphaEncoding::Premultiplied,
             css_script: None,
             mute_script: None,
             navigation: None,
@@ -70,7 +79,10 @@ impl<'worker> Session<'worker> {
             committed: false,
             held: HeldButtons::default(),
             received: None,
-            pixels: Vec::new(),
+            unacknowledged: Vec::new(),
+            pacer,
+            decoder: FrameDecoder::default(),
+            suspended_alpha: None,
             unpublished: false,
             surfaces,
             next_frame_due: Instant::now(),
@@ -89,134 +101,102 @@ impl<'worker> Session<'worker> {
 
     fn step(&mut self) -> Result<(), End> {
         let frame_waiting = self.received.is_some() || self.unpublished;
-        let mut wake = if frame_waiting {
-            self.next_frame_due
-        } else {
-            Instant::now() + IDLE_WAIT
-        };
+        let mut wake = [
+            frame_waiting.then_some(self.next_frame_due),
+            self.pacer.resync_due(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or_else(|| Instant::now() + IDLE_WAIT);
         for _ in 0..MAXIMUM_SIGNALS_PER_STEP {
-            let Some(signal) = self.next(wake)? else {
+            let Some(inbound) = self.next(wake)? else {
                 break;
             };
-            self.handle(signal)?;
+            self.handle(inbound)?;
             wake = Instant::now();
             if wake >= self.next_frame_due {
                 break;
             }
         }
         self.present();
+        self.resync_after_motion();
         Ok(())
     }
 
-    fn next(&mut self, deadline: Instant) -> Result<Option<Signal>, End> {
+    fn next(&mut self, deadline: Instant) -> Result<Option<Inbound>, End> {
         match self.worker.backlog.pop_front() {
-            Some(signal) => Ok(Some(signal)),
+            Some(inbound) => Ok(Some(inbound)),
             None => self.worker.receive(deadline),
         }
     }
 
-    fn handle(&mut self, signal: Signal) -> Result<(), End> {
-        match signal {
-            Signal::Request(request) => self.apply(request),
-            Signal::Protocol(generation, message) if generation == self.worker.generation => {
-                self.observe(message)
-            }
-            Signal::Ping(generation, payload) if generation == self.worker.generation => {
-                self.writer.send_pong(&payload).map_err(lost)
-            }
-            Signal::Protocol(..)
-            | Signal::Ping(..)
-            | Signal::Disconnected(_)
-            | Signal::Endpoint(..) => Ok(()),
-        }
-    }
-
-    fn send(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<u64, End> {
-        self.next_id += 1;
-        let mut message = json!({ "id": self.next_id, "method": method, "params": params });
-        if let Some(session) = session {
-            message["sessionId"] = json!(session);
-        }
-        self.writer
-            .send_text(&message.to_string())
-            .map_err(|error| lost(format!("could not send {method}: {error}")))?;
-        Ok(self.next_id)
-    }
-
-    fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value, End> {
-        self.try_call(session, method, params)?.map_err(lost)
-    }
-
-    fn try_call(
-        &mut self,
-        session: Option<&str>,
-        method: &str,
-        params: Value,
-    ) -> Result<Result<Value, String>, End> {
-        let id = self.send(session, method, params)?;
-        let deadline = Instant::now() + CALL_TIMEOUT;
-        loop {
-            match self.worker.receive(deadline)? {
-                Some(Signal::Protocol(generation, mut message))
-                    if generation == self.worker.generation && message["id"] == id =>
-                {
-                    if let Some(reason) = message["error"]["message"].as_str() {
-                        return Ok(Err(format!("{method} failed: {reason}")));
-                    }
-                    if !message["error"].is_null() {
-                        return Ok(Err(format!("{method} failed: {}", message["error"])));
-                    }
-                    if !message["result"].is_object() {
-                        return Ok(Err(format!("{method} returned an invalid result")));
-                    }
-                    return Ok(Ok(message["result"].take()));
+    fn handle(&mut self, inbound: Inbound) -> Result<(), End> {
+        match inbound {
+            Inbound::Request(request) => self.apply(request),
+            Inbound::Message(Message::Reply { id, body }) => {
+                if self.navigation == Some(id) {
+                    self.navigation = None;
+                    self.observe_navigation(&body);
                 }
-                Some(signal) => self.defer(signal)?,
-                None => return Err(lost(format!("{method} timed out"))),
+                Ok(())
             }
+            Inbound::Message(Message::Frame(frame)) => {
+                self.accept_frame(frame);
+                Ok(())
+            }
+            Inbound::Message(Message::Event { method, params }) => self.observe(&method, &params),
+            Inbound::BrowserReady => Ok(()),
         }
     }
 
-    fn defer(&mut self, signal: Signal) -> Result<(), End> {
-        match signal {
-            Signal::Ping(..) => return self.handle(signal),
-            Signal::Protocol(generation, ref message)
-                if generation == self.worker.generation
-                    && message["method"] == SCREENCAST_FRAME =>
-            {
-                if let Some(stale) = self.take_deferred_frame(&message["sessionId"]) {
-                    self.acknowledge_frame(&stale)?;
-                }
+    fn defer(&mut self, inbound: Inbound) {
+        if matches!(inbound, Inbound::Message(Message::Frame(_))) {
+            if let Some(stale) = self.take_deferred_frame() {
+                self.acknowledge(stale.sequence);
             }
-            _ => {}
         }
-        self.worker.backlog.push_back(signal);
-        Ok(())
+        self.worker.backlog.push_back(inbound);
     }
 
-    fn take_deferred_frame(&mut self, session: &Value) -> Option<Value> {
-        let current = self.worker.generation;
-        let position = self.worker.backlog.iter().position(|signal| {
-            matches!(signal, Signal::Protocol(generation, message)
-                if *generation == current
-                    && message["method"] == SCREENCAST_FRAME
-                    && message["sessionId"] == *session)
-        })?;
+    fn take_deferred_frame(&mut self) -> Option<ScreencastFrame> {
+        let position = self
+            .worker
+            .backlog
+            .iter()
+            .position(|inbound| matches!(inbound, Inbound::Message(Message::Frame(_))))?;
         match self.worker.backlog.remove(position) {
-            Some(Signal::Protocol(_, message)) => Some(message),
+            Some(Inbound::Message(Message::Frame(frame))) => Some(frame),
             _ => None,
         }
     }
 
-    fn acknowledge_frame(&mut self, frame: &Value) -> Result<(), End> {
-        let ack = json!({ "sessionId": frame["params"]["sessionId"] });
-        self.send(frame["sessionId"].as_str(), "Page.screencastFrameAck", ack)
-            .map(drop)
+    fn accept_frame(&mut self, frame: ScreencastFrame) {
+        if self.worker.suspended {
+            return self.acknowledge(frame.sequence);
+        }
+        self.unacknowledged.push(frame.sequence);
+        self.received = Some(frame);
+        if self.pacer.observe_frame(Instant::now()) {
+            self.restart_screencast();
+        }
     }
 
-    fn page_send(&mut self, method: &str, params: Value) -> Result<u64, End> {
-        let page = self.page.clone();
-        self.send(Some(&page), method, params)
+    fn acknowledge(&mut self, sequence: i64) {
+        self.page_send(
+            ACKNOWLEDGE_FRAME,
+            ScreencastFrame::acknowledgement(sequence),
+        );
+    }
+
+    fn acknowledge_consumed(&mut self) {
+        for sequence in std::mem::take(&mut self.unacknowledged) {
+            self.acknowledge(sequence);
+        }
+    }
+
+    fn page_send(&mut self, method: &str, params: Value) -> u64 {
+        self.lease.send(Some(&self.page), method, params)
     }
 
     fn page_call(&mut self, method: &str, params: Value) -> Result<Value, End> {
@@ -224,117 +204,18 @@ impl<'worker> Session<'worker> {
         self.call(Some(&page), method, params)
     }
 
-    fn evaluate(&mut self, script: &str) -> Result<(), End> {
+    fn evaluate(&mut self, script: &str) {
         let params = json!({ "expression": script, "userGesture": true });
-        self.page_send("Runtime.evaluate", params).map(drop)
-    }
-
-    fn attach(&mut self, target: &str) -> Result<String, End> {
-        let params = json!({ "targetId": target, "flatten": true });
-        let attached = self.call(None, "Target.attachToTarget", params)?;
-        attached["sessionId"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| lost("DevTools did not return a session"))
-    }
-
-    fn create_target(&mut self) -> Result<String, End> {
-        let params = json!({ "url": "about:blank", "newWindow": true });
-        let created = self.call(None, "Target.createTarget", params)?;
-        created["targetId"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| lost("DevTools did not return a target"))
-    }
-
-    fn set_viewport(&mut self, session: &str, width: u32, height: u32) -> Result<(), End> {
-        self.call(Some(session), "Page.enable", json!({}))?;
-        let metrics =
-            json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": false });
-        self.call(Some(session), "Emulation.setDeviceMetricsOverride", metrics)?;
-        let clear = json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } });
-        self.call(
-            Some(session),
-            "Emulation.setDefaultBackgroundColorOverride",
-            clear,
-        )?;
-        Ok(())
-    }
-
-    fn calibrate(&mut self, session: &str) -> Result<AlphaEncoding, End> {
-        self.set_viewport(session, CALIBRATION_SIDE, CALIBRATION_SIDE)?;
-        self.call(
-            Some(session),
-            "Page.startScreencast",
-            json!({ "format": "png" }),
-        )?;
-        self.send(
-            Some(session),
-            "Page.navigate",
-            json!({ "url": CALIBRATION_PAGE }),
-        )?;
-        let deadline = Instant::now() + CALIBRATION_TIMEOUT;
-        let encoding = loop {
-            let signal = if Instant::now() < deadline {
-                self.worker.receive(deadline)?
-            } else {
-                None
-            };
-            let Some(signal) = signal else {
-                eprintln!("bloody_chrome_bridge: alpha calibration timed out");
-                break AlphaEncoding::Premultiplied;
-            };
-            let message = match signal {
-                Signal::Protocol(generation, message) if generation == self.worker.generation => {
-                    message
-                }
-                other => {
-                    self.defer(other)?;
-                    continue;
-                }
-            };
-            if message["method"] != SCREENCAST_FRAME {
-                continue;
-            }
-            self.acknowledge_frame(&message)?;
-            let sample = frame_image(&message["params"])
-                .and_then(|image| Some((*image.pixels.first()?, *image.pixels.get(3)?)));
-            match sample {
-                Some((red, alpha)) if CALIBRATION_ALPHA.contains(&alpha) => {
-                    break if red > CALIBRATION_STRAIGHT_RED {
-                        AlphaEncoding::Straight
-                    } else {
-                        AlphaEncoding::Premultiplied
-                    };
-                }
-                _ => {}
-            }
-        };
-        self.call(Some(session), "Page.stopScreencast", json!({}))?;
-        Ok(encoding)
+        self.page_send("Runtime.evaluate", params);
     }
 
     fn prepare(&mut self) -> Result<(), End> {
-        let targets = self.call(None, "Target.getTargets", json!({}))?;
-        let initial = targets["targetInfos"]
-            .as_array()
-            .and_then(|infos| infos.iter().find(|info| info["type"] == "page"))
-            .and_then(|info| info["targetId"].as_str())
-            .map(str::to_owned);
-        let calibration_target = match initial {
-            Some(target) => target,
-            None => self.create_target()?,
-        };
-        let calibration = self.attach(&calibration_target)?;
-        self.encoding = self.calibrate(&calibration)?;
-        self.main_frame = self.create_target()?;
-        self.page = self.attach(&self.main_frame.clone())?;
-        self.call(
-            None,
-            "Target.closeTarget",
-            json!({ "targetId": calibration_target }),
-        )?;
-        let page = self.page.clone();
+        let context = self.create_context()?;
+        self.main_frame = self.create_target(Some(&context))?;
+        let page = self.attach(&self.main_frame.clone())?;
+        self.lease.receive_session(&page);
+        self.lease.close_spare_target();
+        self.page.clone_from(&page);
         self.set_viewport(&page, self.worker.spec.width, self.worker.spec.height)?;
         self.page_call("Inspector.enable", json!({}))?;
         self.page_call(
@@ -351,30 +232,49 @@ impl<'worker> Session<'worker> {
         if self.worker.muted {
             self.install_mute()?;
         }
-        self.worker
-            .backlog
-            .retain(|signal| matches!(signal, Signal::Request(_)));
+        self.worker.forget_messages();
         if !self.worker.suspended {
-            self.start_screencast()?;
+            self.start_screencast();
         }
-        self.navigate()
+        self.navigate();
+        Ok(())
     }
 
-    fn start_screencast(&mut self) -> Result<(), End> {
+    fn start_screencast(&mut self) {
         let params = json!({
             "format": "png",
             "maxWidth": self.worker.spec.width,
             "maxHeight": self.worker.spec.height,
-            "everyNthFrame": 1,
+            "everyNthFrame": self.pacer.every_nth_frame(),
         });
-        self.page_send("Page.startScreencast", params).map(drop)
+        self.page_send(START_SCREENCAST, params);
     }
 
-    fn navigate(&mut self) -> Result<(), End> {
+    fn stop_screencast(&mut self) {
+        self.acknowledge_consumed();
+        self.page_send(STOP_SCREENCAST, json!({}));
+    }
+
+    fn restart_screencast(&mut self) {
+        self.stop_screencast();
+        self.start_screencast();
+    }
+
+    fn resync_after_motion(&mut self) {
+        if self
+            .pacer
+            .resync_due()
+            .is_some_and(|due| due <= Instant::now())
+        {
+            self.pacer.reset();
+            self.restart_screencast();
+        }
+    }
+
+    fn navigate(&mut self) {
         self.committed = false;
         let params = json!({ "url": self.worker.url });
-        self.navigation = Some(self.page_send("Page.navigate", params)?);
-        Ok(())
+        self.navigation = Some(self.page_send("Page.navigate", params));
     }
 
     fn best_effort_page_call(&mut self, method: &str, params: Value) -> Result<Option<Value>, End> {
@@ -410,7 +310,8 @@ impl<'worker> Session<'worker> {
         let script = scripts::custom_css(&self.worker.css);
         let previous = self.css_script.take();
         self.css_script = self.replace_document_script(previous, Some(&script))?;
-        self.evaluate(&script)
+        self.evaluate(&script);
+        Ok(())
     }
 
     fn install_mute(&mut self) -> Result<(), End> {
@@ -418,7 +319,8 @@ impl<'worker> Session<'worker> {
         let previous = self.mute_script.take();
         let persistent = self.worker.muted.then_some(script.as_str());
         self.mute_script = self.replace_document_script(previous, persistent)?;
-        self.evaluate(&script)
+        self.evaluate(&script);
+        Ok(())
     }
 
     fn begin_load(&mut self) {
@@ -444,20 +346,18 @@ impl<'worker> Session<'worker> {
             .report(abi::WEB_STATE_FAILED, reason.as_bytes().to_vec());
     }
 
-    fn set_suspended(&mut self, suspended: bool) -> Result<(), End> {
+    fn set_suspended(&mut self, suspended: bool) {
         if suspended == self.worker.suspended {
-            return Ok(());
+            return;
         }
         self.worker.suspended = suspended;
-        self.evaluate(&scripts::visibility(!suspended))?;
+        self.evaluate(&scripts::visibility(!suspended));
         if suspended {
-            self.page_send("Page.stopScreencast", json!({}))?;
-            self.received = None;
-            self.unpublished = false;
-            self.worker.shared.frames.take();
+            self.stop_screencast();
+            self.release_frames();
             self.worker.report_address(abi::WEB_STATE_SUSPENDED);
         } else {
-            self.start_screencast()?;
+            self.start_screencast();
             match &self.load {
                 LoadState::Loading => self.worker.report_address(abi::WEB_STATE_LOADING),
                 LoadState::Ready => self.worker.report_address(abi::WEB_STATE_READY),
@@ -466,7 +366,24 @@ impl<'worker> Session<'worker> {
                     .report(abi::WEB_STATE_FAILED, reason.as_bytes().to_vec()),
             }
         }
-        Ok(())
+    }
+
+    fn release_frames(&mut self) {
+        self.suspended_alpha = self.alpha_counts();
+        self.pacer.reset();
+        self.received = None;
+        self.unacknowledged = Vec::new();
+        self.decoder = FrameDecoder::default();
+        self.unpublished = false;
+        self.surfaces.release();
+        self.worker.shared.frames.take();
+    }
+
+    fn alpha_counts(&self) -> Option<Vec<u8>> {
+        let spec = &self.worker.spec;
+        self.decoder
+            .alpha_counts(spec.width as usize, spec.height as usize)
+            .or_else(|| self.suspended_alpha.clone())
     }
 
     fn apply(&mut self, request: Request) -> Result<(), End> {
@@ -474,63 +391,51 @@ impl<'worker> Session<'worker> {
             Request::Reload => {
                 self.begin_load();
                 self.navigation = None;
-                self.page_send("Page.reload", json!({})).map(drop)
+                self.page_send("Page.reload", json!({}));
+                Ok(())
             }
             Request::Navigate(url) => {
                 self.worker.url = url;
                 self.begin_load();
-                self.navigate()
+                self.navigate();
+                Ok(())
             }
             Request::SetCss(css) => {
                 self.worker.css = css;
                 self.install_css()
             }
-            Request::EvaluateScript(script) => self.evaluate(&script),
+            Request::EvaluateScript(script) => {
+                self.evaluate(&script);
+                Ok(())
+            }
             Request::SetMuted(muted) => {
                 self.worker.muted = muted;
                 self.install_mute()
             }
-            Request::SetSuspended(suspended) => self.set_suspended(suspended),
+            Request::SetSuspended(suspended) => {
+                self.set_suspended(suspended);
+                Ok(())
+            }
             Request::ProbeAlpha => {
-                if !self.pixels.is_empty() {
-                    let counts = image::alpha_counts(&self.pixels);
+                if let Some(counts) = self.alpha_counts() {
                     self.worker.report(abi::WEB_STATE_ALPHA, counts);
                 }
                 Ok(())
             }
-            Request::Input(kind, event) => match input::translate(kind, &event, &mut self.held) {
-                Some((method, params)) => self.page_send(method, params).map(drop),
-                None => Ok(()),
-            },
+            Request::Input(kind, event) => {
+                if let Some((method, params)) = input::translate(kind, &event, &mut self.held) {
+                    self.page_send(method, params);
+                }
+                Ok(())
+            }
             Request::Close => Err(End::Closed),
         }
     }
 
-    fn observe(&mut self, mut message: Value) -> Result<(), End> {
-        if let Some(id) = message["id"].as_u64() {
-            if self.navigation == Some(id) {
-                self.navigation = None;
-                self.observe_navigation(&message);
-            }
-            return Ok(());
-        }
-        let method = message["method"].as_str().unwrap_or_default().to_owned();
-        if method == "Target.detachedFromTarget" && message["params"]["sessionId"] == self.page {
-            return Err(lost("the page was closed"));
-        }
-        if message["sessionId"] != self.page {
-            return Ok(());
-        }
-        let params = message["params"].take();
+    fn observe(&mut self, method: &str, params: &Value) -> Result<(), End> {
         let in_main_frame = params["frameId"] == self.main_frame;
-        match method.as_str() {
-            SCREENCAST_FRAME => {
-                let ack = json!({ "sessionId": params["sessionId"] });
-                self.page_send("Page.screencastFrameAck", ack)?;
-                if !self.worker.suspended {
-                    self.received = Some(params);
-                }
-            }
+        match method {
+            DETACHED => return Err(lost("the page was closed")),
             "Page.frameStartedLoading" if in_main_frame && self.load != LoadState::Loading => {
                 self.begin_load();
             }
@@ -552,7 +457,7 @@ impl<'worker> Session<'worker> {
             "Page.loadEventFired" => self.finish_load(),
             "Page.frameStoppedLoading" if in_main_frame => self.finish_load(),
             "Page.javascriptDialogOpening" => {
-                self.page_send("Page.handleJavaScriptDialog", json!({ "accept": false }))?;
+                self.page_send("Page.handleJavaScriptDialog", json!({ "accept": false }));
             }
             "Inspector.targetCrashed" => return Err(lost("the page renderer crashed")),
             "Inspector.detached" => return Err(lost("DevTools detached from the page")),
@@ -587,34 +492,23 @@ impl<'worker> Session<'worker> {
         {
             return;
         }
-        if let Some(image) = self.received.take().as_ref().and_then(frame_image) {
-            image::compose_bgra(
-                &image,
-                self.encoding,
-                self.worker.spec.width as usize,
-                self.worker.spec.height as usize,
-                &mut self.pixels,
-            );
-            self.unpublished = true;
+        if let Some(frame) = self.received.take() {
+            self.acknowledge_consumed();
+            let decoded = self.decoder.decode_frame(frame.base64());
+            self.unpublished = decoded || (self.unpublished && self.decoder.has_frame());
         }
-        if self.unpublished
-            && self
-                .surfaces
-                .publish(&self.pixels, &self.worker.shared.frames)
-        {
+        if self.unpublished && self.publish() {
             self.unpublished = false;
         }
         self.next_frame_due = self.next_frame_due.max(now - period) + period;
     }
-}
 
-impl Drop for Session<'_> {
-    fn drop(&mut self) {
-        self.writer.disconnect();
-        if let Some(pump) = self.pump.take() {
-            if pump.join().is_err() {
-                eprintln!("bloody_chrome_bridge: the DevTools reader panicked");
-            }
-        }
+    fn publish(&mut self) -> bool {
+        let (decoder, encoding) = (&self.decoder, self.encoding);
+        let width = self.worker.spec.width as usize;
+        self.surfaces
+            .publish(&self.worker.shared.frames, |target, stride| {
+                decoder.compose_bgra(encoding, width, target, stride);
+            })
     }
 }
