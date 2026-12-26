@@ -412,65 +412,63 @@ priv fn offset_in_use(mixer: Mixer, strip: u64) -> i64 {
     mixer.strips[strip].delay.applied_frames.to_i64() - mixer.applied_advance_frames.to_i64()
 }
 
-priv fn offset_after_switching(mixer: Mixer, strip: u64, only: Option<u64>) -> i64 {
-    if only is .Some(switched) {
-        if switched != strip {
-            return offset_in_use(mixer, strip)
-        }
-    }
-    net_sync_offset(mixer.strips[strip].controls)
-}
-
-priv fn advance_after_switching(mixer: Mixer, only: Option<u64>) -> u64 {
+priv fn target_advance(mixer: Mixer) -> u64 {
     let earliest: i64 = 0i64
-    for strip in 0u64..mixer.strips.len() {
-        earliest = std.num.min(earliest, offset_after_switching(mixer, strip, only))
+    for strip in mixer.strips {
+        earliest = std.num.min(earliest, net_sync_offset(strip.controls))
     }
     (-earliest).to_u64()
 }
 
-priv fn delay_after_switching(mixer: Mixer, strip: u64, only: Option<u64>, advance_frames: u64) -> u64 {
-    (offset_after_switching(mixer, strip, only) + advance_frames.to_i64()).to_u64()
+priv fn servable_frames(delay: DelayLine) -> u64 {
+    let capacity_limit = delay.capacity_frames - QUANTUM_FRAMES
+    if delay.retained_frames == delay.recorded_frames { capacity_limit } else { std.num.min(delay.retained_frames, capacity_limit) }
 }
 
-priv fn holds_history(delay: DelayLine, delay_frames: u64) -> bool {
-    delay_frames + QUANTUM_FRAMES <= delay.capacity_frames
-        && (delay_frames <= delay.retained_frames || delay.retained_frames == delay.recorded_frames)
+priv fn offset_is_servable(delay: DelayLine, offset_frames: i64, advance_frames: u64) -> bool {
+    let delay_frames = offset_frames + advance_frames.to_i64()
+    delay_frames >= 0i64 && delay_frames.to_u64() <= servable_frames(delay)
 }
 
-priv fn switch_delays(mut mixer: Mixer, only: Option<u64>) -> bool {
-    let advance_frames = advance_after_switching(mixer, only)
+priv fn offset_at_advance(mixer: Mixer, strip: u64, advance_frames: u64) -> Option<i64> {
+    let requested = net_sync_offset(mixer.strips[strip].controls)
+    if offset_is_servable(mixer.strips[strip].delay, requested, advance_frames) {
+        return Option<i64>.Some(requested)
+    }
+    let kept = offset_in_use(mixer, strip)
+    if offset_is_servable(mixer.strips[strip].delay, kept, advance_frames) { Option<i64>.Some(kept) } else { Option<i64>.None }
+}
+
+priv fn every_strip_reaches(mixer: Mixer, advance_frames: u64) -> bool {
     for strip in 0u64..mixer.strips.len() {
-        if !holds_history(mixer.strips[strip].delay, delay_after_switching(mixer, strip, only, advance_frames)) {
+        if offset_at_advance(mixer, strip, advance_frames).is_none() {
             return false
         }
     }
-    for strip in 0u64..mixer.strips.len() {
-        mixer.strips[strip].delay.applied_frames = delay_after_switching(mixer, strip, only, advance_frames)
-    }
-    mixer.applied_advance_frames = advance_frames
     true
 }
 
-priv fn is_waiting(mixer: Mixer, strip: u64) -> bool {
-    offset_in_use(mixer, strip) != net_sync_offset(mixer.strips[strip].controls)
-}
-
 priv fn settle_delays(mut mixer: Mixer) {
-    if switch_delays(mut mixer, Option<u64>.None) {
-        return
-    }
+    let target = target_advance(mixer)
+    let advance_frames = if every_strip_reaches(mixer, target) { target } else { mixer.applied_advance_frames }
+    let earliest: i64 = 0i64
     for strip in 0u64..mixer.strips.len() {
-        if is_waiting(mixer, strip) {
-            let _ = switch_delays(mut mixer, Option<u64>.Some(strip))
+        if offset_at_advance(mixer, strip, advance_frames) is .Some(offset) {
+            earliest = std.num.min(earliest, offset)
         }
     }
+    for strip in 0u64..mixer.strips.len() {
+        if offset_at_advance(mixer, strip, advance_frames) is .Some(offset) {
+            mixer.strips[strip].delay.applied_frames = (offset - earliest).to_u64()
+        }
+    }
+    mixer.applied_advance_frames = (-earliest).to_u64()
 }
 
-priv fn grow_rings(mut mixer: Mixer, only: Option<u64>) {
-    let advance_frames = advance_after_switching(mixer, only)
+priv fn grow_rings(mut mixer: Mixer) {
+    let advance_frames = target_advance(mixer).to_i64()
     for strip in 0u64..mixer.strips.len() {
-        let delay_frames = delay_after_switching(mixer, strip, only, advance_frames)
+        let delay_frames = (net_sync_offset(mixer.strips[strip].controls) + advance_frames).to_u64()
         if delay_frames + QUANTUM_FRAMES > mixer.strips[strip].delay.capacity_frames {
             let capacity_frames = regrown_capacity_frames(mixer.strips[strip].delay, delay_frames, mixer.max_sync_frames * 2u64)
             grow_delay(mut mixer.strips[strip].delay, capacity_frames)
@@ -479,10 +477,10 @@ priv fn grow_rings(mut mixer: Mixer, only: Option<u64>) {
 }
 
 priv fn release_idle_rings(mut mixer: Mixer) {
-    let advance_frames = advance_after_switching(mixer, Option<u64>.None)
+    let advance_frames = target_advance(mixer)
     for strip in 0u64..mixer.strips.len() {
         let idle = mixer.strips[strip].delay.applied_frames == 0u64
-            && delay_after_switching(mixer, strip, Option<u64>.None, advance_frames) == 0u64
+            && net_sync_offset(mixer.strips[strip].controls) + advance_frames.to_i64() == 0i64
         if idle && mixer.strips[strip].delay.capacity_frames > QUANTUM_FRAMES {
             release_delay(mut mixer.strips[strip].delay)
         }
@@ -490,22 +488,23 @@ priv fn release_idle_rings(mut mixer: Mixer) {
 }
 
 priv fn retarget_delays(mut mixer: Mixer) {
-    grow_rings(mut mixer, Option<u64>.None)
-    settle_delays(mut mixer)
-    for strip in 0u64..mixer.strips.len() {
-        if is_waiting(mixer, strip) {
-            grow_rings(mut mixer, Option<u64>.Some(strip))
-        }
-    }
+    grow_rings(mut mixer)
     settle_delays(mut mixer)
     release_idle_rings(mut mixer)
+}
+
+priv fn replace_controls(mut mixer: Mixer, strip: u64, controls: StripControls) -> bool {
+    let offset_changed = net_sync_offset(mixer.strips[strip].controls) != net_sync_offset(controls)
+    mixer.strips[strip].controls = controls
+    offset_changed
 }
 
 pub fn Mixer.set_controls(mut mixer: Mixer, strip: u64, controls: StripControls) fails { MixError } {
     require_strip(mixer, strip)?
     require_sync_range(controls, mixer.max_sync_frames)?
-    mixer.strips[strip].controls = controls
-    retarget_delays(mut mixer)
+    if replace_controls(mut mixer, strip, controls) {
+        retarget_delays(mut mixer)
+    }
 }
 
 pub fn Mixer.set_all_controls(mut mixer: Mixer, controls: [StripControls]) fails { MixError } {
@@ -515,10 +514,15 @@ pub fn Mixer.set_all_controls(mut mixer: Mixer, controls: [StripControls]) fails
     for strip in 0u64..controls.len() {
         require_sync_range(controls[strip], mixer.max_sync_frames)?
     }
+    let offsets_changed = false
     for strip in 0u64..controls.len() {
-        mixer.strips[strip].controls = controls[strip]
+        if replace_controls(mut mixer, strip, controls[strip]) {
+            offsets_changed = true
+        }
     }
-    retarget_delays(mut mixer)
+    if offsets_changed {
+        retarget_delays(mut mixer)
+    }
 }
 
 pub fn Mixer.add_filter(mut mixer: Mixer, strip: u64, kind: FilterKind) fails { MixError } {

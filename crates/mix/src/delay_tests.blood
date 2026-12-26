@@ -37,6 +37,7 @@ priv struct Coverage {
     waits: u64 = 0u64
     growths: u64 = 0u64
     releases: u64 = 0u64
+    monitored_frames: u64 = 0u64
 }
 
 priv struct Differential {
@@ -109,6 +110,14 @@ priv fn Differential.apply_one(mut rig: Differential, strip: u64) fails { MixErr
     rig.check_delays()
 }
 
+priv fn Differential.apply_without_offset_change(mut rig: Differential, strip: u64) fails { MixError } {
+    let before = std.perf.heap_allocs()
+    rig.subject.set_controls(strip, rig.requested[strip])?
+    assert std.perf.heap_allocs() == before
+    rig.fader_gains.set_controls(strip, without_offset(rig.requested[strip]))?
+    rig.check_delays()
+}
+
 priv fn Differential.apply_all(mut rig: Differential) fails { MixError } {
     rig.subject.set_all_controls(rig.requested.view_of())?
     for strip in 0u64..rig.requested.len() {
@@ -172,14 +181,27 @@ priv fn Differential.random_edit(mut rig: Differential, mut dice: Dice, offsets_
         }
     } else if roll < 12u64 {
         rig.requested[strip].muted = !rig.requested[strip].muted
-        rig.apply_one(strip)?
+        rig.apply_without_offset_change(strip)?
     } else if roll < 16u64 {
         rig.requested[strip].ptt_enabled = dice.below(4u64) != 0u64
         rig.requested[strip].ptt_active = !rig.requested[strip].ptt_active
         rig.requested[strip].ptt_delay_ms = dice.below(200u64).to_u32()
-        rig.apply_one(strip)?
+        rig.apply_without_offset_change(strip)?
     } else if roll < 17u64 {
         rig.stopped_quanta[strip] = 1u64 + dice.below(120u64)
+    } else if roll < 19u64 {
+        rig.requested[strip].balance = dice.below(21u64).to_f32() / 10.0 - 1.0
+        rig.apply_without_offset_change(strip)?
+    } else if roll < 21u64 {
+        rig.requested[strip].mono_downmix = !rig.requested[strip].mono_downmix
+        rig.apply_without_offset_change(strip)?
+    } else if roll < 23u64 {
+        rig.requested[0u64].monitor_mode = match dice.below(3u64) {
+            0u64 => MonitorMode.Off,
+            1u64 => MonitorMode.MonitorOnly,
+            _ => MonitorMode.MonitorAndOutput,
+        }
+        rig.apply_without_offset_change(0u64)?
     }
 }
 
@@ -211,24 +233,41 @@ priv fn Differential.step(mut rig: Differential) fails { MixError } {
             rig.history[slot + 1u64] = source[frame * CHANNEL_COUNT + 1u64]
         }
         let delay_frames = rig.subject.strips[strip].delay.applied_frames
+        assert rig.subject.latency_frames(strip)? == rig.undelayed.latency_frames(strip)? + delay_frames
+        let downmixed = rig.requested[strip].mono_downmix
         let output = rig.subject.track_output(strip)
         let gains = rig.fader_gains.track_output(strip)
         for frame in 0u64..QUANTUM_FRAMES {
             let position = first_frame + frame
-            for channel in 0u64..CHANNEL_COUNT {
-                let delayed: f32 = if position < delay_frames {
-                    0.0
-                } else {
-                    rig.history[base + (position - delay_frames) % RANDOM_HISTORY_FRAMES * CHANNEL_COUNT + channel]
+            let left: f32 = 0.0
+            let right: f32 = 0.0
+            if position >= delay_frames {
+                let slot = base + (position - delay_frames) % RANDOM_HISTORY_FRAMES * CHANNEL_COUNT
+                left = rig.history[slot]
+                right = rig.history[slot + 1u64]
+            }
+            if downmixed {
+                let mono = (left + right) * 0.5
+                left = mono
+                right = mono
+            }
+            assert output[frame * CHANNEL_COUNT] == left * gains[frame * CHANNEL_COUNT]
+            assert output[frame * CHANNEL_COUNT + 1u64] == right * gains[frame * CHANNEL_COUNT + 1u64]
+            if strip == 0u64 {
+                let monitor = rig.subject.monitor_output()
+                let monitor_gains = rig.fader_gains.monitor_output()
+                assert monitor[frame * CHANNEL_COUNT] == left * monitor_gains[frame * CHANNEL_COUNT]
+                assert monitor[frame * CHANNEL_COUNT + 1u64] == right * monitor_gains[frame * CHANNEL_COUNT + 1u64]
+                if monitor[frame * CHANNEL_COUNT] != 0.0f32 {
+                    rig.coverage.monitored_frames += 1u64
                 }
-                assert output[frame * CHANNEL_COUNT + channel] == delayed * gains[frame * CHANNEL_COUNT + channel]
             }
         }
     }
     rig.quanta += 1u64
 }
 
-test "random offset, mute, talk, device and strip changes always play real audio at a requested delay" {
+test "random offset, gain, monitor, device and strip changes always play real audio at a requested delay" {
     let dice = Dice { state: 0x9E3779B97F4A7C15u64 }
     let none: Vec<StripControls> = []
     let rig = differential(4u64, none.view_of(), Coverage {})?
@@ -264,4 +303,5 @@ test "random offset, mute, talk, device and strip changes always play real audio
     assert rig.coverage.waits > 100u64
     assert rig.coverage.growths > 50u64
     assert rig.coverage.releases > 20u64
+    assert rig.coverage.monitored_frames > 10_000u64
 }
