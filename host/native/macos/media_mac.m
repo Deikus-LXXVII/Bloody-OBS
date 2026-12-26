@@ -350,15 +350,12 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
     return reopen;
 }
 
-- (void)startClock {
+- (void)startClockForPort:(uint64_t)port {
     _needsPoster = NO;
-    if (!_running) {
-        return;
+    if (_running) {
+        _anchorHostNs = bh_now_ns();
+        bh_mac_audio_pace_passive(port, _anchorHostNs, _anchorMediaNs, _speed, false);
     }
-    pthread_mutex_lock(&lock);
-    _anchorHostNs = bh_now_ns();
-    bh_mac_audio_pace_passive(audioPort, _anchorHostNs, _anchorMediaNs, _speed, false);
-    pthread_mutex_unlock(&lock);
 }
 
 - (void)publishVideo:(CMSampleBufferRef)sample dueNs:(uint64_t)dueNs {
@@ -475,7 +472,7 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
     CMSampleBufferRef picture = pictureKnown ? [_video peek] : NULL;
     BOOL startsPlayback = _needsPoster && pictureKnown;
     if (startsPlayback) {
-        [self startClock];
+        [self startClockForPort:port];
     }
     if (!_running) {
         if (picture != NULL) {
