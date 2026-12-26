@@ -866,7 +866,6 @@ static NSArray<AVCaptureDevice *> *bh_mac_cameras(void) {
 }
 
 uint64_t bh_mac_enum_cameras(BhDevice *out, size_t cap) {
-    AVCaptureDevice *preferred = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
     uint64_t count = 0;
     for (AVCaptureDevice *camera in bh_mac_cameras()) {
         if (out != NULL && count < cap) {
@@ -874,7 +873,6 @@ uint64_t bh_mac_enum_cameras(BhDevice *out, size_t cap) {
             memset(device, 0, sizeof(*device));
             device->id = bh_mac_stable_id(camera.uniqueID);
             device->kind = BH_SRC_CAMERA;
-            device->flags = [camera.uniqueID isEqualToString:preferred.uniqueID] ? 1u : 0u;
             CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(camera.activeFormat.formatDescription);
             device->w = (uint32_t)size.width;
             device->h = (uint32_t)size.height;

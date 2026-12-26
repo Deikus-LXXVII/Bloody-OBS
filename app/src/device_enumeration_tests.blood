@@ -91,14 +91,20 @@ test "idle passes with media and browser sources list no devices until a refresh
         let listed_while_idle = EnumerationTape.enumerations()
         tell(mut desktop.shell, .RefreshDevices)
         let _ = drain(mut desktop, mut store, rules, mut asked, false)
-        let listed_on_refresh = EnumerationTape.enumerations() - listed_while_idle
+        let listed_without_dialog = EnumerationTape.enumerations() - listed_while_idle
+        tell(mut desktop.shell, .OpenSettingsTab { tab: .Audio })
+        let _ = drain(mut desktop, mut store, rules, mut asked, false)
+        let listed_on_open = EnumerationTape.enumerations() - listed_while_idle
+        tell(mut desktop.shell, .RefreshDevices)
+        let _ = drain(mut desktop, mut store, rules, mut asked, false)
+        let listed_on_refresh = EnumerationTape.enumerations() - listed_while_idle - listed_on_open
         events.close()
         stage.release_all()
         let listed = desktop.shell.available_devices
-        assert opened == 2u64 && listed_while_idle == 0u64
-        assert listed_on_refresh == 6u64
-        assert listed.displays.len() == 3u64 && listed.windows.len() == 7u64 && listed.apps.len() == 4u64
-        assert listed.cameras.len() == 2u64 && listed.audio_inputs.len() == 1u64 && listed.audio_outputs.len() == 1u64
+        assert opened == 2u64 && listed_while_idle == 0u64 && listed_without_dialog == 0u64
+        assert listed_on_open == 2u64 && listed_on_refresh == 2u64
+        assert listed.displays.is_empty() && listed.windows.is_empty() && listed.apps.is_empty() && listed.cameras.is_empty()
+        assert listed.audio_inputs.len() == 1u64 && listed.audio_outputs.len() == 1u64
     }
 }
 
@@ -542,7 +548,7 @@ priv layer bobs.port.Devices.WindowlessMacApp: bobs.port.Devices {
 test "macos app capture opens a running app without a titled layer-0 window without changing the picker" {
     provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Devices.WindowlessMacApp, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
         let desktop = Desktop.new(bobs.shell.ShellState.new())
-        refresh_available_devices(mut desktop.shell, .MacOs)
+        refresh_available_devices(mut desktop.shell, .MacOs, every_class())
         assert desktop.shell.available_devices.apps.len() == 1u64
         assert desktop.shell.available_devices.apps[0u64].value == "com.example.editor"
         let menubar = add_source(mut desktop.shell, "MenuBar", app_named("com.example.menubar"))
@@ -1358,5 +1364,462 @@ test "initial app audio refresh does not move the timer when a window is already
         }
         target_link.close()
         stage.release_all()
+    }
+}
+
+priv fn every_class() -> bobs.shell.DeviceClasses {
+    bobs.shell.DeviceClasses { displays: true, windows: true, apps: true, cameras: true, audio_inputs: true, audio_outputs: true }
+}
+
+priv layer bobs.port.Devices.Tallied(kinds: std.sync.Channel<u32>): bobs.port.Devices needs { bobs.port.Devices } {
+    fn enumerate(kind: u32, mut out: [bobs.hostabi.BhDevice]) -> u64 {
+        let _ = kinds.try_send(kind)
+        bobs.port.Devices.enumerate(kind, mut out)
+    }
+
+    fn permission(kind: u32, request: bool) -> u32 {
+        bobs.port.Devices.permission(kind, request)
+    }
+
+    fn last_error(mut msg: [u8]) -> u64 {
+        bobs.port.Devices.last_error(mut msg)
+    }
+}
+
+priv fn listed_kinds(kinds: std.sync.Channel<u32>) -> Vec<u32> {
+    let seen: Vec<u32> = []
+    while kinds.try_recv() is .Ok(kind) {
+        seen.push(kind)
+    }
+    seen
+}
+
+priv fn settle_devices(os: bobs.base.Os, link: TargetLink, mut scanner: TargetScanner, mut marks: LoopMarks, mut desktop: Desktop, mut store: SettingsStore, mut stage: Stage) -> bool needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web, std.sys.Fs } {
+    let asked: Vec<OutputRequest> = []
+    let _ = drain(mut desktop, mut store, HostRules { os, record_dir: "", catalogs: [] }, mut asked, false)
+    let _ = follow_capture_targets_async(link, mut scanner, mut marks, mut desktop, mut stage, os, false, 0u64)
+    if !scanner.in_flight {
+        return true
+    }
+    let arrived = wait_target_result(link)
+    let _ = follow_capture_targets_async(link, mut scanner, mut marks, mut desktop, mut stage, os, false, 0u64)
+    arrived
+}
+
+priv fn open_properties(mut desktop: Desktop, source: bobs.base.SourceId) {
+    tell(mut desktop.shell, .OpenStripPanel { source, panel: .Properties })
+}
+
+priv fn close_dialog(mut desktop: Desktop) {
+    tell(mut desktop.shell, .ClosePanel)
+}
+
+priv fn select_source(mut desktop: Desktop, source: bobs.base.SourceId) {
+    for item in desktop.shell.doc.items {
+        if item.source == source {
+            tell(mut desktop.shell, .SelectItem { item: item.id })
+            return
+        }
+    }
+}
+
+priv fn shown_count(listed: bobs.shell.AvailableDevices, kind: bobs.doc.SourceKind) -> u64 {
+    match kind {
+        .Display { .. } => listed.displays.len()
+        .Window { .. } => listed.windows.len()
+        .AppCapture { .. } | .AppAudio { .. } => listed.apps.len()
+        .Camera { .. } => listed.cameras.len()
+        .AudioInput { .. } => listed.audio_inputs.len()
+        .AudioOutput { .. } => listed.audio_outputs.len()
+        _ => 0u64
+    }
+}
+
+priv fn picker_cases(os: bobs.base.Os) -> Vec<(bobs.doc.SourceKind, Vec<u32>, u64)> {
+    let apps: u32 = if os == bobs.base.Os.MacOs { bobs.hostabi.ENUM_APP_ALL } else { bobs.hostabi.SRC_APP }
+    let shown_apps: u64 = if os == bobs.base.Os.MacOs { 3u64 } else { 4u64 }
+    [
+        (.Display { display: "", cursor: true }, [bobs.hostabi.SRC_DISPLAY], 3u64),
+        (.Window { window: "", cursor: true }, [bobs.hostabi.SRC_WINDOW], 7u64),
+        (.AppCapture { app: "", cursor: true }, [apps], shown_apps),
+        (.AppAudio { app: "" }, [apps], shown_apps),
+        (.Camera { device: "", w: 640u32, h: 360u32, rate: bobs.base.Rational { num: 30u32, den: 1u32 } }, [bobs.hostabi.SRC_CAMERA], 2u64),
+        (.AudioInput { device: "" }, [AUDIO_ENDPOINT_BASE + bobs.hostabi.AUDIO_CAPTURE], 1u64),
+        (.AudioOutput { device: "" }, [AUDIO_ENDPOINT_BASE + bobs.hostabi.AUDIO_RENDER], 1u64),
+        (.Color { rgba: 0u32 }, [], 0u64),
+        (.Text { text: "Label", font: "", size_pt: 32.0f32, rgba: 0u32 }, [], 0u64),
+        (.Image { path: "" }, [], 0u64),
+        (.Media { path: "", looping: false }, [], 0u64),
+        (.Browser { url: "https://example.test", w: 640u32, h: 360u32, fps: 30u32, css: "", engine: .Auto, stop_when_hidden: false }, [], 0u64)
+    ]
+}
+
+test "opening properties lists exactly the device classes its picker shows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+        let kinds = std.sync.Channel.new<u32>(64u64)
+        defer kinds.release()
+        provide { bobs.port.Devices.Workspace, bobs.port.Devices.Tallied(kinds) } {
+            for os in [bobs.base.Os.Windows, bobs.base.Os.MacOs] {
+                for (kind, expected, shown) in picker_cases(os) {
+                    let desktop = Desktop.new(bobs.shell.ShellState.new())
+                    let source = add_source(mut desktop.shell, "Source", kind)
+                    let store = SettingsStore.open("", false)
+                    let stage = Stage.open(desktop.shell.doc)?
+                    let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+                    let link = TargetLink.new()
+                    let scanner = TargetScanner.new()
+                    let arrived = false
+                    scope {
+                        let worker = fork { target_worker(os, link) }
+                        open_properties(mut desktop, source)
+                        arrived = settle_devices(os, link, mut scanner, mut marks, mut desktop, mut store, mut stage)
+                        link.stop_accepting()
+                        worker.join_ok()
+                    }
+                    link.close()
+                    stage.release_all()
+                    assert arrived
+                    assert listed_kinds(kinds) == expected
+                    assert shown_count(desktop.shell.available_devices, kind) == shown
+                    assert !desktop.shell.awaited_devices.any()
+                }
+            }
+        }
+    }
+}
+
+test "switching the selected source lists only the new class and keeps the other lists" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+        let kinds = std.sync.Channel.new<u32>(64u64)
+        defer kinds.release()
+        provide { bobs.port.Devices.Workspace, bobs.port.Devices.Tallied(kinds) } {
+            let desktop = Desktop.new(bobs.shell.ShellState.new())
+            let window = add_source(mut desktop.shell, "Window", window_named(""))
+            let other_window = add_source(mut desktop.shell, "Other window", window_named(""))
+            let display = add_source(mut desktop.shell, "Display", display_named(""))
+            let color = add_source(mut desktop.shell, "Color", .Color { rgba: 0u32 })
+            let store = SettingsStore.open("", false)
+            let stage = Stage.open(desktop.shell.doc)?
+            let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+            let link = TargetLink.new()
+            let scanner = TargetScanner.new()
+            let settled = true
+            let steps: Vec<Vec<u32>> = []
+            scope {
+                let worker = fork { target_worker(.MacOs, link) }
+                open_properties(mut desktop, window)
+                settled = settle_devices(.MacOs, link, mut scanner, mut marks, mut desktop, mut store, mut stage) && settled
+                steps.push(listed_kinds(kinds))
+                for source in [other_window, display, color, window] {
+                    select_source(mut desktop, source)
+                    settled = settle_devices(.MacOs, link, mut scanner, mut marks, mut desktop, mut store, mut stage) && settled
+                    steps.push(listed_kinds(kinds))
+                }
+                link.stop_accepting()
+                worker.join_ok()
+            }
+            link.close()
+            stage.release_all()
+            assert settled && desktop.shell.active_panel == bobs.shell.ActivePanel.Properties
+            assert steps[0u64] == [bobs.hostabi.SRC_WINDOW]
+            assert steps[1u64].is_empty()
+            assert steps[2u64] == [bobs.hostabi.SRC_DISPLAY]
+            assert steps[3u64].is_empty()
+            assert steps[4u64] == [bobs.hostabi.SRC_WINDOW]
+            assert desktop.shell.available_devices.windows.len() == 7u64 && desktop.shell.available_devices.displays.len() == 3u64
+        }
+    }
+}
+
+test "the audio settings tab and its refresh list only audio endpoints" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+        let kinds = std.sync.Channel.new<u32>(64u64)
+        defer kinds.release()
+        provide { bobs.port.Devices.Workspace, bobs.port.Devices.Tallied(kinds) } {
+            let desktop = Desktop.new(bobs.shell.ShellState.new())
+            let store = SettingsStore.open("", false)
+            let rules = HostRules { os: .MacOs, record_dir: "", catalogs: [] }
+            let asked: Vec<OutputRequest> = []
+            let audio: Vec<u32> = [AUDIO_ENDPOINT_BASE + bobs.hostabi.AUDIO_CAPTURE, AUDIO_ENDPOINT_BASE + bobs.hostabi.AUDIO_RENDER]
+            tell(mut desktop.shell, .OpenSettingsTab { tab: .General })
+            let _ = drain(mut desktop, mut store, rules, mut asked, false)
+            assert listed_kinds(kinds).is_empty()
+            for tab in [bobs.shell.SettingsTab.Audio, bobs.shell.SettingsTab.Video, bobs.shell.SettingsTab.Audio] {
+                tell(mut desktop.shell, .SetSettingsTab { tab })
+                let _ = drain(mut desktop, mut store, rules, mut asked, false)
+                let listed = listed_kinds(kinds)
+                if tab == bobs.shell.SettingsTab.Audio {
+                    assert listed == audio
+                } else {
+                    assert listed.is_empty()
+                }
+            }
+            tell(mut desktop.shell, .RefreshDevices)
+            let _ = drain(mut desktop, mut store, rules, mut asked, false)
+            assert listed_kinds(kinds) == audio && !desktop.shell.awaited_devices.any()
+            let listed = desktop.shell.available_devices
+            assert listed.audio_inputs.len() == 1u64 && listed.audio_outputs.len() == 1u64
+            assert listed.displays.is_empty() && listed.windows.is_empty() && listed.apps.is_empty() && listed.cameras.is_empty()
+        }
+    }
+}
+
+test "the refresh button lists the classes of the open dialog again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+        let kinds = std.sync.Channel.new<u32>(64u64)
+        defer kinds.release()
+        provide { bobs.port.Devices.Workspace, bobs.port.Devices.Tallied(kinds) } {
+            let desktop = Desktop.new(bobs.shell.ShellState.new())
+            let window = add_source(mut desktop.shell, "Window", window_named(""))
+            let store = SettingsStore.open("", false)
+            let stage = Stage.open(desktop.shell.doc)?
+            let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+            let link = TargetLink.new()
+            let scanner = TargetScanner.new()
+            let settled = true
+            scope {
+                let worker = fork { target_worker(.MacOs, link) }
+                open_properties(mut desktop, window)
+                settled = settle_devices(.MacOs, link, mut scanner, mut marks, mut desktop, mut store, mut stage) && settled
+                Workspace.launch()
+                tell(mut desktop.shell, .RefreshDevices)
+                settled = settle_devices(.MacOs, link, mut scanner, mut marks, mut desktop, mut store, mut stage) && settled
+                link.stop_accepting()
+                worker.join_ok()
+            }
+            link.close()
+            stage.release_all()
+            assert settled && listed_kinds(kinds) == [bobs.hostabi.SRC_WINDOW, bobs.hostabi.SRC_WINDOW]
+            assert desktop.shell.available_devices.windows.len() == 8u64
+        }
+    }
+}
+
+priv shareable service Unplugging {
+    fn unplug();
+}
+
+priv layer bobs.port.Devices.Unpluggable: bobs.port.Devices, Unplugging {
+    let unplugged: Atomic<bool> = Atomic.new(false)
+
+    fn unplug() {
+        unplugged.store(true, .Release)
+    }
+
+    fn enumerate(kind: u32, mut out: [bobs.hostabi.BhDevice]) -> u64 {
+        if kind != bobs.hostabi.SRC_WINDOW {
+            return 0u64
+        }
+        out[0u64] = sized_device(kind, 71u64, "Stays", "window:71:com.example.stays", 800u32, 600u32, 1u32)
+        if unplugged.load(.Acquire) {
+            return 1u64
+        }
+        out[1u64] = sized_device(kind, 72u64, "Leaves", "window:72:com.example.leaves", 800u32, 600u32, 1u32)
+        2u64
+    }
+
+    fn permission(kind: u32, request: bool) -> u32 {
+        let _ = kind
+        let _ = request
+        1u32
+    }
+
+    fn last_error(mut msg: [u8]) -> u64 {
+        let _ = msg
+        0u64
+    }
+}
+
+test "a late window list is dropped after close and a removed window leaves the list on the next open" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+        let kinds = std.sync.Channel.new<u32>(64u64)
+        defer kinds.release()
+        provide { bobs.port.Devices.Unpluggable, bobs.port.Devices.Tallied(kinds) } {
+            let desktop = Desktop.new(bobs.shell.ShellState.new())
+            let window = add_source(mut desktop.shell, "Window", window_named("window:72:com.example.leaves"))
+            let store = SettingsStore.open("", false)
+            let stage = Stage.open(desktop.shell.doc)?
+            let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+            let link = TargetLink.new()
+            let scanner = TargetScanner.new()
+            let rules = HostRules { os: .MacOs, record_dir: "", catalogs: [] }
+            let asked: Vec<OutputRequest> = []
+            let settled = true
+            let after_close: u64 = 99u64
+            let known_at_reopen: u64 = 99u64
+            scope {
+                let worker = fork { target_worker(.MacOs, link) }
+                open_properties(mut desktop, window)
+                let _ = drain(mut desktop, mut store, rules, mut asked, false)
+                let _ = follow_capture_targets_async(link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, 0u64)
+                close_dialog(mut desktop)
+                settled = scanner.in_flight && wait_target_result(link)
+                let _ = follow_capture_targets_async(link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, 0u64)
+                after_close = desktop.shell.available_devices.windows.len()
+                open_properties(mut desktop, window)
+                settled = settle_devices(.MacOs, link, mut scanner, mut marks, mut desktop, mut store, mut stage) && settled
+                close_dialog(mut desktop)
+                Unplugging.unplug()
+                open_properties(mut desktop, window)
+                let _ = drain(mut desktop, mut store, rules, mut asked, false)
+                known_at_reopen = desktop.shell.available_devices.windows.len()
+                settled = settle_devices(.MacOs, link, mut scanner, mut marks, mut desktop, mut store, mut stage) && settled
+                link.stop_accepting()
+                worker.join_ok()
+            }
+            link.close()
+            stage.release_all()
+            assert settled && after_close == 0u64 && known_at_reopen == 2u64
+            assert desktop.shell.available_devices.windows.len() == 1u64
+            assert desktop.shell.available_devices.windows[0u64].value == "window:71:com.example.stays"
+            assert desktop.shell.doc.sources[desktop.shell.doc.sources.len() - 1u64].kind is .Window { window: kept, .. } && kept == "window:72:com.example.leaves"
+        }
+    }
+}
+
+test "fifty quick opens and closes and two hundred sources list once per shown class" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+        let kinds = std.sync.Channel.new<u32>(256u64)
+        defer kinds.release()
+        provide { bobs.port.Devices.Workspace, bobs.port.Devices.Tallied(kinds) } {
+            let desktop = Desktop.new(bobs.shell.ShellState.new())
+            let windows: Vec<bobs.base.SourceId> = []
+            for index in 0u64..200u64 {
+                windows.push(add_source(mut desktop.shell, "Window $index", window_named("")))
+            }
+            let store = SettingsStore.open("", false)
+            let stage = Stage.open(desktop.shell.doc)?
+            let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+            let link = TargetLink.new()
+            let scanner = TargetScanner.new()
+            let rules = HostRules { os: .MacOs, record_dir: "", catalogs: [] }
+            let asked: Vec<OutputRequest> = []
+            let settled = true
+            let burst: u64 = 99u64
+            let browsing: u64 = 99u64
+            scope {
+                let worker = fork { target_worker(.MacOs, link) }
+                for _ in 0u64..50u64 {
+                    open_properties(mut desktop, windows[0u64])
+                    close_dialog(mut desktop)
+                }
+                open_properties(mut desktop, windows[0u64])
+                settled = settle_devices(.MacOs, link, mut scanner, mut marks, mut desktop, mut store, mut stage) && settled
+                burst = listed_kinds(kinds).len()
+                for source in windows {
+                    select_source(mut desktop, source)
+                    let _ = drain(mut desktop, mut store, rules, mut asked, false)
+                }
+                browsing = listed_kinds(kinds).len()
+                for _ in 0u64..50u64 {
+                    close_dialog(mut desktop)
+                    open_properties(mut desktop, windows[1u64])
+                    let _ = drain(mut desktop, mut store, rules, mut asked, false)
+                    let _ = follow_capture_targets_async(link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, 0u64)
+                }
+                for _ in 0u64..3u64 {
+                    if scanner.in_flight {
+                        settled = wait_target_result(link) && settled
+                        let _ = follow_capture_targets_async(link, mut scanner, mut marks, mut desktop, mut stage, .MacOs, false, 0u64)
+                    }
+                }
+                link.stop_accepting()
+                worker.join_ok()
+            }
+            link.close()
+            stage.release_all()
+            assert settled && !scanner.in_flight && !desktop.shell.awaited_devices.any()
+            assert burst == 1u64 && browsing == 0u64
+            assert listed_kinds(kinds).len() <= 50u64
+            assert desktop.shell.available_devices.windows.len() == 7u64
+        }
+    }
+}
+
+test "a denied screen permission lists once, ends the wait and leaves the list empty" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+        let kinds = std.sync.Channel.new<u32>(64u64)
+        defer kinds.release()
+        provide { bobs.port.Devices.Sim, bobs.port.Devices.Tallied(kinds) } {
+            let desktop = Desktop.new(bobs.shell.ShellState.new())
+            let window = add_source(mut desktop.shell, "Window", window_named(""))
+            let store = SettingsStore.open("", false)
+            let stage = Stage.open(desktop.shell.doc)?
+            let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+            let link = TargetLink.new()
+            let scanner = TargetScanner.new()
+            let settled = true
+            scope {
+                let worker = fork { target_worker(.MacOs, link) }
+                open_properties(mut desktop, window)
+                for _ in 0u64..4u64 {
+                    settled = settle_devices(.MacOs, link, mut scanner, mut marks, mut desktop, mut store, mut stage) && settled
+                }
+                link.stop_accepting()
+                worker.join_ok()
+            }
+            link.close()
+            stage.release_all()
+            assert settled && !desktop.shell.awaited_devices.any()
+            assert listed_kinds(kinds) == [bobs.hostabi.SRC_WINDOW]
+            assert desktop.shell.available_devices.windows.is_empty()
+        }
+    }
+}
+
+test "the scanned macos pickers hold the same entries as a direct listing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Web.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+        for listing in 0u64..2u64 {
+            let kind: bobs.doc.SourceKind = if listing == 0u64 { app_named("") } else { window_named("") }
+            provide { bobs.port.Devices.MacDesk(std.os.current_pid().to_u64()) } {
+                let direct = bobs.shell.ShellState.new()
+                refresh_available_devices(mut direct, .MacOs, every_class())
+                let desktop = Desktop.new(bobs.shell.ShellState.new())
+                let source = add_source(mut desktop.shell, "Source", kind)
+                let store = SettingsStore.open("", false)
+                let stage = Stage.open(desktop.shell.doc)?
+                let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+                let link = TargetLink.new()
+                let scanner = TargetScanner.new()
+                let settled = false
+                scope {
+                    let worker = fork { target_worker(.MacOs, link) }
+                    open_properties(mut desktop, source)
+                    settled = settle_devices(.MacOs, link, mut scanner, mut marks, mut desktop, mut store, mut stage)
+                    link.stop_accepting()
+                    worker.join_ok()
+                }
+                link.close()
+                stage.release_all()
+                assert settled
+                let scanned = if listing == 0u64 { desktop.shell.available_devices.apps.clone() } else { desktop.shell.available_devices.windows.clone() }
+                let expected = if listing == 0u64 { direct.available_devices.apps.clone() } else { direct.available_devices.windows.clone() }
+                assert !expected.is_empty() && scanned.len() == expected.len()
+                for index in 0u64..expected.len() {
+                    assert scanned[index].label == expected[index].label && scanned[index].value == expected[index].value
+                }
+            }
+        }
+        provide { bobs.port.Devices.WindowlessMacApp } {
+            let desktop = Desktop.new(bobs.shell.ShellState.new())
+            let source = add_source(mut desktop.shell, "Source", app_named(""))
+            let store = SettingsStore.open("", false)
+            let stage = Stage.open(desktop.shell.doc)?
+            let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+            let link = TargetLink.new()
+            let scanner = TargetScanner.new()
+            let settled = false
+            scope {
+                let worker = fork { target_worker(.MacOs, link) }
+                open_properties(mut desktop, source)
+                settled = settle_devices(.MacOs, link, mut scanner, mut marks, mut desktop, mut store, mut stage)
+                link.stop_accepting()
+                worker.join_ok()
+            }
+            link.close()
+            stage.release_all()
+            assert settled && desktop.shell.available_devices.apps.len() == 1u64
+            assert desktop.shell.available_devices.apps[0u64].value == "com.example.editor"
+        }
     }
 }
