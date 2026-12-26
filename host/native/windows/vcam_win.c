@@ -13,8 +13,10 @@ struct BhVcam {
     BhWorker worker;
     HANDLE active_mapping;
     HANDLE ring_mapping;
+    HANDLE reader_mapping;
     BhVcamActive *active;
     BhVcamRing *ring;
+    BhVcamReader *reader;
     ID3D11Texture2D *staging[BH_VCAM_STAGING];
     uint32_t width;
     uint32_t height;
@@ -56,11 +58,17 @@ static void bh_vcam_dispose(void *owner) {
     if (vcam->ring != NULL) {
         UnmapViewOfFile(vcam->ring);
     }
+    if (vcam->reader != NULL) {
+        UnmapViewOfFile(vcam->reader);
+    }
     if (vcam->active_mapping != NULL) {
         CloseHandle(vcam->active_mapping);
     }
     if (vcam->ring_mapping != NULL) {
         CloseHandle(vcam->ring_mapping);
+    }
+    if (vcam->reader_mapping != NULL) {
+        CloseHandle(vcam->reader_mapping);
     }
     free(vcam);
     atomic_store_explicit(&g_vcam_open, 0u, memory_order_release);
@@ -196,6 +204,15 @@ static bool bh_vcam_publish_secured(BhVcam *vcam, SECURITY_ATTRIBUTES *security,
         bh_win_fail("virtual camera frame ring, a reader may still hold a smaller one", HRESULT_FROM_WIN32(error));
         return false;
     }
+    vcam->reader = (BhVcamReader *)bh_vcam_map(BH_VCAM_READER_NAME, sizeof(BhVcamReader), security, current_user,
+                                               &vcam->reader_mapping, &error);
+    if (vcam->reader == NULL) {
+        bh_win_fail("virtual camera reader heartbeat", HRESULT_FROM_WIN32(error));
+        return false;
+    }
+    atomic_store_explicit(&vcam->reader->heartbeat_ms, BH_VCAM_OPENING_HEARTBEAT(GetTickCount64()), memory_order_relaxed);
+    vcam->reader->version = BH_VCAM_READER_VERSION;
+    atomic_store_explicit(&vcam->reader->magic, BH_VCAM_MAGIC, memory_order_release);
     BhVcamRing *ring = vcam->ring;
     uint64_t generation = bh_vcam_next_generation(vcam->active, ring);
     atomic_store_explicit(&ring->magic, 0u, memory_order_relaxed);
@@ -257,6 +274,10 @@ static bool bh_vcam_create_staging(BhVcam *vcam) {
 }
 
 void bh_vcam_frame_locked(BhVcam *vcam, ID3D11Texture2D *source, uint64_t pts_ns) {
+    uint64_t heartbeat_ms = atomic_load_explicit(&vcam->reader->heartbeat_ms, memory_order_acquire);
+    if (!BH_VCAM_READER_ACTIVE(GetTickCount64(), heartbeat_ms)) {
+        return;
+    }
     int slot = vcam->reading == 0 ? 1 : 0;
     ID3D11DeviceContext_CopyResource(bh_gfx_context(), (ID3D11Resource *)vcam->staging[slot], (ID3D11Resource *)source);
     vcam->pending = slot;

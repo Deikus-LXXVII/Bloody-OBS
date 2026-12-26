@@ -255,18 +255,18 @@ test "the window waits for the most urgent activity" {
 
 test "a ready socket wakes the window without counting as an edit" {
     let desktop = Desktop.new(bobs.shell.ShellState.new())
-    let cmds = ui.Cmds.new<WindowMsg>()
-    handle_window_message(mut desktop, WindowMsg.WsReady, mut cmds)
+    let cmds = ui.Cmds.new<bobs.shell.ShellMsg>()
+    update_window(mut desktop, .ExternalWake, mut cmds)
     assert desktop.websocket_ready && desktop.edits == 0u64 && cmds.is_empty()
-    handle_window_message(mut desktop, WindowMsg.Shell { msg: .ToggleRecording }, mut cmds)
+    update_window(mut desktop, .ToggleRecording, mut cmds)
     assert desktop.edits == 1u64 && desktop.requests.len() == 1u64
-    handle_window_message(mut desktop, WindowMsg.Shell { msg: .Quit }, mut cmds)
+    update_window(mut desktop, .Quit, mut cmds)
     assert cmds.pop() is .Some(ui.Effect.Quit)
-    let declared = ui.app.Shell.new<ui.app.Main, WindowMsg>()
+    let declared = ui.app.Shell.new<ui.app.Main, bobs.shell.ShellMsg>()
     declare_window(desktop, mut declared)
     assert declared.fd_len() == 0u64
     desktop.websocket_fds = [bobs.net.WatchedFd { fd: 7i32, id: 0u64 }, bobs.net.WatchedFd { fd: 9i32, id: 1u64 }]
-    let with_sockets = ui.app.Shell.new<ui.app.Main, WindowMsg>()
+    let with_sockets = ui.app.Shell.new<ui.app.Main, bobs.shell.ShellMsg>()
     declare_window(desktop, mut with_sockets)
     assert with_sockets.fd_len() == 2u64
 }
@@ -482,5 +482,208 @@ test "the control mirror is rebuilt only for a listener and once per change" {
             .Err(_) => assert false
         }
         control.close()
+    }
+}
+
+test "the window wakes for the next deadline and otherwise keeps its idle wait" {
+    for os in [bobs.base.Os.MacOs, bobs.base.Os.Windows] {
+        assert window_wait_ms(os, WindowActivity { deadline_ns: .Some(3u64 * TEST_SECOND_NS) }, TEST_SECOND_NS) == 2_000u64
+        assert window_wait_ms(os, WindowActivity { deadline_ns: .Some(TEST_SECOND_NS) }, 2u64 * TEST_SECOND_NS) == 1u64
+        assert window_wait_ms(os, WindowActivity { outputs_pending: true, deadline_ns: .Some(3u64 * TEST_SECOND_NS) }, TEST_SECOND_NS) == 16u64
+    }
+    assert earliest(.Some(4u64), .Some(3u64)) == Option<u64>.Some(3u64)
+    assert earliest(.None, .Some(3u64)) == Option<u64>.Some(3u64) && earliest(.Some(4u64), .None) == Option<u64>.Some(4u64)
+    assert earliest(.None, .None).is_none()
+}
+
+fn publish_stage(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, mut current: bobs.compose.SceneSnapshot, now_ns: u64) needs { bobs.port.Clock, bobs.port.Devices, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx } {
+    stage.retire_idle_targets(state.doc, now_ns)
+    let targets = TargetList.fresh()
+    let _ = sync_stage(mut stage, mut state, link, control_loop, current.rev, ui.Size { w: WINDOW_W, h: WINDOW_H }, 2.0f32, 0u64, .MacOs, false, mut targets)
+    let _ = bobs.engine.latest_snapshot(link, mut current)
+}
+
+test "transition canvases are released five seconds after the transition and come back for the next one" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.Sim, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
+        let state = bobs.shell.ShellState.new()
+        let first = state.doc.program_scene
+        let _ = state.doc.apply(bobs.doc.Cmd.AddScene { name: "Second" })?
+        let second = bobs.base.SceneId { raw: state.doc.last_created }
+        let stage = Stage.open(state.doc)?
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let control_loop = bobs.engine.LoopControl.new()
+        let current = link.reader_buffer()
+        publish_stage(mut stage, mut state, link, control_loop, mut current, TEST_SECOND_NS)
+        assert stage.idle_targets_due_ns(TEST_SECOND_NS).is_none()
+
+        for round in 0u64..2u64 {
+            let began = (10u64 + round * 20u64) * TEST_SECOND_NS
+            let _ = state.doc.apply(bobs.doc.Cmd.SetProgram { scene: if round == 0u64 { second } else { first }, kind: .Fade, dur_ns: 2u64 * TEST_SECOND_NS })?
+            publish_stage(mut stage, mut state, link, control_loop, mut current, began)
+            assert current.targets.transition_from != 0u64 && current.targets.transition_to != 0u64
+            publish_stage(mut stage, mut state, link, control_loop, mut current, began)
+            assert stage.idle_targets_due_ns(began) == Option<u64>.Some(began + 7u64 * TEST_SECOND_NS)
+            publish_stage(mut stage, mut state, link, control_loop, mut current, began + 7u64 * TEST_SECOND_NS - 1u64)
+            assert current.targets.transition_from != 0u64
+
+            let before = current.rev
+            publish_stage(mut stage, mut state, link, control_loop, mut current, began + 7u64 * TEST_SECOND_NS)
+            assert current.rev > before
+            assert current.targets.transition_from == 0u64 && current.targets.transition_to == 0u64
+            assert stage.retired_targets.len() == 2u64 && stage.idle_targets_due_ns(began).is_some()
+            stage.reclaim_retired(before)
+            assert stage.retired_targets.len() == 2u64
+            stage.reclaim_retired(current.rev)
+            assert stage.retired_targets.is_empty() && stage.idle_targets_due_ns(began).is_none()
+
+            let _ = state.doc.apply(bobs.doc.Cmd.AddScene { name: "Other $round" })?
+            publish_stage(mut stage, mut state, link, control_loop, mut current, began + 8u64 * TEST_SECOND_NS)
+            assert current.targets.transition_from == 0u64 && current.targets.transition_to == 0u64
+        }
+        stage.release_all()
+    }
+}
+
+test "filter scratch targets follow enabled video filters only" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.Sim, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
+        let state = bobs.shell.ShellState.new()
+        let source = add_source(mut state, "Card", bobs.doc.SourceKind.Color { rgba: 0xff0000ffu32 })
+        let stage = Stage.open(state.doc)?
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let control_loop = bobs.engine.LoopControl.new()
+        let current = link.reader_buffer()
+        let _ = state.doc.apply(bobs.doc.Cmd.AddFilter { source, effect: "noise_gate" })?
+        publish_stage(mut stage, mut state, link, control_loop, mut current, TEST_SECOND_NS)
+        assert current.targets.filter_scratch_a == 0u64 && current.targets.filter_scratch_b == 0u64
+
+        let _ = state.doc.apply(bobs.doc.Cmd.AddFilter { source, effect: "color_correction" })?
+        let video = state.doc.filters[1u64].id
+        for round in 0u64..2u64 {
+            let began = (10u64 + round * 20u64) * TEST_SECOND_NS
+            let _ = state.doc.apply(bobs.doc.Cmd.SetFilterEnabled { filter: video, enabled: true })?
+            publish_stage(mut stage, mut state, link, control_loop, mut current, began)
+            let scratch = current.targets.filter_scratch_a
+            assert scratch != 0u64 && current.targets.filter_scratch_b != 0u64
+
+            let _ = state.doc.apply(bobs.doc.Cmd.SetFilterEnabled { filter: video, enabled: false })?
+            publish_stage(mut stage, mut state, link, control_loop, mut current, began + TEST_SECOND_NS)
+            assert current.targets.filter_scratch_a == scratch
+            assert stage.idle_targets_due_ns(began) == Option<u64>.Some(began + 6u64 * TEST_SECOND_NS)
+            let _ = state.doc.apply(bobs.doc.Cmd.SetFilterEnabled { filter: video, enabled: true })?
+            publish_stage(mut stage, mut state, link, control_loop, mut current, began + 2u64 * TEST_SECOND_NS)
+            assert current.targets.filter_scratch_a == scratch && stage.idle_targets_due_ns(began).is_none()
+
+            let _ = state.doc.apply(bobs.doc.Cmd.SetFilterEnabled { filter: video, enabled: false })?
+            publish_stage(mut stage, mut state, link, control_loop, mut current, began + 3u64 * TEST_SECOND_NS)
+            publish_stage(mut stage, mut state, link, control_loop, mut current, began + 8u64 * TEST_SECOND_NS - 1u64)
+            assert current.targets.filter_scratch_a == scratch
+            publish_stage(mut stage, mut state, link, control_loop, mut current, began + 8u64 * TEST_SECOND_NS)
+            assert current.targets.filter_scratch_a == 0u64 && current.targets.filter_scratch_b == 0u64
+            stage.reclaim_retired(current.rev)
+            assert stage.retired_targets.is_empty()
+        }
+        stage.release_all()
+    }
+}
+
+test "hotkeys are compared again only after an edit" {
+    provide { bobs.port.Events.Slot, bobs.port.Hotkeys.Sim, bobs.port.Web.Journal, bobs.port.Devices.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+        let desktop = Desktop.new(bobs.shell.ShellState.new())
+        desktop.shell.profile.hotkeys = [bobs.doc.HotkeyEntry { action: "record.toggle", key: "F9" }]
+        let events = HostEvents.new(.MacOs, false, bobs.studio.SafeModePolicy.normal())
+        let stage = Stage.open(desktop.shell.doc)?
+        let _ = events.tick(mut desktop, mut stage, OutputFlags {}, 1u64)
+        let first = events.hotkeys.len()
+        desktop.shell.profile.hotkeys.push(bobs.doc.HotkeyEntry { action: "stream.toggle", key: "F8" })
+        let _ = events.tick(mut desktop, mut stage, OutputFlags {}, 2u64)
+        let idle = events.hotkeys.len()
+        desktop.edits += 1u64
+        let _ = events.tick(mut desktop, mut stage, OutputFlags {}, 3u64)
+        let edited = events.hotkeys.len()
+        events.close()
+        stage.release_all()
+        assert first == 1u64 && idle == 1u64 && edited == 2u64
+    }
+}
+
+shareable service OpenTape {
+    fn opened();
+    fn opens() -> u64;
+}
+
+layer OpenTape.Counted: OpenTape {
+    let total: Atomic<u64> = Atomic.new(0u64)
+
+    fn opened() {
+        let _ = total.fetch_add(1u64, .AcqRel)
+    }
+
+    fn opens() -> u64 {
+        total.load(.Acquire)
+    }
+}
+
+layer std.sys.Fs.CountedOpens: std.sys.Fs needs { std.sys.Fs, OpenTape } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        OpenTape.opened()
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+layer std.sys.Clock.MinuteAhead: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: std.sys.Clock.wall().ns + 60_000_000_000i64 }
+    }
+    ..
+}
+
+test "an unchanged script is not read again and every rewrite is" {
+    provide { std.sys.Host, std.sys.Clock.MinuteAhead, OpenTape.Counted, std.sys.Fs.CountedOpens } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-script-stat-")?
+        defer folder.close_quiet()
+        let path = folder.join("tick.lua")?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("local value = 1\n"))?
+        let control = ControlRuntime.new(bobs.shell.ShellState.new().doc, bobs.studio.SafeModePolicy.normal())
+        let loaded = try control.load_script(path)
+        control.reload_changed()
+        let settled = OpenTape.opens()
+        for _ in 0u64..5u64 {
+            control.reload_changed()
+        }
+        let idle = OpenTape.opens()
+        let rewritten = try std.sys.Fs.write_atomic(path, std.bytes.of_str("local value = 2\n"))
+        control.reload_changed()
+        let same_size = control.loaded[0u64].source.clone()
+        let removed = try std.sys.Fs.remove(path)
+        control.reload_changed()
+        let kept = control.loaded[0u64].source.clone()
+        let recreated = try std.sys.Fs.write_atomic(path, std.bytes.of_str("local value = 345\n"))
+        control.reload_changed()
+        let restored = control.loaded[0u64].source.clone()
+        control.close()
+        assert loaded.is_ok() && rewritten.is_ok() && removed.is_ok() && recreated.is_ok()
+        assert settled > 0u64 && idle == settled
+        assert same_size == "local value = 2\n" && kept == same_size && restored == "local value = 345\n"
+    }
+}
+
+test "a script written a moment ago or reached through a link is always read" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-script-fresh-")?
+        defer folder.close_quiet()
+        let path = folder.join("fresh.lua")?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("local value = 1\n"))?
+        let wall_ns = std.time.wall_ns()
+        assert settled_stamp(path, wall_ns).is_none()
+        assert settled_stamp(path, wall_ns + 60_000_000_000i64).is_some()
+        assert settled_stamp(folder.join("absent.lua")?, wall_ns + 60_000_000_000i64).is_none()
+        if std.os.target() != .Windows {
+            let link = folder.join("link.lua")?
+            std.sys.Fs.symlink(path, link)?
+            assert settled_stamp(link, wall_ns + 60_000_000_000i64).is_none()
+        }
     }
 }

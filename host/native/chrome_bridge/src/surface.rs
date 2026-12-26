@@ -2,12 +2,12 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Arc;
 
 #[cfg(all(test, target_os = "macos"))]
-pub use platform::copy_rows;
+pub use platform::mapped_rows;
 pub use platform::SharedSurface;
 
 pub const SURFACES_SUPPORTED: bool = cfg!(target_os = "macos");
 
-const MAXIMUM_SURFACES: usize = 6;
+const MAXIMUM_SURFACES: usize = 4;
 
 #[cfg(target_os = "macos")]
 mod platform {
@@ -79,14 +79,16 @@ mod platform {
         }
     }
 
-    pub unsafe fn copy_rows(source: &[u8], row_bytes: usize, base: *mut u8, stride: usize) -> bool {
+    pub unsafe fn mapped_rows<'mapping>(
+        base: *mut u8,
+        stride: usize,
+        row_bytes: usize,
+        rows: usize,
+    ) -> Option<&'mapping mut [u8]> {
         if base.is_null() || stride < row_bytes {
-            return false;
+            return None;
         }
-        for (row, pixels) in source.chunks_exact(row_bytes).enumerate() {
-            ptr::copy_nonoverlapping(pixels.as_ptr(), base.add(row * stride), row_bytes);
-        }
-        true
+        Some(std::slice::from_raw_parts_mut(base, stride * rows))
     }
 
     pub struct SharedSurface {
@@ -146,12 +148,8 @@ mod platform {
             unsafe { IOSurfaceIsInUse(self.raw) != 0 }
         }
 
-        pub fn upload(&self, bgra: &[u8]) -> bool {
+        pub fn paint(&self, paint: impl FnOnce(&mut [u8], usize)) -> bool {
             let row_bytes = self.width as usize * BYTES_PER_PIXEL;
-            let height = self.height as usize;
-            if bgra.len() != row_bytes * height {
-                return false;
-            }
             unsafe {
                 if IOSurfaceLock(self.raw, 0, ptr::null_mut()) != 0 {
                     return false;
@@ -159,9 +157,10 @@ mod platform {
                 let locked = LockedSurface(Some(self.raw));
                 let stride = IOSurfaceGetBytesPerRow(self.raw);
                 let base = IOSurfaceGetBaseAddress(self.raw).cast::<u8>();
-                let copied = copy_rows(bgra, row_bytes, base, stride);
+                let mapped = mapped_rows(base, stride, row_bytes, self.height as usize);
+                let painted = mapped.map(|rows| paint(rows, stride)).is_some();
                 let unlocked = locked.unlock();
-                copied && unlocked
+                painted && unlocked
             }
         }
 
@@ -200,7 +199,7 @@ mod platform {
             match *self {}
         }
 
-        pub fn upload(&self, _bgra: &[u8]) -> bool {
+        pub fn paint(&self, _paint: impl FnOnce(&mut [u8], usize)) -> bool {
             match *self {}
         }
 
@@ -256,17 +255,26 @@ impl SurfaceRing {
         }
     }
 
-    pub fn publish(&mut self, bgra: &[u8], mailbox: &FrameMailbox) -> bool {
+    pub fn publish(
+        &mut self,
+        mailbox: &FrameMailbox,
+        paint: impl FnOnce(&mut [u8], usize),
+    ) -> bool {
         let Some(slot) = self.free_slot() else {
             return false;
         };
         let surface = &self.surfaces[slot];
-        if !surface.upload(bgra) {
+        if !surface.paint(paint) {
             return false;
         }
         mailbox.publish(Arc::clone(surface));
         self.last_published = Some(slot);
         true
+    }
+
+    pub fn release(&mut self) {
+        self.surfaces = Vec::new();
+        self.last_published = None;
     }
 
     fn free_slot(&mut self) -> Option<usize> {

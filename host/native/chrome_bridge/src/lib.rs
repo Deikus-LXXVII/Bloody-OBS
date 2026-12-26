@@ -1,5 +1,7 @@
 pub mod abi;
+mod browser;
 mod callbacks;
+mod cdp;
 mod discovery;
 mod image;
 mod input;
@@ -10,6 +12,7 @@ mod view;
 mod websocket;
 
 use abi::{BhInput, BhWebDesc, BhWebEngine, BhWebHost};
+use browser::BrowserHub;
 use callbacks::InFlight;
 use input::InputKind;
 use std::collections::HashMap;
@@ -57,6 +60,14 @@ struct Engine {
     host: HostLink,
     views: HashMap<u64, View>,
     last_view: u64,
+    hub: Arc<BrowserHub>,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.views.clear();
+        self.hub.shutdown();
+    }
 }
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
@@ -131,7 +142,7 @@ unsafe extern "C" fn open_view(desc: *const BhWebDesc, url: *const u8, url_len: 
         let Some(engine) = slot.as_mut() else {
             return 0;
         };
-        let Some(view) = View::open(spec) else {
+        let Some(view) = View::open(spec, &engine.hub) else {
             return 0;
         };
         engine.last_view += 1;
@@ -223,6 +234,7 @@ pub extern "C" fn bh_web_engine_entry(host: *const BhWebHost, out: *mut BhWebEng
             host: HostLink(*host),
             views: HashMap::new(),
             last_view: 0,
+            hub: Arc::default(),
         });
         drop(replaced);
         callbacks::wait_until_delivered(None);

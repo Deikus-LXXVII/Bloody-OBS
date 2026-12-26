@@ -647,3 +647,106 @@ test "remembered settings keep one value per name in first seen order" {
     assert known[0].name == "scene" && known[0].value == .Text("Gameplay")
     assert known[1].name == "volume" && known[1].value == .Number(1.0)
 }
+
+priv fn calls_since_collection(manager: ScriptManager) -> u64 {
+    manager.scripts[0].calls_since_gc
+}
+
+test "a flat ticking script is collected by call interval and not after every tick" {
+    let manager = manager_with_studio()?
+    let _ = manager.load_script("flat", "local n = 0 function script_tick(seconds) n = n + 1 end")?
+    assert calls_since_collection(manager) == 0
+    for expected in 1..GC_CALL_INTERVAL {
+        manager.tick(16)
+        assert calls_since_collection(manager) == expected
+    }
+    manager.tick(16)
+    assert calls_since_collection(manager) == 0
+}
+
+priv const WITH_BLOCK: str = "local block = 'x' for i = 1, 17 do block = block .. block end local kept, n = {}, 0 "
+
+priv fn block_script(body: str) -> str {
+    let source = WITH_BLOCK.clone()
+    source.push(body)
+    source
+}
+
+test "heap growth collects an allocating script before the call interval" {
+    let manager = manager_with_studio()?
+    let id = manager.load_script("greedy", block_script("function script_tick() n = n + 1 local s = n .. block local t = s .. 'y' end"))?
+    let collections: u64 = 0
+    let longest_gap: u64 = 0
+    for _ in 0..300 {
+        manager.tick(16)
+        if calls_since_collection(manager) == 0 {
+            collections += 1
+        }
+        longest_gap = std.num.max(longest_gap, calls_since_collection(manager))
+    }
+    assert !manager.is_suspended(id)?
+    assert manager.drain_logs().is_empty()
+    assert collections >= 100
+    assert longest_gap > 0 && longest_gap < 4
+}
+
+test "table churn beside a large live table set never exhausts the table limit" {
+    let manager = manager_with_studio()?
+    let id = manager.load_script("churn", r#"
+local kept = {}
+for i = 1, 9000 do kept[i] = {} end
+function script_tick()
+    for i = 1, 3500 do local t = {} end
+end
+"#)?
+    for _ in 0..40 {
+        manager.tick(16)
+    }
+    assert !manager.is_suspended(id)?
+    assert manager.drain_logs().is_empty()
+}
+
+test "a script holding most of the memory cap keeps allocating without a false limit" {
+    let manager = manager_with_studio()?
+    let id = manager.load_script("heavy", block_script("for i = 1, 44 do kept[i] = i .. block end function script_tick() n = n + #kept local a = n .. 'a' .. block local b = n .. 'b' .. block local c = n .. 'c' .. block end"))?
+    for _ in 0..50 {
+        manager.tick(16)
+        assert calls_since_collection(manager) == 0
+    }
+    assert !manager.is_suspended(id)?
+    assert manager.drain_logs().is_empty()
+    assert heap_exceeds(mut manager.scripts[0], 5_500_000)
+}
+
+test "retained growth still stops at the memory cap" {
+    let manager = manager_with_studio()?
+    let id = manager.load_script("leak", block_script("function script_tick() n = n + 1 kept[n] = n .. block end"))?
+    for _ in 0..80 {
+        manager.tick(16)
+    }
+    assert manager.is_suspended(id)?
+    assert logged(manager.drain_logs(), "memory limit")
+    assert !heap_exceeds(mut manager.scripts[0], MAX_MEMORY_BYTES + 32)
+}
+
+test "a settings change after ticking starts from a collected heap" {
+    let manager = manager_with_studio()?
+    let id = manager.load_script("settled", "function script_tick() end")?
+    manager.tick(16)
+    assert calls_since_collection(manager) == 1
+    manager.apply_settings(id, [])?
+    assert calls_since_collection(manager) == 0
+}
+
+priv fn expect_no_forced_collection(source: str) fails { ScriptError } {
+    let manager = manager_with_studio()?
+    let _ = manager.load_script("conflict", source)?
+    manager.tick(16)
+    assert calls_since_collection(manager) == 1
+    assert !heap_exceeds(mut manager.scripts[0], GC_HEAP_BYTES)
+}
+
+test "a script global named like the heap probe does not force a collection" {
+    expect_no_forced_collection("__bobs_heap_probe = {} __bobs_heap_probe.self = __bobs_heap_probe function script_tick() end")?
+    expect_no_forced_collection(block_script("__bobs_heap_probe = {} for i = 1, 8 do __bobs_heap_probe[i] = block end function script_tick() end"))?
+}
