@@ -864,6 +864,9 @@ impl Page {
         if self.events.crashed.get() && !restarts_page {
             return;
         }
+        if restarts_page {
+            self.suspended_alpha = None;
+        }
         match command {
             PageCommand::Reload => {
                 let recovery = Url::parse(&self.events.address.borrow()).ok();
