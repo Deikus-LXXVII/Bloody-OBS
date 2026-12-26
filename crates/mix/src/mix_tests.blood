@@ -1,6 +1,7 @@
 namespace bobs.mix;
 
 priv const FRAME_STAMP: f32 = 0.000001
+priv const RIGHT_STAMP_SCALE: f32 = 0.5
 
 priv fn silent_pcm(frames: u64) -> Vec<f32> {
     let pcm: Vec<f32> = Vec.with_capacity(frames * CHANNEL_COUNT)
@@ -23,7 +24,7 @@ priv fn fill_stamped(mut pcm: [f32], first_frame: u64) {
     for frame in 0u64..pcm.len() / CHANNEL_COUNT {
         let value = (first_frame + frame + 1u64).to_f32() * FRAME_STAMP
         pcm[frame * CHANNEL_COUNT] = value
-        pcm[frame * CHANNEL_COUNT + 1u64] = value
+        pcm[frame * CHANNEL_COUNT + 1u64] = value * RIGHT_STAMP_SCALE
     }
 }
 
@@ -916,4 +917,453 @@ test "latency includes the noise suppressor's one quantum only while it is enabl
     mixer.add_filter(1u64, FilterKind.NoiseSuppression { params: NoiseSuppressParams { enabled: false } })?
     assert mixer.latency_frames(0u64)? == QUANTUM_FRAMES
     assert mixer.latency_frames(1u64)? == 0u64
+}
+
+priv const DELAY_STRIPS: u64 = 4u64
+
+priv struct DelayTwin {
+    flat: Mixer
+    delayed: Mixer
+    meters: MeterBank
+    chunk: Vec<f32>
+    history: Vec<f32>
+    quanta: u64 = 0u64
+}
+
+priv fn delay_twin() -> DelayTwin fails { MixError } {
+    let twin = DelayTwin {
+        flat: Mixer.new(DELAY_STRIPS, 960_000u64, JitterPolicy {})?
+        delayed: Mixer.new(DELAY_STRIPS, 960_000u64, JitterPolicy {})?
+        meters: MeterBank.new(DELAY_STRIPS)
+        chunk: silent_pcm(QUANTUM_FRAMES)
+        history: []
+    }
+    for strip in 0u64..DELAY_STRIPS {
+        twin.flat.set_controls(strip, delay_controls(strip, 0i64))?
+        twin.delayed.set_controls(strip, delay_controls(strip, 0i64))?
+    }
+    twin
+}
+
+priv fn delay_controls(strip: u64, offset_frames: i64) -> StripControls {
+    StripControls { sync_offset_signed_frames: offset_frames, track_mask: (1u64 << strip).to_u8() }
+}
+
+priv fn DelayTwin.set_offsets(mut twin: DelayTwin, offsets: [i64]) fails { MixError } {
+    let controls: Vec<StripControls> = Vec.with_capacity(DELAY_STRIPS)
+    for strip in 0u64..DELAY_STRIPS {
+        controls.push(delay_controls(strip, offsets[strip]))
+    }
+    twin.delayed.set_all_controls(controls.view_of())?
+}
+
+priv fn DelayTwin.step(mut twin: DelayTwin) fails { MixError } {
+    for strip in 0u64..DELAY_STRIPS {
+        fill_stamped(mut twin.chunk.items.slice_mut(0u64, QUANTUM_SAMPLES), twin.quanta * QUANTUM_FRAMES + strip * 7u64)
+        twin.flat.push(strip, twin.chunk.view_of())?
+        twin.delayed.push(strip, twin.chunk.view_of())?
+    }
+    twin.flat.mix_quantum(twin.meters)
+    for strip in 0u64..DELAY_STRIPS {
+        let output = twin.flat.track_output(strip)
+        for index in 0u64..QUANTUM_SAMPLES {
+            twin.history.push(output[index])
+        }
+    }
+    let before = std.perf.heap_allocs()
+    twin.delayed.mix_quantum(twin.meters)
+    assert std.perf.heap_allocs() == before
+    twin.quanta += 1u64
+}
+
+priv fn DelayTwin.plays_delayed_by(twin: DelayTwin, strip: u64, delay_frames: u64) -> bool {
+    let output = twin.delayed.track_output(strip)
+    let first_frame = (twin.quanta - 1u64) * QUANTUM_FRAMES
+    for frame in 0u64..QUANTUM_FRAMES {
+        for channel in 0u64..CHANNEL_COUNT {
+            let position = first_frame + frame
+            let expected: f32 = if position < delay_frames {
+                0.0
+            } else {
+                let source = position - delay_frames
+                let block = source / QUANTUM_FRAMES * DELAY_STRIPS + strip
+                twin.history[block * QUANTUM_SAMPLES + source % QUANTUM_FRAMES * CHANNEL_COUNT + channel]
+            }
+            if output[frame * CHANNEL_COUNT + channel] != expected {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn expected_delays(offsets: [i64]) -> Vec<u64> {
+    let earliest = 0i64
+    for offset in offsets {
+        earliest = std.num.min(earliest, offset)
+    }
+    let delays: Vec<u64> = Vec.with_capacity(DELAY_STRIPS)
+    for offset in offsets {
+        delays.push((offset - earliest).to_u64())
+    }
+    delays
+}
+
+test "fixed positive and negative offsets are bit exact against the undelayed signal" {
+    let twin = delay_twin()?
+    let offsets: Vec<i64> = [60_000i64, -600i64, 0i64, 100_000i64]
+    twin.set_offsets(offsets.view_of())?
+    let delays = expected_delays(offsets.view_of())
+    for _ in 0u64..260u64 {
+        twin.step()?
+        for strip in 0u64..DELAY_STRIPS {
+            assert twin.plays_delayed_by(strip, delays[strip])
+        }
+    }
+}
+
+priv fn follow_offsets(mut twin: DelayTwin, mut held: Vec<i64>, offsets: [i64], quanta: u64) fails { MixError } {
+    twin.set_offsets(offsets)?
+    let targets = expected_delays(offsets)
+    for quantum in 0u64..quanta {
+        twin.step()?
+        let advance = twin.delayed.applied_advance_frames.to_i64()
+        let earliest = 0i64
+        for strip in 0u64..DELAY_STRIPS {
+            let delay = twin.delayed.latency_frames(strip)? - QUANTUM_FRAMES
+            assert twin.plays_delayed_by(strip, delay)
+            let offset = delay.to_i64() - advance
+            assert offset == held[strip] || offset == offsets[strip]
+            earliest = std.num.min(earliest, offset)
+            if quantum * QUANTUM_FRAMES >= targets[strip] {
+                assert delay == targets[strip]
+            }
+        }
+        assert advance == -earliest
+    }
+    for strip in 0u64..DELAY_STRIPS {
+        held[strip] = twin.delayed.latency_frames(strip)?.to_i64() - QUANTUM_FRAMES.to_i64() - twin.delayed.applied_advance_frames.to_i64()
+    }
+}
+
+test "live offset changes only ever play real audio at the previous or the new offset" {
+    let twin = delay_twin()?
+    let held: Vec<i64> = [0i64, 0i64, 0i64, 0i64]
+    follow_offsets(mut twin, mut held, [0i64, 0i64, 0i64, 0i64], 20u64)?
+    follow_offsets(mut twin, mut held, [30_000i64, 0i64, 0i64, 0i64], 120u64)?
+    follow_offsets(mut twin, mut held, [40_000i64, 0i64, 0i64, 0i64], 1u64)?
+    assert held[0u64] == 40_000i64
+    follow_offsets(mut twin, mut held, [2_400i64, 0i64, 0i64, 0i64], 1u64)?
+    assert held[0u64] == 2_400i64
+    follow_offsets(mut twin, mut held, [100_000i64, 0i64, 0i64, 0i64], 60u64)?
+    follow_offsets(mut twin, mut held, [120_000i64, 0i64, 0i64, 0i64], 260u64)?
+    follow_offsets(mut twin, mut held, [0i64, -48_000i64, 0i64, 0i64], 120u64)?
+    follow_offsets(mut twin, mut held, [0i64, 0i64, 0i64, 0i64], 1u64)?
+    for strip in 0u64..DELAY_STRIPS {
+        assert held[strip] == 0i64
+        assert twin.delayed.latency_frames(strip)? == QUANTUM_FRAMES
+    }
+}
+
+test "delay memory follows each strip's own offset, not the largest allowed offset" {
+    let before_flat = std.perf.heap_bytes()
+    let flat = Mixer.new(8u64, 0u64, JitterPolicy {})?
+    let flat_bytes = std.perf.heap_bytes() - before_flat
+    let before_wide = std.perf.heap_bytes()
+    let wide = Mixer.new(8u64, 960_000u64, JitterPolicy {})?
+    assert std.perf.heap_bytes() - before_wide == flat_bytes
+    assert flat.strip_count() == wide.strip_count()
+
+    let before_offset = std.perf.heap_bytes()
+    wide.set_controls(3u64, StripControls { sync_offset_frames: 960_000u64 })?
+    let offset_bytes = std.perf.heap_bytes() - before_offset
+    assert offset_bytes >= 960_000u64 * 8u64 && offset_bytes < 961_000u64 * 8u64
+}
+
+test "a slow live drag to twenty seconds regrows the delay only a few times" {
+    let mixer = Mixer.new(1u64, 960_000u64, JitterPolicy {})?
+    let meters = MeterBank.new(1u64)
+    let chunk = constant_pcm(QUANTUM_FRAMES, 0.25, 0.25)
+    run_one(mut mixer, meters, chunk.view_of())?
+    let before = std.perf.heap_bytes()
+    for step in 1u64..401u64 {
+        mixer.set_controls(0u64, StripControls { sync_offset_frames: step * 2_400u64 })?
+        run_one(mut mixer, meters, chunk.view_of())?
+    }
+    let largest_ring_bytes = 1_920_480u64 * 8u64
+    assert std.perf.heap_bytes() - before <= largest_ring_bytes * 2u64
+}
+
+test "applying all controls at once allocates no delay for a shared negative offset" {
+    let mixer = Mixer.new(8u64, 960_000u64, JitterPolicy {})?
+    let controls: Vec<StripControls> = Vec.with_capacity(8u64)
+    for _ in 0u64..8u64 {
+        controls.push(StripControls { sync_offset_signed_frames: -960_000i64 })
+    }
+    let before = std.perf.heap_bytes()
+    mixer.set_all_controls(controls.view_of())?
+    assert std.perf.heap_bytes() == before
+    assert mixer.latency_frames(0u64)? == 0u64
+
+    controls.push(StripControls {})
+    let too_many = try mixer.set_all_controls(controls.view_of())
+    assert too_many.is_err()
+    let small = Mixer.new(2u64, 4_800u64, JitterPolicy {})?
+    let out_of_range = try small.set_all_controls([StripControls { sync_offset_frames: 480u64 }, StripControls { sync_offset_frames: 9_600u64 }])
+    assert out_of_range.is_err()
+    assert small.latency_frames(0u64)? == 0u64
+}
+
+priv const TRIO_STRIPS: u64 = 3u64
+
+priv struct Trio {
+    mixer: Mixer
+    meters: MeterBank
+    chunk: Vec<f32>
+    quanta: u64 = 0u64
+}
+
+priv fn trio() -> Trio fails { MixError } {
+    let strips = Trio { mixer: Mixer.new(TRIO_STRIPS, 960_000u64, JitterPolicy {})?, meters: MeterBank.new(TRIO_STRIPS), chunk: silent_pcm(QUANTUM_FRAMES) }
+    for strip in 0u64..TRIO_STRIPS {
+        strips.offset(strip, 0i64)?
+    }
+    strips
+}
+
+priv fn Trio.offset(mut strips: Trio, strip: u64, offset_frames: i64) fails { MixError } {
+    strips.mixer.set_controls(strip, delay_controls(strip, offset_frames))?
+}
+
+priv fn Trio.step(mut strips: Trio) fails { MixError } {
+    fill_stamped(mut strips.chunk.items.slice_mut(0u64, QUANTUM_SAMPLES), strips.quanta * QUANTUM_FRAMES)
+    for strip in 0u64..TRIO_STRIPS {
+        strips.mixer.push(strip, strips.chunk.view_of())?
+    }
+    let before = std.perf.heap_allocs()
+    strips.mixer.mix_quantum(strips.meters)
+    assert std.perf.heap_allocs() == before
+    strips.quanta += 1u64
+}
+
+priv fn Trio.run(mut strips: Trio, quanta: u64) fails { MixError } {
+    for _ in 0u64..quanta {
+        strips.step()?
+    }
+}
+
+priv fn Trio.delay_of(strips: Trio, strip: u64) -> u64 {
+    (strips.quanta - 2u64) * QUANTUM_FRAMES - stamped_frame(strips.mixer.track_output(strip)[0u64])
+}
+
+test "a negative offset moves every other strip in the same quantum" {
+    let strips = trio()?
+    strips.offset(1u64, 2_400i64)?
+    strips.run(120u64)?
+    strips.offset(0u64, -24_000i64)?
+    for _ in 0u64..80u64 {
+        strips.step()?
+        assert strips.delay_of(1u64) == strips.delay_of(2u64) + 2_400u64
+    }
+    assert strips.delay_of(0u64) == 0u64
+    assert strips.delay_of(2u64) == 24_000u64
+}
+
+test "a strip that kept a twenty second ring does not switch ahead of the others" {
+    let strips = trio()?
+    strips.offset(1u64, 960_000i64)?
+    strips.run(2_100u64)?
+    strips.offset(1u64, 0i64)?
+    strips.run(2u64)?
+    strips.offset(0u64, -960_000i64)?
+    for _ in 0u64..2_100u64 {
+        strips.step()?
+        assert strips.delay_of(1u64) == strips.delay_of(2u64)
+    }
+    assert strips.delay_of(0u64) == 0u64
+    assert strips.delay_of(2u64) == 960_000u64
+}
+
+test "a long pending offset does not hold back an unrelated change on another strip" {
+    let strips = trio()?
+    strips.run(10u64)?
+    strips.offset(1u64, 960_000i64)?
+    strips.offset(2u64, 2_400i64)?
+    strips.run(8u64)?
+    assert strips.delay_of(0u64) == 0u64
+    assert strips.delay_of(1u64) == 0u64
+    assert strips.delay_of(2u64) == 2_400u64
+}
+
+test "each sync edit waits only for the audio that the edit itself needs" {
+    let strips = trio()?
+    strips.run(120u64)?
+    strips.offset(1u64, 480_000i64)?
+    strips.offset(2u64, -480i64)?
+    strips.run(3u64)?
+    assert strips.delay_of(0u64) == 480u64
+    assert strips.delay_of(1u64) == 480u64
+    assert strips.delay_of(2u64) == 0u64
+    strips.offset(0u64, 2_400i64)?
+    strips.run(8u64)?
+    assert strips.delay_of(0u64) == 2_880u64
+    assert strips.delay_of(1u64) == 480u64
+    assert strips.delay_of(2u64) == 0u64
+    strips.run(1_000u64)?
+    assert strips.delay_of(0u64) == 2_880u64
+    assert strips.delay_of(1u64) == 480_480u64
+    assert strips.delay_of(2u64) == 0u64
+}
+
+test "latency reports the delay in use while a longer delay is waiting" {
+    let strips = trio()?
+    strips.run(10u64)?
+    strips.offset(1u64, 96_000i64)?
+    assert strips.mixer.latency_frames(1u64)? == QUANTUM_FRAMES
+    strips.run(100u64)?
+    assert strips.mixer.latency_frames(1u64)? == QUANTUM_FRAMES
+    strips.run(150u64)?
+    assert strips.mixer.latency_frames(1u64)? == QUANTUM_FRAMES + 96_000u64
+}
+
+test "delay rings go back to one quantum when the offsets return to zero" {
+    let strips = trio()?
+    strips.offset(0u64, 960_000i64)?
+    strips.offset(1u64, -960_000i64)?
+    strips.run(10u64)?
+    strips.offset(0u64, 0i64)?
+    strips.offset(1u64, 0i64)?
+    for strip in 0u64..TRIO_STRIPS {
+        assert strips.mixer.strips[strip].delay.capacity_frames == QUANTUM_FRAMES
+        assert strips.mixer.strips[strip].delay.ring.len() == QUANTUM_SAMPLES
+    }
+}
+
+priv const CROWD_STRIPS: u64 = 200u64
+
+priv fn delay_capacity_frames(mixer: Mixer) -> u64 {
+    let total = 0u64
+    for strip in 0u64..mixer.strips.len() {
+        total += mixer.strips[strip].delay.capacity_frames
+    }
+    total
+}
+
+test "waiting for one shared baseline builds only the rings of the final state and other edits leave them alone" {
+    let mixer = Mixer.new(CROWD_STRIPS, 960_000u64, JitterPolicy {})?
+    let meters = MeterBank.new(CROWD_STRIPS)
+    for _ in 0u64..100u64 {
+        mixer.mix_quantum(meters)
+    }
+    let controls: Vec<StripControls> = Vec.with_capacity(CROWD_STRIPS)
+    controls.push(StripControls {})
+    for _ in 1u64..CROWD_STRIPS {
+        controls.push(StripControls { sync_offset_signed_frames: -960_000i64 })
+    }
+    let final_frames = 960_000u64 + CROWD_STRIPS * QUANTUM_FRAMES
+    let before_offsets = std.perf.heap_bytes()
+    mixer.set_all_controls(controls.view_of())?
+    assert std.perf.heap_bytes() - before_offsets < 961_000u64 * 8u64
+    assert delay_capacity_frames(mixer) == final_frames
+    let before_mute = std.perf.heap_bytes()
+    for round in 0u64..4u64 {
+        mixer.set_controls(0u64, StripControls { muted: round % 2u64 == 0u64 })?
+        mixer.mix_quantum(meters)
+    }
+    assert std.perf.heap_bytes() == before_mute
+    assert delay_capacity_frames(mixer) == final_frames
+    for _ in 0u64..2_000u64 {
+        mixer.mix_quantum(meters)
+    }
+    for strip in 1u64..CROWD_STRIPS {
+        assert mixer.strips[strip].delay.applied_frames == 0u64
+    }
+    assert mixer.strips[0u64].delay.applied_frames == 960_000u64
+}
+
+test "negative edits do not wait for audio that only another edit needs" {
+    let strips = trio()?
+    strips.run(100u64)?
+    strips.mixer.set_all_controls([delay_controls(0u64, -4_800i64), delay_controls(1u64, -4_800i64), delay_controls(2u64, 960_000i64)])?
+    strips.run(12u64)?
+    assert strips.delay_of(0u64) == 0u64
+    assert strips.delay_of(1u64) == 0u64
+    assert strips.delay_of(2u64) == 4_800u64
+    strips.run(2_100u64)?
+    assert strips.delay_of(0u64) == 0u64
+    assert strips.delay_of(2u64) == 964_800u64
+}
+
+test "edits that move the shared baseline earlier switch together" {
+    let strips = trio()?
+    strips.run(100u64)?
+    strips.mixer.set_all_controls([delay_controls(0u64, -960_000i64), delay_controls(1u64, -480i64), delay_controls(2u64, 0i64)])?
+    assert strips.mixer.strips[0u64].delay.capacity_frames == QUANTUM_FRAMES
+    strips.run(12u64)?
+    for strip in 0u64..TRIO_STRIPS {
+        assert strips.delay_of(strip) == 0u64
+    }
+    strips.run(2_100u64)?
+    assert strips.delay_of(0u64) == 0u64
+    assert strips.delay_of(1u64) == 959_520u64
+    assert strips.delay_of(2u64) == 960_000u64
+}
+
+priv fn Trio.plays_exactly(strips: Trio, strip: u64, delay_frames: u64) -> bool {
+    let first_frame = (strips.quanta - 2u64) * QUANTUM_FRAMES
+    let output = strips.mixer.track_output(strip)
+    for frame in 0u64..QUANTUM_FRAMES {
+        let value = (first_frame + frame - delay_frames + 1u64).to_f32() * FRAME_STAMP
+        if output[frame * CHANNEL_COUNT] != value || output[frame * CHANNEL_COUNT + 1u64] != value * RIGHT_STAMP_SCALE {
+            return false
+        }
+    }
+    true
+}
+
+test "both channels stay exact while the twenty and forty second rings wrap" {
+    let strips = trio()?
+    strips.offset(1u64, 960_000i64)?
+    strips.run(2_100u64)?
+    for _ in 0u64..4_200u64 {
+        strips.step()?
+        assert strips.plays_exactly(0u64, 0u64)
+        assert strips.plays_exactly(1u64, 960_000u64)
+    }
+    strips.offset(0u64, -960_000i64)?
+    strips.run(4_100u64)?
+    assert strips.mixer.strips[1u64].delay.capacity_frames == 1_920_000u64 + QUANTUM_FRAMES
+    for _ in 0u64..8_200u64 {
+        strips.step()?
+        assert strips.plays_exactly(0u64, 0u64)
+        assert strips.plays_exactly(1u64, 1_920_000u64)
+        assert strips.plays_exactly(2u64, 960_000u64)
+    }
+}
+
+test "a control change that keeps the offset neither builds nor frees a delay ring" {
+    let strips = trio()?
+    strips.offset(0u64, 960_000i64)?
+    strips.run(2_100u64)?
+    strips.offset(0u64, -960_000i64)?
+    strips.run(2_100u64)?
+    assert strips.mixer.strips[0u64].delay.applied_frames == 0u64
+    assert strips.mixer.strips[0u64].delay.capacity_frames == 960_000u64 + QUANTUM_FRAMES
+    let before = std.perf.heap_allocs()
+    strips.mixer.set_controls(0u64, StripControls { muted: true, track_mask: 1u8, sync_offset_signed_frames: -960_000i64 })?
+    strips.mixer.set_all_controls([delay_controls(0u64, -960_000i64), delay_controls(1u64, 0i64)])?
+    assert std.perf.heap_allocs() == before
+    assert strips.mixer.strips[0u64].delay.capacity_frames == 960_000u64 + QUANTUM_FRAMES
+}
+
+test "an edit that keeps the shared baseline applies while a deeper one still records" {
+    let strips = trio()?
+    strips.run(100u64)?
+    strips.offset(0u64, -960_000i64)?
+    strips.run(3u64)?
+    strips.offset(1u64, 480i64)?
+    strips.run(3u64)?
+    assert strips.delay_of(0u64) == 0u64
+    assert strips.delay_of(1u64) == 480u64
+    assert strips.delay_of(2u64) == 0u64
 }

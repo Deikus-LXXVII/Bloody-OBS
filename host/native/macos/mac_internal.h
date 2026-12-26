@@ -75,6 +75,7 @@ enum {
     NSMutableDictionary<NSNumber *, NSNumber *> *textureHandles;
     void (^closeHandler)(void);
     void (^activeHandler)(BOOL active);
+    BOOL (^startingHandler)(void);
     BOOL (^updateHandler)(NSDictionary<NSString *, NSString *> *settings);
     void (^tickHandler)(uint64_t nowNs);
     BOOL closed;
@@ -152,6 +153,7 @@ bool bh_mac_source_install(
     BOOL (^update)(NSDictionary<NSString *, NSString *> *settings)
 );
 void bh_mac_source_on_tick(BhMacSource *source, void (^tick)(uint64_t nowNs));
+void bh_mac_source_on_starting(BhMacSource *source, BOOL (^starting)(void));
 void bh_mac_source_close_all(void);
 
 bool bh_mac_gfx_start(void);
@@ -165,6 +167,7 @@ typedef void (^BhMacStop)(void);
 
 uint64_t bh_mac_enum_windows(BhDevice *out, size_t cap);
 uint64_t bh_mac_enum_apps(BhDevice *out, size_t cap);
+uint64_t bh_mac_enum_all_apps(BhDevice *out, size_t cap);
 uint64_t bh_mac_enum_cameras(BhDevice *out, size_t cap);
 uint64_t bh_mac_enum_audio(uint32_t kind, BhDevice *out, size_t cap);
 bool bh_mac_capture_attach(BhMacSource *source, const BhSourceDesc *desc, NSString *identifier);
@@ -175,6 +178,8 @@ void bh_mac_encoders_close_all(void);
 void bh_mac_audio_close_all(void);
 uint64_t bh_mac_audio_open_passive(uint32_t rate, uint32_t channels);
 void bh_mac_audio_feed_passive(uint64_t port, const float *pcm, size_t frames, uint32_t channels, uint64_t pts_ns);
+void bh_mac_audio_pace_passive(uint64_t port, uint64_t host_ns, uint64_t media_ns, double speed, bool discard);
+void bh_mac_audio_finish_passive(uint64_t port);
 uint64_t bh_mac_web_engines_mask(void);
 void bh_mac_web_close_all(void);
 void bh_mac_preview_close_all(void);

@@ -1,0 +1,88 @@
+namespace bobs.net;
+
+priv const PACE_BURST_BYTES: u64 = 63_936u64
+priv const PACE_REFILL_LIMIT_US: u64 = 1_000_000u64
+priv const CLOSE_FLUSH_BUDGET_US: u64 = 500_000u64
+priv const CLOSE_FLUSH_WAIT_MS: i64 = 1i64
+
+priv struct DatagramRing {
+    bytes: std.bytes.Bytes
+    lengths: Vec<u64>
+    stride: u64
+}
+
+priv fn ring_new(stride: u64, slots: u64) -> DatagramRing {
+    DatagramRing { bytes: std.bytes.Bytes.new(), lengths: Vec.filled(slots, 0u64), stride }
+}
+
+priv fn ring_claim(mut ring: DatagramRing, slot: u64, length: u64) -> u64 {
+    let start = slot * ring.stride
+    if start + ring.stride > ring.bytes.len() {
+        ring.bytes.resize(start + ring.stride, 0u8)
+    }
+    ring.lengths[slot] = length
+    start
+}
+
+priv fn ring_release(mut ring: DatagramRing, slot: u64) {
+    ring.lengths[slot] = 0u64
+}
+
+priv fn ring_release_all(mut ring: DatagramRing) {
+    for length in mut ring.lengths {
+        length = 0u64
+    }
+}
+
+priv fn ring_mark(mut ring: DatagramRing, slot: u64, offset: u64, bits: u8) {
+    let at = slot * ring.stride + offset
+    ring.bytes.set(at, ring.bytes.byte(at) | bits)
+}
+
+priv fn ring_datagram(ring: DatagramRing, slot: u64) -> [u8] {
+    let start = slot * ring.stride
+    ring.bytes.view_range(start, start + ring.lengths[slot])
+}
+
+@derive(Copy)
+priv struct Pacer {
+    bytes_per_second: u64
+    tokens: u64
+    refilled_us: u64
+}
+
+priv fn pacer_new(bytes_per_second: u64) -> Pacer {
+    Pacer { bytes_per_second, tokens: PACE_BURST_BYTES, refilled_us: 0u64 }
+}
+
+priv fn pacer_refill(mut pacer: Pacer, now_us: u64) {
+    let elapsed = std.num.min(std.u64.saturating_sub(now_us, pacer.refilled_us), PACE_REFILL_LIMIT_US)
+    let earned = elapsed * pacer.bytes_per_second / 1_000_000u64
+    if earned > 0u64 {
+        pacer.refilled_us = now_us
+        pacer.tokens = std.num.min(pacer.tokens + earned, PACE_BURST_BYTES)
+    }
+}
+
+priv fn pacer_spend(mut pacer: Pacer, bytes: u64) {
+    pacer.tokens = std.u64.saturating_sub(pacer.tokens, bytes)
+}
+
+priv fn is_backpressure(error: std.sys.IoError) -> bool {
+    match error.kind {
+        .WouldBlock => true
+        .Other { code } => code == std.os.ENOBUFS
+        _ => false
+    }
+}
+
+priv fn try_send(fd: std.os.Fd, address: std.sys.SocketAddr, datagram: [u8]) -> bool needs { std.sys.Net } fails { NetError } {
+    let sent = try std.sys.Net.send_to(fd, address, datagram)
+    if sent is .Err(error) {
+        if !is_backpressure(error) {
+            fail .SocketFailed
+        }
+        return false
+    }
+    true
+}

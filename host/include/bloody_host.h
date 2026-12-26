@@ -27,7 +27,8 @@ enum {
     BH_SRC_MEDIA = 5,
     BH_SRC_IMAGE = 6,
     BH_SRC_TEXT = 7,
-    BH_SRC_WEB = 8
+    BH_SRC_WEB = 8,
+    BH_ENUM_APP_ALL = 15
 };
 
 enum {
@@ -163,6 +164,7 @@ void bh_clock_close(uint64_t clock_handle);
 uint64_t bh_source_open(const BhSourceDesc *desc, const uint8_t *config, size_t config_len);
 uint32_t bh_source_update(uint64_t source, const uint8_t *config, size_t config_len);
 uint32_t bh_source_active(uint64_t source, uint32_t active);
+uint32_t bh_source_starting(uint64_t source);
 void bh_source_close(uint64_t source);
 uint64_t bh_sources_latch(BhSourceFrame *frames, size_t cap);
 
@@ -180,6 +182,7 @@ uint64_t bh_gfx_submit(
     size_t n_uniforms
 );
 uint32_t bh_gfx_stats(BhGfxStats *out);
+uint64_t bh_gfx_lost_frames(void);
 uint32_t bh_gfx_readback_rgba(uint64_t target_handle, uint8_t *rgba_out, size_t capacity, uint32_t *w_out, uint32_t *h_out);
 uint32_t bh_img_encode_png(const uint8_t *rgba, size_t rgba_len, uint32_t width, uint32_t height, uint8_t *out, size_t cap, uint64_t *written_out);
 

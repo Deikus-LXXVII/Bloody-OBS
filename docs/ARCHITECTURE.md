@@ -516,7 +516,7 @@ pub enum OutputState {
 pub enum OutputEvent { Start, Connected, Lost { code: u32 }, RetryDue, Stop, Flushed }
 
 @derive(Copy)
-pub struct RetryPolicy { pub max_attempts: u32 = 20, pub base_delay_ns: u64 = 2_000_000_000 }
+pub struct RetryPolicy { pub max_attempts: u32 = 20, pub base_delay_ns: u64 = 2_000_000_000, pub early_retry_after_live_ns: u64 = 30_000_000_000 }
 
 pub fn OutputState.step(s: OutputState, ev: OutputEvent, now_ns: u64, policy: RetryPolicy) -> OutputState {
     match (s, ev) {
@@ -525,7 +525,12 @@ pub fn OutputState.step(s: OutputState, ev: OutputEvent, now_ns: u64, policy: Re
         (.Starting { .. }, .Connected) => OutputState.Live { since_ns: now_ns }
         (.Reconnecting { .. }, .Connected) => OutputState.Live { since_ns: now_ns }
         (.Starting { .. }, .Lost { code }) => OutputState.Failed { code }
-        (.Live { .. }, .Lost { .. }) => OutputState.Reconnecting { attempt: 1, retry_at_ns: now_ns + policy.base_delay_ns }
+        (.Live { since_ns }, .Lost { .. }) => if now_ns >= since_ns && now_ns - since_ns >= policy.early_retry_after_live_ns { OutputState.Reconnecting { attempt: 0, retry_at_ns: now_ns } } else { OutputState.Reconnecting { attempt: 1, retry_at_ns: now_ns + policy.base_delay_ns } }
+        (.Reconnecting { attempt: 0, retry_at_ns }, .Lost { .. }) => {
+            let planned_ns = retry_at_ns + policy.base_delay_ns
+            OutputState.Reconnecting { attempt: 1, retry_at_ns: if now_ns < planned_ns { planned_ns } else { now_ns + policy.base_delay_ns } }
+        }
+        (.Reconnecting { attempt: 0, retry_at_ns }, .RetryDue) => if still_connecting && now_ns >= retry_at_ns + policy.base_delay_ns { OutputState.Reconnecting { attempt: 1, retry_at_ns: retry_at_ns + policy.base_delay_ns } } else { s }
         (.Reconnecting { attempt, .. }, .Lost { code }) => if attempt >= policy.max_attempts { OutputState.Failed { code } } else { OutputState.Reconnecting { attempt: attempt + 1, retry_at_ns: now_ns + policy.base_delay_ns } }
         (.Starting { .. }, .Stop) => OutputState.Stopping { since_ns: now_ns }
         (.Live { .. }, .Stop) => OutputState.Stopping { since_ns: now_ns }
@@ -699,6 +704,7 @@ void     bh_clock_close(uint64_t clock);
 uint64_t bh_source_open(const BhSourceDesc *desc, const uint8_t *config, size_t config_len);
 uint32_t bh_source_update(uint64_t source, const uint8_t *config, size_t config_len);
 uint32_t bh_source_active(uint64_t source, uint32_t active);
+uint32_t bh_source_starting(uint64_t source);
 void     bh_source_close(uint64_t source);
 uint64_t bh_sources_latch(BhSourceFrame *frames, size_t cap);  /* a texture stays valid until the next latch */
 
@@ -709,6 +715,7 @@ uint64_t bh_gfx_target(const BhTargetDesc *desc);
 void     bh_gfx_release(uint64_t object);
 uint64_t bh_gfx_submit(const BhFramePlanHead *head, const BhTargetPass *passes, size_t n_passes, const BhDrawItem *items, size_t n_items, const uint8_t *uniforms, size_t n_uniforms);
 uint32_t bh_gfx_stats(BhGfxStats *out);
+uint64_t bh_gfx_lost_frames(void);
 
 /* preview underlay: T0 */
 uint64_t bh_preview_open(uint64_t ui_host, const BhRect *rect_px);              /* returns a target */

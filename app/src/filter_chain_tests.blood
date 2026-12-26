@@ -1,0 +1,501 @@
+namespace bobs.app;
+
+priv const PICTURE_W: u64 = 60u64
+priv const PICTURE_H: u64 = 36u64
+priv const BLOCK_W: u64 = 5u64
+priv const BLOCK_H: u64 = 6u64
+priv const PICTURE_HANDLE: u64 = 700u64
+
+priv layer bobs.port.Sources.StillFrame(shown: bobs.hostabi.BhSourceFrame): bobs.port.Sources needs { bobs.port.Sources } {
+    fn latch(mut frames: [bobs.hostabi.BhSourceFrame]) -> u64 {
+        frames[0u64] = shown
+        1u64
+    }
+    ..
+}
+
+priv struct ChainStage {
+    kind: bobs.fx.EffectKind
+    values: Vec<[f32; 4]>
+}
+
+priv fn chain_stage(kind: bobs.fx.EffectKind, overrides: [(u64, f32)]) -> ChainStage {
+    let values = kind.defaults()
+    for change in overrides {
+        values[change.0] = [change.1, 0.0f32, 0.0f32, 0.0f32]
+    }
+    ChainStage { kind, values }
+}
+
+priv fn point_chain(length: u64) -> Vec<ChainStage> {
+    let stages: Vec<ChainStage> = []
+    for index in 0u64..length {
+        let step = index.to_f32() * 0.01f32
+        stages.push(match index % 4u64 {
+            0u64 => chain_stage(.ColorCorrection, [(0u64, 0.04f32 - step), (1u64, 0.1f32), (4u64, 0.93f32)])
+            1u64 => chain_stage(.LumaKey, [(0u64, 0.12f32 + step), (1u64, 0.95f32), (2u64, 0.3f32), (3u64, 0.2f32)])
+            2u64 => chain_stage(.ColorKey, [(1u64, 0.3f32), (2u64, 0.6f32 - step), (4u64, 0.2f32)])
+            _ => chain_stage(.ChromaKey, [(1u64, 0.2f32 + step), (2u64, 0.5f32)])
+        })
+    }
+    stages
+}
+
+priv fn block_color(column: u64, row: u64) -> [u8; 4] {
+    [(20u64 + column * 19u64).to_u8(), (30u64 + row * 40u64).to_u8(), (250u64 - column * 13u64 - row * 9u64).to_u8(), 255u8]
+}
+
+priv fn block_picture(width: u64, height: u64) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity(width * height * 4u64)
+    for y in 0u64..height {
+        for x in 0u64..width {
+            for channel in block_color(x * PICTURE_W / width / BLOCK_W, y * PICTURE_H / height / BLOCK_H) {
+                pixels.push(channel)
+            }
+        }
+    }
+    pixels
+}
+
+priv fn unit_lanes(color: [u8; 4]) -> [f32; 4] {
+    [color[0].to_f32() / 255.0f32, color[1].to_f32() / 255.0f32, color[2].to_f32() / 255.0f32, color[3].to_f32() / 255.0f32]
+}
+
+priv fn reference_color(stages: [ChainStage], color: [u8; 4]) -> [u8; 4] fails { bobs.fx.FxError } {
+    let shown = color
+    for stage in stages {
+        shown = bobs.fx.compile_effect(stage.kind)?.pixel(stage.values.view_of(), [unit_lanes(shown)])?
+    }
+    shown
+}
+
+priv fn over_black(color: [u8; 4]) -> [u8; 4] {
+    let shown: [u8; 4] = [0u8, 0u8, 0u8, 255u8]
+    for channel in 0u64..3u64 {
+        shown[channel] = ((color[channel].to_u32() * color[3].to_u32() + 127u32) / 255u32).to_u8()
+    }
+    shown
+}
+
+priv fn distance_between(left: u8, right: u8) -> u64 {
+    if left > right { (left - right).to_u64() } else { (right - left).to_u64() }
+}
+
+priv fn farthest_channel(pixels: [u8], canvas_w: u64, x: u64, y: u64, expected: [u8; 4]) -> u64 {
+    let farthest: u64 = 0u64
+    for channel in 0u64..4u64 {
+        farthest = std.num.max(farthest, distance_between(pixels[(y * canvas_w + x) * 4u64 + channel], expected[channel]))
+    }
+    farthest
+}
+
+priv fn filtered_document(kind: bobs.doc.SourceKind, stages: [ChainStage]) -> bobs.doc.Document fails { bobs.doc.Rejected } {
+    let doc = bobs.doc.Document.new(320u32, 180u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+    let scene = doc.program_scene
+    let _ = doc.apply(bobs.doc.Cmd.AddSource { name: "Picture", kind: kind.clone() })?
+    let source = bobs.base.SourceId { raw: doc.last_created }
+    let _ = doc.apply(bobs.doc.Cmd.AddItem { scene, source })?
+    for stage in stages {
+        let _ = doc.apply(bobs.doc.Cmd.AddFilter { source, effect: stage.kind.id() })?
+    }
+    doc
+}
+
+priv fn filtered_snapshot(doc: bobs.doc.Document, stages: [ChainStage], cache: FxCache, canvas: u64) -> bobs.compose.SceneSnapshot fails { bobs.fx.FxError } {
+    let snap = bobs.compose.SceneSnapshot.with_capacity(bobs.compose.SnapshotCapacity {})
+    bobs.compose.build_snapshot(doc, mut snap)
+    snap.targets.canvas = canvas
+    snap.targets.effect_handles = cache.effect_bindings()
+    snap.bindings.push(bobs.compose.SourceBinding { source: doc.sources[0u64].id, handle: PICTURE_HANDLE, animated: false })
+    for index in 0u64..stages.len() {
+        let packed = stages[index].kind.pack_uniforms(stages[index].values.view_of())?
+        while snap.uniforms.len() % 16u64 != 0u64 {
+            snap.uniforms.push(0u8)
+        }
+        snap.filters[index].uniform_off = snap.uniforms.len().to_u32()
+        snap.filters[index].uniform_len = packed.len().to_u32()
+        for byte in packed {
+            snap.uniforms.push(byte)
+        }
+    }
+    snap
+}
+
+priv fn still_frame(texture: u64, width: u64, height: u64) -> bobs.hostabi.BhSourceFrame {
+    bobs.hostabi.BhSourceFrame { source: PICTURE_HANDLE, texture, pts_ns: 0u64, seq: 1u64, width: width.to_u32(), height: height.to_u32(), format: 0u32, color: 0u32, flags: 0u32, rotation: 0u32 }
+}
+
+priv fn canvas_pixels(snap: bobs.compose.SceneSnapshot, mut renderer: bobs.engine.Renderer, shown: bobs.hostabi.BhSourceFrame) -> Vec<u8> needs { bobs.port.Gfx, bobs.port.Sources, bobs.port.Snapshots } fails { bobs.port.HostError } {
+    provide { bobs.port.Sources.StillFrame(shown) } {
+        let tick = bobs.hostabi.BhTick { index: 0u64, target_ns: 0u64, woke_ns: 0u64, missed: 0u32, flags: 0u32 }
+        let _ = bobs.engine.render_tick(snap, mut renderer, tick)?
+    }
+    bobs.port.Snapshots.readback_rgba(bobs.port.Handle { raw: snap.targets.canvas }, snap.canvas_w, snap.canvas_h)?
+}
+
+priv fn filtered_picture(stages: [ChainStage], width: u64, height: u64) -> Vec<u8> needs { bobs.host.Sys, bobs.port.Gfx, bobs.port.Sources, bobs.port.Snapshots } fails { bobs.port.HostError, bobs.doc.Rejected, bobs.fx.FxError } {
+    filtered_source(bobs.doc.SourceKind.Image { path: "" }, stages, width, height, 0u32, block_picture(width, height))?
+}
+
+priv fn filtered_source(kind: bobs.doc.SourceKind, stages: [ChainStage], width: u64, height: u64, image_flags: u32, texels: [u8]) -> Vec<u8> needs { bobs.host.Sys, bobs.port.Gfx, bobs.port.Sources, bobs.port.Snapshots } fails { bobs.port.HostError, bobs.doc.Rejected, bobs.fx.FxError } {
+    let doc = filtered_document(kind, stages)?
+    let cache = FxCache.new(host_os())
+    assert cache.load_active(doc) == 0u64
+    defer cache.release_all()
+    let canvas = bobs.port.Gfx.create_target(canvas_description(bobs.hostabi.TARGET_CANVAS, 320u32, 180u32))?
+    defer bobs.port.Gfx.release(canvas)
+    let picture = bobs.port.Gfx.create_image(bobs.hostabi.BhImageDesc { w: width.to_u32(), h: height.to_u32(), format: 0u32, flags: image_flags }, texels)?
+    defer bobs.port.Gfx.release(picture)
+    let snap = filtered_snapshot(doc, stages, cache, canvas.raw)?
+    let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity {})
+    defer renderer.release_filter_textures()
+    canvas_pixels(snap, mut renderer, still_frame(picture.raw, width, height))?
+}
+
+test "long filter chains on a small source match the cpu reference to one step" {
+    provide { bobs.host.Sys } {
+        assert bobs.host.Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        defer bobs.host.Sys.shutdown()
+        provide { bobs.host.Live } {
+            for length in [2u64, 5u64, 8u64] {
+                let stages = point_chain(length)
+                let pixels = filtered_picture(stages.view_of(), PICTURE_W, PICTURE_H)?
+                let farthest: u64 = 0u64
+                let translucent: u64 = 0u64
+                for row in 0u64..PICTURE_H / BLOCK_H {
+                    for column in 0u64..PICTURE_W / BLOCK_W {
+                        let reference = reference_color(stages.view_of(), block_color(column, row))?
+                        if reference[3] > 0u8 && reference[3] < 255u8 {
+                            translucent += 1u64
+                        }
+                        for y in row * BLOCK_H..(row + 1u64) * BLOCK_H {
+                            for x in column * BLOCK_W..(column + 1u64) * BLOCK_W {
+                                farthest = std.num.max(farthest, farthest_channel(pixels.view_of(), 320u64, x, y, over_black(reference)))
+                            }
+                        }
+                    }
+                }
+                assert translucent > 20u64
+                assert farthest <= 1u64
+            }
+            assert bobs.port.Gfx.stats().readback_bytes == 0u64
+        }
+    }
+}
+
+priv fn translucent_block(column: u64, row: u64) -> [u8; 4] {
+    let color = block_color(column, row)
+    let alpha = 120u32 + row.to_u32() * 25u32
+    for channel in 0u64..3u64 {
+        color[channel] = ((color[channel].to_u32() * alpha + 127u32) / 255u32).to_u8()
+    }
+    color[3] = alpha.to_u8()
+    color
+}
+
+priv fn translucent_picture(width: u64, height: u64) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity(width * height * 4u64)
+    for y in 0u64..height {
+        for x in 0u64..width {
+            for channel in translucent_block(x * PICTURE_W / width / BLOCK_W, y * PICTURE_H / height / BLOCK_H) {
+                pixels.push(channel)
+            }
+        }
+    }
+    pixels
+}
+
+priv fn straightened(color: [u8; 4]) -> [u8; 4] {
+    let straight = color
+    let alpha = color[3].to_u32()
+    for channel in 0u64..3u64 {
+        straight[channel] = std.num.min((color[channel].to_u32() * 255u32 + alpha / 2u32) / alpha, 255u32).to_u8()
+    }
+    straight
+}
+
+test "a premultiplied translucent picture enters its filter chain with straight alpha" {
+    provide { bobs.host.Sys } {
+        assert bobs.host.Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        defer bobs.host.Sys.shutdown()
+        provide { bobs.host.Live } {
+            let stages = [chain_stage(.ChromaKey, [(1u64, 0.2f32), (2u64, 0.5f32)]), chain_stage(.ColorCorrection, [(0u64, 0.04f32), (1u64, 0.1f32), (4u64, 0.93f32)])]
+            for size in [(PICTURE_W, PICTURE_H), (320u64, 180u64)] {
+                for length in 1u64..3u64 {
+                    let chain = stages[2u64 - length..2u64]
+                    let pixels = filtered_source(bobs.doc.SourceKind.Image { path: "" }, chain, size.0, size.1, TEXTURE_PREMULTIPLIED, translucent_picture(size.0, size.1))?
+                    for row in 0u64..PICTURE_H / BLOCK_H {
+                        for column in 0u64..PICTURE_W / BLOCK_W {
+                            let expected = over_black(reference_color(chain, straightened(translucent_block(column, row)))?)
+                            let x = (column * 2u64 + 1u64) * size.0 * BLOCK_W / PICTURE_W / 2u64
+                            let y = (row * 2u64 + 1u64) * size.1 * BLOCK_H / PICTURE_H / 2u64
+                            assert farthest_channel(pixels.view_of(), 320u64, x, y, expected) <= 2u64
+                        }
+                    }
+                }
+            }
+            assert bobs.port.Gfx.stats().readback_bytes == 0u64
+        }
+    }
+}
+
+test "a translucent color source keeps straight alpha through every filter chain length" {
+    provide { bobs.host.Sys } {
+        assert bobs.host.Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        defer bobs.host.Sys.shutdown()
+        provide { bobs.host.Live } {
+            let stages = [chain_stage(.ChromaKey, [(1u64, 0.2f32), (2u64, 0.5f32)]), chain_stage(.ColorCorrection, [(0u64, 0.04f32), (1u64, 0.1f32), (4u64, 0.93f32)])]
+            for length in 1u64..3u64 {
+                let chain = stages[2u64 - length..2u64]
+                let pixels = filtered_source(bobs.doc.SourceKind.Color { rgba: 0xc8643280u32 }, chain, PICTURE_W, PICTURE_H, 0u32, block_picture(PICTURE_W, PICTURE_H))?
+                let expected = over_black(reference_color(chain, [200u8, 100u8, 50u8, 128u8])?)
+                assert farthest_channel(pixels.view_of(), 320u64, 5u64, 5u64, expected) <= 1u64
+                assert farthest_channel(pixels.view_of(), 320u64, 310u64, 170u64, expected) <= 1u64
+            }
+            assert bobs.port.Gfx.stats().readback_bytes == 0u64
+        }
+    }
+}
+
+test "a crop in second place moves a small source by its own texels as the cpu reference maps it" {
+    provide { bobs.host.Sys } {
+        assert bobs.host.Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        defer bobs.host.Sys.shutdown()
+        provide { bobs.host.Live } {
+            let correction = chain_stage(.ColorCorrection, [(0u64, 0.1f32)])
+            let shifted = chain_stage(.CropPad, [(0u64, 15.0f32), (2u64, -15.0f32), (4u64, PICTURE_W.to_f32()), (5u64, PICTURE_H.to_f32())])
+            let map = bobs.fx.compile_effect(.CropPad)?.render(shifted.values.view_of(), [], PICTURE_W, PICTURE_H)?
+            let stages: Vec<ChainStage> = [correction, chain_stage(.CropPad, [(0u64, 15.0f32), (2u64, -15.0f32)])]
+            let pixels = filtered_picture(stages.view_of(), PICTURE_W, PICTURE_H)?
+            for y in 0u64..PICTURE_H {
+                for x in 0u64..PICTURE_W {
+                    let at = (y * PICTURE_W + x) * 4u64
+                    let expected: [u8; 4] = [0u8, 0u8, 0u8, 255u8]
+                    if map[at + 2u64] == 255u8 {
+                        let from_x = (map[at].to_f32() / 255.0f32 * PICTURE_W.to_f32()).to_u32_sat().to_u64()
+                        let from_y = (map[at + 1u64].to_f32() / 255.0f32 * PICTURE_H.to_f32()).to_u32_sat().to_u64()
+                        expected = over_black(reference_color(stages[0u64..1u64], block_color(from_x / BLOCK_W, from_y / BLOCK_H))?)
+                    }
+                    assert farthest_channel(pixels.view_of(), 320u64, x, y, expected) <= 1u64
+                }
+            }
+        }
+    }
+}
+
+test "a source larger than the canvas keeps every filtered block in place" {
+    provide { bobs.host.Sys } {
+        assert bobs.host.Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        defer bobs.host.Sys.shutdown()
+        provide { bobs.host.Live } {
+            let stages = point_chain(3u64)
+            let pixels = filtered_picture(stages.view_of(), 600u64, 360u64)?
+            for row in 0u64..3u64 {
+                for column in 0u64..6u64 {
+                    let expected = over_black(reference_color(stages.view_of(), block_color(column, row))?)
+                    assert farthest_channel(pixels.view_of(), 320u64, column * 50u64 + 25u64, row * 60u64 + 30u64, expected) <= 1u64
+                }
+            }
+        }
+    }
+}
+
+priv fn shows_what_a_new_renderer_paints(pixels: [u8], snap: bobs.compose.SceneSnapshot, shown: bobs.hostabi.BhSourceFrame) -> bool needs { bobs.port.Gfx, bobs.port.Sources, bobs.port.Snapshots } fails { bobs.port.HostError } {
+    let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity {})
+    defer renderer.release_filter_textures()
+    same_bytes(pixels, canvas_pixels(snap, mut renderer, shown)?.view_of())
+}
+
+test "a held chain shows every slider step, toggle and new picture in the frame that brings it" {
+    provide { bobs.host.Sys } {
+        assert bobs.host.Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        defer bobs.host.Sys.shutdown()
+        provide { bobs.host.Live } {
+            let stages = point_chain(4u64)
+            let doc = filtered_document(bobs.doc.SourceKind.Image { path: "" }, stages.view_of())?
+            let cache = FxCache.new(host_os())
+            assert cache.load_active(doc) == 0u64
+            defer cache.release_all()
+            let canvas = bobs.port.Gfx.create_target(canvas_description(bobs.hostabi.TARGET_CANVAS, 320u32, 180u32))?
+            defer bobs.port.Gfx.release(canvas)
+            let picture = bobs.port.Gfx.create_image(bobs.hostabi.BhImageDesc { w: PICTURE_W.to_u32(), h: PICTURE_H.to_u32(), format: 0u32, flags: 0u32 }, block_picture(PICTURE_W, PICTURE_H))?
+            defer bobs.port.Gfx.release(picture)
+            let black = bobs.port.Gfx.create_image(bobs.hostabi.BhImageDesc { w: PICTURE_W.to_u32(), h: PICTURE_H.to_u32(), format: 0u32, flags: 0u32 }, std.Vec.zeroed_u8(PICTURE_W * PICTURE_H * 4u64))?
+            defer bobs.port.Gfx.release(black)
+            let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity {})
+            defer renderer.release_filter_textures()
+            let shown = still_frame(picture.raw, PICTURE_W, PICTURE_H)
+            let previous: Vec<u8> = []
+            for step in 0u64..12u64 {
+                stages[0u64].values[0u64] = [step.to_f32() * 0.03f32 - 0.2f32, 0.0f32, 0.0f32, 0.0f32]
+                let snap = filtered_snapshot(doc, stages.view_of(), cache, canvas.raw)?
+                snap.rev = 100u64 + step * 3u64
+                let dragged = canvas_pixels(snap, mut renderer, shown)?
+                assert renderer.plan.head.pass_count == 5u32
+                assert shows_what_a_new_renderer_paints(dragged.view_of(), snap, shown)? && !same_bytes(dragged.view_of(), previous.view_of())
+                snap.rev += 1u64
+                let rested = canvas_pixels(snap, mut renderer, shown)?
+                assert renderer.plan.head.pass_count == 1u32
+                assert same_bytes(rested.view_of(), dragged.view_of())
+                snap.rev += 1u64
+                snap.filters[1u64].effect = 0u32
+                let toggled = canvas_pixels(snap, mut renderer, shown)?
+                assert renderer.plan.head.pass_count == 4u32
+                assert shows_what_a_new_renderer_paints(toggled.view_of(), snap, shown)? && !same_bytes(toggled.view_of(), rested.view_of())
+                previous = move toggled
+            }
+            let last = filtered_snapshot(doc, stages.view_of(), cache, canvas.raw)?
+            last.rev = 200u64
+            let before = canvas_pixels(last, mut renderer, shown)?
+            shown.texture = black.raw
+            shown.seq = 2u64
+            let after = canvas_pixels(last, mut renderer, shown)?
+            assert shows_what_a_new_renderer_paints(after.view_of(), last, shown)? && !same_bytes(after.view_of(), before.view_of())
+            assert bobs.port.Gfx.stats().readback_bytes == 0u64
+        }
+    }
+}
+
+priv fn lose_paint_of(target: u64) needs { bobs.port.Gfx } fails { bobs.port.HostError } {
+    let head = bobs.hostabi.BhFramePlanHead { abi: bobs.hostabi.ABI_VERSION, pass_count: 1u32, item_count: 0u32, uniform_bytes: 0u32, tick_index: 0u64, deadline_ns: 0u64 }
+    let emptied = bobs.hostabi.BhTargetPass { target, clear: [0.0f32, 0.0f32, 0.0f32, 0.0f32], pts_ns: 0u64, first_item: 0u32, item_count: 0u32, load: 1u32, convert: bobs.hostabi.CONVERT_NONE, flags: 0u32, reserved: 0u32 }
+    let _ = bobs.port.Gfx.submit(head, [emptied], [], [])?
+}
+
+priv fn wait_for_losses(wanted: u64) needs { bobs.port.Gfx, std.sys.Clock } {
+    let deadline_ns = std.sys.Clock.now() + 5_000_000_000u64
+    while bobs.port.Gfx.lost_frames() < wanted {
+        assert std.sys.Clock.now() < deadline_ns
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+priv fn wait_for_finished_handlers(idle_texture_bytes: u64) needs { bobs.port.Gfx, std.sys.Clock } {
+    let deadline_ns = std.sys.Clock.now() + 5_000_000_000u64
+    while bobs.port.Gfx.stats().texture_bytes > idle_texture_bytes {
+        assert std.sys.Clock.now() < deadline_ns
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+priv fn build_loss_plugin(folder: std.r#test.TempDir) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let library = folder.join("loss.dylib")?
+    let command = std.sys.command("clang")
+    for argument in ["-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-dynamiclib", "-I", "host/include", "host/native/macos/loss_plugin.m", "-framework", "Foundation", "-framework", "Metal", "-o"] {
+        std.sys.arg(mut command, argument)
+    }
+    std.sys.arg(mut command, library)
+    command.timeout_ns = 60_000_000_000u64
+    assert std.sys.Process.run_status(command)?.status == std.sys.Exit.Code { code: 0u8 }
+    library
+}
+
+test "a frame that metal loses is painted again, also when the scene is idle, and a lost gpu lets the scene rest" {
+    provide { std.sys.Host, bobs.host.Sys } {
+        if host_os() != bobs.base.Os.MacOs {
+            return
+        }
+        assert bobs.host.Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        defer bobs.host.Sys.shutdown()
+        let folder = std.r#test.TempDir.with_prefix("bobs-loss-")?
+        defer folder.close_quiet()
+        let plugin = bobs.host.Sys.fx_open_plugin(std.bytes.of_str(build_loss_plugin(folder)?), 48_000u32, 2u32)
+        assert plugin != 0u64
+        defer bobs.host.Sys.fx_close(plugin)
+        provide { bobs.host.Live } {
+            let idle_texture_bytes = bobs.port.Gfx.stats().texture_bytes
+            defer wait_for_finished_handlers(idle_texture_bytes)
+            let stages = point_chain(3u64)
+            let doc = filtered_document(bobs.doc.SourceKind.Image { path: "" }, stages.view_of())?
+            let cache = FxCache.new(host_os())
+            assert cache.load_active(doc) == 0u64
+            defer cache.release_all()
+            let canvas = bobs.port.Gfx.create_target(canvas_description(bobs.hostabi.TARGET_CANVAS, 320u32, 180u32))?
+            defer bobs.port.Gfx.release(canvas)
+            let picture = bobs.port.Gfx.create_image(bobs.hostabi.BhImageDesc { w: PICTURE_W.to_u32(), h: PICTURE_H.to_u32(), format: 0u32, flags: 0u32 }, block_picture(PICTURE_W, PICTURE_H))?
+            defer bobs.port.Gfx.release(picture)
+            let snap = filtered_snapshot(doc, stages.view_of(), cache, canvas.raw)?
+            let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity.on(.MacOs))
+            defer renderer.release_filter_textures()
+            let shown = still_frame(picture.raw, PICTURE_W, PICTURE_H)
+            let right = canvas_pixels(snap, mut renderer, shown)?
+            assert renderer.plan.head.pass_count == 4u32
+            let result = renderer.plan.passes[2u64].target
+            for is_idle in [false, true] {
+                let known = bobs.port.Gfx.lost_frames()
+                assert bobs.host.Sys.fx_set_param(plugin, 0u32, 1.0f32) == 1u32
+                lose_paint_of(result)?
+                lose_paint_of(canvas.raw)?
+                wait_for_losses(known + 2u64)
+                assert bobs.host.Sys.fx_set_param(plugin, 0u32, 0.0f32) == 1u32
+                assert !same_bytes(bobs.port.Snapshots.readback_rgba(canvas, 320u32, 180u32)?.view_of(), right.view_of())
+                snap.rev += if is_idle { 0u64 } else { 1u64 }
+                let healed = canvas_pixels(snap, mut renderer, shown)?
+                assert renderer.plan.head.pass_count == 4u32 && same_bytes(healed.view_of(), right.view_of())
+            }
+            provide { bobs.port.Sources.StillFrame(shown) } {
+                let tick = bobs.hostabi.BhTick { index: 0u64, target_ns: 0u64, woke_ns: 0u64, missed: 0u32, flags: 0u32 }
+                assert bobs.engine.render_tick(snap, mut renderer, tick)? == bobs.compose.PlanOutcome.SkipUnchanged
+                assert bobs.host.Sys.fx_set_param(plugin, 0u32, 1.0f32) == 1u32
+                snap.rev += 1u64
+                let rendered: u32 = 0u32
+                loop {
+                    let known = bobs.port.Gfx.lost_frames()
+                    if bobs.engine.render_tick(snap, mut renderer, tick)? == bobs.compose.PlanOutcome.SkipUnchanged {
+                        break
+                    }
+                    rendered += 1u32
+                    assert rendered <= 1u32 + bobs.compose.LOSS_REPAINT_LIMIT
+                    wait_for_losses(known + 1u64)
+                }
+                assert rendered == 1u32 + bobs.compose.LOSS_REPAINT_LIMIT
+                assert bobs.host.Sys.fx_set_param(plugin, 0u32, 0.0f32) == 1u32
+                snap.rev += 1u64
+                assert bobs.engine.render_tick(snap, mut renderer, tick)? == bobs.compose.PlanOutcome.Render
+                assert renderer.plan.head.pass_count == 4u32
+                assert same_bytes(bobs.port.Snapshots.readback_rgba(canvas, 320u32, 180u32)?.view_of(), right.view_of())
+            }
+        }
+    }
+}
+
+test "stacked canvas sized layers keep every byte when their chains come to rest" {
+    provide { bobs.host.Sys } {
+        assert bobs.host.Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        defer bobs.host.Sys.shutdown()
+        provide { bobs.host.Live } {
+            let stages = point_chain(4u64)
+            let doc = filtered_document(bobs.doc.SourceKind.Image { path: "" }, stages.view_of())?
+            let _ = doc.apply(bobs.doc.Cmd.AddItem { scene: doc.program_scene, source: doc.sources[0u64].id })?
+            let cache = FxCache.new(host_os())
+            assert cache.load_active(doc) == 0u64
+            defer cache.release_all()
+            let canvas = bobs.port.Gfx.create_target(canvas_description(bobs.hostabi.TARGET_CANVAS, 320u32, 180u32))?
+            defer bobs.port.Gfx.release(canvas)
+            let gradient: Vec<u8> = Vec.with_capacity(320u64 * 180u64 * 4u64)
+            for y in 0u64..180u64 {
+                for x in 0u64..320u64 {
+                    gradient.push((x * 255u64 / 319u64).to_u8())
+                    gradient.push((y * 255u64 / 179u64).to_u8())
+                    gradient.push(((x * 7u64 + y * 3u64) % 256u64).to_u8())
+                    gradient.push(255u8)
+                }
+            }
+            let picture = bobs.port.Gfx.create_image(bobs.hostabi.BhImageDesc { w: 320u32, h: 180u32, format: 0u32, flags: 0u32 }, gradient)?
+            defer bobs.port.Gfx.release(picture)
+            let snap = filtered_snapshot(doc, stages.view_of(), cache, canvas.raw)?
+            snap.items[1u64].filter_first = snap.items[0u64].filter_first
+            let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity {})
+            defer renderer.release_filter_textures()
+            let shown = still_frame(picture.raw, 320u64, 180u64)
+            let moving = canvas_pixels(snap, mut renderer, shown)?
+            assert renderer.plan.head.pass_count == 8u32
+            for step in 1u64..4u64 {
+                snap.rev += step
+                let resting = canvas_pixels(snap, mut renderer, shown)?
+                assert renderer.plan.head.pass_count == if step == 1u64 { 4u32 } else { 1u32 }
+                assert same_bytes(resting.view_of(), moving.view_of())
+            }
+        }
+    }
+}

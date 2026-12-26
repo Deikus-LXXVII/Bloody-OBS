@@ -320,6 +320,14 @@ void bh_mac_source_on_tick(BhMacSource *source, void (^tick)(uint64_t nowNs)) {
     os_unfair_lock_unlock(&g_source_lock);
 }
 
+void bh_mac_source_on_starting(BhMacSource *source, BOOL (^starting)(void)) {
+    os_unfair_lock_lock(&g_source_lock);
+    if (!source->closed) {
+        source->startingHandler = starting;
+    }
+    os_unfair_lock_unlock(&g_source_lock);
+}
+
 BhMacSource *bh_mac_source_find(uint64_t handle) {
     return bh_mac_lookup(handle, BhMacSource.class);
 }
@@ -440,6 +448,7 @@ void bh_source_close(uint64_t handle) {
         dispatch_block_t close = source->closeHandler;
         source->closeHandler = nil;
         source->activeHandler = nil;
+        source->startingHandler = nil;
         source->updateHandler = nil;
         source->tickHandler = nil;
         os_unfair_lock_unlock(&g_source_lock);
@@ -536,6 +545,19 @@ uint32_t bh_source_active(uint64_t source, uint32_t active) {
             activate(active != 0u);
         }
         return 1u;
+    }
+}
+
+uint32_t bh_source_starting(uint64_t source) {
+    @autoreleasepool {
+        BhMacSource *found = bh_mac_source_find(source);
+        if (found == nil) {
+            return 0u;
+        }
+        os_unfair_lock_lock(&g_source_lock);
+        BOOL (^starting)(void) = found->startingHandler;
+        os_unfair_lock_unlock(&g_source_lock);
+        return starting != nil && starting() ? 1u : 0u;
     }
 }
 
@@ -703,6 +725,8 @@ uint64_t bh_enum(uint32_t kind, BhDevice *out, size_t cap) {
                 return bh_mac_enum_windows(out, cap);
             case BH_SRC_APP:
                 return bh_mac_enum_apps(out, cap);
+            case BH_ENUM_APP_ALL:
+                return bh_mac_enum_all_apps(out, cap);
             case BH_SRC_CAMERA:
                 return bh_mac_enum_cameras(out, cap);
             case BH_MAC_ENUM_AUDIO_INPUT:
