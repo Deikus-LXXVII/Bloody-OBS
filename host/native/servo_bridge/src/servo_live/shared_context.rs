@@ -21,10 +21,27 @@ use surfman::{
 )]
 mod presenter;
 
+#[cfg(target_os = "windows")]
+use presenter::open_device;
 use presenter::{Completion, Presenter};
 
 const BYTES_PER_PIXEL: usize = 4;
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn context_attributes() -> ContextAttributes {
+    ContextAttributes {
+        flags: ContextAttributeFlags::ALPHA
+            | ContextAttributeFlags::DEPTH
+            | ContextAttributeFlags::STENCIL,
+        version: GLVersion::new(3, 2),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_device() -> Result<Device, Error> {
+    let connection = Connection::new()?;
+    connection.create_device(&connection.create_adapter()?)
+}
 
 pub struct GlContext {
     device: Device,
@@ -36,14 +53,8 @@ pub struct GlContext {
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 impl GlContext {
     fn new() -> Result<Self, Error> {
-        let connection = Connection::new()?;
-        let device = connection.create_device(&connection.create_adapter()?)?;
-        let descriptor = device.create_context_descriptor(&ContextAttributes {
-            flags: ContextAttributeFlags::ALPHA
-                | ContextAttributeFlags::DEPTH
-                | ContextAttributeFlags::STENCIL,
-            version: GLVersion::new(3, 2),
-        })?;
+        let device = open_device()?;
+        let descriptor = device.create_context_descriptor(&context_attributes())?;
         let mut context = device.create_context(&descriptor, None)?;
         if let Err(error) = device.make_context_current(&context) {
             let _ = device.destroy_context(&mut context);
@@ -164,37 +175,97 @@ struct InFlightFrame {
     pts_ns: u64,
 }
 
+struct QuarantinedFrame {
+    frame: InFlightFrame,
+    last_status: CompletionStatus,
+}
+
 struct Frames {
     presenter: Presenter,
     ring: SurfaceRing,
     claimed: Option<Arc<SharedSurface>>,
     in_flight: Option<InFlightFrame>,
     stalled: Vec<InFlightFrame>,
+    quarantined: Vec<QuarantinedFrame>,
 }
 
 impl Frames {
     fn retire_finished_stalls(&mut self, gl: &GlContext) {
-        let deadline = Instant::now();
         for frame in std::mem::take(&mut self.stalled) {
             match Presenter::status(gl, &frame.completion, &frame.surface) {
                 CompletionStatus::Pending => self.stalled.push(frame),
-                CompletionStatus::Complete | CompletionStatus::Lost => {
-                    Presenter::settle(gl, frame.completion, &frame.surface, deadline);
-                }
+                CompletionStatus::Lost => self.quarantine(frame, CompletionStatus::Lost),
+                CompletionStatus::Complete => Presenter::dispose(gl, frame.completion),
+            }
+        }
+        if self.claimed.is_none() {
+            self.retire_finished_quarantine(gl);
+        }
+    }
+
+    fn quarantine(&mut self, frame: InFlightFrame, last_status: CompletionStatus) {
+        self.quarantined
+            .push(QuarantinedFrame { frame, last_status });
+    }
+
+    fn retire_finished_quarantine(&mut self, gl: &GlContext) {
+        for QuarantinedFrame { frame, last_status } in std::mem::take(&mut self.quarantined) {
+            let status = match last_status {
+                CompletionStatus::Lost => CompletionStatus::Lost,
+                _ => Presenter::status(gl, &frame.completion, &frame.surface),
+            };
+            if !status.frees_surface() {
+                self.quarantine(frame, status);
+                continue;
+            }
+            Presenter::dispose(gl, frame.completion);
+            if Arc::strong_count(&frame.surface) == 1 {
+                self.presenter.discard_target(gl, &frame.surface);
             }
         }
     }
 
+    fn take_submitted(&mut self) -> Vec<InFlightFrame> {
+        let mut submitted = std::mem::take(&mut self.stalled);
+        submitted.extend(self.in_flight.take());
+        submitted
+    }
+
     fn settle_submitted(&mut self, gl: &GlContext) {
         let deadline = Instant::now() + COMPLETION_TIMEOUT;
-        for frame in self
-            .in_flight
-            .take()
-            .into_iter()
-            .chain(self.stalled.drain(..))
-        {
-            Presenter::settle(gl, frame.completion, &frame.surface, deadline);
+        for frame in self.take_submitted() {
+            let status =
+                Presenter::await_completion(gl, &frame.completion, &frame.surface, deadline);
+            if status.frees_surface() {
+                Presenter::dispose(gl, frame.completion);
+            } else {
+                self.quarantine(frame, status);
+            }
         }
+    }
+
+    fn release(&mut self, gl: &GlContext, gl_is_current: bool) {
+        self.claimed = None;
+        if gl_is_current {
+            self.settle_submitted(gl);
+        } else {
+            for frame in self.take_submitted() {
+                self.quarantine(frame, CompletionStatus::Pending);
+            }
+        }
+        self.ring.release();
+        let withheld: Vec<u64> = self
+            .quarantined
+            .iter()
+            .map(|quarantined| quarantined.frame.surface.descriptor().handle)
+            .collect();
+        if !withheld.is_empty() {
+            log::warn!(
+                "{} surfaces stay allocated until the GPU finishes with them",
+                withheld.len()
+            );
+        }
+        self.presenter.release(gl, &withheld);
     }
 }
 
@@ -219,6 +290,7 @@ impl SharedRenderingContext {
                 claimed: None,
                 in_flight: None,
                 stalled: Vec::new(),
+                quarantined: Vec::new(),
             }),
         })
     }
@@ -290,13 +362,15 @@ impl SharedRenderingContext {
                 frames.in_flight = Some(frame);
                 return FrameProgress::InFlight;
             }
+            log::warn!("The GPU did not finish a frame in time; the frame is dropped");
             frames.stalled.push(frame);
             return FrameProgress::Lost;
         }
-        Presenter::settle(&self.gl, frame.completion, &frame.surface, now);
         if !status.frees_surface() {
+            frames.quarantine(frame, status);
             return FrameProgress::Lost;
         }
+        Presenter::dispose(&self.gl, frame.completion);
         frames.ring.commit(&frame.surface);
         FrameProgress::Finished(frame.surface, frame.pts_ns)
     }
@@ -310,15 +384,9 @@ impl SharedRenderingContext {
 
     pub fn release_surfaces(&self) {
         let frames = &mut *self.frames.borrow_mut();
-        frames.claimed = None;
         let has_submitted = frames.in_flight.is_some() || !frames.stalled.is_empty();
-        if has_submitted && self.gl.make_current().is_ok() {
-            frames.settle_submitted(&self.gl);
-        }
-        frames.in_flight = None;
-        frames.stalled.clear();
-        frames.ring.release();
-        frames.presenter.release(&self.gl);
+        let gl_is_current = !has_submitted || self.gl.make_current().is_ok();
+        frames.release(&self.gl, gl_is_current);
     }
 }
 

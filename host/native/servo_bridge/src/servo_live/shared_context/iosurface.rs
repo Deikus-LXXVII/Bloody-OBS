@@ -1,4 +1,4 @@
-use super::{CompletionStatus, GlContext};
+use super::{CompletionStatus, GlContext, COMPLETION_TIMEOUT};
 use crate::backend::SurfaceRing;
 use crate::surface::SharedSurface;
 use gleam::gl;
@@ -67,21 +67,47 @@ impl Presenter {
         match unsafe { gl.glow.client_wait_sync(*fence, 0, 0) } {
             glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED => CompletionStatus::Complete,
             glow::TIMEOUT_EXPIRED => CompletionStatus::Pending,
-            _ => CompletionStatus::Lost,
+            _ => {
+                gl.gleam.get_error();
+                CompletionStatus::Lost
+            }
         }
     }
 
-    pub fn settle(gl: &GlContext, fence: Completion, _surface: &SharedSurface, deadline: Instant) {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let patience_ns = i32::try_from(remaining.as_nanos()).unwrap_or(i32::MAX);
-        let outcome = unsafe {
-            gl.glow
-                .client_wait_sync(fence, glow::SYNC_FLUSH_COMMANDS_BIT, patience_ns)
-        };
-        if !matches!(outcome, glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED) {
-            gl.gleam.finish();
+    pub fn await_completion(
+        gl: &GlContext,
+        fence: &Completion,
+        surface: &SharedSurface,
+        deadline: Instant,
+    ) -> CompletionStatus {
+        for wait_until in [deadline, deadline + COMPLETION_TIMEOUT] {
+            let remaining = wait_until.saturating_duration_since(Instant::now());
+            let patience_ns = i32::try_from(remaining.as_nanos()).unwrap_or(i32::MAX);
+            unsafe {
+                gl.glow
+                    .client_wait_sync(*fence, glow::SYNC_FLUSH_COMMANDS_BIT, patience_ns)
+            };
+            let status = Self::status(gl, fence, surface);
+            if status != CompletionStatus::Pending {
+                return status;
+            }
         }
+        CompletionStatus::Pending
+    }
+
+    pub fn dispose(gl: &GlContext, fence: Completion) {
         unsafe { gl.glow.delete_sync(fence) };
+    }
+
+    pub fn discard_target(&mut self, gl: &GlContext, surface: &SharedSurface) {
+        let handle = surface.descriptor().handle;
+        if let Some(index) = self
+            .unbound_targets
+            .iter()
+            .position(|(target, _)| *target == handle)
+        {
+            Self::discard_all(gl, vec![self.unbound_targets.swap_remove(index)]);
+        }
     }
 
     pub fn read_rgba(&self, gl: &GlContext, surface: &SharedSurface) -> Option<Vec<u8>> {
@@ -95,13 +121,22 @@ impl Presenter {
         Some(gl.read_rgba(framebuffer, DeviceIntRect::from_size(size)))
     }
 
-    pub fn release(&mut self, gl: &GlContext) {
+    pub fn release(&mut self, gl: &GlContext, withheld: &[u64]) {
         self.detach(gl);
-        if self.unbound_targets.is_empty() {
+        let (kept, released): (Vec<_>, Vec<_>) = self
+            .unbound_targets
+            .drain(..)
+            .partition(|(handle, _)| withheld.contains(handle));
+        self.unbound_targets = kept;
+        Self::discard_all(gl, released);
+    }
+
+    fn discard_all(gl: &GlContext, targets: Vec<(u64, Surface)>) {
+        if targets.is_empty() {
             return;
         }
         let placeholder = Self::draw_into_placeholder(gl);
-        for (_, target) in self.unbound_targets.drain(..) {
+        for (_, target) in targets {
             gl.discard(target);
         }
         if let Some(placeholder) = placeholder {
@@ -121,5 +156,13 @@ impl Presenter {
         gl.gleam.clear(gl::COLOR_BUFFER_BIT);
         gl.gleam.flush();
         Some(placeholder)
+    }
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        for (_, target) in self.unbound_targets.drain(..) {
+            std::mem::forget(target);
+        }
     }
 }

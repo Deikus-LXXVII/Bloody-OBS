@@ -1,0 +1,680 @@
+namespace bobs.compose;
+
+priv const RANDOM_DOCUMENTS: u64 = 300u64
+priv const RANDOM_SEED: u64 = 2026u64
+priv const MILLION_ITEM_DOCUMENT: u64 = 213u64
+priv const RANDOM_EFFECTS: [str; 8] = ["color_correction", "sharpen", "chroma_key", "crop_pad", "scroll", "scaling_aspect", "mystery", "gain"]
+priv const RANDOM_PARAMS: [str; 6] = ["gamma", "amount", "similarity", "left", "key_color", "nonsense"]
+priv const RANDOM_VALUES: [str; 6] = ["0.5", "12", "#10203040", "-7", "not a number", ""]
+
+@derive(Copy)
+priv struct Dice {
+    state: u64
+}
+
+@overflow(wrap)
+priv fn Dice.below(mut dice: Dice, bound: u64) -> u64 {
+    dice.state = dice.state * 6364136223846793005u64 + 1442695040888963407u64
+    (dice.state >> 33u64) % bound
+}
+
+priv fn Dice.one_in(mut dice: Dice, bound: u64) -> bool {
+    dice.below(bound) == 0u64
+}
+
+priv fn Dice.fraction(mut dice: Dice) -> f32 {
+    dice.below(64u64).to_f32() / 128.0f32
+}
+
+@derive(Copy)
+priv struct Reached {
+    hidden: u64
+    hidden_by_group: u64
+    framed_by_group: u64
+    solid: u64
+    composed: u64
+}
+
+priv fn Reached.count(mut reached: Reached, doc: bobs.doc.Document, snap: SceneSnapshot) {
+    for placed in snap.items {
+        let .Some(at) = doc.item_index(placed.item) else {
+            continue
+        }
+        if !placed.visible {
+            reached.hidden += 1u64
+            if doc.items[at].visible {
+                reached.hidden_by_group += 1u64
+            }
+        }
+        if placed.dynamic_transform && doc.items[at].parent_group.is_some() && !same_affine(placed.parent_xform, bobs.base.Affine.identity()) {
+            reached.framed_by_group += 1u64
+        }
+        if placed.solid {
+            reached.solid += 1u64
+        }
+        if !same_affine(placed.xform, doc.items[at].xform) {
+            reached.composed += 1u64
+        }
+    }
+}
+
+priv fn reference_snapshot(doc: bobs.doc.Document) -> SceneSnapshot {
+    let out = SceneSnapshot.with_capacity(SnapshotCapacity {})
+    out.rev = doc.rev
+    out.canvas_w = doc.canvas_w
+    out.canvas_h = doc.canvas_h
+    out.rate = doc.rate
+    out.program_scene = doc.program_scene
+    out.program_switch = doc.program_switch
+    out.preview_scene = doc.preview_scene
+    for scene in doc.scenes {
+        let first_item = out.items.len().to_u32()
+        reference_scene_items(doc, scene.id, bobs.base.Affine.identity(), 1.0f32, MAX_NEST_DEPTH, mut out)
+        out.scenes.push(SceneRange { scene: scene.id, first_item, item_count: out.items.len().to_u32() - first_item })
+    }
+    out
+}
+
+priv fn reference_scene_items(doc: bobs.doc.Document, scene: bobs.base.SceneId, parent: bobs.base.Affine, parent_opacity: f32, depth: u32, mut out: SceneSnapshot) {
+    for item_at in 0u64..doc.items.len() {
+        let item = doc.items[item_at]
+        if item.scene != scene {
+            continue
+        }
+        let shown = doc.item_shown(item_at)
+        let .Some(source_at) = doc.source_index(item.source) else {
+            continue
+        }
+        let xform = affine_compose(parent, item.xform)
+        let opacity = parent_opacity * item.opacity
+        match doc.sources[source_at].kind {
+            .Nested { scene: inner } => {
+                if shown && depth > 0u32 {
+                    reference_scene_items(doc, inner, xform, opacity, depth - 1u32, mut out)
+                }
+            }
+            .Color { rgba } => {
+                let uniform_off = out.uniforms.len().to_u32()
+                out.uniforms.push_u32_be(rgba)
+                reference_item(doc, item, parent, xform, opacity, uniform_off, 4u32, true, shown, mut out)
+            }
+            .Display { .. } | .Window { .. } | .AppCapture { .. } | .Camera { .. } | .Image { .. } | .Text { .. } | .Media { .. } | .Browser { .. } => reference_item(doc, item, parent, xform, opacity, 0u32, 0u32, false, shown, mut out)
+            .AudioInput { .. } | .AudioOutput { .. } | .AppAudio { .. } | .Group => {}
+        }
+    }
+}
+
+priv fn reference_item(doc: bobs.doc.Document, item: bobs.doc.Item, parent: bobs.base.Affine, xform: bobs.base.Affine, opacity: f32, uniform_off: u32, uniform_len: u32, solid: bool, shown: bool, mut out: SceneSnapshot) {
+    let filter_first = out.filters.len().to_u32()
+    for filter_at in 0u64..doc.filters.len() {
+        if doc.filters[filter_at].source != item.source || !doc.filters[filter_at].enabled {
+            continue
+        }
+        let effect = effect_code(doc.filters[filter_at].effect)
+        let packed_off: u32 = 0u32
+        let packed_len: u32 = 0u32
+        if is_video_effect(effect) {
+            let kind_index = (effect - bobs.hostabi.EFFECT_FX_BASE).to_u64()
+            packed_off = append_filter_uniforms(out.layouts, kind_index, doc.filters[filter_at].params, mut out.uniforms)
+            packed_len = out.uniforms.len().to_u32() - packed_off
+        }
+        out.filters.push(SnapFilter { filter: doc.filters[filter_at].id, effect, uniform_off: packed_off, uniform_len: packed_len, aux_texture: 0u64 })
+    }
+    let dynamic_transform = !solid && item.follows_source_size()
+    let parent_xform = if dynamic_transform { affine_compose(parent, doc.parent_frame(item.parent_group)) } else { parent }
+    out.items.push(SnapItem {
+        item: item.id
+        source: item.source
+        xform
+        crop_uv: [item.crop.left, item.crop.top, 1.0f32 - item.crop.right, 1.0f32 - item.crop.bottom]
+        crop: item.crop
+        blend: item.blend
+        scale: item.scale
+        opacity
+        filter_first
+        filter_count: out.filters.len().to_u32() - filter_first
+        uniform_off
+        uniform_len
+        solid
+        visible: shown
+        show_transition: item.show_transition
+        hide_transition: item.hide_transition
+        transform: item.transform
+        parent_xform
+        dynamic_transform
+    })
+}
+
+priv fn random_kind(mut dice: Dice, scene_count: u64, doc: bobs.doc.Document) -> bobs.doc.SourceKind {
+    match dice.below(8u64) {
+        0u64 => bobs.doc.SourceKind.Color { rgba: dice.below(0xffffffffu64).to_u32() }
+        1u64 => {
+            let scene = if dice.one_in(8u64) { bobs.base.SceneId { raw: 9999u32 } } else { doc.scenes[dice.below(scene_count)].id }
+            bobs.doc.SourceKind.Nested { scene }
+        }
+        2u64 => bobs.doc.SourceKind.AudioInput { device: "mic" }
+        3u64 => bobs.doc.SourceKind.Group
+        4u64 => bobs.doc.SourceKind.Display { display: "main", cursor: true }
+        _ => bobs.doc.SourceKind.Image { path: "picture.png" }
+    }
+}
+
+priv fn random_document(mut dice: Dice) -> bobs.doc.Document fails { bobs.doc.Rejected } {
+    let doc = bobs.doc.Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+    let scene_count = 1u64 + dice.below(6u64)
+    for index in 1u64..scene_count {
+        let _ = apply(mut doc, bobs.doc.Cmd.AddScene { name: "Scene $index" })?
+    }
+    let next: u32 = 100u32
+    let source_count = dice.below(10u64)
+    for index in 0u64..source_count {
+        let kind = random_kind(mut dice, scene_count, doc)
+        doc.sources.push(bobs.doc.Source { id: bobs.base.SourceId { raw: next }, name: "Source $index", kind })
+        next += 1u32
+    }
+    let item_count = dice.below(24u64)
+    let first_item = next
+    let nested_left: u64 = 4u64
+    for _ in 0u64..item_count {
+        let source = bobs.base.SourceId { raw: 100u32 + dice.below(source_count + 1u64).to_u32() }
+        if doc.source_index(source) is .Some(at) && doc.sources[at].kind is .Nested { .. } {
+            if nested_left == 0u64 {
+                continue
+            }
+            nested_left -= 1u64
+        }
+        let scene = if dice.one_in(16u64) { bobs.base.SceneId { raw: 9999u32 } } else { doc.scenes[dice.below(scene_count)].id }
+        let id = if dice.one_in(24u64) { first_item } else { next }
+        next += 1u32
+        let parent_group: Option<bobs.base.ItemId> = if dice.one_in(3u64) { .Some(bobs.base.ItemId { raw: first_item + dice.below(item_count + 2u64).to_u32() }) } else { .None }
+        let transform = bobs.doc.Transform { bounds_type: if dice.one_in(3u64) { bobs.doc.BoundsType.ScaleInner } else { bobs.doc.BoundsType.None }, bounds_w: dice.fraction() * 800.0f32, bounds_h: dice.fraction() * 800.0f32, pos_x: dice.fraction() * 90.0f32 }
+        let show_transition: Option<bobs.doc.TransitionSpec> = if dice.one_in(5u64) { .Some(bobs.doc.TransitionSpec { kind: bobs.doc.TransitionKind.Fade, dur_ns: 100u64 }) } else { .None }
+        let hide_transition: Option<bobs.doc.TransitionSpec> = if dice.one_in(5u64) { .Some(bobs.doc.TransitionSpec { kind: bobs.doc.TransitionKind.Slide, dur_ns: 200u64 }) } else { .None }
+        doc.items.push(bobs.doc.Item {
+            id: bobs.base.ItemId { raw: id }
+            scene
+            source
+            xform: bobs.base.Affine { a: 1.0f32 + dice.fraction(), b: dice.fraction(), c: dice.fraction(), d: 1.0f32 + dice.fraction(), tx: dice.fraction() * 64.0f32, ty: dice.fraction() * 64.0f32 }
+            crop: bobs.doc.Crop { left: dice.fraction() / 2.0f32, top: dice.fraction() / 2.0f32, right: dice.fraction() / 2.0f32, bottom: dice.fraction() / 2.0f32 }
+            opacity: dice.fraction() * 2.0f32
+            blend: if dice.one_in(3u64) { bobs.base.BlendMode.Screen } else { bobs.base.BlendMode.Normal }
+            scale: if dice.one_in(3u64) { bobs.base.ScaleFilter.Lanczos } else { bobs.base.ScaleFilter.Bilinear }
+            visible: !dice.one_in(4u64)
+            transform
+            parent_group
+            has_raw_xform: dice.one_in(3u64)
+            show_transition
+            hide_transition
+        })
+    }
+    let filter_count = dice.below(20u64)
+    for _ in 0u64..filter_count {
+        let params: Vec<bobs.doc.FilterParam> = []
+        for _ in 0u64..dice.below(3u64) {
+            params.push(bobs.doc.FilterParam { name: RANDOM_PARAMS[dice.below(6u64)].clone(), value: RANDOM_VALUES[dice.below(6u64)].clone() })
+        }
+        let source = bobs.base.SourceId { raw: 100u32 + dice.below(source_count + 1u64).to_u32() }
+        doc.filters.push(bobs.doc.Filter { id: bobs.base.FilterId { raw: next }, source, effect: RANDOM_EFFECTS[dice.below(8u64)].clone(), enabled: !dice.one_in(4u64), params })
+        next += 1u32
+    }
+    doc.next_id = next
+    doc
+}
+
+priv fn same_bits(left: f32, right: f32) -> bool {
+    left.to_bits() == right.to_bits()
+}
+
+priv fn same_affine(left: bobs.base.Affine, right: bobs.base.Affine) -> bool {
+    same_bits(left.a, right.a) && same_bits(left.b, right.b) && same_bits(left.c, right.c) && same_bits(left.d, right.d) && same_bits(left.tx, right.tx) && same_bits(left.ty, right.ty)
+}
+
+priv fn same_uniform_bytes(left: [u8], left_off: u32, right: [u8], right_off: u32, length: u32) -> bool {
+    for at in 0u64..length.to_u64() {
+        if left[left_off.to_u64() + at] != right[right_off.to_u64() + at] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn same_transform(left: bobs.doc.Transform, right: bobs.doc.Transform) -> bool {
+    same_bits(left.pos_x, right.pos_x) && same_bits(left.pos_y, right.pos_y) && same_bits(left.scale_x, right.scale_x) && same_bits(left.scale_y, right.scale_y) && same_bits(left.rot_deg, right.rot_deg) && left.align == right.align && left.flip_h == right.flip_h && left.flip_v == right.flip_v && left.bounds_type == right.bounds_type && left.bounds_align == right.bounds_align && same_bits(left.bounds_w, right.bounds_w) && same_bits(left.bounds_h, right.bounds_h) && same_bits(left.crop_l, right.crop_l) && same_bits(left.crop_r, right.crop_r) && same_bits(left.crop_t, right.crop_t) && same_bits(left.crop_b, right.crop_b)
+}
+
+priv fn assert_same_item(expected: SceneSnapshot, actual: SceneSnapshot, at: u64) {
+    let a = expected.items[at]
+    let b = actual.items[at]
+    assert a.item == b.item && a.source == b.source
+    assert same_affine(a.xform, b.xform) && same_affine(a.parent_xform, b.parent_xform)
+    for lane in 0u64..4u64 {
+        assert same_bits(a.crop_uv[lane], b.crop_uv[lane])
+    }
+    assert same_bits(a.crop.left, b.crop.left) && same_bits(a.crop.top, b.crop.top) && same_bits(a.crop.right, b.crop.right) && same_bits(a.crop.bottom, b.crop.bottom)
+    assert a.blend == b.blend && a.scale == b.scale && same_bits(a.opacity, b.opacity)
+    assert a.solid == b.solid && a.visible == b.visible && a.dynamic_transform == b.dynamic_transform
+    assert a.show_transition == b.show_transition && a.hide_transition == b.hide_transition
+    assert same_transform(a.transform, b.transform)
+    assert a.uniform_len == b.uniform_len
+    assert same_uniform_bytes(expected.uniforms.view_of(), a.uniform_off, actual.uniforms.view_of(), b.uniform_off, a.uniform_len)
+    assert a.filter_count == b.filter_count
+    for step in 0u64..a.filter_count.to_u64() {
+        let f = expected.filters[a.filter_first.to_u64() + step]
+        let g = actual.filters[b.filter_first.to_u64() + step]
+        assert f.filter == g.filter && f.effect == g.effect && f.uniform_len == g.uniform_len && f.aux_texture == g.aux_texture
+        assert same_uniform_bytes(expected.uniforms.view_of(), f.uniform_off, actual.uniforms.view_of(), g.uniform_off, f.uniform_len)
+        assert g.uniform_len == 0u32 || g.uniform_off % 16u32 == 0u32
+    }
+}
+
+priv fn assert_same_snapshot(expected: SceneSnapshot, actual: SceneSnapshot) {
+    assert expected.rev == actual.rev && expected.canvas_w == actual.canvas_w && expected.canvas_h == actual.canvas_h
+    assert expected.rate == actual.rate && expected.program_scene == actual.program_scene && expected.program_switch == actual.program_switch
+    assert expected.preview_scene == actual.preview_scene && expected.tbar_progress == actual.tbar_progress && expected.tbar_kind == actual.tbar_kind
+    assert expected.scenes.len() == actual.scenes.len() && expected.items.len() == actual.items.len()
+    for at in 0u64..expected.scenes.len() {
+        let a = expected.scenes[at]
+        let b = actual.scenes[at]
+        assert a.scene == b.scene && a.first_item == b.first_item && a.item_count == b.item_count
+    }
+    for at in 0u64..expected.items.len() {
+        assert_same_item(expected, actual, at)
+    }
+    assert actual.filters.len() <= expected.filters.len() && actual.uniforms.len() <= expected.uniforms.len()
+}
+
+priv fn wire_outputs(doc: bobs.doc.Document, mut snap: SceneSnapshot) {
+    snap.targets.copy_from(targets())
+    snap.targets.multiview = .Some(EncodeTarget { target: 20u64, w: 960u32, h: 540u32 })
+    snap.targets.encoders.push(EncodeTarget { target: 9u64, w: 1280u32, h: 720u32 })
+    snap.bindings.clear()
+    for at in 0u64..doc.sources.len() {
+        let source = doc.sources[at].id
+        snap.bindings.push(SourceBinding { source, handle: 500u64 + at, animated: false })
+        snap.targets.projectors.push(EncodeTarget { target: 40u64 + at, w: 640u32, h: 360u32, view: ProjectorView.Source { source } })
+    }
+}
+
+priv fn assert_same_plan(expected: SceneSnapshot, actual: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame]) {
+    let expected_state = planner()
+    let actual_state = planner()
+    let wanted = empty_plan()
+    let got = empty_plan()
+    assert plan_frame(expected, frames, tick_at(0u64, 0u64), mut expected_state, mut wanted) == plan_frame(actual, frames, tick_at(0u64, 0u64), mut actual_state, mut got)
+    assert_same_draws(wanted, got)
+}
+
+priv fn assert_same_draws(wanted: FramePlan, got: FramePlan) {
+    assert wanted.passes.len() == got.passes.len() && wanted.items.len() == got.items.len()
+    for at in 0u64..wanted.passes.len() {
+        assert same_pass_geometry(wanted.passes[at], got.passes[at], wanted.passes[at].pts_ns)
+        assert wanted.passes[at].first_item == got.passes[at].first_item
+    }
+    for at in 0u64..wanted.items.len() {
+        let a = wanted.items[at]
+        let b = got.items[at]
+        let resolved = b
+        resolved.uniform_off = a.uniform_off
+        assert same_draw_item(a, resolved) && a.reserved == b.reserved
+        assert same_uniform_bytes(wanted.uniforms.view_of(), a.uniform_off, got.uniforms.view_of(), b.uniform_off, a.uniform_len)
+    }
+}
+
+priv fn random_frames() -> Vec<bobs.hostabi.BhSourceFrame> {
+    let frames: Vec<bobs.hostabi.BhSourceFrame> = []
+    for at in 0u64..16u64 {
+        frames.push(frame(500u64 + at, 1u64))
+    }
+    frames
+}
+
+priv fn million_item_document() -> bobs.doc.Document fails { bobs.doc.Rejected } {
+    let dice = Dice { state: RANDOM_SEED }
+    for _ in 0u64..MILLION_ITEM_DOCUMENT {
+        let _ = random_document(mut dice)?
+    }
+    random_document(mut dice)?
+}
+
+priv fn assert_same_plans(doc: bobs.doc.Document, mut expected: SceneSnapshot, mut actual: SceneSnapshot) {
+    let frames = random_frames()
+    wire_outputs(doc, mut expected)
+    wire_outputs(doc, mut actual)
+    for scene in doc.scenes {
+        expected.program_scene = scene.id
+        actual.program_scene = scene.id
+        assert_same_plan(expected, actual, frames.view_of())
+    }
+}
+
+test "the indexed build matches the scanning build on random documents and renders the same draws" {
+    let dice = Dice { state: RANDOM_SEED }
+    let reused = SceneSnapshot.with_capacity(SnapshotCapacity {})
+    let compared_items: u64 = 0u64
+    let shared_ranges: u64 = 0u64
+    let reached = Reached { hidden: 0u64, hidden_by_group: 0u64, framed_by_group: 0u64, solid: 0u64, composed: 0u64 }
+    for document in 0u64..RANDOM_DOCUMENTS {
+        let doc = random_document(mut dice)?
+        if document == MILLION_ITEM_DOCUMENT {
+            continue
+        }
+        let expected = reference_snapshot(doc)
+        build_snapshot(doc, mut reused)
+        assert_same_snapshot(expected, reused)
+        reached.count(doc, expected)
+        compared_items += expected.items.len()
+        shared_ranges += expected.filters.len() - reused.filters.len()
+        assert_same_plans(doc, mut expected, mut reused)
+    }
+    assert compared_items > 1000u64 && shared_ranges > 100u64
+    assert reached.hidden > 100u64 && reached.hidden_by_group > 10u64 && reached.framed_by_group > 10u64
+    assert reached.solid > 100u64 && reached.composed > 100u64
+}
+
+test "the indexed build matches the scanning build on a scene that nests itself into a million items" {
+    let doc = million_item_document()?
+    let expected = reference_snapshot(doc)
+    let actual = SceneSnapshot.with_capacity(SnapshotCapacity {})
+    build_snapshot(doc, mut actual)
+    assert actual.items.len() > 1000000u64
+    assert_same_snapshot(expected, actual)
+}
+
+priv fn assert_same_half_plans(second_half: bool) fails { bobs.doc.Rejected } {
+    let doc = million_item_document()?
+    let expected = reference_snapshot(doc)
+    let actual = SceneSnapshot.with_capacity(SnapshotCapacity {})
+    build_snapshot(doc, mut actual)
+    assert actual.items.len() > 1000000u64 && expected.items.len() == actual.items.len()
+    assert expected.scenes.len() == 1u64 && actual.scenes.len() == 1u64
+    let half = actual.scenes[0u64].item_count / 2u32
+    let first = if second_half { half } else { 0u32 }
+    let count = if second_half { actual.scenes[0u64].item_count - half } else { half }
+    expected.scenes[0u64].first_item = first
+    expected.scenes[0u64].item_count = count
+    actual.scenes[0u64].first_item = first
+    actual.scenes[0u64].item_count = count
+    assert_same_plans(doc, mut expected, mut actual)
+}
+
+test "the indexed build renders the draws of the scanning build in the first half of a million items" {
+    assert_same_half_plans(false)?
+}
+
+test "the indexed build renders the draws of the scanning build in the second half of a million items" {
+    assert_same_half_plans(true)?
+}
+
+priv fn crowded_document(scenes: u64, sources: u64, items_per_scene: u64, filters_per_source: u64) -> bobs.doc.Document fails { bobs.doc.Rejected } {
+    let doc = bobs.doc.Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+    for index in 1u64..scenes {
+        let _ = doc.apply_continuing(bobs.doc.Cmd.AddScene { name: "Scene $index" })?
+    }
+    let added: Vec<bobs.base.SourceId> = []
+    for index in 0u64..sources {
+        let _ = doc.apply_continuing(bobs.doc.Cmd.AddSource { name: "Source $index", kind: bobs.doc.SourceKind.Image { path: "picture.png" } })?
+        added.push(bobs.base.SourceId { raw: doc.last_created })
+    }
+    for source in added {
+        for _ in 0u64..filters_per_source {
+            let _ = doc.apply_continuing(bobs.doc.Cmd.AddFilter { source, effect: "color_correction" })?
+        }
+    }
+    for scene_at in 0u64..scenes {
+        for turn in 0u64..items_per_scene {
+            let _ = doc.apply_continuing(bobs.doc.Cmd.AddItem { scene: doc.scenes[scene_at].id, source: added[(scene_at * 7u64 + turn) % sources] })?
+        }
+    }
+    doc
+}
+
+@budget(max_steps: 3000000)
+priv fn scan_within_budget(doc: bobs.doc.Document, mut snap: SceneSnapshot) {
+    build_snapshot(doc, mut snap)
+}
+
+test "a build walks only the items of each scene" {
+    let doc = crowded_document(100u64, 8u64, 10u64, 0u64)?
+    let snap = SceneSnapshot.with_capacity(SnapshotCapacity { items: 1024u64 })
+    scan_within_budget(doc, mut snap)
+    assert snap.items.len() == 1000u64
+}
+
+test "a source placed many times packs its filters once" {
+    let doc = crowded_document(6u64, 2u64, 4u64, 3u64)?
+    let snap = SceneSnapshot.with_capacity(SnapshotCapacity {})
+    build_snapshot(doc, mut snap)
+    assert snap.items.len() == 24u64
+    assert snap.filters.len() == 6u64
+    assert snap.uniforms.len() == 6u64 * bobs.fx.EffectKind.all()[0u64].uniform_size()
+}
+
+@budget(max_steps: 3000000)
+priv fn build_within_budget(doc: bobs.doc.Document, mut snap: SceneSnapshot) {
+    build_snapshot(doc, mut snap)
+}
+
+test "a build visits each item and filter once instead of once per scene and placement" {
+    let doc = crowded_document(48u64, 64u64, 10u64, 4u64)?
+    let snap = SceneSnapshot.with_capacity(SnapshotCapacity {})
+    build_within_budget(doc, mut snap)
+    assert snap.items.len() == 480u64 && snap.filters.len() == 256u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rebuild_without_allocating(doc: bobs.doc.Document, mut snap: SceneSnapshot) {
+    build_snapshot(doc, mut snap)
+}
+
+test "a warm buffer rebuilds grown and shrunken documents without allocating or keeping stale entries" {
+    let large = crowded_document(50u64, 100u64, 8u64, 8u64)?
+    let small = crowded_document(2u64, 3u64, 2u64, 1u64)?
+    let snap = SceneSnapshot.with_capacity(SnapshotCapacity {})
+    build_snapshot(large, mut snap)
+    build_snapshot(small, mut snap)
+    assert_same_snapshot(reference_snapshot(small), snap)
+    let before = std.perf.heap_allocs()
+    rebuild_without_allocating(large, mut snap)
+    rebuild_without_allocating(small, mut snap)
+    rebuild_without_allocating(large, mut snap)
+    assert std.perf.heap_allocs() - before == 0u64
+    assert_same_snapshot(reference_snapshot(large), snap)
+}
+
+@budget(max_steps: 50000)
+priv fn plan_within_budget(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], mut state: PlannerState, mut plan: FramePlan) -> PlanOutcome {
+    plan_frame(snap, frames, tick_at(0u64, 0u64), mut state, mut plan)
+}
+
+test "planning a frame copies the snapshot uniforms in one block" {
+    let stage = stage()?
+    let _ = add_filter(mut stage, "color_correction")?
+    let snap = snapshot_of(stage)
+    for _ in 0u64..16000u64 {
+        snap.uniforms.push(7u8)
+    }
+    let state = planner()
+    let plan = empty_plan()
+    let frames = screen_frames()
+    assert plan_within_budget(snap, frames.view_of(), mut state, mut plan) == PlanOutcome.Render
+    assert plan.uniforms.len() >= snap.uniforms.len()
+}
+
+priv const DUPLICATE_ID_SEED: u64 = 7u64
+priv const CACHED_PLAN_SEED: u64 = 11u64
+priv const EXTRA_DOCUMENTS: u64 = 80u64
+priv const LARGEST_PLANNED_DOCUMENT: u64 = 2000u64
+
+priv fn duplicate_source_ids(mut doc: bobs.doc.Document, mut dice: Dice) {
+    if doc.sources.is_empty() {
+        return
+    }
+    for turn in 0u64..3u64 {
+        let original = doc.sources[dice.below(doc.sources.len())].id
+        doc.sources.push(bobs.doc.Source { id: original, name: "Twin $turn", kind: bobs.doc.SourceKind.Color { rgba: 0x102030ffu32 } })
+        if dice.one_in(2u64) {
+            doc.sources.swap(0u64, doc.sources.len() - 1u64)
+        }
+        doc.filters.push(bobs.doc.Filter { id: bobs.base.FilterId { raw: 5000u32 + turn.to_u32() }, source: original, effect: "sharpen", enabled: true, params: [] })
+    }
+}
+
+priv fn is_twinned(doc: bobs.doc.Document, source: bobs.base.SourceId) -> bool {
+    let matches: u64 = 0u64
+    for candidate in doc.sources {
+        if candidate.id == source {
+            matches += 1u64
+        }
+    }
+    matches > 1u64
+}
+
+test "the indexed build resolves duplicate source ids to the same source as the scanning build" {
+    let dice = Dice { state: DUPLICATE_ID_SEED }
+    let reused = SceneSnapshot.with_capacity(SnapshotCapacity {})
+    let twinned_items: u64 = 0u64
+    for _ in 0u64..EXTRA_DOCUMENTS {
+        let doc = random_document(mut dice)?
+        duplicate_source_ids(mut doc, mut dice)
+        let expected = reference_snapshot(doc)
+        if expected.items.len() > LARGEST_PLANNED_DOCUMENT {
+            continue
+        }
+        build_snapshot(doc, mut reused)
+        assert_same_snapshot(expected, reused)
+        for placed in expected.items {
+            if is_twinned(doc, placed.source) {
+                twinned_items += 1u64
+            }
+        }
+        assert_same_plans(doc, mut expected, mut reused)
+    }
+    assert twinned_items > 100u64
+}
+
+priv struct CacheRun {
+    expected_state: PlannerState
+    actual_state: PlannerState
+    wanted: FramePlan
+    got: FramePlan
+    next_texture: u64
+    supplied: u64
+    reused_results: u64
+}
+
+priv fn CacheRun.tick(mut run: CacheRun, expected: SceneSnapshot, actual: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], index: u64, now_ns: u64) -> u64 {
+    let outcome = plan_frame(expected, frames, tick_at(index, now_ns), mut run.expected_state, mut run.wanted)
+    assert outcome == plan_frame(actual, frames, tick_at(index, now_ns), mut run.actual_state, mut run.got)
+    while run.expected_state.filters.missing() is .Some(wanted_texture) {
+        let .Some(got_texture) = run.actual_state.filters.missing() else {
+            assert false
+            break
+        }
+        assert wanted_texture.w == got_texture.w && wanted_texture.h == got_texture.h
+        run.expected_state.filters.supply(run.next_texture, mut run.wanted)
+        run.actual_state.filters.supply(run.next_texture, mut run.got)
+        run.next_texture += 1u64
+        run.supplied += 1u64
+    }
+    assert run.actual_state.filters.missing().is_none()
+    assert_same_draws(run.wanted, run.got)
+    run.expected_state.filters.age()
+    run.actual_state.filters.age()
+    run.wanted.items.len()
+}
+
+priv fn CacheRun.scene(mut run: CacheRun, expected: SceneSnapshot, actual: SceneSnapshot) {
+    let frames = random_frames()
+    run.expected_state = planner()
+    run.actual_state = planner()
+    let painted = run.tick(expected, actual, frames.view_of(), 0u64, 0u64)
+    run.expected_state.damage.invalidate()
+    run.actual_state.damage.invalidate()
+    if run.tick(expected, actual, frames.view_of(), 1u64, 16u64) < painted {
+        run.reused_results += 1u64
+    }
+    for at in 0u64..frames.len() {
+        frames[at].seq = 2u64
+    }
+    let _ = run.tick(expected, actual, frames.view_of(), 2u64, 32u64)
+    run.expected_state.damage.invalidate()
+    run.actual_state.damage.invalidate()
+    let _ = run.tick(expected, actual, frames.view_of(), 3u64, 3000000000u64)
+    run.expected_state.filters.refuse()
+    run.actual_state.filters.refuse()
+    run.expected_state.invalidate()
+    run.actual_state.invalidate()
+    let _ = run.tick(expected, actual, frames.view_of(), 4u64, 3000000016u64)
+}
+
+test "cached filter chains read the shared filter ranges like the ranges of the scanning build across ticks" {
+    let dice = Dice { state: CACHED_PLAN_SEED }
+    let reused = SceneSnapshot.with_capacity(SnapshotCapacity {})
+    let run = CacheRun { expected_state: planner(), actual_state: planner(), wanted: empty_plan(), got: empty_plan(), next_texture: 900u64, supplied: 0u64, reused_results: 0u64 }
+    let shared_ranges: u64 = 0u64
+    for _ in 0u64..EXTRA_DOCUMENTS {
+        let doc = random_document(mut dice)?
+        let expected = reference_snapshot(doc)
+        if expected.items.len() > LARGEST_PLANNED_DOCUMENT {
+            continue
+        }
+        build_snapshot(doc, mut reused)
+        shared_ranges += expected.filters.len() - reused.filters.len()
+        wire_outputs(doc, mut expected)
+        wire_outputs(doc, mut reused)
+        for scene in doc.scenes {
+            expected.program_scene = scene.id
+            reused.program_scene = scene.id
+            run.scene(expected, reused)
+        }
+    }
+    assert shared_ranges > 50u64 && run.supplied > 100u64 && run.reused_results > 20u64
+}
+
+priv fn hide_every_other_item(mut doc: bobs.doc.Document) fails { bobs.doc.Rejected } {
+    for at in 0u64..doc.items.len() {
+        if at % 2u64 == 0u64 {
+            let _ = apply(mut doc, bobs.doc.Cmd.SetItemVisible { item: doc.items[at].id, visible: false })?
+        }
+    }
+}
+
+priv fn assert_rebuild_matches(doc: bobs.doc.Document, mut snap: SceneSnapshot) {
+    build_snapshot(doc, mut snap)
+    assert_same_snapshot(reference_snapshot(doc), snap)
+    assert snap.index.item_next.len() == doc.items.len() && snap.index.filter_next.len() == doc.filters.len() && snap.index.source_filters.len() == doc.sources.len()
+}
+
+test "one reused buffer follows held edits, undo, a collection load and a reused source id" {
+    let doc = crowded_document(3u64, 5u64, 4u64, 2u64)?
+    let snap = SceneSnapshot.with_capacity(SnapshotCapacity {})
+    assert_rebuild_matches(doc, mut snap)
+
+    let first_source = doc.sources[0u64].id
+    let _ = apply(mut doc, bobs.doc.Cmd.RemoveItem { item: doc.items[0u64].id })?
+    let _ = apply(mut doc, bobs.doc.Cmd.AddFilter { source: first_source, effect: "sharpen" })?
+    let _ = apply(mut doc, bobs.doc.Cmd.SetItemVisible { item: doc.items[3u64].id, visible: false })?
+    let _ = apply(mut doc, bobs.doc.Cmd.AddItem { scene: doc.scenes[1u64].id, source: first_source })?
+    assert_rebuild_matches(doc, mut snap)
+
+    for _ in 0u64..3u64 {
+        let _ = apply(mut doc, bobs.doc.Cmd.Undo)?
+        assert_rebuild_matches(doc, mut snap)
+    }
+    let _ = apply(mut doc, bobs.doc.Cmd.Redo)?
+    assert_rebuild_matches(doc, mut snap)
+
+    let other = crowded_document(2u64, 7u64, 5u64, 1u64)?
+    hide_every_other_item(mut other)?
+    let loaded = bobs.doc.Document.from_json(other.to_json())?
+    assert_rebuild_matches(loaded, mut snap)
+    assert_rebuild_matches(doc, mut snap)
+
+    let reused_id = doc.sources[1u64].id
+    let _ = apply(mut doc, bobs.doc.Cmd.RemoveSource { source: reused_id })?
+    assert_rebuild_matches(doc, mut snap)
+    doc.sources.push(bobs.doc.Source { id: reused_id, name: "Reborn", kind: bobs.doc.SourceKind.Color { rgba: 0x405060ffu32 } })
+    let _ = apply(mut doc, bobs.doc.Cmd.AddItem { scene: doc.scenes[0u64].id, source: reused_id })?
+    let _ = apply(mut doc, bobs.doc.Cmd.AddFilter { source: reused_id, effect: "chroma_key" })?
+    assert_rebuild_matches(doc, mut snap)
+}
