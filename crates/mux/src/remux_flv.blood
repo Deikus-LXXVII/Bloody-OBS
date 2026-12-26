@@ -1,5 +1,6 @@
 namespace bobs.mux;
 
+priv const FLV_SIGNATURE: u64 = 0x46_4c56u64
 priv const FLV_SOUND_AAC: u8 = 10u8
 priv const FLV_CODEC_AVC: u8 = 7u8
 priv const FLV_COMMAND_FRAME: u8 = 5u8
@@ -62,9 +63,9 @@ priv fn read_flv_metadata(body: [u8], mut source: FlvSource) fails { MuxError } 
     }
 }
 
-priv fn adopt_flv_record(data: [u8], mut start: u64, mut end: u64, from: u64, to: u64) fails { MuxError } {
+priv fn adopt_flv_record(mut data: SourceReader, mut start: u64, mut end: u64, from: u64, to: u64) needs { RemuxSource } fails { MuxError } {
     if end > start {
-        if !same_bytes(data[start..end], data[from..to]) {
+        if !same_bytes(copy_range(mut data, start, end)?.view_of(), copy_range(mut data, from, to)?.view_of()) {
             fail refusal(MuxErrorKind.ParameterSetsChanged)
         }
         return
@@ -73,8 +74,8 @@ priv fn adopt_flv_record(data: [u8], mut start: u64, mut end: u64, from: u64, to
     end = to
 }
 
-priv fn enhanced_codec(data: [u8], at: u64) -> VideoCodec fails { MuxError } {
-    let fourcc = read_unsigned(data, at, 4u64)?.to_u32()
+priv fn enhanced_codec(mut data: SourceReader, at: u64) -> VideoCodec needs { RemuxSource } fails { MuxError } {
+    let fourcc = read_unsigned(mut data, at, 4u64)?.to_u32()
     if fourcc == enhanced_fourcc_value("hvc1") {
         VideoCodec.Hevc
     } else if fourcc == enhanced_fourcc_value("av01") {
@@ -90,11 +91,11 @@ priv fn signed_24(value: u64) -> i64 {
     if value >= 0x80_0000u64 { value.to_i64() - 0x100_0000i64 } else { value.to_i64() }
 }
 
-priv fn read_flv_video(data: [u8], from: u64, to: u64, timestamp_ms: u64, mut source: FlvSource) fails { MuxError } {
+priv fn read_flv_video(mut data: SourceReader, from: u64, to: u64, timestamp_ms: u64, mut source: FlvSource) needs { RemuxSource } fails { MuxError } {
     if to - from < 2u64 {
         return
     }
-    let lead = data[from]
+    let lead = read_byte(mut data, from)?
     let frame_type = (lead >> 4u8) & 7u8
     if frame_type == FLV_COMMAND_FRAME {
         return
@@ -111,12 +112,12 @@ priv fn read_flv_video(data: [u8], from: u64, to: u64, timestamp_ms: u64, mut so
         if packet_type == ENHANCED_SEQUENCE_END || packet_type == ENHANCED_METADATA {
             return
         }
-        codec = enhanced_codec(data, from + 1u64)?
+        codec = enhanced_codec(mut data, from + 1u64)?
         if packet_type == ENHANCED_SEQUENCE_START {
             sequence_start = true
         } else if packet_type == ENHANCED_CODED_FRAMES {
             if codec != VideoCodec.Av1 {
-                composition = signed_24(read_unsigned(data, from + 5u64, 3u64)?)
+                composition = signed_24(read_unsigned(mut data, from + 5u64, 3u64)?)
                 payload += 3u64
             }
         } else if packet_type != ENHANCED_CODED_FRAMES_UNTIMED {
@@ -129,12 +130,12 @@ priv fn read_flv_video(data: [u8], from: u64, to: u64, timestamp_ms: u64, mut so
         if to - from < 5u64 {
             fail malformed()
         }
-        let packet_type = data[from + 1u64]
+        let packet_type = read_byte(mut data, from + 1u64)?
         if packet_type == 2u8 {
             return
         }
         sequence_start = packet_type == 0u8
-        composition = signed_24(read_unsigned(data, from + 2u64, 3u64)?)
+        composition = signed_24(read_unsigned(mut data, from + 2u64, 3u64)?)
     }
     if payload > to {
         fail malformed()
@@ -146,31 +147,33 @@ priv fn read_flv_video(data: [u8], from: u64, to: u64, timestamp_ms: u64, mut so
     }
     source.video_codec = Option<VideoCodec>.Some(codec)
     if sequence_start {
-        adopt_flv_record(data, mut source.video_record_start, mut source.video_record_end, payload, to)?
+        adopt_flv_record(mut data, mut source.video_record_start, mut source.video_record_end, payload, to)?
         return
     }
     if source.video_record_end == 0u64 {
         fail refusal(MuxErrorKind.MissingParameterSets)
     }
     let dts = timestamp_ms.to_i64()
+    admit_packet(mut data)?
     source.video_packets.push(SourcePacket { offset: payload, size: to - payload, dts, pts: dts + composition, keyframe: frame_type == FLV_FRAME_KEY })
 }
 
-priv fn read_flv_audio(data: [u8], from: u64, to: u64, timestamp_ms: u64, mut source: FlvSource) fails { MuxError } {
+priv fn read_flv_audio(mut data: SourceReader, from: u64, to: u64, timestamp_ms: u64, mut source: FlvSource) needs { RemuxSource } fails { MuxError } {
     if to - from < 2u64 {
         return
     }
-    if (data[from] >> 4u8) != FLV_SOUND_AAC {
+    if (read_byte(mut data, from)? >> 4u8) != FLV_SOUND_AAC {
         fail unsupported()
     }
-    if data[from + 1u64] == 0u8 {
-        adopt_flv_record(data, mut source.audio_record_start, mut source.audio_record_end, from + 2u64, to)?
+    if read_byte(mut data, from + 1u64)? == 0u8 {
+        adopt_flv_record(mut data, mut source.audio_record_start, mut source.audio_record_end, from + 2u64, to)?
         return
     }
     if source.audio_record_end == 0u64 {
         fail refusal(MuxErrorKind.UnsupportedAudioConfig)
     }
     let dts = timestamp_ms.to_i64()
+    admit_packet(mut data)?
     source.audio_packets.push(SourcePacket { offset: from + 2u64, size: to - from - 2u64, dts, pts: dts })
 }
 
@@ -200,13 +203,13 @@ priv fn parse_audio_specific_config(config: [u8]) -> AscLayout fails { MuxError 
     AscLayout { sample_rate, channels }
 }
 
-priv fn flv_video_track(data: [u8], mut source: FlvSource, mut movie: SourceMovie) fails { MuxError } {
+priv fn flv_video_track(mut data: SourceReader, mut source: FlvSource, mut movie: SourceMovie) needs { RemuxSource } fails { MuxError } {
     let .Some(codec) = source.video_codec else { return }
     if source.video_packets.is_empty() {
         return
     }
-    let record = data[source.video_record_start..source.video_record_end]
-    let entry = video_source_entry(codec, source.width, source.height, record)?
+    let record = copy_range(mut data, source.video_record_start, source.video_record_end)?
+    let entry = video_source_entry(codec, source.width, source.height, record.view_of())?
     let track = SourceTrack { number: 1u64, codec: TrackCodec.Video(codec), timescale: VIDEO_TIMESCALE, entry, width: source.width, height: source.height }
     let per_millisecond = (VIDEO_TIMESCALE / FLV_MILLISECOND_SCALE).to_u64().to_i64()
     for packet in source.video_packets {
@@ -222,13 +225,13 @@ priv fn flv_video_track(data: [u8], mut source: FlvSource, mut movie: SourceMovi
     movie.tracks.push(move track)
 }
 
-priv fn flv_audio_track(data: [u8], mut source: FlvSource, mut movie: SourceMovie) fails { MuxError } {
+priv fn flv_audio_track(mut data: SourceReader, mut source: FlvSource, mut movie: SourceMovie) needs { RemuxSource } fails { MuxError } {
     if source.audio_packets.is_empty() {
         return
     }
-    let config = data[source.audio_record_start..source.audio_record_end]
-    let layout = parse_audio_specific_config(config)?
-    let entry = aac_source_entry(config, layout.channels, layout.sample_rate)?
+    let config = copy_range(mut data, source.audio_record_start, source.audio_record_end)?
+    let layout = parse_audio_specific_config(config.view_of())?
+    let entry = aac_source_entry(config.view_of(), layout.channels, layout.sample_rate)?
     let track = SourceTrack { number: 2u64, codec: TrackCodec.Audio(AudioCodec.Aac), timescale: layout.sample_rate, entry }
     for packet in source.audio_packets {
         let scaled = packet
@@ -243,36 +246,36 @@ priv fn flv_audio_track(data: [u8], mut source: FlvSource, mut movie: SourceMovi
     movie.tracks.push(move track)
 }
 
-priv fn demux_flv(data: [u8]) -> SourceMovie fails { MuxError } {
+priv fn demux_flv(mut data: SourceReader) -> SourceMovie needs { RemuxSource } fails { MuxError } {
     require_span(data, 0u64, 9u64)?
-    if !has_prefix_at(data, 0u64, "FLV") {
+    if read_unsigned(mut data, 0u64, 3u64)? != FLV_SIGNATURE {
         fail malformed()
     }
-    let header_bytes = read_unsigned(data, 5u64, 4u64)?
-    if header_bytes < 9u64 || header_bytes > data.len() {
+    let header_bytes = read_unsigned(mut data, 5u64, 4u64)?
+    if header_bytes < 9u64 || header_bytes > data.length {
         fail malformed()
     }
     let source = FlvSource {}
     let at = header_bytes + 4u64
-    while at < data.len() && data.len() - at >= 11u64 {
-        let kind = data[at] & 0x1fu8
-        let size = read_unsigned(data, at + 1u64, 3u64)?
-        let timestamp = read_unsigned(data, at + 4u64, 3u64)? | (data[at + 7u64].to_u64() << 24u64)
+    while at < data.length && data.length - at >= 11u64 {
+        let kind = read_byte(mut data, at)? & 0x1fu8
+        let size = read_unsigned(mut data, at + 1u64, 3u64)?
+        let timestamp = read_unsigned(mut data, at + 4u64, 3u64)? | (read_byte(mut data, at + 7u64)?.to_u64() << 24u64)
         let body = at + 11u64
-        if size > data.len() - body {
+        if size > data.length - body {
             break
         }
         if kind == FLV_TAG_SCRIPT {
-            read_flv_metadata(data[body..body + size], mut source)?
+            read_flv_metadata(copy_range(mut data, body, body + size)?.view_of(), mut source)?
         } else if kind == FLV_TAG_VIDEO {
-            read_flv_video(data, body, body + size, timestamp, mut source)?
+            read_flv_video(mut data, body, body + size, timestamp, mut source)?
         } else if kind == FLV_TAG_AUDIO {
-            read_flv_audio(data, body, body + size, timestamp, mut source)?
+            read_flv_audio(mut data, body, body + size, timestamp, mut source)?
         }
         at = body + size + 4u64
     }
     let movie = SourceMovie {}
-    flv_video_track(data, mut source, mut movie)?
-    flv_audio_track(data, mut source, mut movie)?
+    flv_video_track(mut data, mut source, mut movie)?
+    flv_audio_track(mut data, mut source, mut movie)?
     movie
 }

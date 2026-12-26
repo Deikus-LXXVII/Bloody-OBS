@@ -1,0 +1,440 @@
+namespace bobs.app;
+
+priv const SECOND_NS: u64 = 1_000_000_000u64
+priv const LIVE_AT_NS: u64 = 1_000_000_000u64
+priv const HEALTHY_DROP_NS: u64 = 32_000_000_000u64
+priv const RETRY_AFTER_HEALTHY_DROP_NS: u64 = 34_000_000_000u64
+priv const SOCKET_PATIENCE_NS: u64 = 3_000_000_000u64
+
+priv fn ingest_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    let configured = try std.sys.Net.set_nonblocking(listener, true)
+    match configured {
+        .Ok(_) => listener
+        .Err(error) => {
+            std.sys.Net.close_quiet(move listener)
+            fail error
+        }
+    }
+}
+
+priv fn accept_ingest(listener: std.os.Fd, mut held: Vec<std.os.Fd>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let started_ns = std.sys.Clock.now()
+    loop {
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        match move accepted {
+            .Ok(fd) => {
+                held.push_linear(move fd)
+                break true
+            }
+            .Err(_) => {
+                if std.sys.Clock.now() - started_ns >= SOCKET_PATIENCE_NS {
+                    break false
+                }
+            }
+        }
+    }
+}
+
+priv fn hang_up_all(move held: Vec<std.os.Fd>) needs { std.sys.Net } {
+    held.drain_with(|move fd| { std.sys.Net.close_quiet(move fd) })
+}
+
+priv fn nobody_is_dialing(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    let accepted = try std.sys.Net.accept_nonblocking(listener)
+    match move accepted {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            false
+        }
+        .Err(_) => true
+    }
+}
+
+priv fn peer_hung_up(connection: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let started_ns = std.sys.Clock.now()
+    let inbound = std.bytes.Bytes.new()
+    loop {
+        inbound.clear()
+        let received = try std.sys.Net.recv(connection, mut inbound)
+        if received is .Ok(count) && count == 0u64 {
+            break true
+        }
+        if std.sys.Clock.now() - started_ns >= SOCKET_PATIENCE_NS {
+            break false
+        }
+    }
+}
+
+priv fn amf_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte(2u8)
+    out.push_u16_be(text.len().to_u16())
+    out.push_str(text)
+}
+
+priv fn amf_double(mut out: std.bytes.Bytes, value: f64) {
+    out.push_byte(0u8)
+    out.push_u64_be(std.f64.to_bits(value))
+}
+
+priv fn amf_status_code(mut out: std.bytes.Bytes, code: str) {
+    out.push_byte(3u8)
+    out.push_u16_be(4u16)
+    out.push_str("code")
+    amf_text(mut out, code)
+    out.push_u16_be(0u16)
+    out.push_byte(9u8)
+}
+
+priv fn push_command(mut wire: std.bytes.Bytes, stream_id: u32, name: str, transaction: f64, status: str) fails { bobs.mux.MuxError } {
+    let payload = std.bytes.Bytes.new()
+    amf_text(mut payload, name)
+    amf_double(mut payload, transaction)
+    payload.push_byte(5u8)
+    if status.is_empty() {
+        amf_double(mut payload, 1.0)
+    } else {
+        amf_status_code(mut payload, status)
+    }
+    bobs.mux.push_rtmp_message(mut wire, 3u32, bobs.mux.RTMP_COMMAND_AMF0, stream_id, 0u32, payload.view_of(), 128u64)?
+}
+
+priv fn publish_accepted_script() -> std.bytes.Bytes fails { bobs.mux.MuxError } {
+    let wire = std.bytes.Bytes.new()
+    wire.push_byte(3u8)
+    for index in 0u64..2u64 * bobs.mux.RTMP_HANDSHAKE_BYTES {
+        wire.push_byte((index % 251u64).to_u8())
+    }
+    push_command(mut wire, 0u32, "_result", 1.0, "NetConnection.Connect.Success")?
+    push_command(mut wire, 0u32, "_result", 4.0, "")?
+    push_command(mut wire, 1u32, "onStatus", 0.0, "NetStream.Publish.Start")?
+    wire
+}
+
+priv fn queue_keyframes(mut manager: OutputManager, count: u64) -> bool {
+    let frame = access_unit(true)
+    for _ in 0u64..1_000_000u64 {
+        frame.push(0x55u8)
+    }
+    let queued = true
+    for index in 0u64..count {
+        let stamp_ns = index.to_i64() * 33_000_000i64
+        let sent: Option<bool> = try manager.streams[0u64].publisher[0u64].publish_video(frame.view_of(), stamp_ns, stamp_ns)
+        queued = queued && sent.is_some()
+    }
+    queued
+}
+
+priv fn mark_live(mut manager: OutputManager, now_ns: u64) {
+    manager.streams[0u64].state = bobs.engine.OutputState.step(manager.streams[0u64].state, .Connected, now_ns, manager.streams[0u64].policy)
+}
+
+priv fn reconnecting(attempt: u32, retry_at_ns: u64, connecting: bool) -> bobs.engine.OutputState {
+    bobs.engine.OutputState.Reconnecting { attempt, retry_at_ns, connecting }
+}
+
+priv fn pump_until_lost(mut manager: OutputManager, now_ns: u64) needs { bobs.port.Encoders, bobs.port.Packets, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let started_ns = std.sys.Clock.now()
+    while manager.is_streaming() && manager.streams[0u64].state is .Live { .. } && std.sys.Clock.now() - started_ns < SOCKET_PATIENCE_NS {
+        manager.pump(now_ns)
+    }
+}
+
+priv fn pump_until_dial_settles(mut manager: OutputManager, now_ns: u64) needs { bobs.port.Encoders, bobs.port.Packets, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let started_ns = std.sys.Clock.now()
+    while manager.is_streaming() && manager.streams[0u64].state is .Reconnecting { connecting: true, .. } && std.sys.Clock.now() - started_ns < SOCKET_PATIENCE_NS {
+        manager.pump(now_ns)
+    }
+}
+
+priv fn go_live_and_drop(mut manager: OutputManager, listener: std.os.Fd, lost_at_ns: u64) -> bool needs { bobs.port.Encoders, bobs.port.Packets, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let held = Vec.new_linear<std.os.Fd>()
+    let arrived = accept_ingest(listener, mut held)
+    manager.pump(LIVE_AT_NS)
+    mark_live(mut manager, LIVE_AT_NS)
+    hang_up_all(move held)
+    pump_until_lost(mut manager, lost_at_ns)
+    arrived
+}
+
+priv fn start_ingest_stream(mut manager: OutputManager, listener: std.os.Fd) -> bool needs { bobs.port.Encoders, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let bound: Option<u16> = try std.sys.Net.local_port(listener)
+    let port = bound ?? 0u16
+    let shell = bobs.shell.ShellState.new()
+    let started = try manager.start_streaming(shell.profile, "rtmp://127.0.0.1:$port/live", "key", 0u64)
+    started.is_ok()
+}
+
+test "a drop after a long live session redials in the same turn and an unanswered redial is replaced on the old schedule" {
+    provide { std.sys.Host, bobs.port.Encoders.Scripted(0u64, false), bobs.port.VirtualCam.Sim } {
+        let listener = ingest_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let manager = OutputManager.new(.MacOs)
+        assert start_ingest_stream(mut manager, listener)
+        assert go_live_and_drop(mut manager, listener, HEALTHY_DROP_NS)
+        assert manager.streams[0u64].state == reconnecting(0u32, HEALTHY_DROP_NS, true)
+        let early = Vec.new_linear<std.os.Fd>()
+        assert accept_ingest(listener, mut early)
+        manager.pump(RETRY_AFTER_HEALTHY_DROP_NS - 1u64)
+        assert manager.streams[0u64].state == reconnecting(0u32, HEALTHY_DROP_NS, true)
+        assert nobody_is_dialing(listener)
+        manager.pump(RETRY_AFTER_HEALTHY_DROP_NS)
+        assert manager.streams[0u64].state == reconnecting(1u32, RETRY_AFTER_HEALTHY_DROP_NS, true)
+        assert manager.streams[0u64].publisher.len() == 1u64
+        assert peer_hung_up(early[0u64])
+        let normal = Vec.new_linear<std.os.Fd>()
+        assert accept_ingest(listener, mut normal)
+        assert close_manager(move manager).is_empty()
+        assert peer_hung_up(normal[0u64])
+        hang_up_all(move normal)
+        hang_up_all(move early)
+    }
+}
+
+test "a drop soon after going live waits the full retry delay" {
+    provide { std.sys.Host, bobs.port.Encoders.Scripted(0u64, false), bobs.port.VirtualCam.Sim } {
+        let listener = ingest_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let manager = OutputManager.new(.MacOs)
+        assert start_ingest_stream(mut manager, listener)
+        let lost_at_ns = LIVE_AT_NS + 29u64 * SECOND_NS
+        assert go_live_and_drop(mut manager, listener, lost_at_ns)
+        assert manager.streams[0u64].state == reconnecting(1u32, lost_at_ns + 2u64 * SECOND_NS, false)
+        manager.pump(lost_at_ns + 2u64 * SECOND_NS - 1u64)
+        assert nobody_is_dialing(listener)
+        manager.pump(lost_at_ns + 2u64 * SECOND_NS)
+        let normal = Vec.new_linear<std.os.Fd>()
+        assert accept_ingest(listener, mut normal)
+        hang_up_all(move normal)
+        assert close_manager(move manager).is_empty()
+    }
+}
+
+test "stopping the stream during the immediate redial hangs up and stays quiet" {
+    provide { std.sys.Host, bobs.port.Encoders.Scripted(0u64, false), bobs.port.VirtualCam.Sim } {
+        let listener = ingest_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let manager = OutputManager.new(.MacOs)
+        assert start_ingest_stream(mut manager, listener)
+        assert go_live_and_drop(mut manager, listener, HEALTHY_DROP_NS)
+        let early = Vec.new_linear<std.os.Fd>()
+        assert accept_ingest(listener, mut early)
+        manager.stop_streaming()
+        assert !manager.is_streaming()
+        assert peer_hung_up(early[0u64])
+        manager.pump(RETRY_AFTER_HEALTHY_DROP_NS)
+        assert nobody_is_dialing(listener)
+        hang_up_all(move early)
+        assert close_manager(move manager).is_empty()
+    }
+}
+
+test "an immediate redial that fails inside the dial keeps the normal schedule" {
+    provide { std.sys.Host, bobs.port.Encoders.Scripted(0u64, false), bobs.port.VirtualCam.Sim } {
+        let listener = ingest_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let manager = OutputManager.new(.MacOs)
+        assert start_ingest_stream(mut manager, listener)
+        manager.streams[0u64].url = "rtmp://"
+        assert go_live_and_drop(mut manager, listener, HEALTHY_DROP_NS)
+        assert manager.streams[0u64].state == reconnecting(1u32, RETRY_AFTER_HEALTHY_DROP_NS, false)
+        assert close_manager(move manager).is_empty()
+    }
+}
+
+test "a connection that goes silent keeps the full retry delay" {
+    provide { std.sys.Host, bobs.port.Encoders.Scripted(0u64, false), bobs.port.VirtualCam.Sim } {
+        provide { std.sys.Clock.Test } {
+            let listener = ingest_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let manager = OutputManager.new(.MacOs)
+            assert start_ingest_stream(mut manager, listener)
+            let held = Vec.new_linear<std.os.Fd>()
+            assert accept_ingest(listener, mut held)
+            mark_live(mut manager, LIVE_AT_NS)
+            std.sys.Clock.Test.advance(std.time.millis(6_000i64))
+            manager.pump(HEALTHY_DROP_NS)
+            assert manager.streams[0u64].state == reconnecting(1u32, RETRY_AFTER_HEALTHY_DROP_NS, false)
+            assert nobody_is_dialing(listener)
+            hang_up_all(move held)
+            assert close_manager(move manager).is_empty()
+        }
+    }
+}
+
+test "a live publisher whose peer stops reading stalls out and keeps the full retry delay" {
+    provide { std.sys.Host, bobs.port.Encoders.Scripted(0u64, false), bobs.port.VirtualCam.Sim } {
+        provide { std.sys.Clock.Test } {
+            let script = publish_accepted_script()?
+            let listener = ingest_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let manager = OutputManager.new(.MacOs)
+            assert start_ingest_stream(mut manager, listener)
+            let deaf = Vec.new_linear<std.os.Fd>()
+            assert accept_ingest(listener, mut deaf)
+            let greeted: Option<()> = try std.sys.Net.send(deaf[0u64], script.view_of())
+            assert greeted.is_some()
+            for _ in 0u64..2_000u64 {
+                if manager.streams[0u64].state is .Live { .. } {
+                    break
+                }
+                manager.pump(LIVE_AT_NS)
+            }
+            assert manager.streams[0u64].state == bobs.engine.OutputState.Live { since_ns: LIVE_AT_NS }
+            assert queue_keyframes(mut manager, 6u64)
+            manager.pump(LIVE_AT_NS)
+            assert manager.streams[0u64].publisher[0u64].stats().pending_bytes > 0u64
+            for _ in 0u64..200u64 {
+                if !(manager.streams[0u64].state is .Live { .. }) {
+                    break
+                }
+                std.sys.Clock.Test.advance(std.time.millis(11_000i64))
+                manager.pump(HEALTHY_DROP_NS)
+            }
+            assert manager.streams[0u64].state == reconnecting(1u32, RETRY_AFTER_HEALTHY_DROP_NS, false)
+            assert nobody_is_dialing(listener)
+            hang_up_all(move deaf)
+            assert close_manager(move manager).is_empty()
+        }
+    }
+}
+
+test "an SRT peer that goes silent keeps the full retry delay" {
+    provide { std.sys.Host, bobs.port.Encoders.Scripted(0u64, false), bobs.port.VirtualCam.Sim } {
+        provide { std.sys.Clock.Test } {
+            let listeners = Vec.new_linear<bobs.net.RistSocket>()
+            let port = open_rist_listener(mut listeners, 20200u16)
+            let manager = OutputManager.new(.MacOs)
+            let shell = bobs.shell.ShellState.new()
+            let started = try manager.start_streaming(shell.profile, "srt://127.0.0.1:$port", "", 0u64)
+            assert started.is_ok()
+            mark_live(mut manager, LIVE_AT_NS)
+            std.sys.Clock.Test.advance(std.time.millis(6_000i64))
+            manager.pump(HEALTHY_DROP_NS)
+            assert manager.streams[0u64].state == reconnecting(1u32, RETRY_AFTER_HEALTHY_DROP_NS, false)
+            assert close_manager(move manager).is_empty()
+            listeners.drain_with(|move sock| { sock.close() })
+        }
+    }
+}
+
+priv struct RefusalTrace {
+    steps: Vec<str>
+    dialed_at_once: bool
+    notices: Vec<str>
+}
+
+priv fn refused_reconnects(early_retry: bool) -> RefusalTrace needs { bobs.port.Encoders, bobs.port.Packets, bobs.port.VirtualCam, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = ingest_listener()?
+    let manager = OutputManager.new(.MacOs)
+    let started = start_ingest_stream(mut manager, listener)
+    if !early_retry {
+        manager.streams[0u64].policy.early_retry_after_live_ns = std.u64.MAX
+    }
+    let held = Vec.new_linear<std.os.Fd>()
+    let arrived = accept_ingest(listener, mut held)
+    manager.pump(LIVE_AT_NS)
+    mark_live(mut manager, LIVE_AT_NS)
+    hang_up_all(move held)
+    std.sys.Net.close_quiet(move listener)
+    pump_until_lost(mut manager, HEALTHY_DROP_NS)
+    let dialed_at_once = manager.streams[0u64].state is .Reconnecting { connecting: true, .. }
+    let steps: Vec<str> = []
+    let seen: Option<bobs.engine.OutputState> = .None
+    let now_ns = HEALTHY_DROP_NS
+    while started && arrived && manager.is_streaming() && now_ns < HEALTHY_DROP_NS + 100u64 * SECOND_NS {
+        manager.pump(now_ns)
+        pump_until_dial_settles(mut manager, now_ns)
+        if manager.is_streaming() {
+            let state = manager.streams[0u64].state
+            if seen != .Some(state) {
+                seen = .Some(state)
+                if state is .Reconnecting { attempt, retry_at_ns, .. } {
+                    steps.push("at $now_ns: attempt $attempt due $retry_at_ns")
+                }
+            }
+        } else {
+            steps.push("at $now_ns: gave up")
+        }
+        now_ns += SECOND_NS / 2u64
+    }
+    RefusalTrace { steps, dialed_at_once, notices: manager.close() }
+}
+
+test "a server that refuses every redial gets the same tries, times and message after the immediate one" {
+    provide { std.sys.Host, bobs.port.Encoders.Scripted(0u64, false), bobs.port.VirtualCam.Sim } {
+        let delayed_only = refused_reconnects(false)?
+        let with_early = refused_reconnects(true)?
+        assert !delayed_only.dialed_at_once
+        assert with_early.dialed_at_once
+        assert with_early.steps == delayed_only.steps
+        assert delayed_only.steps.len() == 21u64
+        assert with_early.notices == delayed_only.notices
+        assert with_early.notices == ["Streaming stopped: the server connection was lost"]
+    }
+}
+
+test "the immediate redial replaces the datagram socket and muxer instead of stacking them" {
+    provide { std.sys.Host, bobs.port.Encoders.Scripted(0u64, false), bobs.port.VirtualCam.Sim } {
+        let listeners = Vec.new_linear<bobs.net.RistSocket>()
+        let port = open_rist_listener(mut listeners, 20100u16)
+        let manager = OutputManager.new(.MacOs)
+        let shell = bobs.shell.ShellState.new()
+        let started = try manager.start_streaming(shell.profile, "rist://127.0.0.1:$port", "", 0u64)
+        assert started.is_ok()
+        mark_live(mut manager, LIVE_AT_NS)
+        manager.streams[0u64].publish_failed = true
+        manager.pump(HEALTHY_DROP_NS)
+        assert manager.streams[0u64].state == reconnecting(0u32, HEALTHY_DROP_NS, true)
+        assert manager.streams[0u64].rist.len() == 1u64 && manager.streams[0u64].ts_muxer.len() == 1u64
+        manager.pump(RETRY_AFTER_HEALTHY_DROP_NS)
+        assert manager.streams[0u64].state == reconnecting(1u32, RETRY_AFTER_HEALTHY_DROP_NS, true)
+        assert manager.streams[0u64].rist.len() == 1u64 && manager.streams[0u64].ts_muxer.len() == 1u64
+        assert close_manager(move manager).is_empty()
+        listeners.drain_with(|move sock| { sock.close() })
+    }
+}
+
+priv fn feed_at(mut manager: OutputManager, now_ns: u64, turns: u64) needs { bobs.port.Encoders, bobs.port.Packets, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    for _ in 0u64..turns {
+        manager.pump(now_ns)
+    }
+}
+
+test "recording and replay sharing the encoder keep every frame through a drop and the immediate redial" {
+    provide { std.sys.Host, bobs.port.Encoders.Scripted(120u64, true), bobs.port.VirtualCam.Sim } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-redial-")?
+        defer folder.close_quiet()
+        let take = folder.join("take.flv")?
+        let saved = folder.join("replay.flv")?
+        let ring = folder.join("replay.ring")?
+        let listener = ingest_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let manager = OutputManager.new(.MacOs)
+        let shell = bobs.shell.ShellState.new()
+        shell.profile.record.format = .Flv
+        let recording = try manager.start_recording(shell.profile, take)
+        let replaying = try manager.start_replay(shell.profile, ring)
+        assert recording.is_ok() && replaying.is_ok()
+        assert start_ingest_stream(mut manager, listener)
+        let first = Vec.new_linear<std.os.Fd>()
+        assert accept_ingest(listener, mut first)
+        feed_at(mut manager, LIVE_AT_NS, 40u64)
+        mark_live(mut manager, LIVE_AT_NS)
+        hang_up_all(move first)
+        pump_until_lost(mut manager, HEALTHY_DROP_NS)
+        assert manager.streams[0u64].state == reconnecting(0u32, HEALTHY_DROP_NS, true)
+        let early = Vec.new_linear<std.os.Fd>()
+        assert accept_ingest(listener, mut early)
+        feed_at(mut manager, HEALTHY_DROP_NS, 100u64)
+        feed_at(mut manager, RETRY_AFTER_HEALTHY_DROP_NS, 200u64)
+        let save = try manager.save_replay(saved, .Flv)
+        let stopped = try manager.stop_recording()
+        manager.stop_replay()
+        assert save.is_ok() && stopped.is_ok()
+        hang_up_all(move early)
+        assert close_manager(move manager).is_empty()
+        assert container_counts(std.sys.Fs.read(take)?.view_of(), .Flv).video == 120u64
+        assert container_counts(std.sys.Fs.read(saved)?.view_of(), .Flv).video == 120u64
+    }
+}

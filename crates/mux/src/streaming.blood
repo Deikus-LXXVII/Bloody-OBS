@@ -71,10 +71,14 @@ pub struct HlsPlaylist {
     priv media_sequence: u64 = 0u64
     priv discontinuity_sequence: u64 = 0u64
     priv ended: bool = false
+    priv event_cache: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv event_header_len: u64 = 0u64
 }
 
 pub fn HlsPlaylist.event(move init_uri: str, target_seconds: u32) -> HlsPlaylist {
-    HlsPlaylist { init_uri, target_seconds: std.num.max(target_seconds.to_u64(), HLS_MIN_TARGET_SECONDS) }
+    let playlist = HlsPlaylist { init_uri, target_seconds: std.num.max(target_seconds.to_u64(), HLS_MIN_TARGET_SECONDS) }
+    refresh_event_header(mut playlist)
+    playlist
 }
 
 pub fn HlsPlaylist.live(move init_uri: str, target_seconds: u32, window: u64) -> HlsPlaylist {
@@ -99,9 +103,17 @@ pub fn HlsPlaylist.add(mut playlist: HlsPlaylist, move segment: HlsSegment) -> O
     }
     let duration_ns = segment.duration_ns
     let rounded_seconds = (rounded_milliseconds(duration_ns) + 500u64) / 1_000u64
+    let previous_target = playlist.target_seconds
     playlist.target_seconds = std.num.max(playlist.target_seconds, rounded_seconds)
+    if playlist.window == 0u64 {
+        if playlist.target_seconds != previous_target {
+            refresh_event_header(mut playlist)
+        }
+        push_playlist_segment(mut playlist.event_cache, segment)
+        return Option<str>.None
+    }
     playlist.segments.push(move segment)
-    if playlist.window == 0u64 || playlist.segments.len() <= playlist.window {
+    if playlist.segments.len() <= playlist.window {
         return Option<str>.None
     }
     let kept: Vec<HlsSegment> = []
@@ -118,14 +130,26 @@ pub fn HlsPlaylist.add(mut playlist: HlsPlaylist, move segment: HlsSegment) -> O
 }
 
 pub fn HlsPlaylist.finish(mut playlist: HlsPlaylist) {
+    if playlist.ended {
+        return
+    }
     playlist.ended = true
+    if playlist.window == 0u64 {
+        playlist.event_cache.push_str("#EXT-X-ENDLIST\n")
+    }
 }
 
-priv fn playlist_seconds(duration_ns: i64) -> str {
+priv fn push_playlist_seconds(mut text: std.bytes.Bytes, duration_ns: i64) {
     let milliseconds = rounded_milliseconds(duration_ns)
+    text.push_u64(milliseconds / 1_000u64)
+    text.push_byte('.')
     let fraction = milliseconds % 1_000u64
-    let padding = if fraction < 10u64 { "00" } else if fraction < 100u64 { "0" } else { "" }
-    "${milliseconds / 1_000u64}.$padding$fraction"
+    if fraction < 10u64 {
+        text.push_str("00")
+    } else if fraction < 100u64 {
+        text.push_byte('0')
+    }
+    text.push_u64(fraction)
 }
 
 priv fn push_playlist_uri(mut text: std.bytes.Bytes, uri: str) {
@@ -145,8 +169,7 @@ priv fn push_playlist_uri(mut text: std.bytes.Bytes, uri: str) {
     }
 }
 
-pub fn HlsPlaylist.render(playlist: HlsPlaylist) -> str {
-    let text = std.bytes.Bytes.new()
+priv fn push_playlist_header(mut text: std.bytes.Bytes, playlist: HlsPlaylist) {
     text.push_str("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:")
     text.push_u64(playlist.target_seconds)
     text.push_str("\n#EXT-X-MEDIA-SEQUENCE:")
@@ -163,15 +186,56 @@ pub fn HlsPlaylist.render(playlist: HlsPlaylist) -> str {
     text.push_str("#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"")
     push_playlist_uri(mut text, playlist.init_uri)
     text.push_str("\"\n")
+}
+
+priv fn push_playlist_segment(mut text: std.bytes.Bytes, segment: HlsSegment) {
+    if segment.discontinuity {
+        text.push_str("#EXT-X-DISCONTINUITY\n")
+    }
+    text.push_str("#EXTINF:")
+    push_playlist_seconds(mut text, segment.duration_ns)
+    text.push_str(",\n")
+    push_playlist_uri(mut text, segment.uri)
+    text.push_str("\n")
+}
+
+priv fn refresh_event_header(mut playlist: HlsPlaylist) {
+    let header = std.bytes.Bytes.new()
+    push_playlist_header(mut header, playlist)
+    let old_len = playlist.event_header_len
+    let new_len = header.len()
+    if old_len == 0u64 {
+        playlist.event_cache = move header
+        playlist.event_header_len = new_len
+        return
+    }
+    if new_len == old_len {
+        playlist.event_cache.copy_from_slice(0u64, header.view_of(), 0u64, new_len)
+        return
+    }
+    let body_len = playlist.event_cache.len() - old_len
+    let rebuilt = std.bytes.Bytes.with_capacity(new_len + body_len)
+    rebuilt.push_bytes(header.view_of())
+    rebuilt.push_bytes(playlist.event_cache.view_range(old_len, playlist.event_cache.len()))
+    playlist.event_cache = move rebuilt
+    playlist.event_header_len = new_len
+}
+
+pub fn HlsPlaylist.cached_bytes(playlist: HlsPlaylist) -> Option<[u8]> {
+    if playlist.window == 0u64 {
+        return .Some(playlist.event_cache.view_of())
+    }
+    .None
+}
+
+pub fn HlsPlaylist.render(playlist: HlsPlaylist) -> str {
+    if playlist.window == 0u64 {
+        return playlist.event_cache.to_str() ?? ""
+    }
+    let text = std.bytes.Bytes.new()
+    push_playlist_header(mut text, playlist)
     for segment in playlist.segments {
-        if segment.discontinuity {
-            text.push_str("#EXT-X-DISCONTINUITY\n")
-        }
-        text.push_str("#EXTINF:")
-        text.push_str(playlist_seconds(segment.duration_ns))
-        text.push_str(",\n")
-        push_playlist_uri(mut text, segment.uri)
-        text.push_str("\n")
+        push_playlist_segment(mut text, segment)
     }
     if playlist.ended {
         text.push_str("#EXT-X-ENDLIST\n")

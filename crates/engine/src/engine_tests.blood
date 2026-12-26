@@ -204,6 +204,63 @@ test "output reconnects with a delay, counts attempts and gives up" {
     assert state.step(.Start, 1500u64, policy) == OutputState.Starting { since_ns: 1500u64 }
 }
 
+priv fn normal_tries_after(state: OutputState, now_ns: u64, policy: RetryPolicy) -> Vec<OutputState> {
+    let seen: Vec<OutputState> = [state]
+    let current = state
+    let clock_ns = now_ns
+    while current is .Reconnecting { .. } {
+        clock_ns += 1000u64
+        current = current.step(.RetryDue, clock_ns, policy)
+        seen.push(current)
+        current = current.step(.Lost { code: 8u32 }, clock_ns + 1u64, policy)
+        seen.push(current)
+    }
+    seen
+}
+
+test "a drop after a healthy session tries at once and then follows the same schedule as without it" {
+    for max_attempts in 1u32..5u32 {
+        let delayed = RetryPolicy { max_attempts, base_delay_ns: 100u64, early_retry_after_live_ns: std.u64.MAX }
+        let eager = RetryPolicy { max_attempts, base_delay_ns: 100u64, early_retry_after_live_ns: 500u64 }
+        let live = OutputState.Live { since_ns: 10u64 }
+        let lost_at = 510u64
+        let expected = live.step(.Lost { code: 5u32 }, lost_at, delayed)
+        let early = live.step(.Lost { code: 5u32 }, lost_at, eager)
+        assert early == OutputState.Reconnecting { attempt: 0u32, retry_at_ns: lost_at, connecting: false }
+        let dialing = early.step(.RetryDue, lost_at, eager)
+        assert dialing == OutputState.Reconnecting { attempt: 0u32, retry_at_ns: lost_at, connecting: true }
+        for failed_after in [0u64, 1u64, 99u64] {
+            let after = dialing.step(.Lost { code: 6u32 }, lost_at + failed_after, eager)
+            assert after == expected
+            assert normal_tries_after(after, lost_at + failed_after, eager) == normal_tries_after(expected, lost_at + failed_after, delayed)
+        }
+        assert dialing.step(.RetryDue, lost_at + 99u64, eager) == dialing
+        assert dialing.step(.RetryDue, lost_at + 100u64, eager) == OutputState.Reconnecting { attempt: 1u32, retry_at_ns: lost_at + 100u64, connecting: true }
+        assert dialing.step(.Lost { code: 6u32 }, lost_at + 250u64, eager) == OutputState.Reconnecting { attempt: 1u32, retry_at_ns: lost_at + 350u64, connecting: false }
+        assert dialing.step(.Stop, lost_at, eager) == OutputState.Idle
+    }
+}
+
+test "an early retry at the end of the clock saturates instead of trapping" {
+    let policy = RetryPolicy { base_delay_ns: 100u64 }
+    let dialing = OutputState.Reconnecting { attempt: 0u32, retry_at_ns: std.u64.MAX - 1u64, connecting: true }
+    assert dialing.step(.RetryDue, std.u64.MAX, policy) == OutputState.Reconnecting { attempt: 1u32, retry_at_ns: std.u64.MAX, connecting: true }
+    assert dialing.step(.Lost { code: 1u32 }, std.u64.MAX, policy) == OutputState.Reconnecting { attempt: 1u32, retry_at_ns: std.u64.MAX, connecting: false }
+}
+
+test "only a session that stayed live long enough is retried at once" {
+    let policy = RetryPolicy { base_delay_ns: 100u64, early_retry_after_live_ns: 500u64 }
+    let live = OutputState.Live { since_ns: 10u64 }
+    assert live.step(.Lost { code: 1u32 }, 509u64, policy) == OutputState.Reconnecting { attempt: 1u32, retry_at_ns: 609u64, connecting: false }
+    let early = live.step(.Lost { code: 1u32 }, 510u64, policy).step(.RetryDue, 510u64, policy)
+    let again = early.step(.Connected, 520u64, policy)
+    assert again == OutputState.Live { since_ns: 520u64 }
+    assert again.step(.Lost { code: 1u32 }, 521u64, policy) == OutputState.Reconnecting { attempt: 1u32, retry_at_ns: 621u64, connecting: false }
+    let never = RetryPolicy { max_attempts: 0u32, early_retry_after_live_ns: 500u64 }
+    assert live.step(.Lost { code: 2u32 }, 10000u64, never) == OutputState.Failed { code: 2u32 }
+    assert RetryPolicy {}.early_retry_after_live_ns == 30000000000u64
+}
+
 test "output fails fast before the first connection and stops cleanly" {
     let policy = RetryPolicy {}
     let starting = OutputState.Starting { since_ns: 0u64 }
@@ -955,5 +1012,183 @@ test "waking a parked render loop raises demand at once and lets it park again" 
         assert finished
         assert control.clock.load(.Acquire) == 0u64
         assert control.failed.load(.Relaxed) == 0u64
+    }
+}
+
+priv shareable service GfxGate {
+    fn fail_next(fail: bool);
+}
+
+priv layer bobs.port.Gfx.Gated: bobs.port.Gfx, GfxGate needs { bobs.port.Gfx } {
+    let should_fail: Atomic<bool> = Atomic.new(false)
+
+    fn create_effect(desc: bobs.hostabi.BhEffectDesc, code: [u8]) -> bobs.port.Handle fails { bobs.port.HostError } {
+        bobs.port.Gfx.create_effect(desc, code)?
+    }
+
+    fn create_target(desc: bobs.hostabi.BhTargetDesc) -> bobs.port.Handle fails { bobs.port.HostError } {
+        bobs.port.Gfx.create_target(desc)?
+    }
+
+    fn create_image(desc: bobs.hostabi.BhImageDesc, pixels: [u8]) -> bobs.port.Handle fails { bobs.port.HostError } {
+        bobs.port.Gfx.create_image(desc, pixels)?
+    }
+
+    fn release(object: bobs.port.Handle) {
+        bobs.port.Gfx.release(object)
+    }
+
+    fn submit(head: bobs.hostabi.BhFramePlanHead, passes: [bobs.hostabi.BhTargetPass], items: [bobs.hostabi.BhDrawItem], uniforms: [u8]) -> bobs.port.Fence fails { bobs.port.HostError } {
+        if should_fail.swap(false, .AcqRel) {
+            fail bobs.port.HostError { code: 7u32 }
+        }
+        bobs.port.Gfx.submit(head, passes, items, uniforms)?
+    }
+
+    fn stats() -> bobs.hostabi.BhGfxStats {
+        bobs.port.Gfx.stats()
+    }
+
+    fn lost_frames() -> u64 {
+        bobs.port.Gfx.lost_frames()
+    }
+
+    fn fail_next(fail: bool) {
+        should_fail.store(fail, .Release)
+    }
+}
+
+priv shareable service StepClock {
+    fn step();
+    fn entered() -> u64;
+    fn reset();
+}
+
+priv layer bobs.port.Clock.Manual: bobs.port.Clock, StepClock {
+    let released: Atomic<u64> = Atomic.new(0u64)
+    let consumed: Atomic<u64> = Atomic.new(0u64)
+    let waiting: Atomic<u64> = Atomic.new(0u64)
+
+    fn open(rate: bobs.base.Rational) -> bobs.port.ClockId fails { bobs.port.HostError } {
+        if rate.num == 0u32 {
+            fail bobs.port.HostError { code: 1u32 }
+        }
+        bobs.port.ClockId { raw: 1u64 }
+    }
+
+    fn wait(clock: bobs.port.ClockId) -> bobs.hostabi.BhTick {
+        let _ = clock
+        let index = consumed.fetch_add(1u64, .AcqRel)
+        let _ = waiting.fetch_add(1u64, .AcqRel)
+        let deadline = std.perf.now_ns() + DEMAND_WAIT_LIMIT_NS
+        while released.load(.Acquire) <= index {
+            if std.perf.now_ns() > deadline {
+                break
+            }
+        }
+        tick_at(index)
+    }
+
+    fn demand(clock: bobs.port.ClockId, consumers: u32) -> bool {
+        let _ = clock
+        let _ = consumers
+        true
+    }
+
+    fn follow(clock: bobs.port.ClockId, source: bobs.port.Handle, guard_ns: i64) -> bool {
+        let _ = clock
+        let _ = source
+        let _ = guard_ns
+        true
+    }
+
+    fn close(clock: bobs.port.ClockId) {
+        let _ = clock
+    }
+
+    fn now_ns() -> u64 {
+        tick_at(consumed.load(.Acquire)).target_ns
+    }
+
+    fn step() {
+        let _ = released.fetch_add(1u64, .AcqRel)
+    }
+
+    fn entered() -> u64 {
+        waiting.load(.Acquire)
+    }
+
+    fn reset() {
+        released.store(0u64, .Release)
+        consumed.store(0u64, .Release)
+        waiting.store(0u64, .Release)
+    }
+}
+
+priv fn step_and_wait(control: LoopControl, tick_target: u64) needs { StepClock, std.r#test.Asserts } {
+    StepClock.step()
+    let deadline = std.perf.now_ns() + 1_000_000_000u64
+    while control.ticks.load(.Acquire) < tick_target {
+        if std.perf.now_ns() > deadline {
+            let ticks = control.ticks.load(.Acquire)
+            let entered = StepClock.entered()
+            let seen = control.seen_rev.load(.Acquire)
+            let settled = control.settled_rev.load(.Acquire)
+            assert ticks == tick_target && entered == tick_target && seen == tick_target && settled == tick_target
+            return
+        }
+    }
+}
+
+priv fn fade_and_publish(control: LoopControl, link: SnapshotLink, mut show: Show, dur_ns: u64, rev_offset: u64) -> u64 needs { bobs.port.Clock } {
+    let applied = try show.doc.apply(bobs.doc.Cmd.SetProgram { scene: show.other, kind: bobs.doc.TransitionKind.Fade, dur_ns })
+    if applied is .Err(_) {
+        return 0u64
+    }
+    let original_rev = show.doc.rev
+    if !control.publish_at(link, show.doc, show.bindings, show.targets, original_rev + rev_offset) || show.doc.rev != original_rev {
+        return 0u64
+    }
+    original_rev + rev_offset
+}
+
+test "render_loop reports settled_rev only after the transition ends and its final frame submits, and sets exited" {
+    provide { std.tasks.PoolTasks, bobs.port.Clock.Manual, bobs.port.Sources.Sim, bobs.port.Gfx.Sim, bobs.port.Gfx.Gated } {
+        StepClock.reset()
+        GfxGate.fail_next(false)
+        let show = show()?
+        let initial_rev = show.doc.rev
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let control = LoopControl.new()
+        assert publish(link, show)
+        let fade_rev: u64 = 0u64
+        let original_rev = show.doc.rev
+        let finished = scope {
+            let task = fork { loop_finished_cleanly(link, control) }
+            step_and_wait(control, 1u64)
+            assert control.settled_rev.load(.Acquire) == initial_rev
+            assert !control.exited.load(.Acquire)
+            fade_rev = fade_and_publish(control, link, mut show, 50_000_000u64, 10u64)
+            original_rev = show.doc.rev
+            step_and_wait(control, 2u64)
+            assert control.seen_rev.load(.Acquire) == original_rev + 10u64
+            assert control.settled_rev.load(.Acquire) == initial_rev
+            step_and_wait(control, 3u64)
+            step_and_wait(control, 4u64)
+            assert control.settled_rev.load(.Acquire) == initial_rev
+            GfxGate.fail_next(true)
+            step_and_wait(control, 5u64)
+            assert control.failed.load(.Acquire) == 1u64
+            assert control.settled_rev.load(.Acquire) == initial_rev
+            step_and_wait(control, 6u64)
+            assert control.settled_rev.load(.Acquire) == fade_rev
+            control.stop.store(true, .Release)
+            step_and_wait(control, 7u64)
+            task.join_ok()
+        }
+        assert fade_rev == original_rev + 10u64
+        assert finished
+        assert control.exited.load(.Acquire)
     }
 }

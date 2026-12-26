@@ -5,6 +5,7 @@ priv const REMUX_MAX_SECONDS: i64 = 10_000_000i64
 priv const REMUX_FALLBACK_FRAME_TICKS: i64 = 3_000i64
 priv const NANOS_PER_MOVIE_TICK: i64 = 1_000_000i64
 priv const COMPACT_BOX_LIMIT: u64 = 0xffff_fff7u64
+priv const CONTAINER_SIGNATURE_BYTES: u64 = 8u64
 priv const LARGE_BOX_MARKER: u32 = 1u32
 
 @derive(Copy, Eq, Show)
@@ -24,6 +25,19 @@ pub struct RemuxReport {
     pub audio_packets: u64
     pub duration_ns: i64
     pub output_bytes: u64
+}
+
+@derive(Copy)
+pub struct RemuxRange {
+    pub offset: u64
+    pub size: u64
+}
+
+pub struct RemuxPlan {
+    pub head: std.bytes.Bytes
+    pub media: Vec<RemuxRange>
+    pub tail: std.bytes.Bytes
+    pub report: RemuxReport
 }
 
 pub struct RemuxOutput {
@@ -52,6 +66,7 @@ struct SourceTrack {
     number: u64
     codec: TrackCodec
     timescale: u32
+    channels: u32 = 0u32
     entry: std.bytes.Bytes
     width: u32 = 0u32
     height: u32 = 0u32
@@ -59,6 +74,7 @@ struct SourceTrack {
     delay_ns: i64 = 0i64
     skip_ticks: i64 = 0i64
     invalid_timeline: bool = false
+    frame_refusal: Option<MuxError> = Option<MuxError>.None
     packets: Vec<SourcePacket> = []
 }
 
@@ -82,24 +98,6 @@ priv fn malformed() -> MuxError {
 
 priv fn unsupported() -> MuxError {
     refusal(MuxErrorKind.UnsupportedContainer)
-}
-
-priv fn require_span(data: [u8], at: u64, length: u64) fails { MuxError } {
-    if at > data.len() || length > data.len() - at {
-        fail malformed()
-    }
-}
-
-priv fn read_unsigned(data: [u8], at: u64, width: u64) -> u64 fails { MuxError } {
-    if width > 8u64 {
-        fail malformed()
-    }
-    require_span(data, at, width)?
-    let value: u64 = 0u64
-    for index in 0u64..width {
-        value = (value << 8u64) | data[at + index].to_u64()
-    }
-    value
 }
 
 priv fn bounded_time(value: u64, timescale: u32) -> i64 fails { MuxError } {
@@ -214,12 +212,6 @@ priv fn pcm_source_entry(channels: u32, sample_rate: u32) -> std.bytes.Bytes fai
     let out = std.bytes.Bytes.new()
     push_audio_sample_entry(mut out, audio, AudioFormat {})?
     out
-}
-
-priv fn source_frame_ticks(codec: AudioCodec, channels: u32, timescale: u32, frame: [u8]) -> i64 fails { MuxError } {
-    let audio = AudioConfig { sample_rate: timescale, channels, codec }
-    let format = AudioFormat {}
-    audio_frame_samples(audio, mut format, frame)?.to_u64().to_i64()
 }
 
 priv fn snap_audio(mut track: SourceTrack, tolerance: i64) {
@@ -411,7 +403,7 @@ priv fn movie_ticks(nanos: i64) -> u64 {
     ((std.num.max(nanos, 0i64) + NANOS_PER_MOVIE_TICK / 2i64) / NANOS_PER_MOVIE_TICK).to_u64()
 }
 
-priv fn push_remux_track(mut out: std.bytes.Bytes, source: SourceTrack, track: OutputTrack, id: u32, delay_ms: u64, chapter_track: Option<u32>, data_start: u64) {
+priv fn push_remux_track(mut out: std.bytes.Bytes, source: SourceTrack, track: OutputTrack, id: u32, delay_ms: u64, chapter_track: Option<u32>) {
     let shown_ms = movie_ticks(track.presented_ns)
     let video = source.codec is .Video(_)
     let trak = open_box(mut out, "trak")
@@ -445,14 +437,7 @@ priv fn push_remux_track(mut out: std.bytes.Bytes, source: SourceTrack, track: O
     out.push_u32_be(1u32)
     out.push_bytes(source.entry.view_of())
     close_box(mut out, stsd)
-    let index = TrackIndex {}
-    for sample in track.index.samples {
-        index.samples.push(sample)
-    }
-    for chunk in track.index.chunks {
-        index.chunks.push(IndexedChunk { offset: data_start + chunk.offset, samples: chunk.samples })
-    }
-    push_video_tables(mut out, index)
+    push_video_tables(mut out, track.index)
     if source.codec is .Audio(codec) {
         let audio = AudioConfig { codec, priming_samples: std.num.min(source.priming, 0xffff_ffffu64).to_u32() }
         if roll_distance(audio, track.index.samples[0u64].duration) is .Some(distance) {
@@ -477,7 +462,7 @@ priv fn push_remux_movie(mut out: std.bytes.Bytes, mut chapter_data: std.bytes.B
     let moov = open_box(mut out, "moov")
     push_movie_header(mut out, movie_ms, if chapters.is_empty() { chapter_id } else { chapter_id + 1u32 })
     for index in 0u64..tracks.len() {
-        push_remux_track(mut out, movie.tracks[tracks[index].source], tracks[index], (index + 1u64).to_u32(), movie_ticks(tracks[index].start_ns - zero_ns), chapter_track, data_start)
+        push_remux_track(mut out, movie.tracks[tracks[index].source], tracks[index], (index + 1u64).to_u32(), movie_ticks(tracks[index].start_ns - zero_ns), chapter_track)
     }
     if !chapters.is_empty() {
         push_chapter_track(mut out, chapter_id, chapters, chapter_samples, movie_ms)?
@@ -504,7 +489,7 @@ priv fn push_remux_file_type(mut out: std.bytes.Bytes, movie: SourceMovie) {
     close_box(mut out, ftyp)
 }
 
-priv fn write_remux(movie: SourceMovie, input: [u8], format: RemuxSourceFormat) -> RemuxOutput fails { MuxError } {
+priv fn plan_movie(movie: SourceMovie, format: RemuxSourceFormat) -> RemuxPlan fails { MuxError } {
     let report = RemuxReport {
         format,
         video_codec: Option<VideoCodec>.None,
@@ -554,37 +539,52 @@ priv fn write_remux(movie: SourceMovie, input: [u8], format: RemuxSourceFormat) 
         }
     }
     let chapters = movie_chapters(movie.chapters, zero_ns)
-    let chapter_data = std.bytes.Bytes.new()
-    let measured = std.bytes.Bytes.new()
-    push_remux_movie(mut measured, mut chapter_data, movie, tracks, chapters, zero_ns, 0u64, media_bytes)?
-    let payload_bytes = media_bytes + chapter_data.len()
+    let tail = std.bytes.Bytes.new()
+    let head = std.bytes.Bytes.new()
+    push_remux_file_type(mut head, movie)
+    let movie_start = head.len()
+    push_remux_movie(mut head, mut tail, movie, tracks, chapters, zero_ns, 0u64, media_bytes)?
+    let payload_bytes = media_bytes + tail.len()
     let large = payload_bytes > COMPACT_BOX_LIMIT
     let header_bytes: u64 = if large { 16u64 } else { 8u64 }
-
-    let ftyp = std.bytes.Bytes.new()
-    push_remux_file_type(mut ftyp, movie)
-    let data_start = ftyp.len() + measured.len() + header_bytes
-    let out = std.bytes.Bytes.with_capacity(data_start + payload_bytes)
-    out.push_bytes(ftyp.view_of())
-    push_remux_movie(mut out, mut chapter_data, movie, tracks, chapters, zero_ns, data_start, media_bytes)?
-    if large {
-        out.push_u32_be(LARGE_BOX_MARKER)
-        out.push_str("mdat")
-        out.push_u64_be(payload_bytes + header_bytes)
-    } else {
-        out.push_u32_be((payload_bytes + header_bytes).to_u32())
-        out.push_str("mdat")
+    let data_start = head.len() + header_bytes
+    for index in 0u64..tracks.len() {
+        for chunk in 0u64..tracks[index].index.chunks.len() {
+            tracks[index].index.chunks[chunk].offset += data_start
+        }
     }
+    head.truncate(movie_start)
+    push_remux_movie(mut head, mut tail, movie, tracks, chapters, zero_ns, data_start, media_bytes)?
+    if large {
+        head.push_u32_be(LARGE_BOX_MARKER)
+        head.push_str("mdat")
+        head.push_u64_be(payload_bytes + header_bytes)
+    } else {
+        head.push_u32_be((payload_bytes + header_bytes).to_u32())
+        head.push_str("mdat")
+    }
+    report.output_bytes = head.len() + payload_bytes
+    RemuxPlan { head, media: media_ranges(movie, tracks, runs), tail, report }
+}
+
+priv fn media_ranges(movie: SourceMovie, tracks: Vec<OutputTrack>, runs: Vec<ChunkRun>) -> Vec<RemuxRange> {
+    let ranges: Vec<RemuxRange> = []
     for run in runs {
         let source = tracks[run.track].source
         for index in run.first..run.first + run.count {
             let packet = movie.tracks[source].packets[index]
-            out.push_bytes(input[packet.offset..packet.offset + packet.size])
+            if packet.size == 0u64 {
+                continue
+            }
+            let last = ranges.len()
+            if last > 0u64 && ranges[last - 1u64].offset + ranges[last - 1u64].size == packet.offset {
+                ranges[last - 1u64].size += packet.size
+            } else {
+                ranges.push(RemuxRange { offset: packet.offset, size: packet.size })
+            }
         }
     }
-    out.push_bytes(chapter_data.view_of())
-    report.output_bytes = out.len()
-    RemuxOutput { bytes: std.bytes.Bytes.into_vec(move out), report }
+    ranges
 }
 
 priv fn has_prefix_at(data: [u8], at: u64, prefix: str) -> bool {
@@ -612,17 +612,40 @@ pub fn detect_container(bytes: [u8]) -> Option<RemuxSourceFormat> {
     Option<RemuxSourceFormat>.None
 }
 
-priv fn demux_and_write(input: [u8], format: RemuxSourceFormat) -> RemuxOutput fails { MuxError } {
-    let resolved = if format == RemuxSourceFormat.Auto { detect_container(input) ?? RemuxSourceFormat.Auto } else { format }
+priv fn demux_and_plan(length: u64, format: RemuxSourceFormat) -> RemuxPlan needs { RemuxSource } fails { MuxError } {
+    let source = open_source(length)
+    let resolved = if format == RemuxSourceFormat.Auto {
+        let start = copy_range(mut source, 0u64, std.num.min(length, CONTAINER_SIGNATURE_BYTES))?
+        detect_container(start.view_of()) ?? RemuxSourceFormat.Auto
+    } else {
+        format
+    }
     let movie = match resolved {
-        .Mkv => demux_matroska(input)?
-        .Fmp4 => demux_mp4(input)?
-        .Flv => demux_flv(input)?
+        .Mkv => demux_matroska(mut source)?
+        .Fmp4 => demux_mp4(mut source)?
+        .Flv => demux_flv(mut source)?
         .Auto => fail unsupported()
     }
-    write_remux(movie, input, resolved)?
+    plan_movie(movie, resolved)?
+}
+
+pub fn plan_remux(length: u64, format: RemuxSourceFormat) -> Result<RemuxPlan, MuxError> needs { RemuxSource } {
+    try demux_and_plan(length, format)
+}
+
+priv fn remux_in_memory(input: [u8], format: RemuxSourceFormat) -> RemuxOutput fails { MuxError } {
+    provide { RemuxSource.Memory(input) } {
+        let plan = demux_and_plan(input.len(), format)?
+        let out = std.bytes.Bytes.with_capacity(plan.report.output_bytes)
+        out.push_bytes(plan.head.view_of())
+        for range in plan.media {
+            out.push_bytes(input[range.offset..range.offset + range.size])
+        }
+        out.push_bytes(plan.tail.view_of())
+        RemuxOutput { bytes: std.bytes.Bytes.into_vec(move out), report: plan.report }
+    }
 }
 
 pub fn remux_to_mp4(input: [u8], format: RemuxSourceFormat) -> Result<RemuxOutput, MuxError> {
-    try demux_and_write(input, format)
+    try remux_in_memory(input, format)
 }
