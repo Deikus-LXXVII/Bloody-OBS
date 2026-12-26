@@ -201,7 +201,6 @@ static NSString *const BH_MAC_COMPARE_SHADER = @""
     "    if (published.read(pixel).r != captured.read(pixel).r) { atomic_store_explicit(&different, 1u, memory_order_relaxed); }\n"
     "}\n";
 
-static id<MTLCommandQueue> g_compare_queue;
 static id<MTLRenderPipelineState> g_compare_pipeline;
 static double g_compare_timeout_seconds = 0.016;
 
@@ -215,12 +214,11 @@ static bool bh_mac_compare_start(void) {
         descriptor.vertexFunction = [library newFunctionWithName:@"bh_cover"];
         descriptor.fragmentFunction = [library newFunctionWithName:@"bh_find_difference"];
         g_compare_pipeline = library != nil ? [device newRenderPipelineStateWithDescriptor:descriptor error:&error] : nil;
-        g_compare_queue = [device newCommandQueue];
         if (g_compare_pipeline == nil) {
             NSLog(@"bloody host: capture compare pipeline build failed: %@", error);
         }
     });
-    return g_compare_pipeline != nil && g_compare_queue != nil;
+    return g_compare_pipeline != nil;
 }
 
 static id<MTLTexture> bh_mac_pixel_words(CVPixelBufferRef buffer) {
@@ -241,15 +239,38 @@ static bool bh_mac_comparable(CVPixelBufferRef published, CVPixelBufferRef captu
         && CVPixelBufferGetHeight(published) == CVPixelBufferGetHeight(captured);
 }
 
-static bool bh_mac_proven_equal(CVPixelBufferRef published, CVPixelBufferRef captured) {
-    if (!bh_mac_compare_start()) {
-        return false;
+@interface BhMacRepeatFilter : NSObject {
+    id<MTLCommandQueue> _compares;
+    id<MTLCommandBuffer> _unfinishedCompare;
+    BhMacFrame *_published;
+    uint64_t _publishedRun;
+    uint32_t _uncomparedFrames;
+    uint32_t _uncomparedLeft;
+}
+- (BOOL)repeatsPublished:(CVPixelBufferRef)buffer run:(uint64_t)run;
+- (void)forgetPublished;
+@end
+
+@implementation BhMacRepeatFilter
+- (BOOL)isStillComparing {
+    if (_unfinishedCompare != nil && _unfinishedCompare.status >= MTLCommandBufferStatusCompleted) {
+        _unfinishedCompare = nil;
     }
-    id<MTLTexture> before = bh_mac_pixel_words(published);
+    return _unfinishedCompare != nil;
+}
+
+- (BOOL)provesEqual:(CVPixelBufferRef)captured {
+    if (!bh_mac_compare_start() || [self isStillComparing]) {
+        return NO;
+    }
+    if (_compares == nil) {
+        _compares = [bh_mac_device() newCommandQueue];
+    }
+    id<MTLTexture> before = bh_mac_pixel_words(_published->pixelBuffer);
     id<MTLTexture> after = bh_mac_pixel_words(captured);
     uint32_t same = 0u;
     id<MTLBuffer> different = [bh_mac_device() newBufferWithBytes:&same length:sizeof(same) options:MTLResourceStorageModeShared];
-    id<MTLCommandBuffer> commands = [g_compare_queue commandBuffer];
+    id<MTLCommandBuffer> commands = [_compares commandBuffer];
     MTLRenderPassDescriptor *area = [MTLRenderPassDescriptor renderPassDescriptor];
     area.renderTargetWidth = CVPixelBufferGetWidth(captured);
     area.renderTargetHeight = CVPixelBufferGetHeight(captured);
@@ -257,7 +278,7 @@ static bool bh_mac_proven_equal(CVPixelBufferRef published, CVPixelBufferRef cap
     id<MTLRenderCommandEncoder> render = [commands renderCommandEncoderWithDescriptor:area];
     if (before == nil || after == nil || different == nil || render == nil) {
         [render endEncoding];
-        return false;
+        return NO;
     }
     [render setRenderPipelineState:g_compare_pipeline];
     [render setFragmentTexture:before atIndex:0];
@@ -271,27 +292,20 @@ static bool bh_mac_proven_equal(CVPixelBufferRef published, CVPixelBufferRef cap
         dispatch_semaphore_signal(finished);
     }];
     [commands commit];
-    return bh_mac_wait_semaphore(finished, g_compare_timeout_seconds)
-        && commands.status == MTLCommandBufferStatusCompleted && *(const uint32_t *)different.contents == same;
+    if (!bh_mac_wait_semaphore(finished, g_compare_timeout_seconds)) {
+        _unfinishedCompare = commands;
+        return NO;
+    }
+    return commands.status == MTLCommandBufferStatusCompleted && *(const uint32_t *)different.contents == same;
 }
 
-@interface BhMacRepeatFilter : NSObject {
-    BhMacFrame *_published;
-    uint64_t _publishedRun;
-    uint32_t _uncomparedFrames;
-    uint32_t _uncomparedLeft;
-}
-- (BOOL)repeatsPublished:(CVPixelBufferRef)buffer run:(uint64_t)run;
-@end
-
-@implementation BhMacRepeatFilter
 - (BOOL)repeatsPublished:(CVPixelBufferRef)buffer run:(uint64_t)run {
     if (_published == nil || _publishedRun != run || !bh_mac_comparable(_published->pixelBuffer, buffer)) {
         _uncomparedFrames = 0u;
         _uncomparedLeft = 0u;
     } else if (_uncomparedLeft > 0u) {
         _uncomparedLeft -= 1u;
-    } else if (bh_mac_proven_equal(_published->pixelBuffer, buffer)) {
+    } else if ([self provesEqual:buffer]) {
         _uncomparedFrames = 0u;
         return YES;
     } else {
@@ -301,6 +315,10 @@ static bool bh_mac_proven_equal(CVPixelBufferRef published, CVPixelBufferRef cap
     _published = bh_mac_frame_create(buffer);
     _publishedRun = run;
     return NO;
+}
+
+- (void)forgetPublished {
+    _published = nil;
 }
 @end
 
@@ -373,7 +391,12 @@ static bool bh_mac_proven_equal(CVPixelBufferRef published, CVPixelBufferRef cap
             return;
         }
         uint64_t run = atomic_load(&captureRun);
-        if ([repeats repeatsPublished:buffer run:run] || atomic_load(&captureRun) != run) {
+        BOOL repeated = [repeats repeatsPublished:buffer run:run];
+        if (atomic_load(&captureRun) != run) {
+            [repeats forgetPublished];
+            return;
+        }
+        if (repeated) {
             return;
         }
         CMTime pts = CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(sample), (int32_t)BH_MAC_NS_PER_SECOND,
