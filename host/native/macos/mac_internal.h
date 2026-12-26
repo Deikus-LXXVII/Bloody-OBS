@@ -75,6 +75,7 @@ enum {
     NSMutableDictionary<NSNumber *, NSNumber *> *textureHandles;
     void (^closeHandler)(void);
     void (^activeHandler)(BOOL active);
+    BOOL (^startingHandler)(void);
     BOOL (^updateHandler)(NSDictionary<NSString *, NSString *> *settings);
     void (^tickHandler)(uint64_t nowNs);
     BOOL closed;
@@ -152,6 +153,7 @@ bool bh_mac_source_install(
     BOOL (^update)(NSDictionary<NSString *, NSString *> *settings)
 );
 void bh_mac_source_on_tick(BhMacSource *source, void (^tick)(uint64_t nowNs));
+void bh_mac_source_on_starting(BhMacSource *source, BOOL (^starting)(void));
 void bh_mac_source_close_all(void);
 
 bool bh_mac_gfx_start(void);

@@ -770,7 +770,13 @@ static BhMacEffectDraw *bh_mac_direct_effect(BhMacFrameWork *work, id<MTLTexture
         && bh_mac_covers_target(item, draw->source, draw->source->width, draw->source->height)
         && draw->source->primary != target && (draw->aux == nil || draw->aux->primary != target);
     draw->input = direct ? bh_mac_straight_input(work, draw->source) : nil;
-    return draw->input != nil ? draw : nil;
+    if (draw->input == nil) {
+        return nil;
+    }
+    if (draw->input != draw->source) {
+        [work->held addObject:draw->input];
+    }
+    return draw;
 }
 
 static void bh_mac_draw_item(
