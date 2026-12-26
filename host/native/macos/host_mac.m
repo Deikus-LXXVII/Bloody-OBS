@@ -233,19 +233,27 @@ void bh_mac_copy_text(uint8_t *destination, size_t capacity, NSString *text) {
 }
 @end
 
+BhMacFrame *bh_mac_frame_create(CVPixelBufferRef buffer) {
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(buffer);
+    if (surface == NULL) {
+        return nil;
+    }
+    BhMacFrame *frame = [[BhMacFrame alloc] init];
+    frame->pixelBuffer = CVPixelBufferRetain(buffer);
+    IOSurfaceIncrementUseCount(surface);
+    return frame;
+}
+
 @implementation BhMacSource {
     _Atomic(void *) _pending;
     _Atomic uint64_t _sequence;
 }
 
 - (void)publishPixelBuffer:(CVPixelBufferRef)buffer ptsNs:(uint64_t)ptsNs flags:(uint32_t)flags {
-    IOSurfaceRef surface = CVPixelBufferGetIOSurface(buffer);
-    if (surface == NULL) {
+    BhMacFrame *frame = bh_mac_frame_create(buffer);
+    if (frame == nil) {
         return;
     }
-    BhMacFrame *frame = [[BhMacFrame alloc] init];
-    frame->pixelBuffer = CVPixelBufferRetain(buffer);
-    IOSurfaceIncrementUseCount(surface);
     frame->ptsNs = ptsNs;
     frame->flags = flags;
     frame->sequence = atomic_fetch_add_explicit(&_sequence, 1u, memory_order_relaxed) + 1u;

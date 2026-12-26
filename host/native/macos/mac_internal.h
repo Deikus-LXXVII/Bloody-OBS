@@ -134,6 +134,7 @@ id bh_mac_unregister(uint64_t handle);
 NSArray *bh_mac_objects(Class expected);
 
 void bh_mac_push_event(uint32_t kind, uint32_t code, uint64_t subject, uint64_t a, uint64_t b);
+BhMacFrame *bh_mac_frame_create(CVPixelBufferRef buffer);
 void bh_mac_texture_set_frame(BhMacTexture *texture, BhMacFrame *frame);
 BhMacFrame *bh_mac_texture_retain_frame(BhMacTexture *texture);
 bool bh_mac_wait_semaphore(dispatch_semaphore_t semaphore, double seconds);
