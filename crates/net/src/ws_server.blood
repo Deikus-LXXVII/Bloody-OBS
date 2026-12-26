@@ -14,6 +14,11 @@ priv const REG_NAME_PUNCTUATION: str = r"-._~!$&'()*+,;="
 priv const SINGLE_VALUE_HEADERS: [str; 3] = ["Upgrade", "Sec-WebSocket-Key", "Sec-WebSocket-Version"]
 priv const HANG_UP_PROBE_BYTES: u64 = 4_096u64
 priv const LISTENER_WATCH_ID: u64 = 0u64
+priv const WRITE_PROGRESS_RETRY_MS: u64 = 16u64
+priv const WRITE_BACKOFF_BASE_MS: u64 = 100u64
+priv const WRITE_BACKOFF_CAP_MS: u64 = 2_000u64
+priv const SHED_AFTER_STALL_MS: u64 = 5_000u64
+priv const STALL_PROGRESS_FLOOR_BYTES: u64 = 65_536u64
 
 priv const FINAL_TEXT_HEADER: u8 = 0x81u8
 priv const FINAL_CLOSE_HEADER: u8 = 0x88u8
@@ -283,6 +288,7 @@ pub struct WsServerOptions {
     pub max_clients: u64 = 16u64
     pub max_message_bytes: u64 = 1_048_576u64
     pub max_backlog_bytes: u64 = 16_777_216u64
+    pub max_total_backlog_bytes: u64 = 67_108_864u64
     pub handshake_timeout_ms: u64 = 5_000u64
     pub close_timeout_ms: u64 = 1_000u64
     pub serve_slice_ns: u64 = std.u64.MAX
@@ -312,6 +318,10 @@ priv linear struct WsPeer {
     deadline_ns: u64
     backlog_limit: u64
     local_origins_only: bool
+    write_retry_ns: Option<u64>
+    write_backoff_ms: u64
+    write_stall_since_ns: Option<u64>
+    write_stall_drained_bytes: u64
     pauses: Vec<PendingPause>
 }
 
@@ -420,7 +430,7 @@ pub fn WsServer.had_socket_work(server: WsServer) -> bool {
 
 pub fn WsServer.has_pending_writes(server: WsServer) -> bool {
     for index in 0u64..server.peers.len() {
-        if server.peers[index].stage != .Dead && !server.peers[index].outbox.is_empty() {
+        if server.peers[index].stage != .Dead && !server.peers[index].outbox.is_empty() && server.peers[index].write_retry_ns.is_none() {
             return true
         }
     }
@@ -447,6 +457,11 @@ pub fn WsServer.next_deadline_ns(server: WsServer) -> Option<u64> {
         }
         if peer_has_deadline(server.peers[index]) {
             earliest = earlier_deadline(earliest, server.peers[index].deadline_ns)
+        }
+        if !server.peers[index].outbox.is_empty() {
+            if server.peers[index].write_retry_ns is .Some(retry_ns) {
+                earliest = earlier_deadline(earliest, retry_ns)
+            }
         }
         if stage == .Open {
             for pause in server.peers[index].pauses {
@@ -495,6 +510,10 @@ priv fn admit(mut server: WsServer, platform: bobs.ctl.Platform, move fd: std.os
                 deadline_ns: deadline_after(now, server.options.handshake_timeout_ms),
                 backlog_limit: server.options.max_backlog_bytes,
                 local_origins_only: server.password.is_none(),
+                write_retry_ns: Option<u64>.None,
+                write_backoff_ms: 0u64,
+                write_stall_since_ns: Option<u64>.None,
+                write_stall_drained_bytes: 0u64,
                 pauses: [],
             })
         }
@@ -555,9 +574,39 @@ priv fn read_peer(mut peer: WsPeer, options: WsServerOptions) needs { std.sys.Ne
     }
 }
 
+priv fn clear_write_backoff(mut peer: WsPeer) {
+    peer.write_backoff_ms = 0u64
+    peer.write_retry_ns = Option<u64>.None
+    peer.write_stall_since_ns = Option<u64>.None
+    peer.write_stall_drained_bytes = 0u64
+}
+
+priv fn record_write_blocked(mut peer: WsPeer, now: u64, moved_bytes: u64) {
+    if peer.write_stall_since_ns.is_some() {
+        peer.write_stall_drained_bytes = std.u64.saturating_add(peer.write_stall_drained_bytes, moved_bytes)
+    }
+    if peer.write_stall_since_ns.is_none() || peer.write_stall_drained_bytes >= STALL_PROGRESS_FLOOR_BYTES {
+        peer.write_stall_since_ns = Option<u64>.Some(now)
+        peer.write_stall_drained_bytes = 0u64
+    }
+    if moved_bytes > 0u64 {
+        peer.write_backoff_ms = 0u64
+        peer.write_retry_ns = Option<u64>.Some(deadline_after(now, WRITE_PROGRESS_RETRY_MS))
+        return
+    }
+    let next_backoff = if peer.write_backoff_ms == 0u64 {
+        WRITE_BACKOFF_BASE_MS
+    } else {
+        std.num.min(std.u64.saturating_mul(peer.write_backoff_ms, 2u64), WRITE_BACKOFF_CAP_MS)
+    }
+    peer.write_backoff_ms = next_backoff
+    peer.write_retry_ns = Option<u64>.Some(deadline_after(now, next_backoff))
+}
+
 priv fn condemn(mut peer: WsPeer) {
     peer.stage = .Dead
     peer.outbox = Outbox.new()
+    clear_write_backoff(mut peer)
 }
 
 priv fn server_frame_bytes(payload_bytes: u64) -> u64 {
@@ -569,7 +618,7 @@ priv fn queue_frame(mut peer: WsPeer, opcode: u8, payload: [u8]) {
     if peer.stage == .Dead {
         return
     }
-    if peer.outbox.len() + server_frame_bytes(payload.len()) > peer.backlog_limit {
+    if std.u64.saturating_add(peer.outbox.len(), server_frame_bytes(payload.len())) > peer.backlog_limit {
         condemn(mut peer)
         return
     }
@@ -585,6 +634,7 @@ priv fn enter_closing(mut peer: WsPeer, options: WsServerOptions, now: u64) {
     peer.deadline_ns = deadline_after(now, options.close_timeout_ms)
     peer.inbound.clear()
     peer.fragments.clear()
+    clear_write_backoff(mut peer)
 }
 
 priv fn start_close(mut peer: WsPeer, code: u16, reason: str, options: WsServerOptions, now: u64) {
@@ -834,15 +884,84 @@ priv fn serve_frame(mut peer: WsPeer, mut state: bobs.ctl.State, mut actions: Ve
     }
 }
 
-priv fn publish_to(mut peers: Vec<WsPeer>, events: Vec<bobs.ctl.Event>) {
-    for event_index in 0u64..events.len() {
-        for index in 0u64..peers.len() {
-            if peers[index].stage == .Open {
-                if peers[index].session.publish(events[event_index]) is .Some(message) {
-                    queue_text(mut peers[index], message)
-                }
-            }
+priv fn total_outbox_bytes(peers: Vec<WsPeer>) -> u64 {
+    let total: u64 = 0u64
+    for index in 0u64..peers.len() {
+        if peers[index].stage != .Dead {
+            total = std.u64.saturating_add(total, peers[index].outbox.len())
         }
+    }
+    total
+}
+
+priv fn has_stalled_out(peer: WsPeer, now: u64) -> bool {
+    peer.write_stall_since_ns is .Some(since_ns) && std.u64.saturating_sub(now, since_ns) >= millis_to_nanos(SHED_AFTER_STALL_MS)
+}
+
+priv fn largest_stalled_peer(peers: Vec<WsPeer>, now: u64) -> Option<u64> {
+    let largest: Option<u64> = Option<u64>.None
+    let largest_bytes: u64 = 0u64
+    for index in 0u64..peers.len() {
+        if peers[index].stage == .Dead || peers[index].outbox.len() <= largest_bytes {
+            continue
+        }
+        if has_stalled_out(peers[index], now) {
+            largest = Option<u64>.Some(index)
+            largest_bytes = peers[index].outbox.len()
+        }
+    }
+    largest
+}
+
+priv fn queue_encoded_frame(mut peer: WsPeer, frame: [u8]) {
+    if std.u64.saturating_add(peer.outbox.len(), frame.len()) > peer.backlog_limit {
+        condemn(mut peer)
+        return
+    }
+    peer.outbox.push_bytes(frame)
+}
+
+priv fn encode_event_frame(event: bobs.ctl.Event, mut payload: std.bytes.Bytes, mut frame: std.bytes.Bytes) {
+    payload.clear()
+    payload.reserve(event.kind.len() + event.data.len() + 96u64)
+    bobs.ctl.push_event_json(event, mut payload)
+    frame.clear()
+    frame.reserve(server_frame_bytes(payload.len()))
+    http.ws_encode_frame_into(mut frame, true, OPCODE_TEXT, payload.view_of(), Option<[u8; 4]>.None)
+}
+
+priv fn publish_with_scratch(mut peers: Vec<WsPeer>, event: bobs.ctl.Event, mut payload: std.bytes.Bytes, mut frame: std.bytes.Bytes) {
+    let encoded = false
+    for index in 0u64..peers.len() {
+        if peers[index].stage != .Open || !peers[index].session.wants_event(event.intent) {
+            continue
+        }
+        if !encoded {
+            encode_event_frame(event, mut payload, mut frame)
+            encoded = true
+        }
+        peers[index].session.record_event()
+        queue_encoded_frame(mut peers[index], frame.view_of())
+    }
+}
+
+priv fn publish_one(mut peers: Vec<WsPeer>, event: bobs.ctl.Event) {
+    if peers.is_empty() {
+        return
+    }
+    let payload = std.bytes.Bytes.new()
+    let frame = std.bytes.Bytes.new()
+    publish_with_scratch(mut peers, event, mut payload, mut frame)
+}
+
+priv fn publish_to(mut peers: Vec<WsPeer>, events: Vec<bobs.ctl.Event>) {
+    if events.is_empty() || peers.is_empty() {
+        return
+    }
+    let payload = std.bytes.Bytes.new()
+    let frame = std.bytes.Bytes.new()
+    for event_index in 0u64..events.len() {
+        publish_with_scratch(mut peers, events[event_index], mut payload, mut frame)
     }
 }
 
@@ -873,36 +992,68 @@ priv fn flush_peer(mut peer: WsPeer, options: WsServerOptions, now: u64) needs {
     if peer.stage == .Dead {
         return
     }
-    let written = try write_available(peer.fd, mut peer.outbox)
-    if written is .Err(_) || peer.outbox.len() > options.max_backlog_bytes {
-        peer.stage = .Dead
-        return
+    let should_write = if peer.outbox.is_empty() {
+        false
+    } else if peer.write_retry_ns is .Some(retry_ns) {
+        now >= retry_ns
+    } else {
+        true
+    }
+    if should_write {
+        let written = try write_available(peer.fd, mut peer.outbox)
+        if written is .Err(_) || peer.outbox.len() > options.max_backlog_bytes {
+            condemn(mut peer)
+            return
+        }
+        if peer.outbox.is_empty() {
+            clear_write_backoff(mut peer)
+        } else if peer.stage != .Closing {
+            let moved = if written is .Ok(count) { count } else { 0u64 }
+            record_write_blocked(mut peer, now, moved)
+        }
+    } else if peer.outbox.is_empty() {
+        clear_write_backoff(mut peer)
     }
     if peer.stage == .Closing && peer.outbox.is_empty() && !peer.write_closed {
         let half_closed: Option<()> = try std.sys.Net.shutdown_write(peer.fd)
         peer.write_closed = true
         if half_closed.is_none() {
-            peer.stage = .Dead
+            condemn(mut peer)
+            return
         }
     }
     let unidentified = peer.stage == .Open && peer.session.phase == bobs.ctl.Phase.AwaitingIdentify
     let expired = (peer.stage == .Upgrading || peer.stage == .Closing || unidentified) && now > peer.deadline_ns
     if expired || (peer.peer_closed && peer.outbox.is_empty()) {
-        peer.stage = .Dead
+        condemn(mut peer)
     } else if peer.peer_closed && peer.stage != .Closing {
         enter_closing(mut peer, options, now)
     }
 }
 
+priv fn shed_stalled_backlog(mut peers: Vec<WsPeer>, options: WsServerOptions, now: u64) needs { std.sys.Net } {
+    while total_outbox_bytes(peers) > options.max_total_backlog_bytes {
+        let .Some(candidate) = largest_stalled_peer(peers, now) else { break }
+        peers[candidate].write_retry_ns = Option<u64>.None
+        flush_peer(mut peers[candidate], options, now)
+        if has_stalled_out(peers[candidate], now) {
+            condemn(mut peers[candidate])
+        }
+    }
+}
+
 priv fn close_peer(move peer: WsPeer) needs { std.sys.Net } {
-    let WsPeer { fd, id: _, session: _, hello: _, stage: _, inbound: _, outbox: _, fragments: _, fragmented: _, peer_closed: _, write_closed: _, deadline_ns: _, backlog_limit: _, local_origins_only: _, pauses: _ } = move peer
+    let WsPeer { fd, id: _, session: _, hello: _, stage: _, inbound: _, outbox: _, fragments: _, fragmented: _, peer_closed: _, write_closed: _, deadline_ns: _, backlog_limit: _, local_origins_only: _, write_retry_ns: _, write_backoff_ms: _, write_stall_since_ns: _, write_stall_drained_bytes: _, pauses: _ } = move peer
     std.sys.Net.close_quiet(move fd)
 }
 
 priv fn flush_and_reap(mut peers: Vec<WsPeer>, options: WsServerOptions, now: u64) needs { std.sys.Net } {
+    for peer in mut peers {
+        flush_peer(mut peer, options, now)
+    }
+    shed_stalled_backlog(mut peers, options, now)
     let index: u64 = 0u64
     while index < peers.len() {
-        flush_peer(mut peers[index], options, now)
         if peers[index].stage != .Dead {
             index += 1u64
             continue
@@ -920,12 +1071,21 @@ pub fn WsServer.poll_once(mut server: WsServer, mut state: bobs.ctl.State) -> Ve
 }
 
 pub fn WsServer.poll_with(mut server: WsServer, mut state: bobs.ctl.State, perform: (mut bobs.ctl.State, bobs.ctl.Action) -> Result<bobs.ctl.Performed, bobs.ctl.Rejection>) -> Vec<bobs.ctl.Action> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    server.admit_pending(state.platform)
+    server.serve_admitted(mut state, perform)
+}
+
+pub fn WsServer.admit_pending(mut server: WsServer, platform: bobs.ctl.Platform) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let now = std.sys.Clock.now()
+    server.socket_work = server.frames_left
+    accept_pending(mut server, platform, now)
+}
+
+pub fn WsServer.serve_admitted(mut server: WsServer, mut state: bobs.ctl.State, perform: (mut bobs.ctl.State, bobs.ctl.Action) -> Result<bobs.ctl.Performed, bobs.ctl.Rejection>) -> Vec<bobs.ctl.Action> needs { std.sys.Net, std.sys.Clock } {
     let actions: Vec<bobs.ctl.Action> = []
     let now = std.sys.Clock.now()
     let slice_end_ns = std.u64.saturating_add(now, server.options.serve_slice_ns)
-    server.socket_work = server.frames_left
     server.frames_left = false
-    accept_pending(mut server, state.platform, now)
     for index in 0u64..server.peers.len() {
         let buffered = server.peers[index].inbound.len()
         read_peer(mut server.peers[index], server.options)
@@ -965,8 +1125,7 @@ pub fn WsServer.poll_with(mut server: WsServer, mut state: bobs.ctl.State, perfo
 }
 
 pub fn WsServer.broadcast(mut server: WsServer, event: bobs.ctl.Event) {
-    let events: Vec<bobs.ctl.Event> = [bobs.ctl.Event { kind: event.kind.clone(), intent: event.intent, data: event.data.clone() }]
-    publish_to(mut server.peers, events)
+    publish_one(mut server.peers, event)
 }
 
 pub fn WsServer.close(move server: WsServer) needs { std.sys.Net, std.sys.Clock } {

@@ -40,6 +40,8 @@ priv const OUTPUT_PENDING_WAIT_MS: u64 = 16u64
 priv const OUTPUT_REFRESH_MS: u64 = 250u64
 priv const CONTROL_WAIT_MS: u64 = 16u64
 priv const EVENT_WAIT_MS: u64 = 33u64
+priv const STAGE_HANDOVER_WAIT_MS: u64 = 2u64
+priv const EDITED_HOLD_NS: u64 = 250_000_000u64
 priv const METER_WAIT_MS: u64 = 50u64
 const TARGET_RECHECK_NS: u64 = 2_000_000_000u64
 priv const TARGET_IDLE_NS: u64 = 5_000_000_000u64
@@ -589,6 +591,7 @@ priv fn record_stages(frames: u64, width: u32, height: u32, os: bobs.base.Os, fo
 
     let card_frame = bobs.hostabi.BhSourceFrame { source: CARD_SOURCE_HANDLE, texture: card_texture.raw, pts_ns: 0u64, seq: 0u64, width: card_side, height: card_side, format: 0u32, color: 0u32, flags: bobs.hostabi.FRAME_PREMULTIPLIED, rotation: 0u32 }
     let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity {})
+    defer renderer.release_filter_textures()
     let tone = ToneTrack.new()?
     let priming_samples = aac_priming_samples(os)
     let container = Container.new(format, codec, width, height, priming_samples)
@@ -978,62 +981,23 @@ fn open_capture(request: CaptureRequest, os: bobs.base.Os) -> bobs.port.Handle n
 
 pub struct SourceSet {
     pub open: Vec<LiveSource>
+    activity: SourceActivity = SourceActivity {}
+    retired: Vec<RetiredSource> = []
+}
+
+priv struct RetiredSource {
+    source: bobs.base.SourceId
+    handle: bobs.port.Handle
+    kind_tag: u8
+    signature: str
+    retired_at_rev: u64
+    published_ns: u64 = 0u64
 }
 
 @derive(Copy)
 pub struct SourceChange {
     pub changed: bool
     pub refused: bool
-}
-
-priv fn scene_activates_source(doc: bobs.doc.Document, scene: bobs.base.SceneId, target: bobs.base.SourceId, depth: u32) -> bool {
-    for index in 0u64..doc.items.len() {
-        let item = doc.items[index]
-        if item.scene != scene || !doc.item_shown(index) {
-            continue
-        }
-        if item.source == target {
-            return true
-        }
-        if depth > 0u32 && doc.source_index(item.source) is .Some(source_at) {
-            if doc.sources[source_at].kind is .Nested { scene: inner } {
-                if scene_activates_source(doc, inner, target, depth - 1u32) {
-                    return true
-                }
-            }
-        }
-    }
-    false
-}
-
-priv fn source_is_active(doc: bobs.doc.Document, source: bobs.base.SourceId) -> bool {
-    let placed = for item in doc.items {
-        if item.source == source {
-            break true
-        }
-    } else {
-        false
-    }
-    if !placed {
-        return true
-    }
-    if scene_activates_source(doc, doc.program_scene, source, bobs.compose.MAX_NEST_DEPTH) {
-        return true
-    }
-    if doc.preview_scene is .Some(preview) && scene_activates_source(doc, preview, source, bobs.compose.MAX_NEST_DEPTH) {
-        return true
-    }
-    if animates(doc.program_switch) && doc.program_switch.from != doc.program_scene && scene_activates_source(doc, doc.program_switch.from, source, bobs.compose.MAX_NEST_DEPTH) {
-        return true
-    }
-    false
-}
-
-priv fn source_is_active_for(doc: bobs.doc.Document, source: bobs.base.SourceId, view: Option<bobs.compose.ProjectorView>) -> bool {
-    if view is .Some(shown) && view_shows(doc, shown, source) {
-        return true
-    }
-    source_is_active(doc, source)
 }
 
 @derive(Copy)
@@ -1066,14 +1030,14 @@ priv fn open_live(mut live: LiveSource, request: CaptureRequest, os: bobs.base.O
     live.refusal_shown = failed_to_open
 }
 
-priv fn LiveSource.awaits_target(live: LiveSource, doc: bobs.doc.Document) -> bool {
+priv fn LiveSource.awaits_target(live: LiveSource, mut activity: SourceActivity, doc: bobs.doc.Document) -> bool {
     let attaches = live.kind_tag == bobs.hostabi.SRC_WINDOW.to_u8() || live.kind_tag == bobs.hostabi.SRC_APP.to_u8()
-    attaches && live.active && live.handle.raw == 0u64 && source_is_active(doc, live.source)
+    attaches && live.active && live.handle.raw == 0u64 && activity.is_active(doc, live.source)
 }
 
-fn SourceSet.awaits_targets(set: SourceSet, doc: bobs.doc.Document) -> bool {
+fn SourceSet.awaits_targets(mut set: SourceSet, doc: bobs.doc.Document) -> bool {
     for live in set.open {
-        if live.awaits_target(doc) {
+        if live.awaits_target(mut set.activity, doc) {
             return true
         }
     }
@@ -1083,7 +1047,7 @@ fn SourceSet.awaits_targets(set: SourceSet, doc: bobs.doc.Document) -> bool {
 fn SourceSet.attach_waiting(mut set: SourceSet, doc: bobs.doc.Document, os: bobs.base.Os, servo_installed: bool) -> bool needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
     let attached = false
     for index in 0u64..set.open.len() {
-        if !set.open[index].awaits_target(doc) {
+        if !set.open[index].awaits_target(mut set.activity, doc) {
             continue
         }
         if doc.source_index(set.open[index].source) is .Some(at) && capture_request(doc, doc.sources[at].kind, os, servo_installed) is .Some(request) {
@@ -1119,8 +1083,112 @@ pub fn SourceSet.update_image_path(mut set: SourceSet, source: bobs.base.SourceI
     false
 }
 
+priv fn retire_source(mut retired: Vec<RetiredSource>, live: LiveSource) {
+    if live.handle.raw != 0u64 {
+        retired.push(RetiredSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, signature: live.signature.clone(), retired_at_rev: std.u64.MAX })
+    }
+}
+
+priv fn SourceSet.revive(mut set: SourceSet, index: u64) {
+    for at in 0u64..set.retired.len() {
+        let unpublished = set.retired[at].retired_at_rev == std.u64.MAX
+        if unpublished && set.retired[at].source == set.open[index].source && set.retired[at].kind_tag == set.open[index].kind_tag && set.retired[at].signature == set.open[index].signature {
+            let handle = set.retired[at].handle
+            set.open[index].handle = handle
+            set.retired.retain { retired => retired.handle != handle }
+            return
+        }
+    }
+}
+
+priv fn opens_once(kind_tag: u8, os: bobs.base.Os) -> bool {
+    kind_tag == bobs.hostabi.SRC_CAMERA.to_u8() || (os == bobs.base.Os.Windows && kind_tag == bobs.hostabi.SRC_DISPLAY.to_u8())
+}
+
+priv fn device_name_in(signature: str) -> str {
+    let parts = signature.split(":")
+    let prefix = parts[0u64].len() + parts[1u64].len() + 2u64
+    signature[prefix..signature.len()].clone()
+}
+
+priv fn device_in(kind_tag: u8, signature: str) -> u64 needs { bobs.port.Devices } {
+    let name = device_name_in(signature)
+    if kind_tag != bobs.hostabi.SRC_CAMERA.to_u8() {
+        return display_device(name) ?? 0u64
+    }
+    if camera_target(name) is .Some(target) { target.device } else { 0u64 }
+}
+
+priv fn can_be_same_device(left: u64, right: u64) -> bool {
+    left == 0u64 || right == 0u64 || left == right
+}
+
+priv fn SourceSet.free_device(mut set: SourceSet, opening: LiveSource, os: bobs.base.Os) needs { bobs.port.Devices, bobs.port.Sources } {
+    if !opens_once(opening.kind_tag, os) {
+        return
+    }
+    let closed: Vec<bobs.port.Handle> = []
+    for retired in set.retired {
+        if retired.kind_tag == opening.kind_tag && can_be_same_device(device_in(retired.kind_tag, retired.signature), device_in(opening.kind_tag, opening.signature)) {
+            bobs.port.Sources.close(retired.handle)
+            closed.push(retired.handle)
+        }
+    }
+    set.retired.retain { retired => !closed.contains(retired.handle) }
+}
+
+priv fn SourceSet.mark_retired(mut set: SourceSet, rev: u64, now_ns: u64) {
+    for index in 0u64..set.retired.len() {
+        if set.retired[index].retired_at_rev == std.u64.MAX {
+            set.retired[index].retired_at_rev = rev
+            set.retired[index].published_ns = now_ns
+        }
+    }
+}
+
+priv fn SourceSet.close_retired(mut set: SourceSet, seen_rev: u64) needs { bobs.port.Sources } {
+    for retired in set.retired {
+        if seen_rev >= retired.retired_at_rev {
+            bobs.port.Sources.close(retired.handle)
+        }
+    }
+    set.retired.retain { retired => seen_rev < retired.retired_at_rev }
+}
+
+priv fn RetiredSource.is_overdue(retired: RetiredSource, now_ns: u64) -> bool {
+    retired.retired_at_rev != std.u64.MAX && now_ns >= retired.published_ns + CAPTURE_WAIT_NS
+}
+
+priv fn SourceSet.close_overdue(mut set: SourceSet, now_ns: u64) needs { bobs.port.Sources } {
+    for retired in set.retired {
+        if retired.is_overdue(now_ns) {
+            bobs.port.Sources.close(retired.handle)
+        }
+    }
+    set.retired.retain { retired => !retired.is_overdue(now_ns) }
+}
+
+fn SourceSet.keeps_retired(set: SourceSet, handle: u64) -> bool {
+    for retired in set.retired {
+        if retired.handle.raw == handle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn SourceSet.awaits_render(set: SourceSet) -> bool {
+    for retired in set.retired {
+        if retired.retired_at_rev != std.u64.MAX {
+            return true
+        }
+    }
+    false
+}
+
 pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Option<bobs.compose.ProjectorView>, os: bobs.base.Os, servo_installed: bool, mut bindings: Vec<bobs.compose.SourceBinding>) -> SourceChange needs { bobs.port.Devices, bobs.port.Sources, bobs.port.Web } {
     let change = SourceChange { changed: false, refused: false }
+    let viewed: Set<u32> = if view is .Some(shown) { sources_in_view(doc, shown) } else { [] }
     let kept: Vec<LiveSource> = []
     for live in set.open {
         let wanted = match doc.source_index(live.source) {
@@ -1137,16 +1205,12 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
                     kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature, frame_wait: live.frame_wait })
                     change.changed = true
                 } else {
-                    if live.handle.raw != 0u64 {
-                        bobs.port.Sources.close(live.handle)
-                    }
+                    retire_source(mut set.retired, live)
                     change.changed = true
                 }
             }
             .None => {
-                if live.handle.raw != 0u64 {
-                    bobs.port.Sources.close(live.handle)
-                }
+                retire_source(mut set.retired, live)
                 change.changed = true
             }
         }
@@ -1160,7 +1224,8 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
             continue
         }
         let live = LiveSource { source: source.id, handle: bobs.port.Handle { raw: 0u64 }, kind_tag: kind_tag_of(request), active: false, signature: signature_of(request) }
-        if !source_lifecycle(doc, source.id).opens_on_activate || source_is_active_for(doc, source.id, view) {
+        if !source_lifecycle(doc, source.id).opens_on_activate || viewed.contains(source.id.raw) || set.activity.is_active(doc, source.id) {
+            set.free_device(live, os)
             open_live(mut live, request, os, mut change)
         }
         set.open.push(live)
@@ -1168,12 +1233,15 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
     bindings.clear()
     for index in 0u64..set.open.len() {
         let source = set.open[index].source
-        let wanted_active = source_is_active_for(doc, source, view)
+        let wanted_active = viewed.contains(source.raw) || set.activity.is_active(doc, source)
         let lifecycle = source_lifecycle(doc, source)
+        if wanted_active && !set.open[index].active && set.open[index].handle.raw == 0u64 {
+            set.revive(index)
+        }
         let is_open = set.open[index].handle.raw != 0u64
         if !wanted_active && (lifecycle.closes_on_deactivate || (lifecycle.opens_on_activate && !is_open)) {
             if is_open {
-                bobs.port.Sources.close(set.open[index].handle)
+                retire_source(mut set.retired, set.open[index])
                 set.open[index].handle = bobs.port.Handle { raw: 0u64 }
                 change.changed = true
             }
@@ -1190,7 +1258,7 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
             if set.open[index].active != wanted_active {
                 let _ = bobs.port.Sources.set_active(handle, wanted_active)
                 set.open[index].active = wanted_active
-                if lifecycle.restart_on_activate && source_is_active(doc, source) {
+                if lifecycle.restart_on_activate && set.activity.is_active(doc, source) {
                     let _ = bobs.port.Sources.update(handle, media_restart_config())
                 }
             }
@@ -1200,6 +1268,15 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
     change
 }
 
+priv fn SourceSet.program_is_starting(mut set: SourceSet, doc: bobs.doc.Document) -> bool needs { bobs.port.Sources } {
+    for live in set.open {
+        if live.active && live.handle.raw != 0u64 && bobs.port.Sources.is_starting(live.handle) && set.activity.program_shows(doc, live.source) {
+            return true
+        }
+    }
+    false
+}
+
 pub fn SourceSet.close_all(mut set: SourceSet) needs { bobs.port.Sources } {
     for live in set.open {
         if live.handle.raw != 0u64 {
@@ -1207,6 +1284,7 @@ pub fn SourceSet.close_all(mut set: SourceSet) needs { bobs.port.Sources } {
         }
     }
     set.open.clear()
+    set.close_retired(std.u64.MAX)
 }
 
 pub struct Desktop {
@@ -1906,15 +1984,18 @@ pub struct Stage {
     switch_seen_ns: u64 = 0u64
     finished_switch: Option<u64> = .None
     transition_due_ns: Option<u64> = .None
-    filters_due_ns: Option<u64> = .None
+    held: Option<HeldPublish> = .None
+    reconciled_rev: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct HeldPublish {
+    rev: u64
+    since_ns: u64
 }
 
 priv fn create_canvas(width: u32, height: u32) -> u64 needs { bobs.port.Gfx } fails { bobs.port.HostError } {
     bobs.port.Gfx.create_target(canvas_description(bobs.hostabi.TARGET_CANVAS, width, height))?.raw
-}
-
-priv fn create_scratch(width: u32, height: u32) -> u64 needs { bobs.port.Gfx } fails { bobs.port.HostError } {
-    bobs.port.Gfx.create_target(canvas_description(bobs.hostabi.TARGET_SCRATCH, width, height))?.raw
 }
 
 pub fn Stage.open(doc: bobs.doc.Document) -> Stage needs { bobs.port.Gfx } fails { bobs.port.HostError } {
@@ -1927,27 +2008,19 @@ priv fn animates(switch: bobs.doc.ProgramSwitch) -> bool {
     switch.kind != bobs.doc.TransitionKind.Cut && switch.dur_ns > 0u64
 }
 
-priv fn has_enabled_video_filters(doc: bobs.doc.Document) -> bool {
-    for filter in doc.filters {
-        if filter.enabled && filter_kind(filter.effect).is_some() {
-            return true
-        }
-    }
-    false
-}
-
 priv fn retire_target(mut retired: Vec<RetiredTarget>, handle: u64) {
     if handle != 0u64 {
         retired.push(RetiredTarget { handle, retired_at_rev: std.u64.MAX })
     }
 }
 
-priv fn Stage.mark_retired(mut stage: Stage, rev: u64) {
+priv fn Stage.mark_retired(mut stage: Stage, rev: u64) needs { bobs.port.Clock } {
     for index in 0u64..stage.retired_targets.len() {
         if stage.retired_targets[index].retired_at_rev == std.u64.MAX {
             stage.retired_targets[index].retired_at_rev = rev
         }
     }
+    stage.sources.mark_retired(rev, bobs.port.Clock.now_ns())
 }
 
 priv fn Stage.retire_transition_targets(mut stage: Stage) {
@@ -1957,19 +2030,8 @@ priv fn Stage.retire_transition_targets(mut stage: Stage) {
     stage.targets.transition_to = 0u64
 }
 
-priv fn Stage.retire_filter_targets(mut stage: Stage) {
-    retire_target(mut stage.retired_targets, stage.targets.filter_scratch_a)
-    retire_target(mut stage.retired_targets, stage.targets.filter_scratch_b)
-    stage.targets.filter_scratch_a = 0u64
-    stage.targets.filter_scratch_b = 0u64
-}
-
 priv fn Stage.holds_transition_targets(stage: Stage) -> bool {
     stage.targets.transition_from != 0u64 || stage.targets.transition_to != 0u64
-}
-
-priv fn Stage.holds_filter_targets(stage: Stage) -> bool {
-    stage.targets.filter_scratch_a != 0u64 || stage.targets.filter_scratch_b != 0u64
 }
 
 fn Stage.retire_idle_targets(mut stage: Stage, doc: bobs.doc.Document, now_ns: u64) {
@@ -1977,6 +2039,9 @@ fn Stage.retire_idle_targets(mut stage: Stage, doc: bobs.doc.Document, now_ns: u
         stage.timed_switch = doc.program_switch.serial
         stage.switch_seen_ns = now_ns
         stage.finished_switch = .None
+    }
+    if stage.held.is_some() && stage.finished_switch.is_none() {
+        stage.switch_seen_ns = now_ns
     }
     stage.transition_due_ns = .None
     if stage.holds_transition_targets() {
@@ -1989,22 +2054,11 @@ fn Stage.retire_idle_targets(mut stage: Stage, doc: bobs.doc.Document, now_ns: u
             stage.transition_due_ns = .Some(due_ns)
         }
     }
-    if !stage.holds_filter_targets() || has_enabled_video_filters(doc) {
-        stage.filters_due_ns = .None
-        return
-    }
-    let due_ns = stage.filters_due_ns ?? (now_ns + TARGET_IDLE_NS)
-    stage.filters_due_ns = .Some(due_ns)
-    if now_ns >= due_ns {
-        stage.filters_due_ns = .None
-        stage.retire_filter_targets()
-        stage.stale = true
-    }
 }
 
 fn Stage.idle_targets_due_ns(stage: Stage, now_ns: u64) -> Option<u64> {
     let release_due_ns = if stage.retired_targets.is_empty() { Option<u64>.None } else { Option<u64>.Some(now_ns + RETIRED_RECHECK_NS) }
-    earliest(release_due_ns, earliest(stage.transition_due_ns, stage.filters_due_ns))
+    earliest(release_due_ns, stage.transition_due_ns)
 }
 
 priv fn Stage.fit_targets(mut stage: Stage, doc: bobs.doc.Document) needs { bobs.port.Gfx } fails { bobs.port.HostError } {
@@ -2013,7 +2067,6 @@ priv fn Stage.fit_targets(mut stage: Stage, doc: bobs.doc.Document) needs { bobs
         retire_target(mut stage.retired_targets, stage.targets.canvas)
         retire_target(mut stage.retired_targets, stage.targets.studio_canvas)
         stage.retire_transition_targets()
-        stage.retire_filter_targets()
         stage.targets.canvas = next_canvas
         stage.targets.studio_canvas = 0u64
         stage.canvas_w = doc.canvas_w
@@ -2035,17 +2088,10 @@ priv fn Stage.fit_targets(mut stage: Stage, doc: bobs.doc.Document) needs { bobs
             stage.targets.transition_to = create_canvas(doc.canvas_w, doc.canvas_h)?
         }
     }
-    if has_enabled_video_filters(doc) {
-        if stage.targets.filter_scratch_a == 0u64 {
-            stage.targets.filter_scratch_a = create_scratch(doc.canvas_w, doc.canvas_h)?
-        }
-        if stage.targets.filter_scratch_b == 0u64 {
-            stage.targets.filter_scratch_b = create_scratch(doc.canvas_w, doc.canvas_h)?
-        }
-    }
 }
 
-pub fn Stage.reclaim_retired(mut stage: Stage, seen_rev: u64) needs { bobs.port.Gfx } {
+pub fn Stage.reclaim_retired(mut stage: Stage, seen_rev: u64) needs { bobs.port.Gfx, bobs.port.Sources } {
+    stage.sources.close_retired(seen_rev)
     if stage.retired_targets.is_empty() {
         return
     }
@@ -2076,20 +2122,36 @@ fn Stage.release_all(mut stage: Stage) needs { bobs.port.Gfx, bobs.port.Sources 
     release_if_nonzero(stage.targets.studio_canvas)
     release_if_nonzero(stage.targets.transition_from)
     release_if_nonzero(stage.targets.transition_to)
-    release_if_nonzero(stage.targets.filter_scratch_a)
-    release_if_nonzero(stage.targets.filter_scratch_b)
     stage.targets.canvas = 0u64
     stage.targets.studio_canvas = 0u64
     stage.targets.transition_from = 0u64
     stage.targets.transition_to = 0u64
-    stage.targets.filter_scratch_a = 0u64
-    stage.targets.filter_scratch_b = 0u64
+}
+
+priv fn Stage.holds_publish(mut stage: Stage, doc: bobs.doc.Document) -> bool needs { bobs.port.Clock, bobs.port.Sources } {
+    let rev = doc.rev
+    if !stage.sources.program_is_starting(doc) {
+        stage.held = .None
+        return false
+    }
+    let now_ns = bobs.port.Clock.now_ns()
+    let held = stage.held ?? HeldPublish { rev, since_ns: now_ns }
+    let holds = held.rev == rev || now_ns < held.since_ns + EDITED_HOLD_NS
+    stage.held = if holds { .Some(held) } else { .None }
+    holds
+}
+
+fn Stage.handover_wait_ms(mut stage: Stage, now_ns: u64) -> Option<u64> needs { bobs.port.Sources } {
+    stage.sources.close_overdue(now_ns)
+    let holds = if stage.held is .Some(held) { now_ns < held.since_ns + CAPTURE_START_WAIT_NS } else { false }
+    if holds || stage.sources.awaits_render() { .Some(STAGE_HANDOVER_WAIT_MS) } else { .None }
 }
 
 fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, seen_rev: u64, os: bobs.base.Os, servo_installed: bool) -> bool needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Gfx } {
     let redraw = false
-    if state.doc.rev != stage.published_rev || stage.rebind_due {
+    if state.doc.rev != stage.reconciled_rev || stage.rebind_due {
         stage.rebind_due = false
+        stage.reconciled_rev = state.doc.rev
         let change = stage.sources.reconcile(state.doc, stage.shot_view, os, servo_installed, mut stage.bindings)
         if change.refused {
             state.status_notice = "A source could not be opened"
@@ -2097,7 +2159,7 @@ fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.
         }
         stage.stale = true
     }
-    if stage.stale {
+    if stage.stale && !stage.holds_publish(state.doc) {
         let fitted = try {
             stage.fit_targets(state.doc)?
             true
@@ -2114,6 +2176,7 @@ fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.
             let floor = std.num.max(seen_rev, stage.published_rev)
             if state.doc.rev <= floor {
                 state.doc.rev = floor + 1u64
+                stage.reconciled_rev = state.doc.rev
             }
             state.size_preview_target(mut stage.targets)
             if control_loop.publish(link, state.doc, stage.bindings, stage.targets) {
@@ -2201,7 +2264,6 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         control.progress = measure_progress(mut marks, mut desktop.shell, panel.shown, flags, places.record_dir, now_ns)
         let elapsed_ms = marks.elapsed_ms(now_ns)
         let mark_before = desktop.mark()
-        let _ = watches.pace(mut control, now_ns)
         let asked = control.poll(
             mut desktop,
             mut store,
@@ -2212,6 +2274,7 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             { mut shown, request => try run_output(mut panel, outputs, mut marks, audio, mut shown, request, rules.catalogs) },
             { mut shown, request => try stage.shoot(mut shown.shell, request, link, control_loop, desk, os, servo_installed) }
         )
+        let serve_ns = std.u64.saturating_sub(std.sys.Clock.now(), now_ns)
         for request in asked {
             desktop.requests.push(request.clone())
         }
@@ -2301,25 +2364,21 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         if redraw {
             runner.invalidate(ui.app.MAIN)
         }
-        if stage.stale && !stage.unfit {
+        if stage.stale && !stage.unfit && stage.held.is_none() {
             runner.wake_now()
         }
         if control.had_traffic() {
             traffic_until_ns = now_ns + WEBSOCKET_TRAFFIC_NS
         }
-        let socket_wait_ms = ui.app.DEFAULT_IDLE_WAIT_MS
-        if os == bobs.base.Os.MacOs {
-            let ended_ns = std.sys.Clock.now()
-            if control.had_socket_work() && !redraw {
-                watches.charge(now_ns, ended_ns)
-            }
-            socket_wait_ms = watches.pace(mut control, ended_ns)
-            if socket_wait_ms == 0u64 {
-                if control.has_unserved_requests() {
-                    runner.wake_now()
-                }
-                socket_wait_ms = if watches.follow(runner.window_handle(ui.app.MAIN), control.websocket_fds()) { ui.app.DEFAULT_IDLE_WAIT_MS } else { ui.app.DEGRADED_FD_WAIT_MS }
-            }
+        let socket_poll = SocketPoll { did_work: control.had_socket_work(), has_unserved_requests: control.has_unserved_requests() }
+        let ended_ns = std.sys.Clock.now()
+        let socket_turn = watches.finish_turn(os, socket_poll, std.u64.saturating_sub(ended_ns, serve_ns), ended_ns)
+        if socket_turn.wake_now {
+            runner.wake_now()
+        }
+        let socket_wait_ms = socket_turn.wait_ms
+        if socket_turn.follow && !watches.follow(runner.window_handle(ui.app.MAIN), control.websocket_fds()) {
+            socket_wait_ms = ui.app.DEGRADED_FD_WAIT_MS
         }
         let activity = WindowActivity {
             outputs_pending: panel.is_pending() || panel.shown.awaits_stage
@@ -2329,10 +2388,11 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             remux_busy: remux.is_busy()
             has_meters: !desktop.shell.meters.is_empty()
             follows_targets: stage.sources.awaits_targets(desktop.shell.doc) || follows_audio_apps(desktop.shell.doc)
-            websocket: control.websocket_activity(now_ns < traffic_until_ns)
+            websocket: watches.wakes_of(control, now_ns < traffic_until_ns, ended_ns)
             deadline_ns: earliest(store.save_due_ns(now_ns), stage.idle_targets_due_ns(now_ns))
         }
-        let wait_ms = std.num.min(window_wait_ms(os, activity, now_ns), socket_wait_ms)
+        let base_wait_ms = stage.handover_wait_ms(bobs.port.Clock.now_ns()) ?? window_wait_ms(os, activity, now_ns)
+        let wait_ms = std.num.min(base_wait_ms, socket_wait_ms)
         runner.set_idle_wait_ms(std.num.min(wait_ms, size_watch_ms(mut stage.sources, desk, now_ns) ?? wait_ms))
     }
     watches.close()
