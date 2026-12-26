@@ -200,25 +200,221 @@ test "damaged settings are kept aside and never overwritten" {
     }
 }
 
-test "autosave writes edits once per second and an unwritable session stays silent" {
+fn run_pending_save(link: SaveLink) -> u64 needs { std.sys.Fs } {
+    match move link.jobs.try_recv() {
+        .Ok(job) => {
+            let entries = job.entries.len()
+            let _ = link.reports.try_send(stage_save(job))
+            entries
+        }
+        .Err(_) => 0u64
+    }
+}
+
+fn save_quietly(mut store: SettingsStore, mut shell: bobs.shell.ShellState, edits: u64, link: SaveLink, now_ns: u64) needs { std.sys.Fs } {
+    let _ = store.autosave(mut shell, edits, link, now_ns)
+    let _ = store.autosave(mut shell, edits, link, now_ns + 2u64 * TEST_SECOND_NS)
+    let _ = run_pending_save(link)
+    let _ = store.autosave(mut shell, edits, link, now_ns + 2u64 * TEST_SECOND_NS)
+}
+
+test "autosave waits for a quiet moment, writes away from the window thread and stays silent when unwritable" {
     provide { std.sys.Host } {
         let folder = std.r#test.TempDir.with_prefix("bobs-autosave-")?
         defer folder.close_quiet()
+        let link = SaveLink.new()
+        defer link.close()
         let shell = bobs.shell.ShellState.new()
         let store = SettingsStore.open(folder.path(), true)
         store.load(mut shell)
-        assert !store.autosave(mut shell, 1_000_000_000u64)
         let path = folder.join("collections/Default.json")?
+        assert !store.autosave(mut shell, 0u64, link, 1_000_000_000u64)
+        assert store.save_due_ns(1_000_000_000u64) == Option<u64>.Some(2_500_000_000u64)
+        assert !store.autosave(mut shell, 0u64, link, 2_499_999_999u64)
+        assert link.jobs.len() == 0u64
+        assert !store.autosave(mut shell, 0u64, link, 2_500_000_000u64)
+        assert link.jobs.len() == 1u64 && !std.sys.Fs.exists(path)?
+        assert run_pending_save(link) == 3u64
+        assert !std.sys.Fs.exists(path)? && std.sys.Fs.exists("$path.autosave.tmp")?
+        assert !store.autosave(mut shell, 0u64, link, 2_600_000_000u64)
+        assert std.sys.Fs.exists(path)? && !std.sys.Fs.exists("$path.autosave.tmp")?
+        assert store.save_due_ns(2_600_000_000u64).is_none()
+
         let first = std.sys.Fs.read_text(path)?
         let _ = shell.doc.apply(.AddScene { name: "Later" })?
-        assert !store.autosave(mut shell, 1_500_000_000u64)
-        assert std.sys.Fs.read_text(path)? == first
-        assert !store.autosave(mut shell, 2_000_000_000u64)
-        assert std.sys.Fs.read_text(path)?.contains("Later")
+        assert !store.autosave(mut shell, 0u64, link, 3_000_000_000u64)
+        let _ = shell.doc.apply(.AddScene { name: "Latest" })?
+        assert !store.autosave(mut shell, 0u64, link, 4_400_000_000u64)
+        assert !store.autosave(mut shell, 0u64, link, 5_800_000_000u64)
+        assert run_pending_save(link) == 0u64 && std.sys.Fs.read_text(path)? == first
+        assert !store.autosave(mut shell, 0u64, link, 5_900_000_000u64)
+        assert run_pending_save(link) == 1u64
+        assert !store.autosave(mut shell, 0u64, link, 5_910_000_000u64)
+        let saved = std.sys.Fs.read_text(path)?
+        assert saved.contains("Later") && saved.contains("Latest")
+
         let _ = shell.doc.apply(.AddScene { name: "Unsaved" })?
         let second = SettingsStore.open(folder.path(), false)
-        let _ = second.autosave(mut shell, 9_000_000_000u64)
+        assert !second.autosave(mut shell, 1u64, link, 9_000_000_000u64)
+        assert !second.autosave(mut shell, 1u64, link, 90_000_000_000u64)
+        assert link.jobs.len() == 0u64 && second.save_due_ns(90_000_000_000u64).is_none()
         assert !std.sys.Fs.read_text(path)?.contains("Unsaved")
+    }
+}
+
+test "continuous editing is saved once per ten seconds and no later" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-dragging-")?
+        defer folder.close_quiet()
+        let link = SaveLink.new()
+        defer link.close()
+        let shell = bobs.shell.ShellState.new()
+        let store = SettingsStore.open(folder.path(), true)
+        store.load(mut shell)
+        save_quietly(mut store, mut shell, 0u64, link, TEST_SECOND_NS)
+        let jobs: Vec<u64> = []
+        for step in 0u64..45u64 {
+            let now_ns = 10u64 * TEST_SECOND_NS + step * TEST_SECOND_NS / 2u64
+            let _ = shell.doc.apply(.RenameScene { scene: shell.doc.program_scene, name: "Step $step" })?
+            assert !store.autosave(mut shell, step + 1u64, link, now_ns)
+            if run_pending_save(link) != 0u64 {
+                jobs.push(step)
+            }
+        }
+        assert jobs == [20u64, 41u64]
+        assert std.sys.Fs.read_text(folder.join("collections/Default.json")?)?.contains("Step 41")
+    }
+}
+
+test "autosave encodes only what changed and leaves identical files untouched" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-dedup-")?
+        defer folder.close_quiet()
+        let link = SaveLink.new()
+        defer link.close()
+        let shell = bobs.shell.ShellState.new()
+        let store = SettingsStore.open(folder.path(), true)
+        store.load(mut shell)
+        save_quietly(mut store, mut shell, 0u64, link, TEST_SECOND_NS)
+        let files = [folder.join("collections/Default.json")?, folder.join("profiles/Default.json")?, folder.join("active.json")?]
+        let written: Vec<u64> = []
+        for file in files {
+            written.push(std.sys.Fs.stat(file)?.inode)
+        }
+
+        let _ = store.autosave(mut shell, 0u64, link, 60u64 * TEST_SECOND_NS)
+        assert link.jobs.len() == 0u64 && store.save_due_ns(60u64 * TEST_SECOND_NS).is_none()
+
+        let _ = store.autosave(mut shell, 1u64, link, 61u64 * TEST_SECOND_NS)
+        let _ = store.autosave(mut shell, 1u64, link, 63u64 * TEST_SECOND_NS)
+        assert run_pending_save(link) == 2u64
+        let _ = store.autosave(mut shell, 1u64, link, 63u64 * TEST_SECOND_NS)
+
+        shell.doc.rev += 1u64
+        let _ = store.autosave(mut shell, 1u64, link, 64u64 * TEST_SECOND_NS)
+        let _ = store.autosave(mut shell, 1u64, link, 66u64 * TEST_SECOND_NS)
+        assert run_pending_save(link) == 1u64
+        let _ = store.autosave(mut shell, 1u64, link, 66u64 * TEST_SECOND_NS)
+        for index in 0u64..files.len() {
+            assert std.sys.Fs.stat(files[index])?.inode == written[index]
+        }
+
+        shell.profile.record.bitrate_kbps = 4_321u32
+        save_quietly(mut store, mut shell, 2u64, link, 70u64 * TEST_SECOND_NS)
+        assert std.sys.Fs.stat(files[0u64])?.inode == written[0u64]
+        assert std.sys.Fs.read_text(files[1u64])?.contains("4321")
+        assert std.sys.Fs.stat(files[2u64])?.inode == written[2u64]
+    }
+}
+
+test "a save that was overtaken by a rename or a switch never brings back old files" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-overtaken-")?
+        defer folder.close_quiet()
+        let link = SaveLink.new()
+        defer link.close()
+        let shell = bobs.shell.ShellState.new()
+        let store = SettingsStore.open(folder.path(), true)
+        store.load(mut shell)
+        save_quietly(mut store, mut shell, 0u64, link, TEST_SECOND_NS)
+        let _ = shell.doc.apply(.AddScene { name: "Queued" })?
+        let _ = store.autosave(mut shell, 1u64, link, 10u64 * TEST_SECOND_NS)
+        let _ = store.autosave(mut shell, 1u64, link, 12u64 * TEST_SECOND_NS)
+        assert link.jobs.len() == 1u64
+        let _ = shell.doc.apply(.AddScene { name: "Newer" })?
+        assert must(try store.rename_collection(mut shell, "Default", "Show"))
+        assert run_pending_save(link) == 3u64
+        let _ = store.autosave(mut shell, 2u64, link, 13u64 * TEST_SECOND_NS)
+        let listed = std.sys.Fs.list(folder.join("collections")?)?
+        assert listed.len() == 1u64 && listed[0u64].name == "Show.json"
+        assert std.sys.Fs.read_text(folder.join("collections/Show.json")?)?.contains("Newer")
+        assert std.sys.Fs.list(folder.join("profiles")?)?.len() == 1u64 && std.sys.Fs.list(folder.path())?.len() == 3u64
+    }
+}
+
+test "a refused autosave is shown once, retried and finally written" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-refused-")?
+        defer folder.close_quiet()
+        let link = SaveLink.new()
+        defer link.close()
+        let shell = bobs.shell.ShellState.new()
+        let store = SettingsStore.open(folder.path(), true)
+        store.load(mut shell)
+        std.sys.Fs.remove_tree(folder.join("collections")?)?
+        let shown: u64 = 0u64
+        for second in 1u64..=8u64 {
+            if store.autosave(mut shell, 0u64, link, second * TEST_SECOND_NS) {
+                shown += 1u64
+            }
+            let _ = run_pending_save(link)
+        }
+        assert shown == 1u64 && shell.status_notice.contains("could not be saved")
+        std.sys.Fs.make_dir_all(folder.join("collections")?)?
+        save_quietly(mut store, mut shell, 0u64, link, 9u64 * TEST_SECOND_NS)
+        save_quietly(mut store, mut shell, 0u64, link, 12u64 * TEST_SECOND_NS)
+        assert std.sys.Fs.exists(folder.join("collections/Default.json")?)?
+    }
+}
+
+test "closing the window right after an edit loses nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for submitted in [false, true] {
+            let folder = std.r#test.TempDir.with_prefix("bobs-exit-")?
+            defer folder.close_quiet()
+            let link = SaveLink.new()
+            defer link.close()
+            let shell = bobs.shell.ShellState.new()
+            let store = SettingsStore.open(folder.path(), true)
+            store.load(mut shell)
+            let _ = furnish(mut shell, "/none.mp4")?
+            let saved = scope {
+                let saving = fork { save_worker(link) }
+                let _ = store.autosave(mut shell, 1u64, link, TEST_SECOND_NS)
+                if submitted {
+                    let _ = store.autosave(mut shell, 1u64, link, 3u64 * TEST_SECOND_NS)
+                }
+                let _ = try shell.doc.apply(.AddScene { name: "Last second" })
+                shell.profile.replay_seconds = 77u32
+                shell.transition_ms = 640u32
+                let _ = store.autosave(mut shell, 2u64, link, 3u64 * TEST_SECOND_NS + 1u64)
+                link.stop_accepting()
+                saving.join_ok()
+                try store.finish_saving(mut shell, link, 4u64 * TEST_SECOND_NS)
+            }
+            assert must(saved)
+            let restarted = bobs.shell.ShellState.new()
+            let reopened = SettingsStore.open(folder.path(), true)
+            reopened.load(mut restarted)
+            assert restarted.doc.to_json() == shell.doc.to_json()
+            assert restarted.doc.scenes[restarted.doc.scenes.len() - 1u64].name == "Last second"
+            assert restarted.profile.to_json() == shell.profile.to_json() && restarted.profile.replay_seconds == 77u32
+            assert restarted.transition_ms == 640u32
+            for shelf in ["profiles", "collections"] {
+                assert std.sys.Fs.list(folder.join(shelf)?)?.len() == 1u64
+            }
+            assert std.sys.Fs.list(folder.path())?.len() == 3u64
+        }
     }
 }
 

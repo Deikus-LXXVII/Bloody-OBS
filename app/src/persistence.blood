@@ -4,7 +4,11 @@ priv const SETTINGS_SUFFIX: str = ".json"
 priv const MAX_SETTINGS_NAME: u64 = 64u64
 priv const MAX_PROFILE_BYTES: u64 = 1_048_576u64
 priv const MAX_ACTIVE_BYTES: u64 = 8_388_608u64
-priv const AUTOSAVE_INTERVAL_NS: u64 = 1_000_000_000u64
+priv const AUTOSAVE_QUIET_NS: u64 = 1_500_000_000u64
+priv const AUTOSAVE_MAX_DELAY_NS: u64 = 10_000_000_000u64
+priv const SAVE_REPORT_POLL_NS: u64 = 16_000_000u64
+priv const SAVE_QUEUE: u64 = 1u64
+priv const STAGED_SUFFIX: str = ".autosave.tmp"
 priv const DEFAULT_SETTINGS_NAME: str = "Default"
 priv const RESERVED_WINDOWS_STEMS: [str; 22] = ["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"]
 
@@ -35,17 +39,72 @@ pub struct ActiveSettings {
     pub persistent: Vec<SavedSlot> = []
 }
 
+@derive(Copy, Eq)
+priv enum SettingsPart { Profile, Collection, Active }
+
+priv enum SettingsContent {
+    Profile { profile: bobs.doc.Profile }
+    Collection { doc: bobs.doc.Document }
+    Active { settings: ActiveSettings }
+}
+
+priv struct SaveEntry {
+    path: str
+    content: SettingsContent
+    saved_hash: Option<u64>
+}
+
+struct SaveJob {
+    priv generation: u64
+    priv mark: DesktopMark
+    priv entries: Vec<SaveEntry>
+}
+
+priv struct StagedFile {
+    part: SettingsPart
+    path: str
+    staged_path: str
+    hash: u64
+}
+
+struct SaveReport {
+    priv generation: u64
+    priv mark: DesktopMark
+    priv staged: Vec<StagedFile>
+    priv refused_path: Option<str>
+}
+
+struct SaveLink {
+    jobs: std.sync.Channel<SaveJob>
+    reports: std.sync.Channel<SaveReport>
+}
+
+@derive(Copy)
+priv struct SavePace {
+    seen: Option<DesktopMark> = .None
+    changed_ns: u64 = 0u64
+    dirty_since_ns: Option<u64> = .None
+}
+
+@derive(Copy)
+priv struct SavedHashes {
+    profile: Option<u64> = .None
+    collection: Option<u64> = .None
+    active: Option<u64> = .None
+}
+
 pub struct SettingsStore {
     priv state_dir: str
     priv writable: bool
     pub profile: str
     pub collection: str
     pub persistent: Vec<bobs.ctl.PersistentSlot>
-    priv saved_profile: str
-    priv saved_collection: str
-    priv saved_active: str
+    priv saved: SavedHashes
     priv saved_rev: Option<u64>
-    priv checked_ns: u64
+    priv saved_edits: Option<u64>
+    priv pace: SavePace
+    priv generation: u64
+    priv in_flight: bool
     priv notices: Vec<str>
 }
 
@@ -175,7 +234,7 @@ pub fn SettingsStore.take_notices(mut store: SettingsStore) -> Vec<str> {
 }
 
 pub fn SettingsStore.open(state_dir: str, writable: bool) -> SettingsStore needs { std.sys.Fs } {
-    let store = SettingsStore { state_dir: state_dir.clone(), writable, profile: DEFAULT_SETTINGS_NAME.clone(), collection: DEFAULT_SETTINGS_NAME.clone(), persistent: [], saved_profile: "", saved_collection: "", saved_active: "", saved_rev: .None, checked_ns: 0u64, notices: [] }
+    let store = SettingsStore { state_dir: state_dir.clone(), writable, profile: DEFAULT_SETTINGS_NAME.clone(), collection: DEFAULT_SETTINGS_NAME.clone(), persistent: [], saved: SavedHashes {}, saved_rev: .None, saved_edits: .None, pace: SavePace {}, generation: 0u64, in_flight: false, notices: [] }
     if writable {
         for folder in [state_dir.clone(), store.shelf(.Profiles), store.shelf(.Collections)] {
             if (try ensure_private_directory(folder)) is .Err(refused) {
@@ -371,12 +430,12 @@ priv fn write_settings(path: str, text: str) needs { std.sys.Fs } fails { StoreE
     }
 }
 
-priv fn SettingsStore.active_text(store: SettingsStore, shell: bobs.shell.ShellState) -> str {
+priv fn SettingsStore.active_settings(store: SettingsStore, shell: bobs.shell.ShellState) -> ActiveSettings {
     let persistent: Vec<SavedSlot> = []
     for slot in store.persistent {
         persistent.push(SavedSlot { profile: slot.profile.clone(), name: slot.name.clone(), value: slot.value.clone() })
     }
-    std.json.encode(ActiveSettings { profile: store.profile.clone(), collection: store.collection.clone(), transition: transition_name(shell.transition_kind), transition_ms: shell.transition_ms, persistent })
+    ActiveSettings { profile: store.profile.clone(), collection: store.collection.clone(), transition: transition_name(shell.transition_kind), transition_ms: shell.transition_ms, persistent }
 }
 
 priv fn SettingsStore.carry_profile_slots(mut store: SettingsStore, from: str, to: str) {
@@ -387,10 +446,99 @@ priv fn SettingsStore.carry_profile_slots(mut store: SettingsStore, from: str, t
     }
 }
 
-pub fn SettingsStore.save(mut store: SettingsStore, mut shell: bobs.shell.ShellState) needs { std.sys.Fs } fails { StoreError } {
-    if !store.writable {
-        return
+fn SaveLink.new() -> SaveLink {
+    SaveLink { jobs: std.sync.Channel.new(SAVE_QUEUE), reports: std.sync.Channel.new(SAVE_QUEUE) }
+}
+
+fn SaveLink.stop_accepting(link: SaveLink) {
+    std.sync.Channel.close(link.jobs)
+}
+
+fn SaveLink.close(move link: SaveLink) {
+    let SaveLink { jobs, reports } = link
+    jobs.release()
+    reports.release()
+}
+
+priv fn SettingsContent.part(content: SettingsContent) -> SettingsPart {
+    match content {
+        .Profile { .. } => .Profile
+        .Collection { .. } => .Collection
+        .Active { .. } => .Active
     }
+}
+
+priv fn SettingsContent.text(content: SettingsContent) -> str {
+    match content {
+        .Profile { profile } => profile.to_json()
+        .Collection { doc } => doc.to_json()
+        .Active { settings } => std.json.encode(settings)
+    }
+}
+
+priv fn content_hash(text: str) -> u64 {
+    std.hash.fnv1a(text)
+}
+
+fn stage_save(job: SaveJob) -> SaveReport needs { std.sys.Fs } {
+    let report = SaveReport { generation: job.generation, mark: job.mark, staged: [], refused_path: .None }
+    for entry in job.entries {
+        let text = entry.content.text()
+        let hash = content_hash(text)
+        if entry.saved_hash == Option<u64>.Some(hash) {
+            continue
+        }
+        let staged_path = "${entry.path}$STAGED_SUFFIX"
+        remove_if_present(staged_path)
+        if write_private_temp(staged_path, std.bytes.of_str(text)) != Option<bool>.Some(true) {
+            report.refused_path = .Some(entry.path.clone())
+            break
+        }
+        report.staged.push(StagedFile { part: entry.content.part(), path: entry.path.clone(), staged_path, hash })
+    }
+    report
+}
+
+fn save_worker(link: SaveLink) needs { std.sys.Fs } {
+    loop {
+        let job = link.jobs.recv() catch {
+            std.sync.ChannelClosed { .. } => return
+        }
+        let _ = link.reports.try_send(stage_save(job))
+    }
+}
+
+priv fn SettingsStore.remember(mut store: SettingsStore, part: SettingsPart, hash: u64) {
+    match part {
+        .Profile => store.saved.profile = .Some(hash)
+        .Collection => store.saved.collection = .Some(hash)
+        .Active => store.saved.active = .Some(hash)
+    }
+}
+
+priv fn SettingsStore.settings_entries(store: SettingsStore, shell: bobs.shell.ShellState) -> Vec<SaveEntry> {
+    let kept_profile = shell.profile.clone()
+    kept_profile.name = store.profile.clone()
+    [
+        SaveEntry { path: store.path_of(.Profiles, store.profile), content: .Profile { profile: kept_profile }, saved_hash: store.saved.profile },
+        SaveEntry { path: store.active_path(), content: .Active { settings: store.active_settings(shell) }, saved_hash: store.saved.active }
+    ]
+}
+
+priv fn SettingsStore.collection_entry(store: SettingsStore, shell: bobs.shell.ShellState) -> SaveEntry {
+    SaveEntry { path: store.path_of(.Collections, store.collection), content: .Collection { doc: shell.doc.clone() }, saved_hash: store.saved.collection }
+}
+
+priv fn SettingsStore.write_entry(mut store: SettingsStore, entry: SaveEntry) needs { std.sys.Fs } fails { StoreError } {
+    let text = entry.content.text()
+    let hash = content_hash(text)
+    if entry.saved_hash != Option<u64>.Some(hash) {
+        write_settings(entry.path, text)?
+        store.remember(entry.content.part(), hash)
+    }
+}
+
+priv fn SettingsStore.follow_typed_name(mut store: SettingsStore, mut shell: bobs.shell.ShellState) needs { std.sys.Fs } fails { StoreError } {
     if shell.profile.name != store.profile && is_settings_name(shell.profile.name) {
         let previous = store.profile.clone()
         store.move_entry(.Profiles, previous, shell.profile.name)?
@@ -398,39 +546,136 @@ pub fn SettingsStore.save(mut store: SettingsStore, mut shell: bobs.shell.ShellS
         store.carry_profile_slots(previous, shell.profile.name)
         store.show_library(mut shell)
     }
-    let kept_profile = shell.profile.clone()
-    kept_profile.name = store.profile.clone()
-    let profile_text = kept_profile.to_json()
-    if profile_text != store.saved_profile {
-        write_settings(store.path_of(.Profiles, store.profile), profile_text)?
-        store.saved_profile = profile_text
+}
+
+pub fn SettingsStore.save(mut store: SettingsStore, mut shell: bobs.shell.ShellState) needs { std.sys.Fs } fails { StoreError } {
+    if !store.writable {
+        return
     }
+    store.generation += 1u64
+    store.follow_typed_name(mut shell)?
     if store.saved_rev != Option<u64>.Some(shell.doc.rev) {
-        let collection_text = shell.doc.to_json()
-        if collection_text != store.saved_collection {
-            write_settings(store.path_of(.Collections, store.collection), collection_text)?
-            store.saved_collection = collection_text
-        }
+        store.write_entry(store.collection_entry(shell))?
         store.saved_rev = .Some(shell.doc.rev)
     }
-    let active_text = store.active_text(shell)
-    if active_text != store.saved_active {
-        write_settings(store.active_path(), active_text)?
-        store.saved_active = active_text
+    for entry in store.settings_entries(shell) {
+        store.write_entry(entry)?
     }
 }
 
-pub fn SettingsStore.autosave(mut store: SettingsStore, mut shell: bobs.shell.ShellState, now_ns: u64) -> bool needs { std.sys.Fs } {
-    if now_ns < store.checked_ns + AUTOSAVE_INTERVAL_NS {
+priv fn SettingsStore.mark_dirty(mut store: SettingsStore, now_ns: u64) {
+    store.pace.changed_ns = now_ns
+    store.pace.dirty_since_ns = .Some(now_ns)
+}
+
+priv fn SettingsStore.note_edits(mut store: SettingsStore, mark: DesktopMark, now_ns: u64) {
+    if store.pace.seen == Option<DesktopMark>.Some(mark) {
+        return
+    }
+    store.pace.seen = .Some(mark)
+    store.pace.changed_ns = now_ns
+    if store.pace.dirty_since_ns.is_none() {
+        store.pace.dirty_since_ns = .Some(now_ns)
+    }
+}
+
+fn SettingsStore.save_due_ns(store: SettingsStore, now_ns: u64) -> Option<u64> {
+    if store.in_flight {
+        return .Some(now_ns + SAVE_REPORT_POLL_NS)
+    }
+    let .Some(dirty_since_ns) = store.pace.dirty_since_ns else {
+        return .None
+    }
+    .Some(std.num.min(store.pace.changed_ns + AUTOSAVE_QUIET_NS, dirty_since_ns + AUTOSAVE_MAX_DELAY_NS))
+}
+
+priv fn SettingsStore.commit(mut store: SettingsStore, report: SaveReport, now_ns: u64) needs { std.sys.Fs } fails { StoreError } {
+    store.in_flight = false
+    if report.generation != store.generation {
+        for staged in report.staged {
+            remove_if_present(staged.staged_path)
+        }
+        store.mark_dirty(now_ns)
+        return
+    }
+    let refused_path = report.refused_path.clone()
+    for staged in report.staged {
+        if (try std.sys.Fs.rename(staged.staged_path, staged.path)) is .Ok(_) {
+            store.remember(staged.part, staged.hash)
+        } else {
+            remove_if_present(staged.staged_path)
+            refused_path = .Some(staged.path.clone())
+        }
+    }
+    if refused_path is .Some(path) {
+        store.mark_dirty(now_ns)
+        fail store_error(.Storage, "The settings file $path could not be saved")
+    }
+    store.saved_rev = .Some(report.mark.rev)
+    store.saved_edits = .Some(report.mark.edits)
+}
+
+priv fn SettingsStore.receive_report(mut store: SettingsStore, link: SaveLink, now_ns: u64) needs { std.sys.Fs } fails { StoreError } {
+    match move link.reports.try_recv() {
+        .Ok(report) => store.commit(report, now_ns)?
+        .Err(_) => {}
+    }
+}
+
+priv fn SettingsStore.submit(mut store: SettingsStore, mut shell: bobs.shell.ShellState, mark: DesktopMark, link: SaveLink) needs { std.sys.Fs } fails { StoreError } {
+    store.follow_typed_name(mut shell)?
+    let entries: Vec<SaveEntry> = []
+    if store.saved_rev != Option<u64>.Some(mark.rev) {
+        entries.push(store.collection_entry(shell))
+    }
+    if store.saved_edits != Option<u64>.Some(mark.edits) {
+        for entry in store.settings_entries(shell) {
+            entries.push(entry.clone())
+        }
+    }
+    if entries.is_empty() {
+        store.pace.dirty_since_ns = .None
+        return
+    }
+    if link.jobs.try_send(SaveJob { generation: store.generation, mark, entries: move entries }) is .Ok(_) {
+        store.in_flight = true
+        store.pace.dirty_since_ns = .None
+    }
+}
+
+priv fn SettingsStore.advance_autosave(mut store: SettingsStore, mut shell: bobs.shell.ShellState, mark: DesktopMark, link: SaveLink, now_ns: u64) needs { std.sys.Fs } fails { StoreError } {
+    store.receive_report(link, now_ns)?
+    store.note_edits(mark, now_ns)
+    if store.in_flight {
+        return
+    }
+    if store.save_due_ns(now_ns) is .Some(due_ns) && now_ns >= due_ns {
+        if (try store.submit(mut shell, mark, link)) is .Err(refused) {
+            store.mark_dirty(now_ns)
+            fail refused
+        }
+    }
+}
+
+fn SettingsStore.autosave(mut store: SettingsStore, mut shell: bobs.shell.ShellState, edits: u64, link: SaveLink, now_ns: u64) -> bool needs { std.sys.Fs } {
+    if !store.writable {
         return false
     }
-    store.checked_ns = now_ns
-    if (try store.save(mut shell)) is .Err(refused) {
+    if (try store.advance_autosave(mut shell, DesktopMark { rev: shell.doc.rev, edits }, link, now_ns)) is .Err(refused) {
         let repeated = shell.status_notice == refused.why
         shell.status_notice = refused.why
         return !repeated
     }
     false
+}
+
+fn SettingsStore.finish_saving(mut store: SettingsStore, mut shell: bobs.shell.ShellState, link: SaveLink, now_ns: u64) needs { std.sys.Fs } fails { StoreError } {
+    try {
+        store.receive_report(link, now_ns)?
+    } catch {
+        StoreError { .. } => store.mark_dirty(now_ns)
+    }
+    store.save(mut shell)?
 }
 
 priv fn SettingsStore.require_saving(store: SettingsStore) fails { StoreError } {
@@ -479,7 +724,7 @@ pub fn SettingsStore.switch_profile(mut store: SettingsStore, mut shell: bobs.sh
     }
     shell.profile = profile
     store.profile = name.clone()
-    store.saved_profile = ""
+    store.saved.profile = .None
     store.save(mut shell)?
     store.show_library(mut shell)
 }
@@ -490,7 +735,7 @@ pub fn SettingsStore.create_profile(mut store: SettingsStore, mut shell: bobs.sh
     store.save(mut shell)?
     shell.profile = bobs.doc.Profile.new(name)
     store.profile = name.clone()
-    store.saved_profile = ""
+    store.saved.profile = .None
     store.save(mut shell)?
     store.show_library(mut shell)
 }
@@ -503,7 +748,7 @@ pub fn SettingsStore.rename_profile(mut store: SettingsStore, mut shell: bobs.sh
     if from == store.profile {
         store.profile = to.clone()
         shell.profile.name = to.clone()
-        store.saved_profile = ""
+        store.saved.profile = .None
     }
     store.carry_profile_slots(from, to)
     store.save(mut shell)?
@@ -531,7 +776,7 @@ pub fn SettingsStore.remove_profile(mut store: SettingsStore, mut shell: bobs.sh
 
 priv fn SettingsStore.adopt_collection(mut store: SettingsStore, mut shell: bobs.shell.ShellState, name: str) needs { std.sys.Fs } fails { StoreError } {
     store.collection = name.clone()
-    store.saved_collection = ""
+    store.saved.collection = .None
     store.saved_rev = .None
     store.save(mut shell)?
     store.show_library(mut shell)
