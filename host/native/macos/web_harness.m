@@ -15,6 +15,11 @@
 
 #define HARNESS_SURFACES 4u
 #define HARNESS_PAGE_BGRA 0xff004000u
+#define HARNESS_SECOND_PAGE_BGRA 0xff008000u
+#define HARNESS_LOOP_SECONDS 2.0
+#define HARNESS_LOOP_REST_SECONDS 1.0
+#define HARNESS_LOOP_PICTURES 20u
+#define HARNESS_OPEN_PAINTS 1u
 
 #define EXPECT(condition) \
     do { \
@@ -263,8 +268,10 @@ static void harness_check_occupied_surfaces(void) {
 }
 
 static uint32_t g_failing_paints;
+static uint32_t g_open_paints;
+static uint32_t g_most_open_paints;
 
-static void harness_fail_paints(uint32_t count) {
+static void harness_watch_paints(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         SEL call = @selector(callAsyncJavaScript:arguments:inFrame:inContentWorld:completionHandler:);
@@ -274,17 +281,90 @@ static void harness_fail_paints(uint32_t count) {
         Call original = (Call)method_getImplementation(method);
         method_setImplementation(method, imp_implementationWithBlock(^(WKWebView *web, NSString *body, NSDictionary *arguments,
                                                                         WKFrameInfo *frame, WKContentWorld *world, Finish finish) {
+            g_open_paints += 1u;
+            g_most_open_paints = MAX(g_most_open_paints, g_open_paints);
+            Finish counted = ^(id result, NSError *error) {
+                g_open_paints -= 1u;
+                finish(result, error);
+            };
             if (g_failing_paints == 0u) {
-                original(web, call, body, arguments, frame, world, finish);
+                original(web, call, body, arguments, frame, world, counted);
                 return;
             }
             g_failing_paints -= 1u;
             dispatch_async(dispatch_get_main_queue(), ^{
-                finish(nil, [NSError errorWithDomain:WKErrorDomain code:WKErrorUnknown userInfo:nil]);
+                counted(nil, [NSError errorWithDomain:WKErrorDomain code:WKErrorUnknown userInfo:nil]);
             });
         }));
     });
+}
+
+static void harness_fail_paints(uint32_t count) {
+    harness_watch_paints();
     g_failing_paints = count;
+}
+
+static NSURL *harness_write_looping_pages(void) {
+    NSURL *directory = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
+        URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+    EXPECT([NSFileManager.defaultManager createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:nil]);
+    for (NSArray<NSString *> *page in @[@[@"first.html", @"second.html", @"64"], @[@"second.html", @"first.html", @"128"]]) {
+        NSString *text = [NSString stringWithFormat:@"<html><head><meta http-equiv='refresh' content='0;url=%@'></head>"
+            "<body style='margin:0;background:rgb(0,%@,0)'></body></html>", page[1], page[2]];
+        EXPECT([text writeToURL:[directory URLByAppendingPathComponent:page[0]] atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    }
+    return directory;
+}
+
+static BOOL harness_shows_looping_page(uint64_t source) {
+    uint32_t bgra = harness_picture(source).bgra;
+    return bgra == HARNESS_PAGE_BGRA || bgra == HARNESS_SECOND_PAGE_BGRA;
+}
+
+static void harness_expect_looping_pictures(uint64_t source) {
+    uint64_t before = harness_picture(source).sequence;
+    harness_run(HARNESS_LOOP_SECONDS);
+    uint64_t pictures = harness_picture(source).sequence - before;
+    printf("%llu pictures, at most %u open paints\n", pictures, g_most_open_paints);
+    EXPECT(pictures >= HARNESS_LOOP_PICTURES);
+    EXPECT(g_most_open_paints <= HARNESS_OPEN_PAINTS);
+}
+
+static void harness_check_visible_loop(void) {
+    WKWebView *web = nil;
+    harness_watch_paints();
+    NSURL *directory = harness_write_looping_pages();
+    uint64_t source = harness_open([directory URLByAppendingPathComponent:@"first.html"].absoluteString, &web);
+    harness_expect_looping_pictures(source);
+    EXPECT(bh_source_active(source, 0u) == 1u);
+    harness_run(1.0);
+    EXPECT(bh_source_active(source, 1u) == 1u);
+    harness_expect_looping_pictures(source);
+    bh_source_close(source);
+    EXPECT([NSFileManager.defaultManager removeItemAtURL:directory error:nil]);
+}
+
+static void harness_check_hidden_loop(void) {
+    WKWebView *web = nil;
+    harness_watch_paints();
+    NSURL *directory = harness_write_looping_pages();
+    uint64_t source = harness_open_painted(&web);
+    EXPECT(bh_source_active(source, 0u) == 1u);
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return web.hidden;
+    }));
+    harness_navigate(source, [directory URLByAppendingPathComponent:@"first.html"].absoluteString);
+    __block uint64_t worked = bh_now_ns();
+    EXPECT(harness_wait(HARNESS_LIMIT_SECONDS, ^BOOL {
+        EXPECT(harness_shows_looping_page(source));
+        worked = web.hidden ? worked : bh_now_ns();
+        return bh_now_ns() - worked >= (uint64_t)(HARNESS_LOOP_REST_SECONDS * 1e9);
+    }));
+    EXPECT(g_most_open_paints <= HARNESS_OPEN_PAINTS);
+    EXPECT(bh_source_active(source, 1u) == 1u);
+    harness_expect_looping_pictures(source);
+    bh_source_close(source);
+    EXPECT([NSFileManager.defaultManager removeItemAtURL:directory error:nil]);
 }
 
 static void harness_check_failed_paint(void) {
@@ -473,6 +553,10 @@ int main(int argc, char **argv) {
             harness_check_failed_paint();
         } else if (strcmp(argv[1], "emptied-page") == 0) {
             harness_check_emptied_page();
+        } else if (strcmp(argv[1], "visible-loop") == 0) {
+            harness_check_visible_loop();
+        } else if (strcmp(argv[1], "hidden-loop") == 0) {
+            harness_check_hidden_loop();
         } else if (strcmp(argv[1], "awake-settings") == 0) {
             harness_check_awake_settings();
         } else if (strcmp(argv[1], "silent-hide") == 0 && argc == 3) {
