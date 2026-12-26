@@ -11,7 +11,8 @@
 #include <string.h>
 #include "win_internal.h"
 
-#define BH_AUDIO_RING_SAMPLES (1u << 19)
+#define BH_AUDIO_RING_FRAMES (1u << 16)
+#define BH_AUDIO_RING_MIN_SAMPLES (1u << 17)
 #define BH_AUDIO_BUFFER_HNS 2000000
 #define BH_AUDIO_POLL_MS 10u
 #define BH_AUDIO_RETRY_MS 500u
@@ -79,6 +80,22 @@ typedef struct BhAudioPort {
     uint64_t anchor_end;
     uint64_t handle;
 } BhAudioPort;
+
+static HANDLE g_audio_wake;
+static INIT_ONCE g_audio_wake_once = INIT_ONCE_STATIC_INIT;
+static _Atomic bool g_audio_wake_pending;
+
+static BOOL CALLBACK bh_audio_wake_init(PINIT_ONCE once, PVOID parameter, PVOID *context) {
+    (void)once;
+    (void)parameter;
+    (void)context;
+    g_audio_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    return g_audio_wake != NULL;
+}
+
+static bool bh_audio_wake_ready(void) {
+    return InitOnceExecuteOnce(&g_audio_wake_once, bh_audio_wake_init, NULL, NULL) != FALSE;
+}
 
 static IMMDeviceEnumerator *bh_audio_enumerator(void) {
     IMMDeviceEnumerator *enumerator = NULL;
@@ -508,6 +525,14 @@ static void bh_audio_destroy(BhAudioPort *port) {
     bh_audio_release(port);
 }
 
+static size_t bh_audio_ring_samples(uint32_t channels) {
+    size_t samples = BH_AUDIO_RING_MIN_SAMPLES;
+    while (samples < (size_t)BH_AUDIO_RING_FRAMES * channels) {
+        samples *= 2u;
+    }
+    return samples;
+}
+
 static BhAudioPort *bh_audio_create(uint32_t kind, uint32_t rate, uint32_t channels) {
     BhAudioPort *port = (BhAudioPort *)calloc(1, sizeof(BhAudioPort));
     if (port == NULL) {
@@ -518,7 +543,7 @@ static BhAudioPort *bh_audio_create(uint32_t kind, uint32_t rate, uint32_t chann
     port->channels = channels;
     atomic_store_explicit(&port->owners, 1, memory_order_relaxed);
     InitializeSRWLock(&port->clock_lock);
-    if (!bh_pcm_ring_init(&port->ring, BH_AUDIO_RING_SAMPLES)) {
+    if (!bh_pcm_ring_init(&port->ring, bh_audio_ring_samples(channels))) {
         free(port);
         return NULL;
     }
@@ -657,11 +682,21 @@ uint64_t bh_audio_write(uint64_t port_handle, const float *pcm, size_t samples, 
 }
 
 uint32_t bh_audio_wait(uint64_t deadline_ns) {
-    bh_win_wait_until(deadline_ns);
+    if (!bh_audio_wake_ready()) {
+        bh_win_wait_until(deadline_ns);
+        return 1u;
+    }
+    while (!atomic_exchange_explicit(&g_audio_wake_pending, false, memory_order_acq_rel) && bh_now_ns() < deadline_ns) {
+        bh_win_wait_event_until(g_audio_wake, deadline_ns);
+    }
     return 1u;
 }
 
 void bh_audio_wake(void) {
+    if (bh_audio_wake_ready()) {
+        atomic_store_explicit(&g_audio_wake_pending, true, memory_order_release);
+        SetEvent(g_audio_wake);
+    }
 }
 
 void bh_audio_close(uint64_t port_handle) {
@@ -677,8 +712,12 @@ void bh_audio_close_all(void) {
         BhAudioPort *port = (BhAudioPort *)bh_handle_take_any(BH_HANDLE_AUDIO, NULL);
         bh_media_unlock_exclusive();
         if (port == NULL) {
-            return;
+            break;
         }
         bh_audio_destroy(port);
+    }
+    if (bh_audio_wake_ready()) {
+        atomic_store_explicit(&g_audio_wake_pending, false, memory_order_release);
+        ResetEvent(g_audio_wake);
     }
 }

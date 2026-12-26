@@ -189,19 +189,34 @@ uint64_t bh_win_qpc_to_ns(uint64_t counter) {
     return seconds * 1000000000ull + (remainder * 1000000000ull) / freq;
 }
 
-void bh_win_wait_until(uint64_t deadline_ns) {
-    uint64_t now = bh_now_ns();
-    if (deadline_ns <= now) {
-        return;
-    }
+static bool bh_win_arm_wait_timer(uint64_t remaining_ns) {
     if (g_wait_timer == NULL) {
         g_wait_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     }
     LARGE_INTEGER due;
-    due.QuadPart = -(LONGLONG)((deadline_ns - now) / 100ull);
-    if (g_wait_timer != NULL && due.QuadPart != 0 && SetWaitableTimer(g_wait_timer, &due, 0, NULL, NULL, FALSE)) {
+    due.QuadPart = -(LONGLONG)(remaining_ns / 100ull);
+    return g_wait_timer != NULL && due.QuadPart != 0 && SetWaitableTimer(g_wait_timer, &due, 0, NULL, NULL, FALSE);
+}
+
+void bh_win_wait_until(uint64_t deadline_ns) {
+    uint64_t now = bh_now_ns();
+    if (deadline_ns > now && bh_win_arm_wait_timer(deadline_ns - now)) {
         WaitForSingleObject(g_wait_timer, INFINITE);
     }
+}
+
+void bh_win_wait_event_until(HANDLE event, uint64_t deadline_ns) {
+    uint64_t now = bh_now_ns();
+    if (deadline_ns <= now) {
+        return;
+    }
+    if (bh_win_arm_wait_timer(deadline_ns - now)) {
+        HANDLE handles[2] = {event, g_wait_timer};
+        WaitForMultipleObjects(2u, handles, FALSE, INFINITE);
+        return;
+    }
+    uint64_t milliseconds = (deadline_ns - now + 999999ull) / 1000000ull;
+    WaitForSingleObject(event, milliseconds < INFINITE ? (DWORD)milliseconds : INFINITE - 1u);
 }
 
 int bh_win_wide(const uint8_t *utf8, size_t len, wchar_t *out, int cap) {
@@ -276,8 +291,7 @@ uint32_t bh_caps(BhCaps *out) {
     memset(out, 0, sizeof(*out));
     out->os = 2u;
     out->gfx_api = 2u;
-    out->encoders = bh_encoders_backend_mask();
-    out->features = bh_encoders_codec_mask();
+    bh_encoders_caps(&out->encoders, &out->features);
     out->engines = bh_web_engines_mask();
     out->max_texture = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
     return 1u;

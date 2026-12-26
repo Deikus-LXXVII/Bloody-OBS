@@ -13,7 +13,10 @@
 
 #define BH_QUEUE_COUNT 8u
 #define BH_QUEUE_PACKETS 1024u
-#define BH_QUEUE_BYTES (8u * 1024u * 1024u)
+#define BH_QUEUE_VIDEO_BYTES (8u * 1024u * 1024u)
+#define BH_QUEUE_AUDIO_BYTES (256u * 1024u)
+#define BH_QUEUE_AUDIO_INDEX 1u
+#define BH_QUEUE_WAIT_LIMIT_MS 1000u
 #define BH_PENDING_FRAMES 4u
 #define BH_SURFACES_INITIAL 4u
 #define BH_SURFACES_MAX 16u
@@ -29,6 +32,8 @@
 typedef struct BhPacketQueue {
     BhPacket heads[BH_QUEUE_PACKETS];
     uint8_t *bytes;
+    size_t byte_cap;
+    uint32_t encoders;
     _Atomic uint64_t head;
     _Atomic uint64_t tail;
     _Atomic uint64_t byte_head;
@@ -83,64 +88,133 @@ typedef struct BhAudioEncoder {
     uint64_t handle;
 } BhAudioEncoder;
 
+typedef struct BhEncoderCaps {
+    uint32_t generation;
+    uint64_t backends;
+    uint64_t codecs;
+} BhEncoderCaps;
+
 static BhPacketQueue g_queues[BH_QUEUE_COUNT];
 static INIT_ONCE g_queues_once = INIT_ONCE_STATIC_INIT;
 static SRWLOCK g_platform_lock = SRWLOCK_INIT;
 static bool g_media_foundation_started;
 static IMFDXGIDeviceManager *g_device_manager;
 static ID3D11Device *g_managed_device;
+static HANDLE g_packets_wake;
+static _Atomic bool g_packets_wake_pending;
+static _Atomic uint32_t g_open_encoders;
+static BhEncoderCaps g_encoder_caps;
+static SRWLOCK g_encoder_caps_lock = SRWLOCK_INIT;
+static _Atomic uint32_t g_encoder_caps_generation = 1u;
+
+static void bh_queues_close_events(void) {
+    for (uint32_t i = 0; i < BH_QUEUE_COUNT; ++i) {
+        if (g_queues[i].ready != NULL) {
+            CloseHandle(g_queues[i].ready);
+            g_queues[i].ready = NULL;
+        }
+    }
+    if (g_packets_wake != NULL) {
+        CloseHandle(g_packets_wake);
+        g_packets_wake = NULL;
+    }
+}
 
 static BOOL CALLBACK bh_queues_init(PINIT_ONCE once, PVOID parameter, PVOID *context) {
     (void)once;
     (void)parameter;
     (void)context;
-    for (uint32_t i = 0; i < BH_QUEUE_COUNT; ++i) {
+    g_packets_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    bool created = g_packets_wake != NULL;
+    for (uint32_t i = 0; i < BH_QUEUE_COUNT && created; ++i) {
         InitializeSRWLock(&g_queues[i].producers);
         g_queues[i].ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+        created = g_queues[i].ready != NULL;
+        g_queues[i].byte_cap = i == BH_QUEUE_AUDIO_INDEX ? BH_QUEUE_AUDIO_BYTES : BH_QUEUE_VIDEO_BYTES;
     }
-    return TRUE;
+    if (!created) {
+        bh_win_fail("packet queue events", HRESULT_FROM_WIN32(GetLastError()));
+        bh_queues_close_events();
+    }
+    return created ? TRUE : FALSE;
 }
 
 static BhPacketQueue *bh_queue(uint32_t index) {
-    InitOnceExecuteOnce(&g_queues_once, bh_queues_init, NULL, NULL);
-    return index < BH_QUEUE_COUNT ? &g_queues[index] : NULL;
+    if (index >= BH_QUEUE_COUNT) {
+        bh_common_set_error("packet queue index is out of range");
+        return NULL;
+    }
+    return InitOnceExecuteOnce(&g_queues_once, bh_queues_init, NULL, NULL) ? &g_queues[index] : NULL;
 }
 
-static bool bh_queue_allocate(uint32_t index) {
-    BhPacketQueue *queue = bh_queue(index);
+static bool bh_queue_empty(const BhPacketQueue *queue) {
+    return atomic_load_explicit(&queue->tail, memory_order_acquire) == atomic_load_explicit(&queue->head, memory_order_acquire);
+}
+
+static void bh_queue_reclaim(BhPacketQueue *queue) {
+    AcquireSRWLockExclusive(&queue->producers);
+    if (queue->encoders == 0u && bh_queue_empty(queue)) {
+        free(queue->bytes);
+        queue->bytes = NULL;
+    }
+    ReleaseSRWLockExclusive(&queue->producers);
+}
+
+static bool bh_encoder_admit(uint32_t queue_index) {
+    BhPacketQueue *queue = bh_queue(queue_index);
     if (queue == NULL) {
-        bh_common_set_error("packet queue index is out of range");
         return false;
     }
     AcquireSRWLockExclusive(&queue->producers);
     if (queue->bytes == NULL) {
-        queue->bytes = (uint8_t *)malloc(BH_QUEUE_BYTES);
+        queue->bytes = (uint8_t *)malloc(queue->byte_cap);
     }
     bool ready = queue->bytes != NULL;
+    queue->encoders += ready ? 1u : 0u;
     ReleaseSRWLockExclusive(&queue->producers);
+    if (ready) {
+        atomic_fetch_add_explicit(&g_open_encoders, 1u, memory_order_acq_rel);
+    } else {
+        bh_common_set_error("packet queue allocation failed");
+    }
     return ready;
 }
 
-static void bh_ring_copy_in(uint8_t *ring, uint64_t position, const uint8_t *source, size_t size) {
-    if (size == 0u || source == NULL) {
-        return;
-    }
-    size_t at = (size_t)(position % BH_QUEUE_BYTES);
-    size_t first = size < BH_QUEUE_BYTES - at ? size : BH_QUEUE_BYTES - at;
-    memcpy(ring + at, source, first);
-    if (size > first) {
-        memcpy(ring, source + first, size - first);
+static void bh_encoder_retire(uint32_t queue_index) {
+    BhPacketQueue *queue = bh_queue(queue_index);
+    AcquireSRWLockExclusive(&queue->producers);
+    queue->encoders -= 1u;
+    ReleaseSRWLockExclusive(&queue->producers);
+    bh_queue_reclaim(queue);
+    if (atomic_fetch_sub_explicit(&g_open_encoders, 1u, memory_order_acq_rel) == 1u) {
+        bh_gfx_trim();
     }
 }
 
-static void bh_ring_copy_out(const uint8_t *ring, size_t at, uint8_t *destination, size_t size) {
+bool bh_encoders_open(void) {
+    return atomic_load_explicit(&g_open_encoders, memory_order_acquire) != 0u;
+}
+
+static void bh_queue_copy_in(BhPacketQueue *queue, uint64_t position, const uint8_t *source, size_t size) {
+    if (size == 0u || source == NULL) {
+        return;
+    }
+    size_t at = (size_t)(position % queue->byte_cap);
+    size_t first = size < queue->byte_cap - at ? size : queue->byte_cap - at;
+    memcpy(queue->bytes + at, source, first);
+    if (size > first) {
+        memcpy(queue->bytes, source + first, size - first);
+    }
+}
+
+static void bh_queue_copy_out(const BhPacketQueue *queue, size_t at, uint8_t *destination, size_t size) {
     if (size == 0u || destination == NULL) {
         return;
     }
-    size_t first = size < BH_QUEUE_BYTES - at ? size : BH_QUEUE_BYTES - at;
-    memcpy(destination, ring + at, first);
+    size_t first = size < queue->byte_cap - at ? size : queue->byte_cap - at;
+    memcpy(destination, queue->bytes + at, first);
     if (size > first) {
-        memcpy(destination + first, ring, size - first);
+        memcpy(destination + first, queue->bytes, size - first);
     }
 }
 
@@ -156,10 +230,10 @@ static bool bh_queue_push(uint32_t index, BhPacket packet, const uint8_t *prefix
     uint64_t tail = atomic_load_explicit(&queue->tail, memory_order_relaxed);
     uint64_t head = atomic_load_explicit(&queue->head, memory_order_acquire);
     uint64_t used = queue->byte_tail - atomic_load_explicit(&queue->byte_head, memory_order_acquire);
-    if (queue->bytes != NULL && tail - head < BH_QUEUE_PACKETS && total <= BH_QUEUE_BYTES - used) {
-        bh_ring_copy_in(queue->bytes, queue->byte_tail, prefix, prefix_size);
-        bh_ring_copy_in(queue->bytes, queue->byte_tail + prefix_size, data, data_size);
-        packet.offset = (uint32_t)(queue->byte_tail % BH_QUEUE_BYTES);
+    if (queue->bytes != NULL && tail - head < BH_QUEUE_PACKETS && total <= queue->byte_cap - used) {
+        bh_queue_copy_in(queue, queue->byte_tail, prefix, prefix_size);
+        bh_queue_copy_in(queue, queue->byte_tail + prefix_size, data, data_size);
+        packet.offset = (uint32_t)(queue->byte_tail % queue->byte_cap);
         packet.size = (uint32_t)total;
         queue->heads[tail % BH_QUEUE_PACKETS] = packet;
         queue->byte_tail += total;
@@ -190,7 +264,7 @@ uint64_t bh_packets_read(uint32_t queue_index, BhPacket *heads, size_t cap_heads
             }
             break;
         }
-        bh_ring_copy_out(queue->bytes, packet.offset, bytes + written, packet.size);
+        bh_queue_copy_out(queue, packet.offset, bytes + written, packet.size);
         packet.offset = (uint32_t)written;
         heads[count] = packet;
         written += packet.size;
@@ -199,7 +273,15 @@ uint64_t bh_packets_read(uint32_t queue_index, BhPacket *heads, size_t cap_heads
         atomic_fetch_add_explicit(&queue->byte_head, packet.size, memory_order_release);
         atomic_store_explicit(&queue->head, head, memory_order_release);
     }
+    if (count != 0u && bh_queue_empty(queue)) {
+        bh_queue_reclaim(queue);
+    }
     return count;
+}
+
+static DWORD bh_packets_wait_ms(uint64_t now_ns, uint64_t deadline_ns) {
+    uint64_t milliseconds = (deadline_ns - now_ns) / 1000000ull + 1u;
+    return milliseconds > BH_QUEUE_WAIT_LIMIT_MS ? BH_QUEUE_WAIT_LIMIT_MS : (DWORD)milliseconds;
 }
 
 uint32_t bh_packets_wait(uint32_t queue_index, uint64_t deadline_ns) {
@@ -208,40 +290,67 @@ uint32_t bh_packets_wait(uint32_t queue_index, uint64_t deadline_ns) {
         return 0u;
     }
     for (;;) {
-        if (atomic_load_explicit(&queue->tail, memory_order_acquire) !=
-            atomic_load_explicit(&queue->head, memory_order_relaxed)) {
+        if (!bh_queue_empty(queue)) {
             return 1u;
         }
         uint64_t now = bh_now_ns();
         if (now >= deadline_ns) {
             return 0u;
         }
-        uint64_t milliseconds = (deadline_ns - now + 999999ull) / 1000000ull;
-        WaitForSingleObject(queue->ready, milliseconds > 1000u ? 1000u : (DWORD)milliseconds);
+        WaitForSingleObject(queue->ready, bh_packets_wait_ms(now, deadline_ns));
     }
+}
+
+static bool bh_queues_filled(uint32_t queue_mask) {
+    for (uint32_t i = 0u; i < BH_QUEUE_COUNT; ++i) {
+        if ((queue_mask & (1u << i)) != 0u && !bh_queue_empty(&g_queues[i])) {
+            return true;
+        }
+    }
+    return false;
 }
 
 uint32_t bh_packets_wait_any(uint32_t queue_mask, uint64_t deadline_ns) {
+    if (bh_queue(0u) == NULL) {
+        return 0u;
+    }
+    HANDLE handles[BH_QUEUE_COUNT + 1u];
+    DWORD count = 0u;
     for (uint32_t i = 0u; i < BH_QUEUE_COUNT; ++i) {
         if ((queue_mask & (1u << i)) != 0u) {
-            return bh_packets_wait(i, deadline_ns);
+            handles[count++] = g_queues[i].ready;
         }
     }
-    return 0u;
+    handles[count++] = g_packets_wake;
+    for (;;) {
+        if (bh_queues_filled(queue_mask)) {
+            return 1u;
+        }
+        if (atomic_exchange_explicit(&g_packets_wake_pending, false, memory_order_acq_rel)) {
+            return bh_queues_filled(queue_mask) ? 1u : 0u;
+        }
+        uint64_t now = bh_now_ns();
+        if (now >= deadline_ns ||
+            WaitForMultipleObjects(count, handles, FALSE, bh_packets_wait_ms(now, deadline_ns)) == WAIT_FAILED) {
+            return bh_queues_filled(queue_mask) ? 1u : 0u;
+        }
+    }
 }
 
 void bh_packets_wake(void) {
-    for (uint32_t i = 0u; i < BH_QUEUE_COUNT; ++i) {
-        BhPacketQueue *queue = bh_queue(i);
-        if (queue != NULL && queue->ready != NULL) {
-            SetEvent(queue->ready);
-        }
+    if (bh_queue(0u) == NULL) {
+        return;
     }
+    atomic_store_explicit(&g_packets_wake_pending, true, memory_order_release);
+    SetEvent(g_packets_wake);
 }
 
 void bh_packets_reset(void) {
+    if (bh_queue(0u) == NULL) {
+        return;
+    }
     for (uint32_t i = 0; i < BH_QUEUE_COUNT; ++i) {
-        BhPacketQueue *queue = bh_queue(i);
+        BhPacketQueue *queue = &g_queues[i];
         AcquireSRWLockExclusive(&queue->producers);
         free(queue->bytes);
         queue->bytes = NULL;
@@ -251,6 +360,8 @@ void bh_packets_reset(void) {
         atomic_store_explicit(&queue->tail, 0u, memory_order_release);
         ReleaseSRWLockExclusive(&queue->producers);
     }
+    atomic_store_explicit(&g_packets_wake_pending, false, memory_order_release);
+    ResetEvent(g_packets_wake);
 }
 
 bool bh_media_foundation_start(void) {
@@ -299,15 +410,14 @@ static uint32_t bh_activate_vendor(IMFActivate *activate) {
     return (uint32_t)wcstoul(text + 4, NULL, 16);
 }
 
-static uint32_t bh_hardware_encoders(const GUID *subtype, IMFActivate ***activates_out) {
+static HRESULT bh_hardware_encoders(const GUID *subtype, IMFActivate ***activates_out, uint32_t *count_out) {
     MFT_REGISTER_TYPE_INFO input = {MFMediaType_Video, MFVideoFormat_NV12};
     MFT_REGISTER_TYPE_INFO output = {MFMediaType_Video, *subtype};
     UINT32 count = 0;
-    if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, &input, &output,
-                         activates_out, &count))) {
-        return 0u;
-    }
-    return count;
+    HRESULT result = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, &input,
+                               &output, activates_out, &count);
+    *count_out = SUCCEEDED(result) ? count : 0u;
+    return result;
 }
 
 static void bh_activates_free(IMFActivate **activates, uint32_t count) {
@@ -317,16 +427,10 @@ static void bh_activates_free(IMFActivate **activates, uint32_t count) {
     CoTaskMemFree(activates);
 }
 
-uint64_t bh_encoders_backend_mask(void) {
-    if (!bh_media_foundation_start()) {
-        return 0u;
-    }
-    IMFActivate **activates = NULL;
-    uint32_t count = bh_hardware_encoders(&MFVideoFormat_H264, &activates);
-    uint64_t mask = 0u;
+static uint64_t bh_backend_mask(IMFActivate **activates, uint32_t count) {
+    uint64_t mask = count > 0u ? 1ull << BH_BACKEND_MEDIAFOUNDATION : 0u;
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t vendor = bh_activate_vendor(activates[i]);
-        mask |= 1ull << BH_BACKEND_MEDIAFOUNDATION;
         if (vendor == BH_VENDOR_NVIDIA) {
             mask |= 1ull << BH_BACKEND_NVENC;
         } else if (vendor == BH_VENDOR_AMD) {
@@ -335,7 +439,6 @@ uint64_t bh_encoders_backend_mask(void) {
             mask |= 1ull << BH_BACKEND_QSV;
         }
     }
-    bh_activates_free(activates, count);
     return mask;
 }
 
@@ -343,21 +446,39 @@ static const GUID *bh_codec_subtype(uint32_t codec) {
     return codec == BH_CODEC_HEVC ? &MFVideoFormat_HEVC : codec == BH_CODEC_AV1 ? &MFVideoFormat_AV1 : &MFVideoFormat_H264;
 }
 
-uint64_t bh_encoders_codec_mask(void) {
-    if (!bh_media_foundation_start()) {
-        return 0u;
-    }
+static bool bh_encoder_caps_enumerate(BhEncoderCaps *caps) {
     static const uint32_t codecs[] = {BH_CODEC_H264, BH_CODEC_HEVC, BH_CODEC_AV1};
-    uint64_t mask = 0u;
+    bool complete = true;
     for (uint32_t i = 0; i < 3u; ++i) {
         IMFActivate **activates = NULL;
-        uint32_t count = bh_hardware_encoders(bh_codec_subtype(codecs[i]), &activates);
-        if (count > 0u) {
-            mask |= 1ull << codecs[i];
+        uint32_t count = 0u;
+        complete = SUCCEEDED(bh_hardware_encoders(bh_codec_subtype(codecs[i]), &activates, &count)) && complete;
+        caps->codecs |= count > 0u ? 1ull << codecs[i] : 0u;
+        if (codecs[i] == BH_CODEC_H264) {
+            caps->backends = bh_backend_mask(activates, count);
         }
         bh_activates_free(activates, count);
     }
-    return mask;
+    return complete;
+}
+
+void bh_encoders_caps(uint64_t *backends_out, uint64_t *codecs_out) {
+    BhEncoderCaps caps = {0};
+    AcquireSRWLockExclusive(&g_encoder_caps_lock);
+    uint32_t generation = atomic_load_explicit(&g_encoder_caps_generation, memory_order_acquire);
+    if (g_encoder_caps.generation == generation) {
+        caps = g_encoder_caps;
+    } else if (bh_media_foundation_start() && bh_encoder_caps_enumerate(&caps)) {
+        caps.generation = generation;
+        g_encoder_caps = caps;
+    }
+    ReleaseSRWLockExclusive(&g_encoder_caps_lock);
+    *backends_out = caps.backends;
+    *codecs_out = caps.codecs;
+}
+
+void bh_encoders_forget_caps(void) {
+    atomic_fetch_add_explicit(&g_encoder_caps_generation, 1u, memory_order_acq_rel);
 }
 
 static void bh_codec_set_u32(ICodecAPI *codec, const GUID *property, uint32_t value) {
@@ -775,6 +896,7 @@ static void bh_video_drain(BhVideoEncoder *encoder) {
 }
 
 static void bh_video_destroy(BhVideoEncoder *encoder) {
+    uint32_t queue = encoder->queue;
     bh_gfx_remove_encoder_target(encoder->target);
     bh_video_drain(encoder);
     EnterCriticalSection(&encoder->lock);
@@ -802,6 +924,7 @@ static void bh_video_destroy(BhVideoEncoder *encoder) {
     bh_video_release_transform(encoder);
     LeaveCriticalSection(&encoder->lock);
     IMFAsyncCallback_Release(&encoder->callback);
+    bh_encoder_retire(queue);
 }
 
 uint64_t bh_venc_open(const BhVideoEncDesc *desc) {
@@ -818,7 +941,7 @@ uint64_t bh_venc_open(const BhVideoEncDesc *desc) {
         bh_common_set_error("encoder backend is not available on windows");
         return 0u;
     }
-    if (!bh_gfx_ensure_device() || !bh_media_foundation_start() || !bh_platform_device_manager() || !bh_queue_allocate(desc->queue)) {
+    if (!bh_gfx_ensure_device() || !bh_media_foundation_start() || !bh_platform_device_manager() || !bh_encoder_admit(desc->queue)) {
         return 0u;
     }
     uint32_t wanted_vendor = desc->backend == BH_BACKEND_NVENC ? BH_VENDOR_NVIDIA
@@ -827,6 +950,7 @@ uint64_t bh_venc_open(const BhVideoEncDesc *desc) {
                                                                : 0u;
     BhVideoEncoder *encoder = (BhVideoEncoder *)calloc(1, sizeof(BhVideoEncoder));
     if (encoder == NULL) {
+        bh_encoder_retire(desc->queue);
         return 0u;
     }
     encoder->callback.lpVtbl = &g_callback_table;
@@ -843,8 +967,9 @@ uint64_t bh_venc_open(const BhVideoEncDesc *desc) {
 
     const GUID *subtype = bh_codec_subtype(desc->codec);
     IMFActivate **activates = NULL;
-    uint32_t count = bh_hardware_encoders(subtype, &activates);
-    HRESULT result = MF_E_TOPO_CODEC_NOT_FOUND;
+    uint32_t count = 0u;
+    HRESULT result = bh_hardware_encoders(subtype, &activates, &count);
+    result = SUCCEEDED(result) ? MF_E_TOPO_CODEC_NOT_FOUND : result;
     bool configured = false;
     for (uint32_t round = 0; round < 2u && !configured; ++round) {
         for (uint32_t i = 0; i < count && !configured; ++i) {
@@ -864,6 +989,7 @@ uint64_t bh_venc_open(const BhVideoEncDesc *desc) {
     if (!configured) {
         bh_win_fail("hardware video encoder", result);
         IMFAsyncCallback_Release(&encoder->callback);
+        bh_encoder_retire(desc->queue);
         return 0u;
     }
     encoder->handle = bh_handle_add(BH_HANDLE_VIDEO_ENCODER, encoder);
@@ -1025,10 +1151,10 @@ static HRESULT bh_audio_type(const BhAudioEncDesc *desc, const GUID *subtype, IM
 }
 
 static void bh_audio_encoder_destroy(BhAudioEncoder *encoder) {
-    if (encoder != NULL) {
-        BH_RELEASE(encoder->transform);
-        free(encoder);
-    }
+    uint32_t queue = encoder->queue;
+    BH_RELEASE(encoder->transform);
+    free(encoder);
+    bh_encoder_retire(queue);
 }
 
 uint64_t bh_aenc_open(const BhAudioEncDesc *desc) {
@@ -1037,11 +1163,12 @@ uint64_t bh_aenc_open(const BhAudioEncDesc *desc) {
         bh_common_set_error("audio encoder supports AAC at 44100 or 48000 Hz, mono or stereo");
         return 0u;
     }
-    if (!bh_media_foundation_start() || !bh_queue_allocate(desc->queue)) {
+    if (!bh_media_foundation_start() || !bh_encoder_admit(desc->queue)) {
         return 0u;
     }
     BhAudioEncoder *encoder = (BhAudioEncoder *)calloc(1, sizeof(BhAudioEncoder));
     if (encoder == NULL) {
+        bh_encoder_retire(desc->queue);
         return 0u;
     }
     encoder->rate = desc->rate;
@@ -1200,6 +1327,7 @@ void bh_encoders_close_all(void) {
             bh_audio_encoder_finish(audio);
         }
     }
+    bh_encoders_forget_caps();
     AcquireSRWLockExclusive(&g_platform_lock);
     BH_RELEASE(g_device_manager);
     g_managed_device = NULL;

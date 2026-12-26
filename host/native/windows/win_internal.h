@@ -67,9 +67,12 @@ typedef struct BhGfxObject {
     ID3D11Texture2D *texture;
     ID3D11ShaderResourceView *shader_view;
     ID3D11RenderTargetView *target_view;
+    ID3D11VideoProcessorEnumerator *video_enumerator;
+    ID3D11VideoProcessorInputView *video_input;
     uint32_t width;
     uint32_t height;
     uint32_t flags;
+    bool opaque;
     uint64_t bytes;
     BhVideoEncoder *encoder;
     BhConverter *converter;
@@ -174,6 +177,7 @@ uint32_t bh_win_fail(const char *context, HRESULT result);
 uint32_t bh_win_refuse(const char *message);
 uint64_t bh_win_qpc_to_ns(uint64_t counter);
 void bh_win_wait_until(uint64_t deadline_ns);
+void bh_win_wait_event_until(HANDLE event, uint64_t deadline_ns);
 int bh_win_wide(const uint8_t *utf8, size_t len, wchar_t *out, int cap);
 void bh_win_utf8(const wchar_t *wide, uint8_t *out, size_t cap);
 
@@ -204,6 +208,7 @@ BhPreview *bh_gfx_take_preview(uint64_t handle);
 uint64_t bh_gfx_import_shared(uint64_t shared_handle, uint32_t flags, uint32_t *width_out, uint32_t *height_out);
 void bh_gfx_forget_shared(uint64_t shared_handle);
 bool bh_gfx_read_texels(uint64_t handle, uint32_t left, uint32_t top, uint32_t width, uint32_t height, uint32_t *texels_out);
+void bh_gfx_trim(void);
 void bh_gfx_release_all(void);
 void bh_gfx_shutdown(void);
 
@@ -215,8 +220,9 @@ IMFSample *bh_venc_acquire_surface(BhVideoEncoder *encoder, ID3D11Texture2D **te
 uint32_t bh_venc_commit_surface(BhVideoEncoder *encoder, IMFSample *sample, uint64_t pts_ns, bool keyframe);
 void bh_venc_discard_surface(IMFSample *sample);
 void bh_encoders_close_all(void);
-uint64_t bh_encoders_backend_mask(void);
-uint64_t bh_encoders_codec_mask(void);
+bool bh_encoders_open(void);
+void bh_encoders_caps(uint64_t *backends_out, uint64_t *codecs_out);
+void bh_encoders_forget_caps(void);
 void bh_packets_reset(void);
 
 void bh_sources_close_all(void);

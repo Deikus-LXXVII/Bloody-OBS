@@ -1,4 +1,5 @@
 #include <d3dcompiler.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +22,8 @@
 #define BH_SCRATCH_SLOTS 8u
 #define BH_SCRATCH_INPUT 0u
 #define BH_SCRATCH_OUTPUT 1u
+#define BH_PERCENTILE_MIN_SAMPLES 8u
+#define BH_PERCENTILE_REFRESH_NS 250000000ull
 
 typedef struct BhEffect {
     uint32_t id;
@@ -47,10 +50,18 @@ typedef struct BhOutputView {
 struct BhConverter {
     ID3D11VideoProcessorEnumerator *enumerator;
     ID3D11VideoProcessor *processor;
-    ID3D11VideoProcessorInputView *input;
     BhOutputView outputs[BH_OUTPUT_VIEWS];
     uint32_t output_count;
 };
+
+typedef struct BhNv12Share {
+    const BhTargetPass *pass;
+    uint32_t width;
+    uint32_t height;
+    IMFSample *sample;
+    ID3D11Texture2D *texture;
+    uint32_t slice;
+} BhNv12Share;
 
 typedef struct BhItemConstants {
     float row_x[4];
@@ -100,15 +111,28 @@ typedef struct BhGfxState {
     BhScratch scratch[BH_SCRATCH_SLOTS];
     uint64_t scratch_clock;
     uint32_t vendor;
-    uint64_t frames;
-    uint64_t skipped;
-    uint64_t late;
-    uint64_t texture_bytes;
-    uint64_t readback_bytes;
     bool multithread_protected;
 } BhGfxState;
 
+typedef struct BhGfxCounters {
+    _Atomic uint64_t frames;
+    _Atomic uint64_t skipped;
+    _Atomic uint64_t late;
+    _Atomic uint64_t texture_bytes;
+    _Atomic uint64_t readback_bytes;
+} BhGfxCounters;
+
+typedef struct BhGpuPercentiles {
+    SRWLOCK lock;
+    size_t count;
+    uint64_t sorted_at_ns;
+    uint64_t p50_ns;
+    uint64_t p99_ns;
+} BhGpuPercentiles;
+
 static BhGfxState g_gfx;
+static BhGfxCounters g_counters;
+static BhGpuPercentiles g_percentiles = {SRWLOCK_INIT, 0u, 0u, 0u, 0u};
 static BhGfxObject *g_vcam_object;
 static uint64_t g_vcam_handle;
 static CRITICAL_SECTION g_gfx_critical;
@@ -133,6 +157,35 @@ static const char g_shader_source[] =
     "    if ((mode & 2) == 0) { color.rgb *= color.a; }\n"
     "    return color * opacity;\n"
     "}\n";
+
+static uint64_t bh_counter_add(_Atomic uint64_t *counter, uint64_t amount) {
+    return atomic_fetch_add_explicit(counter, amount, memory_order_relaxed) + amount;
+}
+
+static void bh_counter_subtract(_Atomic uint64_t *counter, uint64_t amount) {
+    atomic_fetch_sub_explicit(counter, amount, memory_order_relaxed);
+}
+
+static uint64_t bh_counter_read(_Atomic uint64_t *counter) {
+    return atomic_load_explicit(counter, memory_order_relaxed);
+}
+
+static void bh_counters_reset(void) {
+    atomic_store_explicit(&g_counters.frames, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_counters.skipped, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_counters.late, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_counters.texture_bytes, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_counters.readback_bytes, 0u, memory_order_relaxed);
+}
+
+static void bh_percentiles_store(size_t count, uint64_t sorted_at_ns, uint64_t p50_ns, uint64_t p99_ns) {
+    AcquireSRWLockExclusive(&g_percentiles.lock);
+    g_percentiles.count = count;
+    g_percentiles.sorted_at_ns = sorted_at_ns;
+    g_percentiles.p50_ns = p50_ns;
+    g_percentiles.p99_ns = p99_ns;
+    ReleaseSRWLockExclusive(&g_percentiles.lock);
+}
 
 static BOOL CALLBACK bh_gfx_init_critical(PINIT_ONCE once, PVOID parameter, PVOID *context) {
     (void)once;
@@ -190,7 +243,7 @@ ID3D11VideoContext *bh_gfx_video_context(void) {
 }
 
 void bh_gfx_count_readback(uint64_t bytes) {
-    g_gfx.readback_bytes += bytes;
+    bh_counter_add(&g_counters.readback_bytes, bytes);
 }
 
 bool bh_gfx_pick_adapter(IDXGIFactory1 *factory, IDXGIAdapter1 **adapter_out) {
@@ -323,6 +376,23 @@ static void bh_gfx_release_device(void) {
     BH_RELEASE(g_gfx.device);
     BH_RELEASE(g_gfx.factory);
     memset(&g_gfx, 0, sizeof(g_gfx));
+    bh_counters_reset();
+    bh_percentiles_store(0u, 0u, 0u, 0u);
+}
+
+static void bh_gfx_log_adapter_once(const DXGI_ADAPTER_DESC1 *desc) {
+    static bool logged;
+    wchar_t requested[8] = {0};
+    if (logged || GetEnvironmentVariableW(L"BOBS_DIAG_ADAPTER", requested, 8u) != 1u || requested[0] != L'1') {
+        return;
+    }
+    logged = true;
+    uint8_t name[sizeof(desc->Description) * 2u];
+    bh_win_utf8(desc->Description, name, sizeof(name));
+    fprintf(stderr, "bobs d3d11 adapter: %s luid=%08lx:%08lx dedicated_video_memory=%llu\n", (const char *)name,
+            (unsigned long)desc->AdapterLuid.HighPart, (unsigned long)desc->AdapterLuid.LowPart,
+            (unsigned long long)desc->DedicatedVideoMemory);
+    fflush(stderr);
 }
 
 static bool bh_gfx_create_device(void) {
@@ -339,6 +409,7 @@ static bool bh_gfx_create_device(void) {
     DXGI_ADAPTER_DESC1 adapter_desc;
     IDXGIAdapter1_GetDesc1(adapter, &adapter_desc);
     g_gfx.vendor = adapter_desc.VendorId;
+    bh_gfx_log_adapter_once(&adapter_desc);
     static const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     result = D3D11CreateDevice((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
                                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, levels, 2,
@@ -386,10 +457,14 @@ static void bh_converter_destroy(BhConverter *converter) {
     for (uint32_t i = 0; i < converter->output_count; ++i) {
         BH_RELEASE(converter->outputs[i].view);
     }
-    BH_RELEASE(converter->input);
     BH_RELEASE(converter->processor);
     BH_RELEASE(converter->enumerator);
     free(converter);
+}
+
+static void bh_gfx_drop_video_input_locked(BhGfxObject *object) {
+    BH_RELEASE(object->video_input);
+    BH_RELEASE(object->video_enumerator);
 }
 
 static void bh_gfx_object_destroy_locked(BhGfxObject *object) {
@@ -397,10 +472,11 @@ static void bh_gfx_object_destroy_locked(BhGfxObject *object) {
         return;
     }
     bh_converter_destroy(object->converter);
+    bh_gfx_drop_video_input_locked(object);
     BH_RELEASE(object->shader_view);
     BH_RELEASE(object->target_view);
     BH_RELEASE(object->texture);
-    g_gfx.texture_bytes -= object->bytes;
+    bh_counter_subtract(&g_counters.texture_bytes, object->bytes);
     free(object);
 }
 
@@ -411,48 +487,39 @@ static uint64_t bh_gfx_publish_object_locked(BhGfxObject *object) {
         bh_gfx_object_destroy_locked(object);
         return 0u;
     }
-    g_gfx.texture_bytes += object->bytes;
+    bh_counter_add(&g_counters.texture_bytes, object->bytes);
     return handle;
 }
 
-static uint64_t bh_gfx_add_owned_texture(BhGfxKind kind, uint32_t width, uint32_t height, DXGI_FORMAT format,
-                                         const void *pixels, uint32_t flags, BhVideoEncoder *encoder, BhVcam *vcam) {
+static BhGfxObject *bh_gfx_new_picture(BhGfxKind kind, uint32_t width, uint32_t height, uint32_t flags) {
     if (width == 0u || height == 0u || width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
         bh_common_set_error("invalid texture size");
-        return 0u;
+        return NULL;
     }
     if (!bh_gfx_ensure_device()) {
-        return 0u;
+        return NULL;
     }
     BhGfxObject *object = (BhGfxObject *)calloc(1, sizeof(BhGfxObject));
-    if (object == NULL) {
-        return 0u;
+    if (object != NULL) {
+        object->kind = kind;
+        object->width = width;
+        object->height = height;
+        object->flags = flags;
     }
-    object->kind = kind;
-    object->width = width;
-    object->height = height;
-    object->flags = flags;
-    object->encoder = encoder;
-    object->vcam = vcam;
+    return object;
+}
 
+static HRESULT bh_gfx_create_texture_locked(BhGfxObject *object, DXGI_FORMAT format, const void *pixels) {
     D3D11_TEXTURE2D_DESC desc = {0};
-    desc.Width = width;
-    desc.Height = height;
+    desc.Width = object->width;
+    desc.Height = object->height;
     desc.MipLevels = 1;
     desc.ArraySize = 1;
     desc.Format = format;
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-    D3D11_SUBRESOURCE_DATA initial = {pixels, width * 4u, 0};
-
-    bh_gfx_lock();
-    if (g_gfx.device == NULL) {
-        bh_gfx_unlock();
-        free(object);
-        bh_common_set_error("GPU device is shut down");
-        return 0u;
-    }
+    D3D11_SUBRESOURCE_DATA initial = {pixels, object->width * 4u, 0};
     HRESULT result = ID3D11Device_CreateTexture2D(g_gfx.device, &desc, pixels != NULL ? &initial : NULL, &object->texture);
     if (SUCCEEDED(result)) {
         result = ID3D11Device_CreateShaderResourceView(g_gfx.device, (ID3D11Resource *)object->texture, NULL, &object->shader_view);
@@ -460,9 +527,30 @@ static uint64_t bh_gfx_add_owned_texture(BhGfxKind kind, uint32_t width, uint32_
     if (SUCCEEDED(result)) {
         result = ID3D11Device_CreateRenderTargetView(g_gfx.device, (ID3D11Resource *)object->texture, NULL, &object->target_view);
     }
-    uint64_t handle = 0u;
     if (FAILED(result)) {
+        BH_RELEASE(object->shader_view);
+        BH_RELEASE(object->texture);
         bh_win_fail("texture creation", result);
+    }
+    return result;
+}
+
+static uint64_t bh_gfx_add_owned_texture(BhGfxKind kind, uint32_t width, uint32_t height, DXGI_FORMAT format,
+                                         const void *pixels, uint32_t flags, BhVcam *vcam) {
+    BhGfxObject *object = bh_gfx_new_picture(kind, width, height, flags);
+    if (object == NULL) {
+        return 0u;
+    }
+    object->vcam = vcam;
+    bh_gfx_lock();
+    if (g_gfx.device == NULL) {
+        bh_gfx_unlock();
+        free(object);
+        bh_common_set_error("GPU device is shut down");
+        return 0u;
+    }
+    uint64_t handle = 0u;
+    if (FAILED(bh_gfx_create_texture_locked(object, format, pixels))) {
         bh_gfx_object_destroy_locked(object);
     } else {
         object->bytes = (uint64_t)width * height * 4u;
@@ -477,7 +565,7 @@ static uint64_t bh_gfx_add_owned_texture(BhGfxKind kind, uint32_t width, uint32_
 }
 
 uint64_t bh_gfx_add_texture(BhGfxKind kind, uint32_t width, uint32_t height, DXGI_FORMAT format, const void *pixels, uint32_t flags) {
-    return bh_gfx_add_owned_texture(kind, width, height, format, pixels, flags, NULL, NULL);
+    return bh_gfx_add_owned_texture(kind, width, height, format, pixels, flags, NULL);
 }
 
 ID3D11Texture2D *bh_gfx_texture_of(uint64_t handle) {
@@ -523,7 +611,7 @@ bool bh_gfx_read_texels(uint64_t handle, uint32_t left, uint32_t top, uint32_t w
                    (size_t)width * sizeof(uint32_t));
         }
         ID3D11DeviceContext_Unmap(g_gfx.context, (ID3D11Resource *)staging, 0);
-        g_gfx.readback_bytes += (uint64_t)width * height * sizeof(uint32_t);
+        bh_counter_add(&g_counters.readback_bytes, (uint64_t)width * height * sizeof(uint32_t));
     } else {
         bh_win_fail("texel readback", result);
     }
@@ -614,8 +702,15 @@ uint32_t bh_gfx_readback_rgba(uint64_t target_handle, uint8_t *rgba_out, size_t 
 }
 
 uint64_t bh_gfx_add_encoder_target(BhVideoEncoder *encoder, uint32_t width, uint32_t height) {
-    return bh_gfx_add_owned_texture(BH_GFX_ENCODER_TARGET, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, NULL,
-                                    BH_TEXTURE_PREMULTIPLIED, encoder, NULL);
+    BhGfxObject *object = bh_gfx_new_picture(BH_GFX_ENCODER_TARGET, width, height, BH_TEXTURE_PREMULTIPLIED);
+    if (object == NULL) {
+        return 0u;
+    }
+    object->encoder = encoder;
+    bh_gfx_lock();
+    uint64_t handle = bh_gfx_publish_object_locked(object);
+    bh_gfx_unlock();
+    return handle;
 }
 
 uint64_t bh_gfx_add_preview(BhPreview *preview) {
@@ -633,7 +728,7 @@ uint64_t bh_gfx_add_preview(BhPreview *preview) {
 
 uint64_t bh_gfx_add_vcam(BhVcam *vcam, uint32_t width, uint32_t height) {
     return bh_gfx_add_owned_texture(BH_GFX_VCAM, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, NULL, BH_TEXTURE_PREMULTIPLIED,
-                                    NULL, vcam);
+                                    vcam);
 }
 
 static BhVcam *bh_gfx_take_vcam_locked(uint64_t handle) {
@@ -795,7 +890,7 @@ void bh_gfx_forget_shared(uint64_t shared_handle) {
 
 static void bh_gfx_scratch_destroy_locked(BhScratch *scratch) {
     if (scratch->textures[BH_SCRATCH_INPUT] != NULL) {
-        g_gfx.texture_bytes -= (uint64_t)scratch->width * scratch->height * 8u;
+        bh_counter_subtract(&g_counters.texture_bytes, (uint64_t)scratch->width * scratch->height * 8u);
     }
     for (uint32_t i = 0; i < 2u; ++i) {
         BH_RELEASE(scratch->targets[i]);
@@ -833,6 +928,18 @@ static void bh_gfx_effect_release_locked(uint64_t id) {
     for (uint32_t i = 0; i < BH_SCRATCH_SLOTS; ++i) {
         bh_gfx_scratch_destroy_locked(&g_gfx.scratch[i]);
     }
+}
+
+void bh_gfx_trim(void) {
+    bh_gfx_lock();
+    IDXGIDevice3 *device = NULL;
+    if (g_gfx.device != NULL && SUCCEEDED(ID3D11Device_QueryInterface(g_gfx.device, &IID_IDXGIDevice3, (void **)&device))) {
+        ID3D11DeviceContext_ClearState(g_gfx.context);
+        ID3D11DeviceContext_Flush(g_gfx.context);
+        IDXGIDevice3_Trim(device);
+        IDXGIDevice3_Release(device);
+    }
+    bh_gfx_unlock();
 }
 
 void bh_gfx_release_all(void) {
@@ -984,27 +1091,21 @@ void bh_gfx_release(uint64_t object) {
     bh_gfx_unlock();
 }
 
-static BhConverter *bh_converter_create_locked(BhGfxObject *object) {
+static BhConverter *bh_converter_create_locked(uint32_t width, uint32_t height) {
     BhConverter *converter = (BhConverter *)calloc(1, sizeof(BhConverter));
     if (converter == NULL) {
         return NULL;
     }
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC content = {0};
     content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-    content.InputWidth = object->width;
-    content.InputHeight = object->height;
-    content.OutputWidth = object->width;
-    content.OutputHeight = object->height;
+    content.InputWidth = width;
+    content.InputHeight = height;
+    content.OutputWidth = width;
+    content.OutputHeight = height;
     content.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
     HRESULT result = ID3D11VideoDevice_CreateVideoProcessorEnumerator(g_gfx.video_device, &content, &converter->enumerator);
     if (SUCCEEDED(result)) {
         result = ID3D11VideoDevice_CreateVideoProcessor(g_gfx.video_device, converter->enumerator, 0, &converter->processor);
-    }
-    if (SUCCEEDED(result)) {
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input = {0};
-        input.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        result = ID3D11VideoDevice_CreateVideoProcessorInputView(g_gfx.video_device, (ID3D11Resource *)object->texture,
-                                                                 converter->enumerator, &input, &converter->input);
     }
     if (FAILED(result)) {
         bh_win_fail("video processor", result);
@@ -1060,37 +1161,179 @@ static ID3D11VideoProcessorOutputView *bh_converter_output_locked(BhConverter *c
     return view;
 }
 
-static bool bh_gfx_encode_locked(BhGfxObject *object, const BhTargetPass *pass) {
-    if (object->converter == NULL) {
-        object->converter = bh_converter_create_locked(object);
-        if (object->converter == NULL) {
+static BhConverter *bh_gfx_converter_locked(BhGfxObject *target) {
+    if (target->converter == NULL) {
+        target->converter = bh_converter_create_locked(target->width, target->height);
+    }
+    return target->converter;
+}
+
+static ID3D11VideoProcessorInputView *bh_gfx_video_input_locked(BhGfxObject *source, const BhConverter *converter) {
+    if (source->video_enumerator == converter->enumerator) {
+        return source->video_input;
+    }
+    bh_gfx_drop_video_input_locked(source);
+    source->video_enumerator = converter->enumerator;
+    ID3D11VideoProcessorEnumerator_AddRef(source->video_enumerator);
+    D3D11_TEXTURE2D_DESC desc;
+    ID3D11Texture2D_GetDesc(source->texture, &desc);
+    UINT support = 0u;
+    if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+        (FAILED(ID3D11VideoProcessorEnumerator_CheckVideoProcessorFormat(converter->enumerator, desc.Format, &support)) ||
+         (support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT) == 0u)) {
+        return NULL;
+    }
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input = {0};
+    input.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    if (FAILED(ID3D11VideoDevice_CreateVideoProcessorInputView(g_gfx.video_device, (ID3D11Resource *)source->texture,
+                                                               converter->enumerator, &input, &source->video_input))) {
+        source->video_input = NULL;
+    }
+    return source->video_input;
+}
+
+static bool bh_gfx_covers_target(const BhDrawItem *item, uint32_t width, uint32_t height) {
+    bool identity = item->xform[0] == 1.0f && item->xform[1] == 0.0f && item->xform[2] == 0.0f && item->xform[3] == 1.0f &&
+                    item->xform[4] == 0.0f && item->xform[5] == 0.0f;
+    bool from_origin = item->uv[0] == 0.0f && item->uv[1] == 0.0f;
+    bool whole_source = from_origin && ((item->uv[2] == 0.0f && item->uv[3] == 0.0f) || (item->uv[2] == 1.0f && item->uv[3] == 1.0f));
+    bool unclipped = item->scissor[2] == 0u || item->scissor[3] == 0u ||
+                     (item->scissor[0] == 0u && item->scissor[1] == 0u && item->scissor[2] >= width && item->scissor[3] >= height);
+    return identity && whole_source && unclipped;
+}
+
+static BhGfxObject *bh_gfx_passthrough_locked(BhGfxObject *target, const BhTargetPass *pass, const BhDrawItem *items) {
+    const BhDrawItem *item = pass->item_count == 1u ? &items[pass->first_item] : NULL;
+    if (item == NULL || (item->effect != BH_EFFECT_DEFAULT && item->effect != BH_EFFECT_TEXTURE) || item->blend != 0u ||
+        item->opacity != 1.0f || item->uniform_len != 0u || !bh_gfx_covers_target(item, target->width, target->height)) {
+        return NULL;
+    }
+    BhGfxObject *canvas = (BhGfxObject *)bh_handle_get(item->texture, BH_HANDLE_GFX);
+    if (canvas == NULL || canvas->kind != BH_GFX_TARGET || !canvas->opaque || canvas->width != target->width ||
+        canvas->height != target->height) {
+        return NULL;
+    }
+    const BhConverter *converter = bh_gfx_converter_locked(target);
+    return converter != NULL && bh_gfx_video_input_locked(canvas, converter) != NULL ? canvas : NULL;
+}
+
+static void bh_nv12_share_drop(BhNv12Share *share) {
+    BH_RELEASE(share->texture);
+    BH_RELEASE(share->sample);
+    memset(share, 0, sizeof(*share));
+}
+
+static bool bh_nv12_share_matches(const BhNv12Share *share, const BhGfxObject *target, const BhTargetPass *pass,
+                                  const BhDrawItem *items) {
+    const BhTargetPass *first = share->pass;
+    if (first == NULL || share->width != target->width || share->height != target->height || first->load != 1u ||
+        pass->load != 1u || first->item_count != pass->item_count || memcmp(first->clear, pass->clear, sizeof(pass->clear)) != 0) {
+        return false;
+    }
+    for (uint32_t i = 0; i < pass->item_count; ++i) {
+        const BhDrawItem *item = &items[pass->first_item + i];
+        if (memcmp(item, &items[first->first_item + i], sizeof(*item)) != 0 || item->texture == first->target ||
+            item->texture == pass->target || item->aux_texture == first->target || item->aux_texture == pass->target) {
             return false;
         }
     }
+    return true;
+}
+
+static bool bh_nv12_copyable(const D3D11_TEXTURE2D_DESC *from, uint32_t from_slice, const D3D11_TEXTURE2D_DESC *to,
+                             uint32_t to_slice) {
+    bool same_layout = from->Width == to->Width && from->Height == to->Height && from->Format == to->Format &&
+                       from->MipLevels == to->MipLevels;
+    bool single_sampled = from->SampleDesc.Count == 1u && from->SampleDesc.Quality == 0u && to->SampleDesc.Count == 1u &&
+                          to->SampleDesc.Quality == 0u;
+    return same_layout && single_sampled && from_slice < from->ArraySize && to_slice < to->ArraySize;
+}
+
+static bool bh_nv12_share_copy_locked(const BhNv12Share *share, ID3D11Texture2D *texture, uint32_t slice) {
+    D3D11_TEXTURE2D_DESC from;
+    D3D11_TEXTURE2D_DESC to;
+    ID3D11Texture2D_GetDesc(share->texture, &from);
+    ID3D11Texture2D_GetDesc(texture, &to);
+    if (!bh_nv12_copyable(&from, share->slice, &to, slice)) {
+        return false;
+    }
+    ID3D11DeviceContext_CopySubresourceRegion(g_gfx.context, (ID3D11Resource *)texture, slice * to.MipLevels, 0, 0, 0,
+                                              (ID3D11Resource *)share->texture, share->slice * from.MipLevels, NULL);
+    return true;
+}
+
+static void bh_gfx_commit_locked(const BhGfxObject *target, IMFSample *sample, const BhTargetPass *pass) {
+    bh_counter_add(&g_counters.skipped,
+                   bh_venc_commit_surface(target->encoder, sample, pass->pts_ns, (pass->flags & BH_PASS_KEYFRAME) != 0u));
+}
+
+static bool bh_gfx_encode_shared_locked(const BhGfxObject *target, const BhTargetPass *pass, const BhNv12Share *share) {
     ID3D11Texture2D *nv12 = NULL;
     uint32_t slice = 0u;
-    IMFSample *sample = bh_venc_acquire_surface(object->encoder, &nv12, &slice);
+    IMFSample *sample = bh_venc_acquire_surface(target->encoder, &nv12, &slice);
     if (sample == NULL) {
-        g_gfx.skipped += 1u;
+        bh_counter_add(&g_counters.skipped, 1u);
         return true;
     }
-    ID3D11VideoProcessorOutputView *output = bh_converter_output_locked(object->converter, nv12, slice);
+    bool copied = bh_nv12_share_copy_locked(share, nv12, slice);
+    ID3D11Texture2D_Release(nv12);
+    if (copied) {
+        bh_gfx_commit_locked(target, sample, pass);
+    } else {
+        bh_venc_discard_surface(sample);
+    }
+    return copied;
+}
+
+static bool bh_gfx_encode_locked(BhGfxObject *target, BhGfxObject *picture, const BhTargetPass *pass, BhNv12Share *share) {
+    BhConverter *converter = bh_gfx_converter_locked(target);
+    if (converter == NULL) {
+        return false;
+    }
+    ID3D11VideoProcessorInputView *input = bh_gfx_video_input_locked(picture, converter);
+    if (input == NULL) {
+        bh_common_set_error("the video processor refused the encoder picture");
+        return false;
+    }
+    ID3D11Texture2D *nv12 = NULL;
+    uint32_t slice = 0u;
+    IMFSample *sample = bh_venc_acquire_surface(target->encoder, &nv12, &slice);
+    if (sample == NULL) {
+        bh_counter_add(&g_counters.skipped, 1u);
+        return true;
+    }
+    ID3D11VideoProcessorOutputView *output = bh_converter_output_locked(converter, nv12, slice);
     HRESULT result = E_FAIL;
     if (output != NULL) {
         D3D11_VIDEO_PROCESSOR_STREAM stream = {0};
         stream.Enable = TRUE;
-        stream.pInputSurface = object->converter->input;
-        result = ID3D11VideoContext_VideoProcessorBlt(g_gfx.video_context, object->converter->processor, output, 0, 1, &stream);
+        stream.pInputSurface = input;
+        result = ID3D11VideoContext_VideoProcessorBlt(g_gfx.video_context, converter->processor, output, 0, 1, &stream);
     }
-    ID3D11Texture2D_Release(nv12);
     if (FAILED(result)) {
+        ID3D11Texture2D_Release(nv12);
         bh_venc_discard_surface(sample);
         if (output != NULL) {
             bh_win_fail("VideoProcessorBlt", result);
         }
         return false;
     }
-    g_gfx.skipped += bh_venc_commit_surface(object->encoder, sample, pass->pts_ns, (pass->flags & BH_PASS_KEYFRAME) != 0u);
+    bh_nv12_share_drop(share);
+    IMFSample_AddRef(sample);
+    *share = (BhNv12Share){pass, target->width, target->height, sample, nv12, slice};
+    bh_gfx_commit_locked(target, sample, pass);
+    return true;
+}
+
+static bool bh_gfx_realize_target_locked(BhGfxObject *target) {
+    if (target->target_view != NULL) {
+        return true;
+    }
+    if (FAILED(bh_gfx_create_texture_locked(target, DXGI_FORMAT_B8G8R8A8_UNORM, NULL))) {
+        return false;
+    }
+    target->bytes = (uint64_t)target->width * target->height * 4u;
+    bh_counter_add(&g_counters.texture_bytes, target->bytes);
     return true;
 }
 
@@ -1198,7 +1441,7 @@ static BhScratch *bh_gfx_scratch_locked(uint32_t width, uint32_t height) {
     chosen->width = width;
     chosen->height = height;
     if (chosen->textures[BH_SCRATCH_INPUT] != NULL) {
-        g_gfx.texture_bytes += (uint64_t)width * height * 8u;
+        bh_counter_add(&g_counters.texture_bytes, (uint64_t)width * height * 8u);
     }
     if (FAILED(result)) {
         bh_win_fail("effect scratch texture", result);
@@ -1330,7 +1573,7 @@ static bool bh_gfx_reject(const char *message) {
 
 static bool bh_gfx_pass_locked(const BhTargetPass *pass, const BhDrawItem *items, size_t n_items,
                                const uint8_t *uniforms, size_t n_uniforms,
-                               BhPreview **presents, uint32_t *present_count) {
+                               BhPreview **presents, uint32_t *present_count, BhNv12Share *share) {
     BhGfxObject *target = (BhGfxObject *)bh_handle_get(pass->target, BH_HANDLE_GFX);
     if (target == NULL || target->kind == BH_GFX_TEXTURE) {
         return bh_gfx_reject("pass target is not a render target");
@@ -1341,6 +1584,20 @@ static bool bh_gfx_pass_locked(const BhTargetPass *pass, const BhDrawItem *items
     bool encodes = target->kind == BH_GFX_ENCODER_TARGET;
     if (pass->convert != BH_CONVERT_NONE && !(encodes && pass->convert == BH_CONVERT_NV12)) {
         return bh_gfx_reject("only NV12 conversion on encoder targets is supported");
+    }
+    if (encodes && (pass->flags & BH_PASS_ENCODE) != 0u) {
+        if (bh_nv12_share_matches(share, target, pass, items) && bh_gfx_encode_shared_locked(target, pass, share)) {
+            return true;
+        }
+        BhGfxObject *canvas = bh_gfx_passthrough_locked(target, pass, items);
+        if (canvas != NULL) {
+            return bh_gfx_encode_locked(target, canvas, pass, share);
+        }
+    } else {
+        bh_nv12_share_drop(share);
+    }
+    if (encodes && !bh_gfx_realize_target_locked(target)) {
+        return false;
     }
     ID3D11RenderTargetView *view = target->target_view;
     uint32_t width = target->width;
@@ -1353,6 +1610,7 @@ static bool bh_gfx_pass_locked(const BhTargetPass *pass, const BhDrawItem *items
     ID3D11DeviceContext_RSSetViewports(g_gfx.context, 1, &viewport);
     if (pass->load == 1u) {
         ID3D11DeviceContext_ClearRenderTargetView(g_gfx.context, view, pass->clear);
+        target->opaque = pass->clear[3] >= 1.0f;
     }
     bool ok = true;
     for (uint32_t i = 0; i < pass->item_count && ok; ++i) {
@@ -1391,7 +1649,7 @@ static bool bh_gfx_pass_locked(const BhTargetPass *pass, const BhDrawItem *items
         bh_vcam_frame_locked(target->vcam, target->texture, pass->pts_ns);
     }
     if (ok && encodes && (pass->flags & BH_PASS_ENCODE) != 0u) {
-        ok = bh_gfx_encode_locked(target, pass);
+        ok = bh_gfx_encode_locked(target, target, pass, share);
     }
     if (ok && target->kind == BH_GFX_PREVIEW && (pass->flags & BH_PASS_PRESENT) != 0u && *present_count < BH_MAX_PRESENTS) {
         presents[(*present_count)++] = target->preview;
@@ -1437,10 +1695,7 @@ uint64_t bh_gfx_submit(
         return 0u;
     }
     if (n_passes == 0u) {
-        bh_gfx_lock();
-        uint64_t fence = ++g_gfx.frames;
-        bh_gfx_unlock();
-        return fence;
+        return bh_counter_add(&g_counters.frames, 1u);
     }
     if (passes == NULL || (items == NULL && n_items != 0u)) {
         bh_common_set_error("frame plan slices are missing");
@@ -1467,10 +1722,12 @@ uint64_t bh_gfx_submit(
     }
     BhPreview *presents[BH_MAX_PRESENTS];
     uint32_t present_count = 0u;
+    BhNv12Share share = {0};
     bool ok = true;
     for (size_t i = 0; i < n_passes && ok; ++i) {
-        ok = bh_gfx_pass_locked(&passes[i], items, n_items, uniforms, n_uniforms, presents, &present_count);
+        ok = bh_gfx_pass_locked(&passes[i], items, n_items, uniforms, n_uniforms, presents, &present_count, &share);
     }
+    bh_nv12_share_drop(&share);
     if (timed) {
         ID3D11DeviceContext_End(g_gfx.context, (ID3D11Asynchronous *)query->end);
         ID3D11DeviceContext_End(g_gfx.context, (ID3D11Asynchronous *)query->disjoint);
@@ -1479,21 +1736,22 @@ uint64_t bh_gfx_submit(
     }
     for (uint32_t i = 0; i < present_count; ++i) {
         if (!bh_preview_present_locked(presents[i])) {
-            g_gfx.skipped += 1u;
+            bh_counter_add(&g_counters.skipped, 1u);
         }
     }
     ID3D11DeviceContext_Flush(g_gfx.context);
     HRESULT removed = ID3D11Device_GetDeviceRemovedReason(g_gfx.device);
     if (FAILED(removed)) {
+        bh_encoders_forget_caps();
         bh_win_event(BH_EV_GPU_LOST, (uint32_t)removed, 0u, 0u);
         bh_win_fail("GPU device", removed);
         ok = false;
     }
     uint64_t fence = 0u;
     if (ok) {
-        fence = ++g_gfx.frames;
+        fence = bh_counter_add(&g_counters.frames, 1u);
         if (head->deadline_ns != 0u && bh_now_ns() > head->deadline_ns) {
-            g_gfx.late += 1u;
+            bh_counter_add(&g_counters.late, 1u);
         }
     }
     bh_gfx_unlock();
@@ -1506,28 +1764,41 @@ static int bh_compare_u64(const void *left, const void *right) {
     return a < b ? -1 : a > b ? 1 : 0;
 }
 
+static void bh_percentiles_refresh(uint64_t now_ns) {
+    uint64_t sorted[BH_TIMING_SAMPLES];
+    bh_gfx_lock();
+    if (g_gfx.context != NULL) {
+        bh_gfx_collect_timings_locked();
+    }
+    size_t count = g_gfx.timing_count < BH_TIMING_SAMPLES ? (size_t)g_gfx.timing_count : BH_TIMING_SAMPLES;
+    memcpy(sorted, g_gfx.timing_samples, count * sizeof(uint64_t));
+    bh_gfx_unlock();
+    qsort(sorted, count, sizeof(uint64_t), bh_compare_u64);
+    bh_percentiles_store(count, now_ns, count > 0u ? sorted[(count - 1u) / 2u] : 0u,
+                         count > 0u ? sorted[(count - 1u) * 99u / 100u] : 0u);
+}
+
 uint32_t bh_gfx_stats(BhGfxStats *out) {
     if (out == NULL) {
         return 0u;
     }
     memset(out, 0, sizeof(*out));
-    bh_gfx_lock();
-    if (g_gfx.context != NULL) {
-        bh_gfx_collect_timings_locked();
+    uint64_t now_ns = bh_now_ns();
+    AcquireSRWLockShared(&g_percentiles.lock);
+    bool stale = g_percentiles.count < BH_PERCENTILE_MIN_SAMPLES ||
+                 now_ns - g_percentiles.sorted_at_ns >= BH_PERCENTILE_REFRESH_NS;
+    ReleaseSRWLockShared(&g_percentiles.lock);
+    if (stale) {
+        bh_percentiles_refresh(now_ns);
     }
-    out->frames = g_gfx.frames;
-    out->skipped = g_gfx.skipped;
-    out->late = g_gfx.late;
-    out->texture_bytes = g_gfx.texture_bytes;
-    out->readback_bytes = g_gfx.readback_bytes;
-    uint64_t sorted[BH_TIMING_SAMPLES];
-    size_t count = g_gfx.timing_count < BH_TIMING_SAMPLES ? (size_t)g_gfx.timing_count : BH_TIMING_SAMPLES;
-    memcpy(sorted, g_gfx.timing_samples, count * sizeof(uint64_t));
-    bh_gfx_unlock();
-    if (count > 0u) {
-        qsort(sorted, count, sizeof(uint64_t), bh_compare_u64);
-        out->gpu_ns_p50 = sorted[(count - 1u) / 2u];
-        out->gpu_ns_p99 = sorted[(count - 1u) * 99u / 100u];
-    }
+    out->frames = bh_counter_read(&g_counters.frames);
+    out->skipped = bh_counter_read(&g_counters.skipped);
+    out->late = bh_counter_read(&g_counters.late);
+    out->texture_bytes = bh_counter_read(&g_counters.texture_bytes);
+    out->readback_bytes = bh_counter_read(&g_counters.readback_bytes);
+    AcquireSRWLockShared(&g_percentiles.lock);
+    out->gpu_ns_p50 = g_percentiles.p50_ns;
+    out->gpu_ns_p99 = g_percentiles.p99_ns;
+    ReleaseSRWLockShared(&g_percentiles.lock);
     return 1u;
 }
