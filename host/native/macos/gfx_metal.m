@@ -117,6 +117,8 @@ static id<MTLRenderPipelineState> g_straight_nv12_pipeline;
 static id<MTLFunction> g_fullscreen_vertex;
 static NSMutableArray<BhMacTexture *> *g_scratch;
 static os_unfair_lock g_scratch_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<NSString *, NSValue *> *g_shared_pools;
+static os_unfair_lock g_shared_pool_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLSamplerState> g_point_sampler;
 static id<MTLSamplerState> g_linear_sampler;
 static dispatch_semaphore_t g_in_flight;
@@ -170,6 +172,7 @@ static _Atomic uint64_t g_texture_bytes;
     uint64_t ptsNs;
     uint32_t convert;
     BOOL reusedConverted;
+    BOOL fromSharedPool;
     BOOL keyframe;
 }
 @end
@@ -189,6 +192,8 @@ static _Atomic uint64_t g_texture_bytes;
 @public
     id<MTLCommandBuffer> commands;
     BhMacScratchFrame *scratch;
+    const BhTargetPass *passes;
+    size_t passCount;
     const BhDrawItem *items;
     BhMacUniformBytes uniforms;
     NSMutableArray *held;
@@ -647,8 +652,79 @@ static NSMutableArray<BhMacTexture *> *bh_mac_replace_scratch(NSMutableArray<BhM
 }
 @end
 
+static NSString *bh_mac_shared_pool_key(uint32_t width, uint32_t height, BOOL fullRange) {
+    return [NSString stringWithFormat:@"%ux%u:%u", width, height, fullRange ? 1u : 0u];
+}
+
+static CVPixelBufferPoolRef bh_mac_copy_shared_pool(uint32_t width, uint32_t height, BOOL fullRange) CF_RETURNS_RETAINED {
+    NSString *key = bh_mac_shared_pool_key(width, height, fullRange);
+    os_unfair_lock_lock(&g_shared_pool_lock);
+    if (g_shared_pools == nil) {
+        g_shared_pools = [NSMutableDictionary dictionary];
+    }
+    NSValue *stored = g_shared_pools[key];
+    CVPixelBufferPoolRef pool = stored != nil ? (CVPixelBufferPoolRef)stored.pointerValue : NULL;
+    if (pool == NULL) {
+        NSDictionary *attributes = @{
+            (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey:
+                @(fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+            (__bridge NSString *)kCVPixelBufferWidthKey: @(width),
+            (__bridge NSString *)kCVPixelBufferHeightKey: @(height),
+            (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+            (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES
+        };
+        if (CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, (__bridge CFDictionaryRef)attributes, &pool) != kCVReturnSuccess) {
+            pool = NULL;
+        } else {
+            g_shared_pools[key] = [NSValue valueWithPointer:pool];
+        }
+    }
+    if (pool != NULL) {
+        CFRetain(pool);
+    }
+    os_unfair_lock_unlock(&g_shared_pool_lock);
+    return pool;
+}
+
+static void bh_mac_release_shared_pool_dict(NSMutableDictionary<NSString *, NSValue *> *pools) {
+    for (NSValue *stored in pools.allValues) {
+        CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)stored.pointerValue;
+        if (pool != NULL) {
+            CFRelease(pool);
+        }
+    }
+}
+
+void bh_mac_shared_pools_prune(void) {
+    NSArray *encoders = bh_mac_objects(BhMacVideoEncoder.class);
+    NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
+    for (BhMacVideoEncoder *video in encoders) {
+        NSString *key = bh_mac_shared_pool_key(video->width, video->height, video->fullRange);
+        counts[key] = @(counts[key].unsignedIntegerValue + 1u);
+    }
+    NSMutableDictionary<NSString *, NSValue *> *removed = [NSMutableDictionary dictionary];
+    os_unfair_lock_lock(&g_shared_pool_lock);
+    for (NSString *key in g_shared_pools.allKeys) {
+        if (counts[key].unsignedIntegerValue < 2u) {
+            removed[key] = g_shared_pools[key];
+            [g_shared_pools removeObjectForKey:key];
+        }
+    }
+    os_unfair_lock_unlock(&g_shared_pool_lock);
+    bh_mac_release_shared_pool_dict(removed);
+}
+
 void bh_mac_gfx_release_scratch(void) {
     bh_mac_replace_scratch(nil);
+    NSMutableDictionary<NSString *, NSValue *> *removed = nil;
+    os_unfair_lock_lock(&g_shared_pool_lock);
+    removed = g_shared_pools;
+    g_shared_pools = nil;
+    os_unfair_lock_unlock(&g_shared_pool_lock);
+    if (removed != nil) {
+        bh_mac_release_shared_pool_dict(removed);
+    }
 }
 
 static id<MTLRenderCommandEncoder> bh_mac_overwrite_encoder(id<MTLCommandBuffer> commands, id<MTLTexture> target) {
@@ -926,12 +1002,43 @@ static BhMacEncodeJob *bh_mac_converted_job(
     uint32_t convert
 ) {
     for (BhMacEncodeJob *job in work->jobs) {
-        if (job->convertedSource == source && job->convert == convert && job->encoder->width == encoder->width
-            && job->encoder->height == encoder->height && job->encoder->fullRange == encoder->fullRange) {
+        if (job->fromSharedPool && job->convertedSource == source && job->convert == convert
+            && job->encoder->width == encoder->width && job->encoder->height == encoder->height
+            && job->encoder->fullRange == encoder->fullRange) {
             return job;
         }
     }
     return nil;
+}
+
+static uint64_t bh_mac_shared_pool_limit(
+    BhMacFrameWork *work,
+    size_t passIndex,
+    BhMacVideoEncoder *encoder,
+    BhMacTexture *direct,
+    uint32_t convert
+) {
+    if (direct == nil || work->passes == NULL) {
+        return 0u;
+    }
+    uint64_t limit = 0u;
+    for (size_t other = passIndex + 1u; other < work->passCount; ++other) {
+        const BhTargetPass *otherPass = &work->passes[other];
+        if (otherPass->convert != convert) {
+            continue;
+        }
+        BhMacVideoEncoder *twin = bh_mac_lookup(otherPass->target, BhMacVideoEncoder.class);
+        if (twin == nil || twin == encoder || twin->width != encoder->width
+            || twin->height != encoder->height || twin->fullRange != encoder->fullRange) {
+            continue;
+        }
+        if (bh_mac_passthrough_source(work, twin, otherPass) == direct) {
+            uint64_t twinLimit = [twin mostBuffers];
+            uint64_t pairLimit = MIN([encoder mostBuffers], twinLimit);
+            limit = limit == 0u ? pairLimit : MIN(limit, pairLimit);
+        }
+    }
+    return limit;
 }
 
 static void bh_mac_forget_conversions(BhMacFrameWork *work, BhMacTexture *rewritten) {
@@ -992,7 +1099,7 @@ static BhMacConvertedFrame *bh_mac_make_converted_frame(
     return frame;
 }
 
-static BhMacEncodeJob *bh_mac_encode_pass(BhMacFrameWork *work, BhMacVideoEncoder *encoder, const BhTargetPass *pass) {
+static BhMacEncodeJob *bh_mac_encode_pass(BhMacFrameWork *work, BhMacVideoEncoder *encoder, const BhTargetPass *pass, size_t passIndex) {
     BhMacTexture *direct = bh_mac_passthrough_source(work, encoder, pass);
     const BhDrawItem *item = direct != nil ? &work->items[pass->first_item] : NULL;
     BhMacEncodeJob *converted = direct != nil ? bh_mac_converted_job(work, direct, encoder, pass->convert) : nil;
@@ -1003,8 +1110,27 @@ static BhMacEncodeJob *bh_mac_encode_pass(BhMacFrameWork *work, BhMacVideoEncode
             reused = candidate;
         }
     }
-    CVPixelBufferRef buffer = converted != nil ? [encoder joinGpuEncode:converted->pixelBuffer]
-        : (reused != nil ? [encoder joinGpuEncode:reused->pixelBuffer] : [encoder beginGpuEncode]);
+    BOOL fromSharedPool = NO;
+    CVPixelBufferRef buffer = NULL;
+    if (converted != nil) {
+        buffer = [encoder joinGpuEncode:converted->pixelBuffer];
+        fromSharedPool = buffer != NULL;
+    } else if (reused != nil) {
+        buffer = [encoder joinGpuEncode:reused->pixelBuffer];
+    } else {
+        uint64_t sharedLimit = bh_mac_shared_pool_limit(work, passIndex, encoder, direct, pass->convert);
+        if (sharedLimit > 0u) {
+            CVPixelBufferPoolRef sharedPool = bh_mac_copy_shared_pool(encoder->width, encoder->height, encoder->fullRange);
+            if (sharedPool != NULL) {
+                buffer = [encoder beginSharedEncodeFromPool:sharedPool limit:sharedLimit];
+                CFRelease(sharedPool);
+                fromSharedPool = buffer != NULL;
+            }
+        }
+        if (buffer == NULL) {
+            buffer = [encoder beginGpuEncode];
+        }
+    }
     if (buffer == NULL) {
         return nil;
     }
@@ -1013,8 +1139,10 @@ static BhMacEncodeJob *bh_mac_encode_pass(BhMacFrameWork *work, BhMacVideoEncode
     job->pixelBuffer = buffer;
     job->ptsNs = pass->pts_ns;
     job->convert = pass->convert;
+    job->fromSharedPool = fromSharedPool;
     job->keyframe = (pass->flags & BH_PASS_KEYFRAME) != 0u;
     if (converted != nil) {
+        job->convertedSource = direct;
         job->convertedFrame = converted->convertedFrame;
         job->reusedConverted = converted->convertedFrame != nil;
         return job;
@@ -1027,7 +1155,7 @@ static BhMacEncodeJob *bh_mac_encode_pass(BhMacFrameWork *work, BhMacVideoEncode
     }
     BhMacPlanes *planes = bh_mac_encoder_planes(encoder, buffer);
     if (planes == nil) {
-        dispatch_group_leave(encoder->gpuWork);
+        [encoder leaveGpuEncode];
         return nil;
     }
     [work->held addObject:planes];
@@ -1214,7 +1342,7 @@ static void bh_mac_finish_job(BhMacEncodeJob *job, id<MTLCommandBuffer> complete
             dispatch_group_leave(frame->ready);
         }
         bh_mac_push_event(BH_EV_GPU_LOST, (uint32_t)completed.error.code, encoder->handle, 0u, 0u);
-        dispatch_group_leave(encoder->gpuWork);
+        [encoder leaveGpuEncode];
         return;
     }
     if (producer) {
@@ -1228,13 +1356,13 @@ static void bh_mac_finish_job(BhMacEncodeJob *job, id<MTLCommandBuffer> complete
                 uint32_t state = atomic_load_explicit(&frame->state, memory_order_acquire);
                 if (!waited || state != BH_MAC_CONVERT_READY) {
                     bh_mac_push_event(BH_EV_GPU_LOST, 0u, job->encoder->handle, 0u, 0u);
-                    dispatch_group_leave(job->encoder->gpuWork);
+                    [job->encoder leaveGpuEncode];
                     return;
                 }
             }
             [job->encoder encodePixelBuffer:job->pixelBuffer ptsNs:job->ptsNs keyframe:job->keyframe];
         }
-        dispatch_group_leave(job->encoder->gpuWork);
+        [job->encoder leaveGpuEncode];
     });
 }
 
@@ -1306,10 +1434,10 @@ static BhMacFrameWork *bh_mac_begin_work(BhMacScratchFrame *scratch, const BhDra
     return work;
 }
 
-static void bh_mac_encode_target(BhMacFrameWork *work, const BhTargetPass *pass, bool presenting) {
+static void bh_mac_encode_target(BhMacFrameWork *work, const BhTargetPass *pass, size_t passIndex, bool presenting) {
     BhMacVideoEncoder *encoder = bh_mac_lookup(pass->target, BhMacVideoEncoder.class);
     if (encoder != nil) {
-        BhMacEncodeJob *job = bh_mac_encode_pass(work, encoder, pass);
+        BhMacEncodeJob *job = bh_mac_encode_pass(work, encoder, pass, passIndex);
         if (job == nil) {
             atomic_fetch_add_explicit(&g_skipped, 1u, memory_order_relaxed);
         } else {
@@ -1404,9 +1532,11 @@ uint64_t bh_gfx_submit(
         atomic_store_explicit(&timing->pending, deferred.count > 0u ? 2u : 1u, memory_order_relaxed);
 
         BhMacFrameWork *program = bh_mac_begin_work(scratch, items, uniform_bytes);
+        program->passes = passes;
+        program->passCount = n_passes;
         for (size_t index = 0; index < n_passes; ++index) {
             if (![deferred containsIndex:index]) {
-                bh_mac_encode_target(program, &passes[index], false);
+                bh_mac_encode_target(program, &passes[index], index, false);
             }
         }
         bh_mac_commit_work(program, timing, g_in_flight);
@@ -1414,7 +1544,7 @@ uint64_t bh_gfx_submit(
         BhMacFrameWork *presentation = deferred.count > 0u ? bh_mac_begin_work(scratch, items, uniform_bytes) : nil;
         if (presentation != nil) {
             for (NSUInteger index = deferred.firstIndex; index != NSNotFound; index = [deferred indexGreaterThanIndex:index]) {
-                bh_mac_encode_target(presentation, &passes[index], true);
+                bh_mac_encode_target(presentation, &passes[index], index, true);
             }
             bh_mac_present_frames(presentation->commands, presentation->previews);
             bh_mac_commit_work(presentation, timing, nil);

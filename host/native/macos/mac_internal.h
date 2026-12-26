@@ -133,8 +133,11 @@ enum {
     dispatch_group_t gpuWork;
     dispatch_queue_t encodeQueue;
 }
+- (uint64_t)mostBuffers;
 - (CVPixelBufferRef)beginGpuEncode CF_RETURNS_RETAINED;
+- (CVPixelBufferRef)beginSharedEncodeFromPool:(CVPixelBufferPoolRef)pool limit:(uint64_t)limit CF_RETURNS_RETAINED;
 - (CVPixelBufferRef)joinGpuEncode:(CVPixelBufferRef)converted CF_RETURNS_RETAINED;
+- (void)leaveGpuEncode;
 - (BhMacConvertedFrame *)copyLastConverted;
 - (void)setLastConverted:(BhMacConvertedFrame *)converted;
 - (void)encodePixelBuffer:(CVPixelBufferRef)buffer ptsNs:(uint64_t)ptsNs keyframe:(BOOL)keyframe;
@@ -201,6 +204,7 @@ id<MTLDevice> bh_mac_device(void);
 BhMacTexture *bh_mac_texture_from_surface(IOSurfaceRef surface);
 void bh_mac_count_readback(uint64_t bytes);
 void bh_mac_gfx_release_scratch(void);
+void bh_mac_shared_pools_prune(void);
 
 typedef void (^BhMacPcmSink)(const float *pcm, size_t frames, uint64_t pts_ns);
 typedef void (^BhMacStop)(void);

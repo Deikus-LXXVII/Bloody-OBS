@@ -1424,6 +1424,9 @@ static void harness_check_reuse_converted_frame(void) {
             saved_surface = IOSurfaceGetID(CVPixelBufferGetIOSurface(buf));
             saved_checksum = harness_surface_checksum(buf);
         }
+        if (frame % 15u == 0u) {
+            EXPECT(bh_venc_control(encoder, BH_MAC_VENC_FLUSH, 0u) == 1u);
+        }
     }
     EXPECT(convert_sum == 0u);
     CVPixelBufferRef after_buf = enc_obj->lastConverted->pixelBuffer;
@@ -1472,6 +1475,13 @@ static void harness_check_reuse_converted_frame(void) {
     bh_mac_texture_set_frame(canvas_b_tex, frame_a);
     encode_only.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
     EXPECT(harness_conversions(&encode_only, 1u, swap_canvas, 2u) == 1u);
+    uint64_t version_before_swap = atomic_load_explicit(&canvas_b_tex->contentVersion, memory_order_acquire);
+    BhMacFrame *frame_same_seq = bh_mac_frame_create(backing);
+    frame_same_seq->sequence = 1u;
+    bh_mac_texture_set_frame(canvas_b_tex, frame_same_seq);
+    EXPECT(atomic_load_explicit(&canvas_b_tex->contentVersion, memory_order_acquire) == version_before_swap + 1u);
+    encode_only.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
+    EXPECT(harness_conversions(&encode_only, 1u, swap_canvas, 2u) == 1u);
     BhMacFrame *frame_b = bh_mac_frame_create(backing);
     frame_b->sequence = 2u;
     bh_mac_texture_set_frame(canvas_b_tex, frame_b);
@@ -1518,6 +1528,10 @@ static void harness_check_reuse_converted_frame(void) {
         {.target = live, .pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor * step_ns), .first_item = 1u,
          .item_count = 1u, .load = 1u, .convert = BH_CONVERT_NV12, .flags = BH_PASS_ENCODE}
     };
+    EXPECT(harness_conversions(joined, 2u, swap_canvas, 2u) == 1u);
+    frame_cursor += 1u;
+    joined[0].pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor * step_ns);
+    joined[1].pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor * step_ns);
     EXPECT(harness_conversions(joined, 2u, swap_canvas, 2u) == 0u);
     frame_cursor += 1u;
 
@@ -1536,6 +1550,9 @@ static void harness_check_reuse_converted_frame(void) {
     for (uint32_t settle = 0u; settle < 30u; ++settle) {
         encode_only.pts_ns = (uint64_t)(base_pts + (int64_t)frame_cursor++ * step_ns);
         final_still += harness_conversions(&encode_only, 1u, swap_canvas, 2u);
+        if (settle % 15u == 14u) {
+            EXPECT(bh_venc_control(encoder, BH_MAC_VENC_FLUSH, 0u) == 1u);
+        }
     }
     EXPECT(final_still == 0u);
 
@@ -1544,7 +1561,7 @@ static void harness_check_reuse_converted_frame(void) {
     BhPacket heads[64];
     static uint8_t bytes[4000000];
     harness_drain_packets(0u, heads, bytes, sizeof(bytes), frame_cursor, base_pts, step_ns, 45);
-    EXPECT(bh_packets_read(1u, heads, 64u, bytes, sizeof(bytes)) == 1u);
+    EXPECT(bh_packets_read(1u, heads, 64u, bytes, sizeof(bytes)) == 2u);
 
     bh_enc_close(encoder);
     EXPECT(enc_obj->lastConverted == nil);
@@ -1618,6 +1635,145 @@ static void harness_check_encoder_low_latency(void) {
 static void harness_check_encoder_target_release(void) {
     harness_start();
     EXPECT(harness_run_on_worker(harness_encoder_target_thread) == 0u);
+    bh_shutdown();
+}
+
+enum { HARNESS_HELD_FRAMES = 30, HARNESS_FLUSH_ENCODER = 3 };
+
+static void harness_check_held_encoder(void) {
+    harness_start();
+    BhTargetDesc desc = {.kind = BH_TARGET_CANVAS, .w = 640u, .h = 640u};
+    uint64_t canvas = bh_gfx_target(&desc);
+    uint64_t encoder = harness_encoder(0u, 0u);
+    BhDrawItem items[2] = {harness_quad(harness_image(20u, 200u, 40u), 10.0f), harness_quad(canvas, 1.0f)};
+    BhGfxStats before = {0};
+    BhGfxStats after = {0};
+    bh_gfx_stats(&before);
+    dispatch_queue_t held = ((BhMacVideoEncoder *)bh_mac_lookup(encoder, BhMacVideoEncoder.class))->encodeQueue;
+    dispatch_suspend(held);
+    for (uint64_t frame = 1u; frame <= (uint64_t)HARNESS_HELD_FRAMES; ++frame) {
+        BhTargetPass passes[2] = {
+            {.target = canvas, .item_count = 1u, .load = 1u},
+            {.target = encoder, .pts_ns = frame * BH_MAC_NS_PER_SECOND / 60u, .first_item = 1u, .item_count = 1u, .load = 1u,
+             .flags = BH_PASS_ENCODE}
+        };
+        harness_submit(passes, 2u, items, 2u);
+    }
+    dispatch_resume(held);
+    EXPECT(bh_venc_control(encoder, HARNESS_FLUSH_ENCODER, 0u) != 0u);
+    bh_gfx_stats(&after);
+    EXPECT(after.skipped == before.skipped);
+    static BhPacket packets[HARNESS_HELD_FRAMES * 2u];
+    static uint8_t bytes[4u * 1024u * 1024u];
+    EXPECT(bh_packets_read(0u, packets, HARNESS_HELD_FRAMES * 2u, bytes, sizeof(bytes)) == HARNESS_HELD_FRAMES);
+    bh_enc_close(encoder);
+    bh_shutdown();
+}
+
+static uint32_t harness_drain_all_packets(uint32_t queue, uint32_t expected, int timeout_polls) {
+    BhPacket heads[64];
+    static uint8_t bytes[8u * 1024u * 1024u];
+    uint32_t got = 0u;
+    for (int attempt = 0; attempt < timeout_polls && got < expected; ++attempt) {
+        uint64_t batch = bh_packets_read(queue, heads, 64u, bytes, sizeof(bytes));
+        got += (uint32_t)batch;
+        if (batch == 0u) {
+            bh_packets_wait(queue, bh_now_ns() + 100000000u);
+        }
+    }
+    return got;
+}
+
+static void harness_check_reuse_bound(void) {
+    harness_start();
+    BhTargetDesc desc = {.kind = BH_TARGET_CANVAS, .w = 640u, .h = 640u};
+    uint64_t canvas = bh_gfx_target(&desc);
+    uint64_t encoder = harness_encoder(0u, 0u);
+    BhMacVideoEncoder *video = bh_mac_lookup(encoder, BhMacVideoEncoder.class);
+    uint64_t limit = [video mostBuffers];
+    uint64_t overflow = 15u;
+    uint64_t base_pts = 1000000000u;
+    uint64_t step_ns = BH_MAC_NS_PER_SECOND / 60u;
+    BhDrawItem items[2] = {harness_quad(harness_image(20u, 200u, 40u), 10.0f), harness_quad(canvas, 1.0f)};
+    BhTargetPass initial[2] = {
+        {.target = canvas, .item_count = 1u, .load = 1u},
+        {.target = encoder, .pts_ns = base_pts, .first_item = 1u, .item_count = 1u, .load = 1u,
+         .convert = BH_CONVERT_NV12, .flags = BH_PASS_ENCODE}
+    };
+    harness_submit(initial, 2u, items, 2u);
+    EXPECT(bh_venc_control(encoder, HARNESS_FLUSH_ENCODER, 0u) == 1u);
+    EXPECT(harness_drain_all_packets(0u, 1u, 30) == 1u);
+    EXPECT(video->lastConverted != nil);
+    BhGfxStats before = {0};
+    BhGfxStats after = {0};
+    EXPECT(bh_gfx_stats(&before) == 1u);
+    dispatch_suspend(video->encodeQueue);
+    for (uint64_t frame = 1u; frame <= limit + overflow; ++frame) {
+        BhTargetPass pass = {.target = encoder, .pts_ns = base_pts + frame * step_ns, .first_item = 1u, .item_count = 1u,
+                             .load = 1u, .convert = BH_CONVERT_NV12, .flags = BH_PASS_ENCODE};
+        harness_submit(&pass, 1u, items, 2u);
+    }
+    EXPECT(bh_gfx_stats(&after) == 1u);
+    EXPECT(after.skipped - before.skipped == overflow);
+    dispatch_resume(video->encodeQueue);
+    EXPECT(bh_venc_control(encoder, HARNESS_FLUSH_ENCODER, 0u) == 1u);
+    EXPECT(harness_drain_all_packets(0u, (uint32_t)limit, 40) == (uint32_t)limit);
+    bh_enc_close(encoder);
+    bh_shutdown();
+}
+
+static void harness_run_isolation_pair(uint32_t first_flags, uint32_t second_flags, uint32_t queue_base) {
+    BhTargetDesc desc = {.kind = BH_TARGET_CANVAS, .w = 640u, .h = 640u};
+    uint64_t canvas = bh_gfx_target(&desc);
+    uint64_t red = harness_image(220u, 40u, 40u);
+    uint64_t blue = harness_image(40u, 60u, 220u);
+    BhVideoEncDesc first_desc = {.codec = BH_CODEC_H264, .backend = BH_BACKEND_VIDEOTOOLBOX, .w = 640u, .h = 640u,
+                                 .fps_num = 60u, .fps_den = 1u, .bitrate_kbps = 6000u, .keyint_frames = 120u,
+                                 .flags = first_flags, .queue = queue_base};
+    BhVideoEncDesc second_desc = first_desc;
+    second_desc.flags = second_flags;
+    second_desc.queue = queue_base + 1u;
+    uint64_t fast = bh_venc_open(&first_desc);
+    uint64_t slow = bh_venc_open(&second_desc);
+    EXPECT(fast != 0u && slow != 0u);
+    BhMacVideoEncoder *fast_obj = bh_mac_lookup(fast, BhMacVideoEncoder.class);
+    BhMacVideoEncoder *slow_obj = bh_mac_lookup(slow, BhMacVideoEncoder.class);
+    uint64_t limit = [slow_obj mostBuffers];
+    uint64_t overflow = 25u;
+    uint64_t total = limit + overflow;
+    uint64_t base_pts = 1000000000u;
+    uint64_t step_ns = BH_MAC_NS_PER_SECOND / 60u;
+    BhGfxStats before = {0};
+    BhGfxStats after = {0};
+    EXPECT(bh_gfx_stats(&before) == 1u);
+    dispatch_suspend(slow_obj->encodeQueue);
+    for (uint64_t frame = 0u; frame < total; ++frame) {
+        BhDrawItem items[2] = {harness_quad(frame % 2u == 0u ? red : blue, 10.0f), harness_quad(canvas, 1.0f)};
+        BhTargetPass passes[3] = {
+            {.target = canvas, .item_count = 1u, .load = 1u},
+            {.target = fast, .pts_ns = base_pts + frame * step_ns, .first_item = 1u, .item_count = 1u, .load = 1u,
+             .convert = BH_CONVERT_NV12, .flags = BH_PASS_ENCODE},
+            {.target = slow, .pts_ns = base_pts + frame * step_ns, .first_item = 1u, .item_count = 1u, .load = 1u,
+             .convert = BH_CONVERT_NV12, .flags = BH_PASS_ENCODE}
+        };
+        harness_submit(passes, 3u, items, 2u);
+        EXPECT(bh_venc_control(fast, HARNESS_FLUSH_ENCODER, 0u) == 1u);
+        EXPECT(harness_drain_all_packets(queue_base, 1u, 30) == 1u);
+    }
+    EXPECT(bh_gfx_stats(&after) == 1u);
+    EXPECT(after.skipped - before.skipped == overflow);
+    dispatch_resume(slow_obj->encodeQueue);
+    EXPECT(bh_venc_control(slow, HARNESS_FLUSH_ENCODER, 0u) == 1u);
+    EXPECT(harness_drain_all_packets(queue_base + 1u, (uint32_t)limit, 40) == (uint32_t)limit);
+    EXPECT(fast_obj != nil && slow_obj != nil);
+    bh_enc_close(fast);
+    bh_enc_close(slow);
+}
+
+static void harness_check_encoder_isolation(void) {
+    harness_start();
+    harness_run_isolation_pair(0u, BH_VENC_NO_LOW_LATENCY, 0u);
+    harness_run_isolation_pair(0u, 0u, 2u);
     bh_shutdown();
 }
 
@@ -1726,6 +1882,119 @@ static BhSourceFrame harness_latched(uint64_t source) {
         }
     }
     return (BhSourceFrame){0};
+}
+
+#define HARNESS_CLIP_FRAMES 30u
+#define HARNESS_CLIP_FPS 30
+#define HARNESS_FRAMES_BEFORE_SOUND 20u
+
+static IMP g_copy_sample;
+static dispatch_group_t g_sound_held;
+
+static CMSampleBufferRef harness_copy_sample(id output, SEL selector) CF_RETURNS_RETAINED {
+    if ([output isKindOfClass:AVAssetReaderAudioMixOutput.class]) {
+        dispatch_group_wait(g_sound_held, DISPATCH_TIME_FOREVER);
+    }
+    return ((CMSampleBufferRef (*)(id, SEL))g_copy_sample)(output, selector);
+}
+
+static CMSampleBufferRef harness_silence(uint32_t frames) CF_RETURNS_RETAINED {
+    AudioStreamBasicDescription layout = {
+        .mSampleRate = HARNESS_RATE, .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+        .mBytesPerPacket = 2u, .mFramesPerPacket = 1u, .mBytesPerFrame = 2u, .mChannelsPerFrame = 1u, .mBitsPerChannel = 16u
+    };
+    CMFormatDescriptionRef format = NULL;
+    EXPECT(CMAudioFormatDescriptionCreate(NULL, &layout, 0, NULL, 0, NULL, NULL, &format) == noErr);
+    CMBlockBufferRef block = NULL;
+    EXPECT(CMBlockBufferCreateWithMemoryBlock(NULL, NULL, frames * 2u, NULL, NULL, 0, frames * 2u, kCMBlockBufferAssureMemoryNowFlag, &block) == noErr);
+    EXPECT(CMBlockBufferFillDataBytes(0, block, 0, frames * 2u) == noErr);
+    CMSampleBufferRef sample = NULL;
+    EXPECT(CMAudioSampleBufferCreateReadyWithPacketDescriptions(NULL, block, format, frames, kCMTimeZero, NULL, &sample) == noErr);
+    CFRelease(block);
+    CFRelease(format);
+    return sample;
+}
+
+static void harness_append(AVAssetWriterInput *input, CMSampleBufferRef CF_CONSUMED sample) {
+    uint64_t deadline = bh_now_ns() + HARNESS_EVENT_TIMEOUT_NS;
+    while (!input.readyForMoreMediaData) {
+        EXPECT(bh_now_ns() < deadline);
+        usleep(500);
+    }
+    EXPECT([input appendSampleBuffer:sample]);
+    CFRelease(sample);
+}
+
+static CMSampleBufferRef harness_clip_picture(uint32_t frame) CF_RETURNS_RETAINED {
+    CVPixelBufferRef picture = harness_picture(HARNESS_EDGE, HARNESS_EDGE, kCVPixelFormatType_32BGRA);
+    CMVideoFormatDescriptionRef format = NULL;
+    EXPECT(CMVideoFormatDescriptionCreateForImageBuffer(NULL, picture, &format) == noErr);
+    CMSampleTimingInfo timing = {CMTimeMake(1, HARNESS_CLIP_FPS), CMTimeMake(frame, HARNESS_CLIP_FPS), kCMTimeInvalid};
+    CMSampleBufferRef sample = NULL;
+    EXPECT(CMSampleBufferCreateReadyWithImageBuffer(NULL, picture, format, &timing, &sample) == noErr);
+    CFRelease(format);
+    CVPixelBufferRelease(picture);
+    return sample;
+}
+
+static NSString *harness_clip(void) {
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    path = [path stringByAppendingPathExtension:@"mov"];
+    AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:[NSURL fileURLWithPath:path] fileType:AVFileTypeQuickTimeMovie error:NULL];
+    NSDictionary *codec = @{AVVideoCodecKey: AVVideoCodecTypeH264, AVVideoWidthKey: @(HARNESS_EDGE), AVVideoHeightKey: @(HARNESS_EDGE)};
+    AVAssetWriterInput *video = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:codec];
+    CMSampleBufferRef silence = harness_silence(HARNESS_RATE * HARNESS_CLIP_FRAMES / HARNESS_CLIP_FPS);
+    AVAssetWriterInput *sound = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
+                                                                 outputSettings:nil
+                                                               sourceFormatHint:CMSampleBufferGetFormatDescription(silence)];
+    [writer addInput:video];
+    [writer addInput:sound];
+    EXPECT([writer startWriting]);
+    [writer startSessionAtSourceTime:kCMTimeZero];
+    harness_append(sound, silence);
+    [sound markAsFinished];
+    for (uint32_t frame = 0u; frame < HARNESS_CLIP_FRAMES; ++frame) {
+        harness_append(video, harness_clip_picture(frame));
+    }
+    [video markAsFinished];
+    dispatch_semaphore_t written = dispatch_semaphore_create(0);
+    [writer finishWritingWithCompletionHandler:^{
+        dispatch_semaphore_signal(written);
+    }];
+    EXPECT(dispatch_semaphore_wait(written, dispatch_time(DISPATCH_TIME_NOW, (int64_t)HARNESS_EVENT_TIMEOUT_NS)) == 0);
+    EXPECT(writer.status == AVAssetWriterStatusCompleted);
+    return path;
+}
+
+static void harness_wait_for_picture(uint64_t source, uint64_t sequence) {
+    uint64_t deadline = bh_now_ns() + HARNESS_EVENT_TIMEOUT_NS;
+    while (harness_latched(source).seq < sequence) {
+        EXPECT(bh_now_ns() < deadline);
+        usleep(500);
+    }
+}
+
+static void harness_check_held_sound(void) {
+    harness_start();
+    NSString *path = harness_clip();
+    Method copy = class_getInstanceMethod(AVAssetReaderAudioMixOutput.class, @selector(copyNextSampleBuffer));
+    g_copy_sample = method_setImplementation(copy, (IMP)harness_copy_sample);
+    g_sound_held = dispatch_group_create();
+    dispatch_group_enter(g_sound_held);
+    NSData *config = [[NSString stringWithFormat:@"path=%@\nloop=1", path] dataUsingEncoding:NSUTF8StringEncoding];
+    BhSourceDesc desc = {.kind = BH_SRC_MEDIA};
+    uint64_t source = bh_source_open(&desc, config.bytes, config.length);
+    uint64_t port = harness_announced_port(source);
+    EXPECT(port != 0u);
+    harness_wait_for_picture(source, HARNESS_FRAMES_BEFORE_SOUND);
+    dispatch_group_leave(g_sound_held);
+    harness_wait_for_picture(source, HARNESS_CLIP_FRAMES + HARNESS_FRAMES_BEFORE_SOUND);
+    BhAudioStamp stamp = {0};
+    EXPECT(bh_audio_read(port, g_harness_sound, HARNESS_RING_FRAMES * 2u, &stamp) > 0u);
+    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+    bh_source_close(source);
+    bh_shutdown();
 }
 
 static uint64_t harness_published(uint64_t source, uint64_t *pts_ns) {
@@ -2211,6 +2480,7 @@ int main(int argc, char **argv) {
         {"unpaced-overflow", harness_check_unpaced_overflow},
         {"paced-seek", harness_check_paced_seek},
         {"loop-tail", harness_check_loop_tail},
+        {"held-sound", harness_check_held_sound},
         {"capture-switch", harness_check_capture_switch},
         {"capture-switch-failure", harness_check_capture_switch_failure},
         {"capture-switch-stuck", harness_check_capture_switch_stuck},
@@ -2219,6 +2489,9 @@ int main(int argc, char **argv) {
         {"camera-reopen", harness_check_camera_reopen},
         {"camera-stuck", harness_check_camera_stuck},
         {"encoder-low-latency", harness_check_encoder_low_latency},
+        {"held-encoder", harness_check_held_encoder},
+        {"reuse-bound", harness_check_reuse_bound},
+        {"encoder-isolation", harness_check_encoder_isolation},
         {"encoder-target-release", harness_check_encoder_target_release},
         {"preview-place-release", harness_check_preview_place_release},
         {"repeated-captures", harness_check_repeated_captures},

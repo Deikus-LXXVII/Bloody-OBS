@@ -10,6 +10,9 @@
 #define BH_MAC_AAC_FRAMES 1024u
 #define BH_MAC_AAC_NEEDS_INPUT 0x6d6f7265
 #define BH_MAC_CLOSE_GPU_WAIT_SECONDS 5
+#define BH_MAC_FEWEST_ENCODE_BUFFERS 12u
+#define BH_MAC_LARGEST_ENCODE_BACKLOG_BYTES (256ull * 1024ull * 1024ull)
+#define BH_MAC_ENCODE_BACKLOGS_PER_SECOND 2u
 #define BH_MAC_EVERY_WAITER UINT32_MAX
 #define BH_MAC_MAX_BITRATE_KBPS ((uint64_t)INT32_MAX / 1000u)
 
@@ -246,27 +249,51 @@ static void bh_mac_finish_session(VTCompressionSessionRef session, BhMacPacketRi
     VTCompressionSessionRef _session;
     BhMacPacketRing *_ring;
     uint64_t _frameNs;
+    uint64_t _mostBuffers;
+    uint64_t _pendingEncodes;
     uint64_t _lastPtsNs;
     _Atomic uint32_t _keyframeRequested;
     BOOL _closed;
     BOOL _holdsActivity;
 }
 
+- (uint64_t)mostBuffers {
+    return _mostBuffers;
+}
+
 - (CVPixelBufferRef)beginGpuEncode {
     CVPixelBufferRef buffer = NULL;
     @synchronized(self) {
-        if (_closed || _session == NULL) {
+        if (_closed || _session == NULL || _pendingEncodes >= _mostBuffers) {
             return NULL;
         }
         CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(_session);
         if (pool == NULL) {
             return NULL;
         }
-        NSDictionary *limit = @{(__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: lowLatency ? @13 : @16};
+        NSDictionary *limit = @{(__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: @(_mostBuffers)};
         if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool, (__bridge CFDictionaryRef)limit,
                                                                 &buffer) != kCVReturnSuccess) {
             return NULL;
         }
+        _pendingEncodes += 1u;
+        dispatch_group_enter(gpuWork);
+    }
+    return buffer;
+}
+
+- (CVPixelBufferRef)beginSharedEncodeFromPool:(CVPixelBufferPoolRef)pool limit:(uint64_t)limit {
+    CVPixelBufferRef buffer = NULL;
+    @synchronized(self) {
+        if (_closed || _session == NULL || pool == NULL || _pendingEncodes >= _mostBuffers) {
+            return NULL;
+        }
+        NSDictionary *options = @{(__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: @(limit)};
+        if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool, (__bridge CFDictionaryRef)options,
+                                                                &buffer) != kCVReturnSuccess) {
+            return NULL;
+        }
+        _pendingEncodes += 1u;
         dispatch_group_enter(gpuWork);
     }
     return buffer;
@@ -274,12 +301,22 @@ static void bh_mac_finish_session(VTCompressionSessionRef session, BhMacPacketRi
 
 - (CVPixelBufferRef)joinGpuEncode:(CVPixelBufferRef)converted {
     @synchronized(self) {
-        if (_closed || _session == NULL) {
+        if (_closed || _session == NULL || _pendingEncodes >= _mostBuffers) {
             return NULL;
         }
+        _pendingEncodes += 1u;
         dispatch_group_enter(gpuWork);
         return CVPixelBufferRetain(converted);
     }
+}
+
+- (void)leaveGpuEncode {
+    @synchronized(self) {
+        if (_pendingEncodes > 0u) {
+            _pendingEncodes -= 1u;
+        }
+    }
+    dispatch_group_leave(gpuWork);
 }
 
 - (BhMacConvertedFrame *)copyLastConverted {
@@ -547,6 +584,12 @@ static VTCompressionSessionRef bh_mac_open_session(const BhVideoEncDesc *desc, B
     return bh_mac_create_session(desc, encoder, codec, false);
 }
 
+static uint64_t bh_mac_most_encode_buffers(const BhVideoEncDesc *desc) {
+    uint64_t frames = (uint64_t)desc->fps_num / desc->fps_den / BH_MAC_ENCODE_BACKLOGS_PER_SECOND;
+    uint64_t frame_bytes = (uint64_t)desc->w * desc->h * 3u / 2u;
+    return MAX(MIN(frames, BH_MAC_LARGEST_ENCODE_BACKLOG_BYTES / frame_bytes), BH_MAC_FEWEST_ENCODE_BUFFERS);
+}
+
 uint64_t bh_venc_open(const BhVideoEncDesc *desc) {
     @autoreleasepool {
         if (desc == NULL || desc->w == 0u || desc->h == 0u || (desc->w & 1u) != 0u || (desc->h & 1u) != 0u
@@ -571,6 +614,7 @@ uint64_t bh_venc_open(const BhVideoEncDesc *desc) {
         encoder->_ring = ring;
         ring->codec = desc->codec;
         encoder->_frameNs = (uint64_t)desc->fps_den * BH_MAC_NS_PER_SECOND / desc->fps_num;
+        encoder->_mostBuffers = bh_mac_most_encode_buffers(desc);
         encoder->_session = bh_mac_open_session(desc, encoder);
         if (encoder->_session == NULL) {
             bh_common_set_error("VideoToolbox refused a hardware compression session");
@@ -850,6 +894,7 @@ void bh_enc_close(uint64_t encoder) {
     @autoreleasepool {
         [(BhMacVideoEncoder *)bh_mac_claim(encoder, BhMacVideoEncoder.class) close];
         [(BhMacAudioEncoder *)bh_mac_claim(encoder, BhMacAudioEncoder.class) close];
+        bh_mac_shared_pools_prune();
     }
 }
 

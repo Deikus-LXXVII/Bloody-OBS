@@ -1,5 +1,6 @@
 #import <AVFoundation/AVFoundation.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <string.h>
 #import "mac_internal.h"
 
@@ -7,6 +8,7 @@
 #define BH_MAC_MEDIA_AUDIO_CHANNELS 2u
 #define BH_MAC_MEDIA_AUDIO_READ_AHEAD_NS 500000000ull
 #define BH_MAC_MEDIA_AUDIO_MIN_READ_AHEAD_NS 100000000ull
+#define BH_MAC_MEDIA_LONGEST_SLEEP_NS 1000000000ull
 #define BH_MAC_MEDIA_LOAD_TIMEOUT_SECONDS 10.0
 #define BH_MAC_MEDIA_MIN_SPEED 0.1
 #define BH_MAC_MEDIA_MAX_SPEED 8.0
@@ -102,12 +104,21 @@ static BhMacMediaFile *bh_mac_media_load(NSDictionary<NSString *, NSString *> *s
     return file;
 }
 
+enum {
+    BH_MAC_FETCH_IDLE = 0,
+    BH_MAC_FETCH_RUNNING = 1,
+    BH_MAC_FETCH_ARRIVED = 2
+};
+
 @interface BhMacTrackReader : NSObject {
 @public
     AVAssetReader *reader;
     AVAssetReaderOutput *output;
     CMSampleBufferRef next;
+    dispatch_block_t arrived;
+    _Atomic uint32_t fetch;
     BOOL finished;
+    BOOL started;
 }
 @end
 
@@ -129,6 +140,37 @@ static BhMacMediaFile *bh_mac_media_load(NSDictionary<NSString *, NSString *> *s
         }
     }
     return next;
+}
+
+- (BOOL)hasArrived {
+    return atomic_load_explicit(&fetch, memory_order_acquire) == BH_MAC_FETCH_ARRIVED;
+}
+
+- (BOOL)fetchWithoutBlocking {
+    uint32_t state = atomic_load_explicit(&fetch, memory_order_acquire);
+    if (state == BH_MAC_FETCH_RUNNING) {
+        return NO;
+    }
+    if (state == BH_MAC_FETCH_ARRIVED) {
+        started = YES;
+        atomic_store_explicit(&fetch, BH_MAC_FETCH_IDLE, memory_order_relaxed);
+    }
+    if (next != NULL || finished) {
+        return YES;
+    }
+    atomic_store_explicit(&fetch, BH_MAC_FETCH_RUNNING, memory_order_relaxed);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        @autoreleasepool {
+            [self peek];
+        }
+        atomic_store_explicit(&self->fetch, BH_MAC_FETCH_ARRIVED, memory_order_release);
+        self->arrived();
+    });
+    return NO;
+}
+
+- (BOOL)startWithoutBlocking {
+    return started || [self fetchWithoutBlocking];
 }
 
 - (NSError *)failure {
@@ -262,9 +304,25 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
     return host > 0.0 ? (uint64_t)host : 0u;
 }
 
+- (void)wake {
+    pthread_mutex_lock(&lock);
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&lock);
+}
+
 - (void)openReadersFrom:(uint64_t)fromNs {
     _video = bh_mac_media_video_reader(_file, fromNs);
     _audio = bh_mac_media_audio_reader(_file, fromNs);
+    __weak BhMacPlayer *player = self;
+    dispatch_block_t arrived = ^{
+        [player wake];
+    };
+    if (_video != nil) {
+        _video->arrived = arrived;
+    }
+    if (_audio != nil) {
+        _audio->arrived = arrived;
+    }
     _readFromNs = fromNs;
     _mediaEndNs = _passStartNs + fromNs;
     _delivered = NO;
@@ -354,14 +412,15 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
     [self openReadersFrom:0u];
 }
 
-- (void)sleepUnlessChangedFor:(uint64_t)nanoseconds {
+- (void)sleepUnlessChangedFor:(uint64_t)wanted {
+    uint64_t nanoseconds = MIN(wanted, BH_MAC_MEDIA_LONGEST_SLEEP_NS);
     struct timespec relative = {
         .tv_sec = (time_t)(nanoseconds / BH_MAC_NS_PER_SECOND),
         .tv_nsec = (long)(nanoseconds % BH_MAC_NS_PER_SECOND)
     };
     pthread_mutex_lock(&lock);
     if (!closed && !seekRequested && requestedFile == _file && requestedSpeed == _speed
-        && (!paused && active && !ended) == _running) {
+        && (!paused && active && !ended) == _running && ![_video hasArrived] && ![_audio hasArrived]) {
         pthread_cond_timedwait_relative_np(&changed, &lock, &relative);
     }
     pthread_mutex_unlock(&lock);
@@ -385,8 +444,11 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
         [self openReadersFrom:_anchorMediaNs];
         return YES;
     }
-    BOOL posterFirst = _needsPoster && _video != nil && !_video->finished;
-    CMSampleBufferRef sound = _running && !posterFirst ? [_audio peek] : NULL;
+    BOOL pictureKnown = _video == nil || [_video startWithoutBlocking];
+    BOOL posterFirst = _needsPoster && !(pictureKnown && (_video == nil || _video->finished));
+    BOOL wantsSound = _audio != nil && _running && !posterFirst;
+    BOOL soundKnown = !wantsSound || [_audio fetchWithoutBlocking];
+    CMSampleBufferRef sound = wantsSound && soundKnown ? _audio->next : NULL;
     uint64_t soundNs = sound != NULL ? _passStartNs + bh_mac_media_time_ns(CMSampleBufferGetPresentationTimeStamp(sound)) : 0u;
     uint64_t readAhead = MAX(BH_MAC_MEDIA_AUDIO_READ_AHEAD_NS, (uint64_t)(BH_MAC_MEDIA_AUDIO_MIN_READ_AHEAD_NS * _speed));
     uint64_t soundWake = sound != NULL ? [self hostTimeOf:soundNs > readAhead ? soundNs - readAhead : 0u] : UINT64_MAX;
@@ -396,25 +458,27 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
         [_audio dropSample];
         return YES;
     }
-    if (_audio != nil && _audio->finished && !_soundFinished) {
+    if (wantsSound && soundKnown && _audio->finished && !_soundFinished) {
         _soundFinished = YES;
         bh_mac_audio_finish_passive(port);
     }
-    CMSampleBufferRef picture = [_video peek];
-    if (picture == NULL && (_video == nil || _video->finished)) {
+    CMSampleBufferRef picture = pictureKnown ? [_video peek] : NULL;
+    if (picture == NULL && pictureKnown) {
         _needsPoster = NO;
     }
     if (!_running) {
         if (picture != NULL) {
             [self publishVideo:picture dueNs:bh_now_ns()];
             [_video dropSample];
+        } else if (!pictureKnown) {
+            [self sleepUnlessChangedFor:BH_MAC_MEDIA_LONGEST_SLEEP_NS];
         }
         return YES;
     }
-    if (picture == NULL && posterFirst) {
+    if (picture == NULL && pictureKnown && posterFirst) {
         return YES;
     }
-    if (picture == NULL && sound == NULL) {
+    if (picture == NULL && sound == NULL && pictureKnown && soundKnown) {
         uint64_t now = bh_now_ns();
         uint64_t end = [self hostTimeOf:_mediaEndNs];
         if (end > now) {

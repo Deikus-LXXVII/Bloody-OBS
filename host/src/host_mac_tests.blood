@@ -754,14 +754,98 @@ test "mac loads the servo bridge and streams frames audio and canonical web even
     }
 }
 
-fn assert_application_capture(applications: [bobs.hostabi.BhDevice], count: u64) needs { Sys } {
+fn open_owned_window(directory: str, bundle: str) -> std.sys.PipeChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let contents = "$directory/owner.app/Contents"
+    let program = "$contents/MacOS/owner"
+    std.sys.Fs.make_dir_all("$contents/MacOS")?
+    make_file("$contents/Info.plist", "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>$bundle</string><key>CFBundleExecutable</key><string>owner</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>")
+    run_clean("clang", ["-fobjc-arc", "-Wall", "-Wextra", "-Werror", "host/native/macos/window_owner.m", "-o", program.clone(), "-framework", "AppKit"])
+    let command = std.sys.command(program)
+    std.sys.arg(mut command, bundle)
+    std.sys.spawn_stdin(command)?
+}
+
+fn holds_text(field: [u8], expected: str) -> bool {
+    let bytes = std.bytes.of_str(expected)
+    bytes.len() < field.len() && field[0u64..bytes.len()] == bytes[0u64..bytes.len()] && field[bytes.len()] == 0u8
+}
+
+fn wait_for_owned_window(name: str) -> bobs.hostabi.BhDevice needs { Sys, MacHost } {
+    let deadline = Sys.now_ns() + 5u64 * NS_PER_SECOND
+    let windows = device_buffer(1_024u64)
+    loop {
+        let listed = std.num.min(MacHost.enumerate(bobs.hostabi.SRC_WINDOW, mut windows), windows.len())
+        for index in 0u64..listed {
+            if holds_text(windows[index].name, name) {
+                return windows[index]
+            }
+        }
+        assert Sys.now_ns() < deadline
+    }
+}
+
+fn holds_device(devices: [bobs.hostabi.BhDevice], id: u64) -> bool {
+    for device in devices {
+        if device.id == id {
+            return true
+        }
+    }
+    false
+}
+
+fn application_of(applications: [bobs.hostabi.BhDevice], bundle: str) -> u64 {
+    for application in applications {
+        if holds_text(application.uid, bundle) {
+            return application.id
+        }
+    }
+    0u64
+}
+
+fn listed_applications(kind: u32) -> Vec<bobs.hostabi.BhDevice> needs { MacHost } {
+    let applications = device_buffer(1_024u64)
+    let listed = MacHost.enumerate(kind, mut applications)
+    assert listed <= applications.len()
+    applications.slice(0u64, listed)
+}
+
+fn assert_application_capture(applications: [bobs.hostabi.BhDevice], owned: u64) needs { Sys } {
     let config: Vec<u8> = []
-    assert count > 0u64
-    assert applications[0u64].kind == bobs.hostabi.SRC_APP
-    let source = Sys.source_open(source_desc(bobs.hostabi.SRC_APP, applications[0u64].id), config)
+    for application in applications {
+        assert application.kind == bobs.hostabi.SRC_APP
+    }
+    assert owned != 0u64
+    let source = Sys.source_open(source_desc(bobs.hostabi.SRC_APP, owned), config)
     assert source != 0u64
     Sys.source_close(source)
-    let _ = dbg("application capture listed=$count opened pid=${applications[0u64].id}")
+    let _ = dbg("application capture listed=${applications.len()} opened pid=$owned")
+}
+
+fn assert_owned_captures(directory: str) needs { Sys, MacHost, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let bundle = "com.bobs.window-owner-${std.os.current_pid()}"
+    let owner = open_owned_window(directory, bundle)?
+    let window = wait_for_owned_window("owner - $bundle")
+    let applications = listed_applications(bobs.hostabi.SRC_APP)
+    let owned = application_of(applications, bundle)
+    assert_application_capture(applications, owned)
+    let all_applications = listed_applications(bobs.hostabi.ENUM_APP_ALL)
+    let still_listed = listed_applications(bobs.hostabi.SRC_APP)
+    assert holds_device(all_applications, owned)
+    for application in applications {
+        if holds_device(still_listed, application.id) {
+            assert holds_device(all_applications, application.id)
+        }
+    }
+    let _ = dbg("all_applications listed=${all_applications.len()} normal_listed=${applications.len()}")
+    let wrong_owner = std.bytes.of_str("window:${window.id}:com.example.wrong-owner")
+    assert Sys.source_open(source_desc(bobs.hostabi.SRC_WINDOW, window.id), wrong_owner) == 0u64
+    let right_owner = "window:${window.id}:$bundle"
+    assert holds_text(window.uid, right_owner)
+    let opened_window = Sys.source_open(source_desc(bobs.hostabi.SRC_WINDOW, window.id), std.bytes.of_str(right_owner))
+    assert opened_window != 0u64
+    Sys.source_close(opened_window)
+    owner.close_stdin()
+    let _ = owner.close_exit()?
 }
 
 fn assert_system_audio_capture() needs { Sys } {
@@ -787,7 +871,7 @@ fn assert_system_audio_capture() needs { Sys } {
 }
 
 test "mac screencapturekit display, application and system audio capture or fail cleanly" {
-    provide { Sys, MacHost } {
+    provide { Sys, MacHost, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
             let displays: Vec<bobs.hostabi.BhDevice> = []
             assert MacHost.enumerate(bobs.hostabi.SRC_DISPLAY, mut displays) >= 1u64
@@ -813,37 +897,10 @@ test "mac screencapturekit display, application and system audio capture or fail
                 let heads = packet_heads(4u64)
                 let bytes = zero_bytes(2_000_000u64)
                 assert Sys.packets_read(4u32, mut heads, mut bytes) == 1u64
-                let applications = device_buffer(64u64)
-                let listed = MacHost.enumerate(bobs.hostabi.SRC_APP, mut applications)
-                assert_application_capture(applications, listed)
-                let all_applications = device_buffer(1_024u64)
-                let all_listed = std.num.min(MacHost.enumerate(bobs.hostabi.ENUM_APP_ALL, mut all_applications), all_applications.len())
-                assert all_listed >= listed
-                for index in 0u64..std.num.min(listed, applications.len()) {
-                    let found = for all_index in 0u64..all_listed {
-                        if all_applications[all_index].id == applications[index].id {
-                            break true
-                        }
-                    } else {
-                        false
-                    }
-                    assert found
-                }
-                let _ = dbg("all_applications listed=$all_listed normal_listed=$listed")
-                let windows = device_buffer(64u64)
-                let windows_listed = MacHost.enumerate(bobs.hostabi.SRC_WINDOW, mut windows)
-                if windows_listed >= 1u64 {
-                    let wrong_owner = std.bytes.of_str("window:${windows[0u64].id}:com.example.wrong-owner")
-                    assert Sys.source_open(source_desc(bobs.hostabi.SRC_WINDOW, windows[0u64].id), wrong_owner) == 0u64
-                    let uid_end: u64 = 0u64
-                    while uid_end < windows[0u64].uid.len() && windows[0u64].uid[uid_end] != 0u8 {
-                        uid_end += 1u64
-                    }
-                    let right_owner = windows[0u64].uid[0u64..uid_end]
-                    let opened_window = Sys.source_open(source_desc(bobs.hostabi.SRC_WINDOW, windows[0u64].id), right_owner)
-                    assert opened_window != 0u64
-                    Sys.source_close(opened_window)
-                }
+                let workspace = mac_workspace()?
+                let captured: Option<()> = try assert_owned_captures(workspace.path())
+                assert captured.is_some()
+                discard_workspace(workspace)?
                 assert_system_audio_capture()
                 assert Sys.source_active(source, 0u32) == 1u32
                 assert Sys.source_active(source, 1u32) == 1u32
@@ -1787,6 +1844,7 @@ extern service MacFx {
 }
 
 const SAMPLER_POINT: u32 = 0u32
+const HARNESS_FRAMEWORKS: str = "Foundation AppKit Metal QuartzCore IOSurface CoreVideo CoreMedia CoreGraphics ScreenCaptureKit AVFoundation CoreAudio AudioToolbox VideoToolbox WebKit CoreText ImageIO Carbon"
 const TOOL_TIMEOUT_NS: u64 = 60_000_000_000u64
 const CLIP_FPS: u32 = 30u32
 
@@ -3656,9 +3714,27 @@ fn harness_object(directory: str, unit: str) -> str {
     "$directory/${parts[parts.len() - 1u64]}.o"
 }
 
+fn frameworks_header(directory: str) -> str {
+    "$directory/frameworks.h"
+}
+
+fn precompile_frameworks(directory: str) needs { std.sys.Fs, std.sys.Process } {
+    let imports = ""
+    for framework in HARNESS_FRAMEWORKS.split(" ") {
+        imports.push("#import <$framework/$framework.h>\n")
+    }
+    let header = frameworks_header(directory)
+    make_file(header, imports)
+    run_clean("clang", ["-Os", "-fobjc-arc", "-x", "objective-c-header", header.clone(), "-o", "$header.pch"])
+}
+
 fn compile_harness_units(units: [str], directory: str) -> bool needs { std.sys.Process } {
     for unit in units {
-        let arguments: Vec<str> = ["-Os", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-I", "host/include", "-I", "host/native/common", "-c", unit.clone(), "-o", harness_object(directory, unit)]
+        let arguments: Vec<str> = ["-Os", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-I", "host/include", "-I", "host/native/common"]
+        if unit.ends_with(".m") {
+            push_all(mut arguments, ["-include-pch", "${frameworks_header(directory)}.pch"])
+        }
+        push_all(mut arguments, ["-c", unit.clone(), "-o", harness_object(directory, unit)])
         let output = run_tool("clang", arguments)
         if exit_code(output) != 0u32 {
             let _ = dbg("clang failed: ${output.stderr}")
@@ -3668,7 +3744,7 @@ fn compile_harness_units(units: [str], directory: str) -> bool needs { std.sys.P
     true
 }
 
-fn build_harness(harness: str, directory: str, output: str) needs { std.sys.Process, std.tasks.Tasks, std.r#test.Asserts } {
+fn build_harness(harness: str, directory: str, output: str) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.r#test.Asserts } {
     let groups: Vec<Vec<str>> = [[], [], [], []]
     let units: Vec<str> = ["host/native/common/rings.c"]
     for unit in "host_mac gfx_metal audio_coreaudio enc_vt web_wk preview_mac source_support_mac media_mac text_mac vcam_mac $harness".split(" ") {
@@ -3677,6 +3753,7 @@ fn build_harness(harness: str, directory: str, output: str) needs { std.sys.Proc
     for index in 0u64..units.len() {
         groups[index % 4u64].push(units[index].clone())
     }
+    precompile_frameworks(directory)
     let compiled = scope {
         let first = fork { compile_harness_units(groups[0u64], directory) }
         let second = fork { compile_harness_units(groups[1u64], directory) }
@@ -3689,29 +3766,38 @@ fn build_harness(harness: str, directory: str, output: str) needs { std.sys.Proc
     for unit in units {
         arguments.push(harness_object(directory, unit))
     }
-    for framework in ["Foundation", "AppKit", "Metal", "QuartzCore", "IOSurface", "CoreVideo", "CoreMedia", "CoreGraphics", "ScreenCaptureKit", "AVFoundation", "CoreAudio", "AudioToolbox", "VideoToolbox", "WebKit", "CoreText", "ImageIO", "Carbon"] {
+    for framework in HARNESS_FRAMEWORKS.split(" ") {
         push_all(mut arguments, ["-framework", framework.clone()])
     }
     arguments.push("-lcompression")
     run_clean("clang", arguments)
 }
 
-fn run_native_harness(checks: [str]) needs { Sys, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.r#test.Asserts } fails { std.sys.IoError } {
+fn harness_passes(harness: str, checks: [str]) -> bool needs { std.sys.Process } {
+    for check in checks {
+        let output = run_tool(harness, [check.clone()])
+        if exit_code(output) != 0u32 {
+            let _ = dbg("$check failed: ${output.stderr}")
+            return false
+        }
+    }
+    true
+}
+
+fn run_native_harness(lanes: Vec<Vec<str>>) needs { Sys, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.r#test.Asserts } fails { std.sys.IoError } {
     Sys.shutdown()
     let workspace = mac_workspace()?
     let harness = "${workspace.path()}/native_harness"
     build_harness("native_harness", workspace.path(), harness)
-    for check in checks {
-        let arguments: Vec<str> = [check.clone()]
-        run_clean(harness, arguments)
-    }
+    let passed = std.tasks.par_map(lanes) { checks => harness_passes(harness, checks) }
+    assert !passed.contains(false)
     discard_workspace(workspace)?
 }
 
 test "mac native harness delivers hotkey events, declines unknown hotkeys, checks render buffers, counts lost frames and presents each preview drawable once while its window is seen" {
     provide { Sys, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
-            run_native_harness(["hotkey-events", "hotkey-handler", "render-callback", "preview-drawables", "stats-sorts", "shared-conversion", "reuse-converted-frame", "stalled-drawable", "preview-order", "unseen-preview", "missed-drawable", "preview-return-shutdown", "lost-frames", "text-timer", "png-alpha", "paced-speed", "paced-hold", "paced-overflow", "unpaced-overflow", "paced-seek", "loop-tail", "encoder-low-latency", "encoder-target-release", "preview-place-release"])?
+            run_native_harness([["hotkey-events", "hotkey-handler", "render-callback", "preview-drawables", "stats-sorts", "shared-conversion", "reuse-converted-frame", "reuse-bound", "encoder-isolation", "stalled-drawable", "preview-order", "unseen-preview", "missed-drawable", "preview-return-shutdown", "lost-frames", "text-timer", "png-alpha", "paced-speed", "paced-hold", "paced-overflow", "unpaced-overflow", "paced-seek", "loop-tail", "held-sound", "encoder-low-latency", "held-encoder", "encoder-target-release", "preview-place-release"]])?
         }
     }
 }
@@ -3719,7 +3805,7 @@ test "mac native harness delivers hotkey events, declines unknown hotkeys, check
 test "mac native harness drops repeated captures and switches, closes and reopens each capture without a mix of streams" {
     provide { Sys, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
-            run_native_harness(["capture-switch", "capture-switch-failure", "capture-close", "capture-reopen", "camera-reopen", "camera-stuck", "capture-switch-stuck", "repeated-captures", "captured-changes", "captured-motion", "captured-layouts", "capture-restart", "captured-close", "captured-reopen", "unproven-compares", "late-compare", "compare-steps", "captured-padding", "captured-sizes", "missing-pipeline"])?
+            run_native_harness([["capture-switch", "capture-switch-failure", "capture-close", "capture-reopen", "camera-reopen", "repeated-captures", "captured-changes", "captured-motion", "captured-layouts", "capture-restart", "captured-close", "captured-reopen", "unproven-compares", "late-compare", "compare-steps", "captured-padding", "captured-sizes", "missing-pipeline"], ["camera-stuck"], ["capture-switch-stuck"]])?
         }
     }
 }
@@ -4452,6 +4538,9 @@ test "mac still scene reuses converted frames and decodes identical pixels" {
                         target_pass(encoder, pts, 1u32, 1u32, bobs.hostabi.CONVERT_NV12, enc_flags)
                     ]
                     assert submit_plan(passes, items, frame) != 0u64
+                }
+                if frame % 10u64 == 9u64 && frame != 59u64 {
+                    assert Sys.venc_control(encoder, VENC_FLUSH, 0u64) == 1u32
                 }
             }
             assert Sys.venc_control(encoder, VENC_FLUSH, 0u64) == 1u32
