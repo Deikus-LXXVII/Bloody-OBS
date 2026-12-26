@@ -1490,6 +1490,139 @@ test "mac web sources survive activity toggles racing a close" {
     }
 }
 
+const MOVING_PAGE: str = "data:text/html,<html><body style='margin:0;background:rgb(0,64,0)'><div id=box style='position:absolute;width:40px;height:40px;background:rgb(255,0,0)'></div><script>let n=0;function f(){n++;box.style.transform='translateX('+n%200+'px)';requestAnimationFrame(f)}requestAnimationFrame(f)</script></body></html>"
+
+fn open_moving_page(fps: u32) -> u64 needs { Sys } {
+    let desc = bobs.hostabi.BhWebDesc { engine: bobs.hostabi.ENGINE_WEBKIT, w: 320u32, h: 180u32, fps, flags: 0u32, reserved: 0u32 }
+    Sys.web_open(desc, std.bytes.of_str(MOVING_PAGE))
+}
+
+struct WebDeliveries {
+    frames: Vec<u64>
+    elapsed_ns: u64
+    shared_ticks: u64
+}
+
+fn web_deliveries(clock: u64, sources: [u64], span_ns: u64) -> WebDeliveries needs { Sys } {
+    let latched = source_frames(8u64)
+    let first: Vec<u64> = Vec.filled(sources.len(), 0u64)
+    let last: Vec<u64> = Vec.filled(sources.len(), 0u64)
+    let shared_ticks = 0u64
+    let shared_pts = 0u64
+    let began = Sys.now_ns()
+    while Sys.now_ns() - began < span_ns {
+        pause(clock, 1u64)
+        let count = Sys.sources_latch(mut latched)
+        let times: Vec<u64> = Vec.filled(sources.len(), 0u64)
+        for index in 0u64..count {
+            for wanted in 0u64..sources.len() {
+                if latched[index].source == sources[wanted] {
+                    if first[wanted] == 0u64 {
+                        first[wanted] = latched[index].seq
+                    }
+                    last[wanted] = latched[index].seq
+                    times[wanted] = latched[index].pts_ns
+                }
+            }
+        }
+        let together = times[0u64] != 0u64 && times[0u64] != shared_pts
+        for time in times {
+            together = together && time == times[0u64]
+        }
+        if together {
+            shared_ticks += 1u64
+            shared_pts = times[0u64]
+        }
+    }
+    let frames: Vec<u64> = []
+    for index in 0u64..sources.len() {
+        frames.push(last[index] - first[index])
+    }
+    WebDeliveries { frames, elapsed_ns: Sys.now_ns() - began, shared_ticks }
+}
+
+fn milli_rate(deliveries: WebDeliveries, index: u64) -> u64 {
+    deliveries.frames[index] * 1_000u64 * NS_PER_SECOND / deliveries.elapsed_ns
+}
+
+fn wait_until_painting(clock: u64, sources: [u64]) -> bool needs { Sys } {
+    for source in sources {
+        let frame = empty_frame()
+        if source == 0u64 || !wait_for_frame(clock, source, 0u64, mut frame) {
+            return false
+        }
+    }
+    true
+}
+
+test "mac concurrent web views share one refresh tick and survive a close and reopen" {
+    provide { Sys } {
+        if start_mac_host() {
+            let clock = Sys.clock_open(120u32, 1u32)
+            for _ in 0u64..2u64 {
+                let sources: Vec<u64> = [open_moving_page(60u32), open_moving_page(60u32), open_moving_page(60u32)]
+                assert wait_until_painting(clock, sources)
+                let together = web_deliveries(clock, sources, 2u64 * NS_PER_SECOND)
+                for index in 0u64..3u64 {
+                    assert milli_rate(together, index) > 45_000u64 && milli_rate(together, index) < 66_000u64
+                }
+                assert together.shared_ticks > 60u64
+
+                Sys.source_close(sources[1u64])
+                assert Sys.source_active(sources[1u64], 1u32) == 0u32
+                let survivors: Vec<u64> = [sources[0u64], sources[2u64]]
+                let remaining = web_deliveries(clock, survivors, NS_PER_SECOND)
+                assert milli_rate(remaining, 0u64) > 45_000u64 && milli_rate(remaining, 1u64) > 45_000u64
+                Sys.source_close(sources[0u64])
+                Sys.source_close(sources[2u64])
+            }
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            assert start_mac_host()
+            let reopened_clock = Sys.clock_open(60u32, 1u32)
+            let reopened: Vec<u64> = [open_moving_page(60u32)]
+            assert wait_until_painting(reopened_clock, reopened)
+            Sys.clock_close(reopened_clock)
+            Sys.shutdown()
+        }
+    }
+}
+
+test "mac web views with mixed rates keep their own pace while a neighbour suspends and resumes" {
+    provide { Sys } {
+        if start_mac_host() {
+            let clock = Sys.clock_open(120u32, 1u32)
+            let sources: Vec<u64> = [open_moving_page(30u32), open_moving_page(60u32)]
+            assert wait_until_painting(clock, sources)
+            let mixed = web_deliveries(clock, sources, 2u64 * NS_PER_SECOND)
+            assert milli_rate(mixed, 0u64) > 25_000u64 && milli_rate(mixed, 0u64) < 33_000u64
+            assert milli_rate(mixed, 1u64) > 45_000u64 && milli_rate(mixed, 1u64) < 66_000u64
+
+            assert Sys.source_active(sources[1u64], 0u32) == 1u32
+            pause(clock, 24u64)
+            let slow_only = web_deliveries(clock, sources, 2u64 * NS_PER_SECOND)
+            assert slow_only.frames[1u64] == 0u64
+            assert milli_rate(slow_only, 0u64) > 25_000u64 && milli_rate(slow_only, 0u64) < 33_000u64
+
+            assert Sys.source_active(sources[0u64], 0u32) == 1u32
+            pause(clock, 24u64)
+            let stopped = web_deliveries(clock, sources, NS_PER_SECOND / 2u64)
+            assert stopped.frames[0u64] == 0u64 && stopped.frames[1u64] == 0u64
+
+            assert Sys.source_active(sources[0u64], 1u32) == 1u32
+            assert Sys.source_active(sources[1u64], 1u32) == 1u32
+            pause(clock, 24u64)
+            let resumed = web_deliveries(clock, sources, 2u64 * NS_PER_SECOND)
+            assert milli_rate(resumed, 0u64) > 25_000u64 && milli_rate(resumed, 0u64) < 33_000u64
+            assert milli_rate(resumed, 1u64) > 45_000u64 && milli_rate(resumed, 1u64) < 66_000u64
+            Sys.source_close(sources[0u64])
+            Sys.source_close(sources[1u64])
+            Sys.clock_close(clock)
+            Sys.shutdown()
+        }
+    }
+}
+
 test "mac encoders and audio ports close once under racing closes and clamp an overflowing bitrate" {
     provide { Sys, std.tasks.PoolTasks } {
         if start_mac_host() {

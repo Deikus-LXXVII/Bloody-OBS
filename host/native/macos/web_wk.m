@@ -63,6 +63,17 @@ static NSString *const BH_MAC_INPUT_SCRIPT = @""
     "if(!text||!target.dispatchEvent(new KeyboardEvent('keypress',keyboard)))return;"
     "document.execCommand('insertText',false,text);";
 
+typedef void (^BhMacWebDelivery)(BOOL rendered);
+
+@interface BhMacWebFrameBatch : NSObject {
+@public
+    NSMutableArray<BhMacWebDelivery> *deliveries;
+    BOOL layersFlushed;
+}
+- (void)flushLayersOnce;
+- (void)commit;
+@end
+
 @interface BhMacWebView : NSObject <WKNavigationDelegate, WKScriptMessageHandler> {
 @public
     uint64_t view;
@@ -72,7 +83,6 @@ static NSString *const BH_MAC_INPUT_SCRIPT = @""
     NSWindow *window;
     WKWebView *web;
     CARenderer *renderer;
-    id<MTLCommandQueue> commands;
     IOSurfaceRef surfaces[BH_MAC_WEB_SURFACES];
     id<MTLTexture> targets[BH_MAC_WEB_SURFACES];
     _Atomic uint32_t busy[BH_MAC_WEB_SURFACES];
@@ -82,7 +92,7 @@ static NSString *const BH_MAC_INPUT_SCRIPT = @""
 }
 - (void)installScripts;
 - (void)attachRendererAfterPaint;
-- (void)renderAtTime:(uint64_t)targetNs;
+- (void)renderAtTime:(uint64_t)targetNs batch:(BhMacWebFrameBatch *)batch;
 - (void)close;
 @end
 
@@ -95,6 +105,51 @@ static NSString *const BH_MAC_INPUT_SCRIPT = @""
 @implementation BhMacScriptProxy
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
     [owner userContentController:controller didReceiveScriptMessage:message];
+}
+@end
+
+@class BhMacWebBinding;
+static NSMutableDictionary<NSNumber *, BhMacWebBinding *> *bh_mac_web_bindings(void);
+static id<MTLCommandQueue> g_web_commands;
+
+static id<MTLCommandQueue> bh_mac_web_commands(void) {
+    @synchronized(bh_mac_web_bindings()) {
+        if (g_web_commands == nil) {
+            g_web_commands = [bh_mac_device() newCommandQueue];
+        }
+        return g_web_commands;
+    }
+}
+
+@implementation BhMacWebFrameBatch
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        deliveries = [NSMutableArray array];
+    }
+    return self;
+}
+
+- (void)flushLayersOnce {
+    if (!layersFlushed) {
+        layersFlushed = YES;
+        [CATransaction flush];
+    }
+}
+
+- (void)commit {
+    if (deliveries.count == 0u) {
+        return;
+    }
+    NSArray<BhMacWebDelivery> *finished = deliveries;
+    id<MTLCommandBuffer> after = [bh_mac_web_commands() commandBuffer];
+    [after addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        BOOL rendered = completed.status == MTLCommandBufferStatusCompleted;
+        for (BhMacWebDelivery deliver in finished) {
+            deliver(rendered);
+        }
+    }];
+    [after commit];
 }
 @end
 
@@ -185,7 +240,7 @@ static NSString *bh_mac_css_script(NSString *css) {
     return -1;
 }
 
-- (void)renderAtTime:(uint64_t)targetNs {
+- (void)renderAtTime:(uint64_t)targetNs batch:(BhMacWebFrameBatch *)batch {
     int32_t slot = [self freeSurface];
     if (slot < 0 || renderer.layer == nil) {
         return;
@@ -197,22 +252,20 @@ static NSString *bh_mac_css_script(NSString *css) {
     clear.colorAttachments[0].loadAction = MTLLoadActionClear;
     clear.colorAttachments[0].storeAction = MTLStoreActionStore;
     clear.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
-    id<MTLCommandBuffer> before = [commands commandBuffer];
+    id<MTLCommandBuffer> before = [bh_mac_web_commands() commandBuffer];
     [[before renderCommandEncoderWithDescriptor:clear] endEncoding];
     [before commit];
 
-    [CATransaction flush];
+    [batch flushLayersOnce];
     [renderer setDestination:targets[slot]];
     [renderer beginFrameAtTime:CACurrentMediaTime() timeStamp:NULL];
     [renderer addUpdateRect:renderer.bounds];
     [renderer render];
     [renderer endFrame];
 
-    id<MTLCommandBuffer> after = [commands commandBuffer];
     BhMacWebView *owner = self;
-    [after addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-        if (!atomic_load_explicit(&owner->closed, memory_order_acquire) &&
-            completed.status == MTLCommandBufferStatusCompleted && owner->host.frame != NULL) {
+    [batch->deliveries addObject:^(BOOL rendered) {
+        if (!atomic_load_explicit(&owner->closed, memory_order_acquire) && rendered && owner->host.frame != NULL) {
             atomic_store_explicit(&owner->latest, slot, memory_order_release);
             BhSurface surface = {
                 .kind = BH_SURFACE_IOSURFACE,
@@ -226,7 +279,6 @@ static NSString *bh_mac_css_script(NSString *css) {
         }
         atomic_store_explicit(&owner->busy[slot], 0u, memory_order_release);
     }];
-    [after commit];
 }
 
 - (void)close {
@@ -254,6 +306,7 @@ static NSString *bh_mac_css_script(NSString *css) {
 static BhWebHost g_engine_host;
 static uint64_t g_next_view = 1u;
 static NSMutableDictionary<NSNumber *, BhMacWebView *> *g_views;
+static BhMacWebFrameBatch *g_tick_batch;
 
 static bool bh_mac_web_allocate_surfaces(BhMacWebView *view) {
     MTLTextureDescriptor *descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -356,9 +409,8 @@ static uint64_t bh_mac_engine_open(const BhWebDesc *desc, const uint8_t *url, si
             bh_mac_web_keep_rendering_offscreen(view);
             [view->window orderFrontRegardless];
 
-            view->commands = [bh_mac_device() newCommandQueue];
             view->renderer = [CARenderer rendererWithMTLTexture:view->targets[0]
-                                                        options:@{kCARendererMetalCommandQueue: view->commands}];
+                                                        options:@{kCARendererMetalCommandQueue: bh_mac_web_commands()}];
             view->renderer.bounds = frame;
 
             if (!bh_mac_web_load(view, url, url_len)) {
@@ -485,7 +537,11 @@ static uint32_t bh_mac_engine_tick(uint64_t view_id, uint64_t target_ns) {
         @autoreleasepool {
             BhMacWebView *view = g_views[@(view_id)];
             if (view != nil) {
-                [view renderAtTime:target_ns];
+                BhMacWebFrameBatch *batch = g_tick_batch ?: [[BhMacWebFrameBatch alloc] init];
+                [view renderAtTime:target_ns batch:batch];
+                if (batch != g_tick_batch) {
+                    [batch commit];
+                }
                 rendered = 1u;
             }
         }
@@ -554,6 +610,8 @@ static const BhMacWebBridge BH_MAC_WEB_BRIDGES[] = {
     uint64_t view;
     uint64_t source;
     uint64_t audioPort;
+    uint64_t refreshIntervalNs;
+    uint64_t nextTickNs;
     BOOL closing;
 }
 @end
@@ -568,6 +626,9 @@ static BhWebHost g_hosts[BH_MAC_WEB_ENGINE_SLOTS];
 static NSMutableDictionary<NSNumber *, BhMacWebBinding *> *g_bindings;
 static NSMutableIndexSet *g_retired_views[BH_MAC_WEB_ENGINE_SLOTS];
 static BOOL g_web_opening;
+static dispatch_source_t g_refresh_timer;
+static uint64_t g_refresh_interval_ns;
+static NSMutableArray<BhMacWebBinding *> *g_refreshing;
 
 static BhWebEngine bh_mac_web_engine(uint32_t engine) {
     BhWebEngine found = {0};
@@ -768,14 +829,72 @@ uint64_t bh_mac_web_engines_mask(void) {
     return mask;
 }
 
-static dispatch_source_t bh_mac_web_refresh_timer(BhWebEngine api, uint64_t view, uint32_t fps) {
-    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, dispatch_get_main_queue());
-    uint64_t interval = BH_MAC_NS_PER_SECOND / MIN(MAX(fps, 1u), BH_MAC_WEB_MAX_FPS);
-    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval), interval, NSEC_PER_MSEC / 2u);
-    dispatch_source_set_event_handler(timer, ^{
-        api.tick(view, bh_now_ns());
-    });
-    return timer;
+static void bh_mac_web_refresh_due_views(void) {
+    @autoreleasepool {
+        uint64_t now = bh_now_ns();
+        BhMacWebFrameBatch *batch = [[BhMacWebFrameBatch alloc] init];
+        g_tick_batch = batch;
+        for (BhMacWebBinding *binding in [g_refreshing copy]) {
+            if (![g_refreshing containsObject:binding]) {
+                continue;
+            }
+            if (binding->nextTickNs == 0u) {
+                binding->nextTickNs = now;
+            }
+            if (now + g_refresh_interval_ns / 2u < binding->nextTickNs) {
+                continue;
+            }
+            uint64_t late = now > binding->nextTickNs ? now - binding->nextTickNs : 0u;
+            binding->nextTickNs += (late / binding->refreshIntervalNs + 1u) * binding->refreshIntervalNs;
+            binding->api.tick(binding->view, now);
+        }
+        g_tick_batch = nil;
+        [batch commit];
+    }
+}
+
+static void bh_mac_web_reschedule_refresh(void) {
+    uint64_t interval = 0u;
+    for (BhMacWebBinding *binding in g_refreshing) {
+        interval = interval == 0u ? binding->refreshIntervalNs : MIN(interval, binding->refreshIntervalNs);
+    }
+    if (interval == g_refresh_interval_ns) {
+        return;
+    }
+    g_refresh_interval_ns = interval;
+    if (interval == 0u) {
+        dispatch_source_cancel(g_refresh_timer);
+        g_refresh_timer = nil;
+        return;
+    }
+    for (BhMacWebBinding *binding in g_refreshing) {
+        binding->nextTickNs = 0u;
+    }
+    BOOL created = g_refresh_timer == nil;
+    if (created) {
+        g_refresh_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(g_refresh_timer, ^{
+            bh_mac_web_refresh_due_views();
+        });
+    }
+    dispatch_source_set_timer(g_refresh_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval), interval, NSEC_PER_MSEC);
+    if (created) {
+        dispatch_resume(g_refresh_timer);
+    }
+}
+
+static void bh_mac_web_start_refresh(BhMacWebBinding *binding) {
+    if (g_refreshing == nil) {
+        g_refreshing = [NSMutableArray array];
+    }
+    binding->nextTickNs = 0u;
+    [g_refreshing addObject:binding];
+    bh_mac_web_reschedule_refresh();
+}
+
+static void bh_mac_web_stop_refresh(BhMacWebBinding *binding) {
+    [g_refreshing removeObjectIdenticalTo:binding];
+    bh_mac_web_reschedule_refresh();
 }
 
 static void bh_mac_web_retire_view_locked(uint32_t engine, uint64_t view) {
@@ -841,10 +960,11 @@ static uint64_t bh_mac_web_open_on_main(const BhWebDesc *desc, uint32_t engine, 
         bh_common_set_error("the web engine could not open the web source");
         return 0u;
     }
-    dispatch_source_t timer = bh_mac_web_refresh_timer(api, view, desc->fps != 0u ? desc->fps : 60u);
+    uint32_t fps = desc->fps != 0u ? desc->fps : 60u;
+    binding->refreshIntervalNs = BH_MAC_NS_PER_SECOND / MIN(fps, BH_MAC_WEB_MAX_FPS);
     __block BOOL running = YES;
     bh_mac_activity_retain();
-    dispatch_resume(timer);
+    bh_mac_web_start_refresh(binding);
     bool installed = bh_mac_source_install(source, ^(BOOL active) {
         bh_mac_on_main(^{
             if (binding->closing || active == running) {
@@ -857,18 +977,14 @@ static uint64_t bh_mac_web_open_on_main(const BhWebDesc *desc, uint32_t engine, 
                 api.command(view, BH_WEB_CMD_EVAL_JS, script.bytes, script.length);
             }
             if (active) {
-                dispatch_resume(timer);
+                bh_mac_web_start_refresh(binding);
             } else {
-                dispatch_suspend(timer);
+                bh_mac_web_stop_refresh(binding);
             }
         });
     }, ^{
         bh_mac_on_main(^{
-            if (!running) {
-                running = YES;
-                dispatch_resume(timer);
-            }
-            dispatch_source_cancel(timer);
+            bh_mac_web_stop_refresh(binding);
             bh_mac_web_release_binding(binding);
             bh_mac_activity_release();
         });
@@ -951,14 +1067,15 @@ void bh_mac_web_close_all(void) {
             }
         });
     }
-    bool retired = false;
+    bool used = false;
     @synchronized(bh_mac_web_bindings()) {
-        retired = g_retired_views[BH_ENGINE_WEBKIT] != nil;
+        used = g_retired_views[BH_ENGINE_WEBKIT] != nil || g_web_commands != nil;
     }
-    if (retired) {
+    if (used) {
         bh_mac_on_main(^{
             @synchronized(bh_mac_web_bindings()) {
                 g_retired_views[BH_ENGINE_WEBKIT] = nil;
+                g_web_commands = nil;
             }
         });
     }
