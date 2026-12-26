@@ -462,6 +462,7 @@ void bh_mac_source_close_all(void) {
     for (BhMacSource *source in bh_mac_objects(BhMacSource.class)) {
         bh_source_close(source->handle);
     }
+    bh_mac_captures_wait_closed();
 }
 
 static bool bh_mac_attach_device(BhMacSource *source, const BhSourceDesc *desc, const uint8_t *config, size_t config_len) {
@@ -725,6 +726,8 @@ uint64_t bh_enum(uint32_t kind, BhDevice *out, size_t cap) {
                 return bh_mac_enum_windows(out, cap);
             case BH_SRC_APP:
                 return bh_mac_enum_apps(out, cap);
+            case BH_ENUM_APP_ALL:
+                return bh_mac_enum_all_apps(out, cap);
             case BH_SRC_CAMERA:
                 return bh_mac_enum_cameras(out, cap);
             case BH_MAC_ENUM_AUDIO_INPUT:
