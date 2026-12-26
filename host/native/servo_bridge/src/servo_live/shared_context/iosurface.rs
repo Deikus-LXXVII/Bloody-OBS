@@ -2,14 +2,16 @@ use super::{CompletionStatus, GlContext};
 use crate::backend::SurfaceRing;
 use crate::surface::SharedSurface;
 use gleam::gl;
-use glow::{HasContext, NativeFramebuffer};
+use glow::HasContext;
+use servo::{DeviceIntRect, DeviceIntSize};
+use std::time::Instant;
 use surfman::Surface;
 
 pub type Completion = glow::NativeFence;
 
 pub struct Presenter {
     bound_handle: u64,
-    unbound_targets: Vec<(u64, Surface)>,
+    pub unbound_targets: Vec<(u64, Surface)>,
 }
 
 impl Presenter {
@@ -69,20 +71,28 @@ impl Presenter {
         }
     }
 
-    pub fn retire(gl: &GlContext, fence: Completion) {
+    pub fn settle(gl: &GlContext, fence: Completion, _surface: &SharedSurface, deadline: Instant) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let patience_ns = i32::try_from(remaining.as_nanos()).unwrap_or(i32::MAX);
+        let outcome = unsafe {
+            gl.glow
+                .client_wait_sync(fence, glow::SYNC_FLUSH_COMMANDS_BIT, patience_ns)
+        };
+        if !matches!(outcome, glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED) {
+            gl.gleam.finish();
+        }
         unsafe { gl.glow.delete_sync(fence) };
     }
 
-    pub fn framebuffer(
-        &self,
-        gl: &GlContext,
-        surface: &SharedSurface,
-    ) -> Option<NativeFramebuffer> {
-        let handle = surface.descriptor().handle;
-        self.unbound_targets
+    pub fn read_rgba(&self, gl: &GlContext, surface: &SharedSurface) -> Option<Vec<u8>> {
+        let descriptor = surface.descriptor();
+        let (_, target) = self
+            .unbound_targets
             .iter()
-            .find(|(target, _)| *target == handle)
-            .and_then(|(_, target)| gl.device.surface_info(target).framebuffer_object)
+            .find(|(handle, _)| *handle == descriptor.handle)?;
+        let framebuffer = gl.device.surface_info(target).framebuffer_object?;
+        let size = DeviceIntSize::new(descriptor.w as i32, descriptor.h as i32);
+        Some(gl.read_rgba(framebuffer, DeviceIntRect::from_size(size)))
     }
 
     pub fn release(&mut self, gl: &GlContext) {

@@ -2,10 +2,12 @@ use super::{CompletionStatus, GlContext};
 use crate::backend::SurfaceRing;
 use crate::servo_live::dxgi::{with_producer_gpu, GlTexture, Gpu};
 use crate::surface::SharedSurface;
-use glow::NativeFramebuffer;
 use servo::{DeviceIntRect, DeviceIntSize};
+use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+
+const COMPLETION_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 pub struct Completion;
 
@@ -99,14 +101,19 @@ impl Presenter {
         surface.upload_status()
     }
 
-    pub fn retire(_gl: &GlContext, _completion: Completion) {}
+    pub fn settle(
+        _gl: &GlContext,
+        _completion: Completion,
+        surface: &SharedSurface,
+        deadline: Instant,
+    ) {
+        while surface.upload_status() == CompletionStatus::Pending && Instant::now() < deadline {
+            std::thread::sleep(COMPLETION_POLL_INTERVAL);
+        }
+    }
 
-    pub fn framebuffer(
-        &self,
-        gl: &GlContext,
-        _surface: &SharedSurface,
-    ) -> Option<NativeFramebuffer> {
-        gl.bound_framebuffer()
+    pub fn read_rgba(&self, _gl: &GlContext, surface: &SharedSurface) -> Option<Vec<u8>> {
+        surface.read_rgba()
     }
 
     pub fn release(&mut self, gl: &GlContext) {

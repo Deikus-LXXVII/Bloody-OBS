@@ -1,7 +1,7 @@
 use super::{CompletionStatus, GlContext};
 use crate::backend::SurfaceRing;
 use crate::surface::SharedSurface;
-use glow::NativeFramebuffer;
+use std::time::Instant;
 
 pub type Completion = std::convert::Infallible;
 
@@ -32,11 +32,11 @@ impl Presenter {
         match *surface {}
     }
 
-    pub fn retire(_: &GlContext, completion: Completion) {
+    pub fn settle(_: &GlContext, completion: Completion, _: &SharedSurface, _: Instant) {
         match completion {}
     }
 
-    pub fn framebuffer(&self, _: &GlContext, surface: &SharedSurface) -> Option<NativeFramebuffer> {
+    pub fn read_rgba(&self, _: &GlContext, surface: &SharedSurface) -> Option<Vec<u8>> {
         match *surface {}
     }
 

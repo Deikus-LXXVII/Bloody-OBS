@@ -1,6 +1,6 @@
 use super::{
-    create_gpu, read_shared_texture, texture_description, with_producer_gpu, GlTexture, Gpu,
-    SharedSurface,
+    create_gpu, polled_status, read_shared_texture, texture_description, with_producer_gpu,
+    GlTexture, Gpu, SharedSurface,
 };
 use crate::backend::SurfaceRing;
 use crate::servo_live::shared_context::CompletionStatus;
@@ -137,4 +137,27 @@ fn keyed_texture(gpu: &Gpu) -> GlTexture {
         );
     }));
     source
+}
+
+#[test]
+fn a_failed_completion_query_never_frees_the_surface() {
+    let failure = || Err(windows::Win32::Foundation::E_FAIL.into());
+    for finished in [false, true] {
+        assert_eq!(polled_status(failure(), finished), CompletionStatus::Lost);
+    }
+    assert_eq!(polled_status(Ok(()), false), CompletionStatus::Pending);
+    assert_eq!(polled_status(Ok(()), true), CompletionStatus::Complete);
+}
+
+#[test]
+fn a_committed_surface_reads_back_its_own_pixels_while_the_next_one_is_written() {
+    let next_pixels = PIXELS.map(|channel| channel ^ 0xff);
+    let committed = SharedSurface::create(WIDTH, HEIGHT).expect("surface");
+    assert!(record_without_submitting(&committed));
+    submit();
+    await_idle(&committed);
+    let next = SharedSurface::create(WIDTH, HEIGHT).expect("surface");
+    assert!(next.record_upload(&next_pixels));
+    assert_eq!(committed.read_rgba().expect("staging copy"), PIXELS);
+    assert_eq!(next.read_rgba().expect("staging copy"), next_pixels);
 }

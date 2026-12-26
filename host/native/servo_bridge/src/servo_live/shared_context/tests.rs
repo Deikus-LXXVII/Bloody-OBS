@@ -1,10 +1,13 @@
-use super::{FrameProgress, SharedRenderingContext, COMPLETION_TIMEOUT};
+use super::{
+    CompletionStatus, FrameProgress, Presenter, SharedRenderingContext, COMPLETION_TIMEOUT,
+};
 use crate::abi::{SURFACE_FLAG_FLIP_Y, SURFACE_FLAG_PREMULTIPLIED_ALPHA, SURFACE_FORMAT_BGRA8};
 use crate::servo_live::HostRefreshDriver;
 use crate::surface::SharedSurface;
 use crate::test_harness::{read_surface, surface_is_alive};
 use dpi::PhysicalSize;
 use gleam::gl;
+use glow::HasContext;
 use servo::{DeviceIntRect, DeviceIntSize, RenderingContext};
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -192,4 +195,153 @@ fn a_poll_never_reports_a_frame_that_was_not_submitted() {
     let later = Instant::now() + COMPLETION_TIMEOUT;
     assert!(matches!(context.poll(later), FrameProgress::Idle));
     assert!(!context.submit(0));
+}
+
+fn replace_fence_with_an_unsubmitted_one(context: &SharedRenderingContext) -> u64 {
+    context.make_current().expect("current context");
+    let mut frames = context.frames.borrow_mut();
+    let frame = frames.in_flight.as_mut().expect("frame in flight");
+    Presenter::settle(
+        &context.gl,
+        frame.completion,
+        &frame.surface,
+        Instant::now() + PATIENCE,
+    );
+    let glow = context.glow_gl_api();
+    frame.completion =
+        unsafe { glow.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) }.expect("fence");
+    frame.surface.descriptor().handle
+}
+
+#[test]
+fn a_stalled_surface_is_withheld_until_the_gpu_finishes_with_it() {
+    let context = context();
+    render(&context);
+    assert!(context.claim());
+    paint_bottom_half(&context);
+    assert!(context.submit(0));
+    let busy = replace_fence_with_an_unsubmitted_one(&context);
+    assert!(matches!(
+        context.poll(Instant::now()),
+        FrameProgress::InFlight
+    ));
+    let later = Instant::now() + COMPLETION_TIMEOUT;
+    assert!(matches!(context.poll(later), FrameProgress::Lost));
+    assert!(!context.has_frame_in_flight());
+    assert!(surface_is_alive(busy));
+    assert_eq!(context.frames.borrow().stalled.len(), 1);
+    assert!(context.claim());
+    let claimed = |context: &SharedRenderingContext| {
+        let frames = context.frames.borrow();
+        frames
+            .claimed
+            .as_ref()
+            .map(|surface| surface.descriptor().handle)
+    };
+    assert_ne!(claimed(&context), Some(busy));
+    paint_bottom_half(&context);
+    assert!(context.submit(0));
+    finish(&context);
+    context.gleam_gl_api().finish();
+    assert!(matches!(context.poll(later), FrameProgress::Idle));
+    assert!(context.frames.borrow().stalled.is_empty());
+    let handles: Vec<u64> = (0..3)
+        .map(|_| render(&context).descriptor().handle)
+        .collect();
+    assert!(handles.contains(&busy));
+}
+
+#[test]
+fn releasing_waits_for_submitted_work_even_when_its_fence_was_never_flushed() {
+    let context = context();
+    assert!(context.claim());
+    paint_bottom_half(&context);
+    assert!(context.submit(0));
+    let busy = replace_fence_with_an_unsubmitted_one(&context);
+    let glow = context.glow_gl_api();
+    let last_fence =
+        unsafe { glow.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0) }.expect("fence");
+    let witness = {
+        let mut frames = context.frames.borrow_mut();
+        let frame = frames.in_flight.as_mut().expect("frame in flight");
+        std::mem::replace(&mut frame.completion, last_fence)
+    };
+    {
+        let mut frames = context.frames.borrow_mut();
+        frames.settle_submitted(&context.gl);
+        let surface = frames.ring.claim(|_, _| None).expect("settled surface");
+        assert_eq!(surface.descriptor().handle, busy);
+        assert_eq!(
+            Presenter::status(&context.gl, &witness, &surface),
+            CompletionStatus::Complete
+        );
+    }
+    unsafe { glow.delete_sync(witness) };
+    context.release_surfaces();
+    await_freed(&[busy]);
+}
+
+#[test]
+fn only_a_completed_frame_frees_its_surface() {
+    assert!(CompletionStatus::Complete.frees_surface());
+    assert!(!CompletionStatus::Pending.frees_surface());
+    assert!(!CompletionStatus::Lost.frees_surface());
+}
+
+#[test]
+fn a_surface_that_cannot_be_attached_is_replaced() {
+    let (context, stranger) = (context(), context());
+    let first = render(&context).descriptor().handle;
+    render(&context);
+    let foreign = stranger.gl.create_target(WIDTH, HEIGHT).expect("target");
+    let displaced = {
+        let mut frames = context.frames.borrow_mut();
+        let target = frames
+            .presenter
+            .unbound_targets
+            .iter_mut()
+            .find(|(handle, _)| *handle == first)
+            .expect("idle target");
+        std::mem::replace(&mut target.1, foreign)
+    };
+    context.gl.discard(displaced);
+    assert!(!context.claim());
+    assert_eq!(context.frames.borrow().presenter.unbound_targets.len(), 1);
+    for _ in 0..4 {
+        let surface = render(&context);
+        assert_eq!(read_surface(&surface.descriptor())[..4], BOTTOM_BGRA);
+    }
+    assert_eq!(context.frames.borrow().presenter.unbound_targets.len(), 2);
+}
+
+#[test]
+fn the_latest_frame_stays_readable_while_the_next_one_is_painted() {
+    let context = context();
+    render(&context);
+    let published = context.read_latest_rgba().expect("latest frame");
+    assert!(context.claim());
+    context.prepare_for_rendering();
+    let gl = context.gleam_gl_api();
+    gl.clear_color(0.0, 1.0, 0.0, 1.0);
+    gl.clear(gl::COLOR_BUFFER_BIT);
+    assert_eq!(context.read_latest_rgba().as_ref(), Some(&published));
+    assert!(context.submit(0));
+    assert_eq!(context.read_latest_rgba().as_ref(), Some(&published));
+    finish(&context);
+    let next = context.read_latest_rgba().expect("latest frame");
+    assert_eq!(next[..4], [0, 255, 0, 255]);
+}
+
+#[test]
+fn preparing_a_claimed_frame_restores_its_own_gl_context() {
+    let (first, second) = (context(), context());
+    assert!(first.claim());
+    assert!(second.claim());
+    first.prepare_for_rendering();
+    let gl = first.gleam_gl_api();
+    gl.clear_color(0.0, 1.0, 0.0, 1.0);
+    gl.clear(gl::COLOR_BUFFER_BIT);
+    assert!(first.submit(0));
+    let (surface, _) = finish(&first);
+    assert_eq!(read_surface(&surface.descriptor())[..4], [0, 255, 0, 255]);
 }

@@ -809,6 +809,7 @@ struct Page {
     pacer: FramePacer,
     granted_ns: Option<u64>,
     alpha_requested: bool,
+    suspended_alpha: Option<AlphaCounts>,
 }
 
 impl Page {
@@ -844,6 +845,7 @@ impl Page {
             pacer: FramePacer::new(frames_per_second),
             granted_ns: None,
             alpha_requested: false,
+            suspended_alpha: None,
         })
     }
 
@@ -914,6 +916,7 @@ impl Page {
             self.webview.hide();
             self.events.suspend();
         } else {
+            self.suspended_alpha = None;
             self.webview.show();
             self.events.resume();
         }
@@ -975,15 +978,34 @@ impl Page {
         }
     }
 
+    fn count_latest_alpha(&self) -> Option<AlphaCounts> {
+        let pixels = self.context.read_latest_rgba()?;
+        Some(AlphaCounts::of_rgba(&pixels))
+    }
+
+    fn park(&mut self) {
+        if self.events.crashed.get() {
+            self.suspended_alpha = None;
+        } else {
+            self.suspended_alpha = self.count_latest_alpha().or(self.suspended_alpha);
+            self.answer_alpha_probe();
+        }
+        self.release_surfaces();
+    }
+
     fn answer_alpha_probe(&mut self) {
         if !self.alpha_requested {
             return;
         }
-        let Some(pixels) = self.context.read_latest_rgba() else {
+        let counts = if self.events.suspended.get() {
+            self.suspended_alpha
+        } else {
+            self.count_latest_alpha()
+        };
+        let Some(counts) = counts else {
             return;
         };
         self.alpha_requested = false;
-        let counts = AlphaCounts::of_rgba(&pixels);
         lock(&self.events.mailbox).push_state(abi::WEB_STATE_ALPHA, counts.payload());
     }
 }
@@ -992,7 +1014,7 @@ impl HostedPage for Page {
     fn advance(&mut self) {
         self.finish_load();
         if self.events.is_idle() {
-            self.release_surfaces();
+            self.park();
             return;
         }
         self.deliver_finished_frame();

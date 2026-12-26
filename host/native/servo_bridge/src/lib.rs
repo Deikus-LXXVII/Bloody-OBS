@@ -502,6 +502,21 @@ mod backend {
             self.surfaces.get(self.latest?)
         }
 
+        #[cfg(any(all(test, target_os = "macos"), feature = "servo-live"))]
+        pub fn evict(&mut self, unusable: &Arc<SharedSurface>) {
+            let Some(evicted) = self
+                .surfaces
+                .iter()
+                .position(|surface| Arc::ptr_eq(surface, unusable))
+            else {
+                return;
+            };
+            self.surfaces.remove(evicted);
+            let shifted = |slot: usize| if slot > evicted { slot - 1 } else { slot };
+            self.latest = self.latest.filter(|&slot| slot != evicted).map(shifted);
+            self.cursor = shifted(self.cursor);
+        }
+
         pub fn release(&mut self) {
             self.surfaces.clear();
             self.cursor = 0;
@@ -1772,6 +1787,28 @@ mod engine_tests {
         drop(first_held);
         assert_eq!(publish(), Some(first));
         drop((second_held, third_held));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn evicting_a_surface_keeps_the_latest_one_protected() {
+        use crate::surface::SharedSurface;
+
+        let mut ring = crate::backend::SurfaceRing::new(WIDTH, HEIGHT);
+        let [first, second, third] =
+            [0; 3].map(|_| ring.publish(|_| true).expect("surface").descriptor().handle);
+        let unusable = ring.claim(SharedSurface::create).expect("idle surface");
+        assert_eq!(unusable.descriptor().handle, first);
+        ring.evict(&unusable);
+        ring.evict(&unusable);
+        drop(unusable);
+        let mut publish = || ring.publish(|_| true).expect("surface").descriptor().handle;
+        let replacement = publish();
+        assert!(![first, second, third].contains(&replacement));
+        assert_eq!(
+            [publish(), publish(), publish()],
+            [second, third, replacement]
+        );
     }
 
     #[cfg(target_os = "macos")]

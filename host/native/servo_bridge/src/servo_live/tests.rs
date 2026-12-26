@@ -409,6 +409,47 @@ fn an_alpha_probe_sent_before_the_first_frame_is_answered_once_by_that_frame() {
     assert_eq!(state_count(&harness, view, WEB_STATE_ALPHA), 1);
 }
 
+fn alpha_payload(harness: &Harness) -> Vec<u8> {
+    let log = harness.log();
+    log.payloads
+        .iter()
+        .rev()
+        .find(|payload| payload.1 == WEB_STATE_ALPHA)
+        .map(|payload| payload.2.clone())
+        .expect("alpha payload")
+}
+
+#[test]
+fn an_alpha_probe_on_a_suspended_page_describes_its_last_frame() {
+    let mut harness = Harness::start(WIDTH, HEIGHT);
+    let view = harness.open(&showcase(), 60);
+    await_state(&mut harness, view, WEB_STATE_READY, 1);
+    await_pixel(&mut harness, view, 20, 20, RED);
+    settle(&mut harness, view, 5);
+    assert_eq!(harness.command(view, WEB_CMD_SET_SUSPENDED, &[1]), 1);
+    await_state(&mut harness, view, WEB_STATE_SUSPENDED, 1);
+    settle(&mut harness, view, 5);
+    for answers in 1..=2 {
+        assert_eq!(harness.command(view, WEB_CMD_PROBE_ALPHA, b""), 1);
+        await_state(&mut harness, view, WEB_STATE_ALPHA, answers);
+        let expected = [16_400u64.to_ne_bytes(), 1_600u64.to_ne_bytes()].concat();
+        assert_eq!(alpha_payload(&harness), expected);
+    }
+}
+
+#[test]
+fn an_alpha_probe_on_a_page_suspended_before_its_first_frame_waits_for_resume() {
+    let mut harness = Harness::start(WIDTH, HEIGHT);
+    let view = harness.open(&showcase(), 60);
+    assert_eq!(harness.command(view, WEB_CMD_SET_SUSPENDED, &[1]), 1);
+    assert_eq!(harness.command(view, WEB_CMD_PROBE_ALPHA, b""), 1);
+    await_state(&mut harness, view, WEB_STATE_SUSPENDED, 1);
+    settle(&mut harness, view, 10);
+    assert_eq!(state_count(&harness, view, WEB_STATE_ALPHA), 0);
+    assert_eq!(harness.command(view, WEB_CMD_SET_SUSPENDED, &[0]), 1);
+    await_state(&mut harness, view, WEB_STATE_ALPHA, 1);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn a_suspended_page_frees_its_surfaces_and_paints_again_after_resume() {

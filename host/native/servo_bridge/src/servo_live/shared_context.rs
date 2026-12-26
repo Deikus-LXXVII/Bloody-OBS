@@ -136,11 +136,18 @@ impl Drop for GlContext {
     }
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompletionStatus {
     Pending,
     Complete,
     Lost,
+}
+
+impl CompletionStatus {
+    pub fn frees_surface(self) -> bool {
+        self == Self::Complete
+    }
 }
 
 pub enum FrameProgress {
@@ -162,6 +169,33 @@ struct Frames {
     ring: SurfaceRing,
     claimed: Option<Arc<SharedSurface>>,
     in_flight: Option<InFlightFrame>,
+    stalled: Vec<InFlightFrame>,
+}
+
+impl Frames {
+    fn retire_finished_stalls(&mut self, gl: &GlContext) {
+        let deadline = Instant::now();
+        for frame in std::mem::take(&mut self.stalled) {
+            match Presenter::status(gl, &frame.completion, &frame.surface) {
+                CompletionStatus::Pending => self.stalled.push(frame),
+                CompletionStatus::Complete | CompletionStatus::Lost => {
+                    Presenter::settle(gl, frame.completion, &frame.surface, deadline);
+                }
+            }
+        }
+    }
+
+    fn settle_submitted(&mut self, gl: &GlContext) {
+        let deadline = Instant::now() + COMPLETION_TIMEOUT;
+        for frame in self
+            .in_flight
+            .take()
+            .into_iter()
+            .chain(self.stalled.drain(..))
+        {
+            Presenter::settle(gl, frame.completion, &frame.surface, deadline);
+        }
+    }
 }
 
 pub struct SharedRenderingContext {
@@ -184,17 +218,18 @@ impl SharedRenderingContext {
                 ring: Presenter::ring(size.width, size.height),
                 claimed: None,
                 in_flight: None,
+                stalled: Vec::new(),
             }),
         })
     }
 
     pub fn claim(&self) -> bool {
         let frames = &mut *self.frames.borrow_mut();
-        if frames.claimed.is_some() {
-            return true;
-        }
         if self.gl.make_current().is_err() {
             return false;
+        }
+        if frames.claimed.is_some() {
+            return true;
         }
         let presenter = &mut frames.presenter;
         let Some(surface) = frames
@@ -204,6 +239,7 @@ impl SharedRenderingContext {
             return false;
         };
         if !presenter.attach(&self.gl, &surface) {
+            frames.ring.evict(&surface);
             return false;
         }
         frames.claimed = Some(surface);
@@ -236,20 +272,29 @@ impl SharedRenderingContext {
 
     pub fn poll(&self, now: Instant) -> FrameProgress {
         let frames = &mut *self.frames.borrow_mut();
+        let current = self.gl.make_current().is_ok();
+        if current {
+            frames.retire_finished_stalls(&self.gl);
+        }
         let Some(frame) = frames.in_flight.take() else {
             return FrameProgress::Idle;
         };
-        let status = match self.gl.make_current() {
-            Ok(()) => Presenter::status(&self.gl, &frame.completion, &frame.surface),
-            Err(_) => CompletionStatus::Lost,
+        let status = if current {
+            Presenter::status(&self.gl, &frame.completion, &frame.surface)
+        } else {
+            CompletionStatus::Pending
         };
-        let expired = now.saturating_duration_since(frame.submitted_at) >= COMPLETION_TIMEOUT;
-        if status == CompletionStatus::Pending && !expired {
-            frames.in_flight = Some(frame);
-            return FrameProgress::InFlight;
+        if status == CompletionStatus::Pending {
+            let waited = now.saturating_duration_since(frame.submitted_at);
+            if current && waited < COMPLETION_TIMEOUT {
+                frames.in_flight = Some(frame);
+                return FrameProgress::InFlight;
+            }
+            frames.stalled.push(frame);
+            return FrameProgress::Lost;
         }
-        Presenter::retire(&self.gl, frame.completion);
-        if status != CompletionStatus::Complete {
+        Presenter::settle(&self.gl, frame.completion, &frame.surface, now);
+        if !status.frees_surface() {
             return FrameProgress::Lost;
         }
         frames.ring.commit(&frame.surface);
@@ -260,21 +305,18 @@ impl SharedRenderingContext {
         let frames = self.frames.borrow();
         let latest = frames.ring.latest()?;
         self.gl.make_current().ok()?;
-        let framebuffer = frames.presenter.framebuffer(&self.gl, latest)?;
-        let size = self.size.get();
-        let bounds =
-            DeviceIntRect::from_size(DeviceIntSize::new(size.width as i32, size.height as i32));
-        Some(self.gl.read_rgba(framebuffer, bounds))
+        frames.presenter.read_rgba(&self.gl, latest)
     }
 
     pub fn release_surfaces(&self) {
         let frames = &mut *self.frames.borrow_mut();
         frames.claimed = None;
-        if let Some(frame) = frames.in_flight.take() {
-            if self.gl.make_current().is_ok() {
-                Presenter::retire(&self.gl, frame.completion);
-            }
+        let has_submitted = frames.in_flight.is_some() || !frames.stalled.is_empty();
+        if has_submitted && self.gl.make_current().is_ok() {
+            frames.settle_submitted(&self.gl);
         }
+        frames.in_flight = None;
+        frames.stalled.clear();
         frames.ring.release();
         frames.presenter.release(&self.gl);
     }
