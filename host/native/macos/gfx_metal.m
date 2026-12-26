@@ -1065,6 +1065,7 @@ static BhMacPreviewFrame *bh_mac_preview_frame(BhMacPreview *preview, NSMutableA
     frame->drawable = [preview->layer nextDrawable];
     if (frame->drawable == nil) {
         atomic_fetch_add_explicit(&g_skipped, 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_lost_frames, 1u, memory_order_relaxed);
     }
     [frames addObject:frame];
     return frame;
@@ -1173,7 +1174,8 @@ static NSIndexSet *bh_mac_deferred_passes(const BhTargetPass *passes, size_t n_p
     for (size_t index = 0; index < n_passes; ++index) {
         BhMacPreview *preview = bh_mac_lookup(passes[index].target, BhMacPreview.class);
         if (preview != nil) {
-            if (atomic_load_explicit(&preview->visible, memory_order_acquire) != 0u) {
+            if (atomic_load_explicit(&preview->visible, memory_order_acquire) != 0u
+                && atomic_load_explicit(&preview->unseen, memory_order_acquire) == 0u) {
                 [deferred addIndex:index];
             }
             continue;
