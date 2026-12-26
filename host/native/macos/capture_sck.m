@@ -6,36 +6,120 @@
 
 #define BH_MAC_SOURCE_HIDE_CURSOR 1u
 #define BH_MAC_CAPTURE_TIMEOUT_SECONDS 5.0
+#define BH_MAC_CAPTURE_TIMEOUT_NS 5000000000ull
 #define BH_MAC_AUDIO_CHANNELS_MAX 2u
 
+typedef void (^BhMacCaptureChange)(BOOL active, void (^finished)(NSError *error));
+
 @interface BhMacCaptureSwitch : NSObject {
-    void (^_change)(BOOL active);
+    BhMacCaptureChange _change;
+    dispatch_queue_t _changes;
+    dispatch_semaphore_t _settled;
+    uint64_t _source;
+    uint64_t _request;
+    uint64_t _requestedNs;
+    uint64_t _changeStartedNs;
+    BOOL _wanted;
+    BOOL _running;
+    BOOL _changing;
+    BOOL _failed;
     BOOL _closed;
 }
-- (instancetype)initWithChange:(void (^)(BOOL active))change;
+- (instancetype)initWithSource:(uint64_t)source change:(BhMacCaptureChange)change;
 - (void)setActive:(BOOL)active;
+- (BOOL)isStarting;
 - (void)close;
 @end
 
 @implementation BhMacCaptureSwitch
-- (instancetype)initWithChange:(void (^)(BOOL))change {
+- (instancetype)initWithSource:(uint64_t)source change:(BhMacCaptureChange)change {
     self = [super init];
     if (self != nil) {
+        _source = source;
         _change = change;
+        _changes = dispatch_queue_create("bloody.capture.switch", dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL_WITH_AUTORELEASE_POOL, QOS_CLASS_USER_INITIATED, 0));
+        _settled = dispatch_semaphore_create(0);
+        _wanted = YES;
+        _running = YES;
     }
     return self;
 }
 
+- (void)requestLocked:(BOOL)active {
+    _wanted = active;
+    _failed = NO;
+    _request += 1u;
+    _requestedNs = bh_now_ns();
+    [self settleLocked];
+}
+
+- (void)settleLocked {
+    if (_changing) {
+        return;
+    }
+    if (_wanted == _running || _failed) {
+        if (_closed) {
+            dispatch_semaphore_signal(_settled);
+        }
+        return;
+    }
+    BOOL active = _wanted;
+    uint64_t request = _request;
+    _changing = YES;
+    _changeStartedNs = bh_now_ns();
+    dispatch_async(_changes, ^{
+        self->_change(active, ^(NSError *error) {
+            [self finishChange:active request:request error:error];
+        });
+    });
+}
+
+- (void)finishChange:(BOOL)active request:(uint64_t)request error:(NSError *)error {
+    BOOL failed = active && error != nil;
+    @synchronized(self) {
+        if (failed && !_closed) {
+            bh_mac_push_event(BH_EV_SOURCE_STATE, (uint32_t)error.code, _source, 0u, 0u);
+        }
+        _changing = NO;
+        _running = active && !failed;
+        _failed = failed && request == _request;
+        [self settleLocked];
+    }
+}
+
 - (void)setActive:(BOOL)active {
     @synchronized(self) {
-        if (_closed) {
-            return;
-        }
-        _change(active);
-        if (_closed) {
-            _change(NO);
+        if (!_closed && (_wanted != active || _failed)) {
+            [self requestLocked:active];
         }
     }
+}
+
+- (BOOL)isStarting {
+    @synchronized(self) {
+        return _wanted && (_changing || !_running) && !_failed && bh_now_ns() - _requestedNs < BH_MAC_CAPTURE_TIMEOUT_NS;
+    }
+}
+
+- (uint64_t)changeStartedNs {
+    @synchronized(self) {
+        return _changeStartedNs;
+    }
+}
+
+- (void)waitUntilSettled {
+    uint64_t started = 0u;
+    uint64_t latest = [self changeStartedNs];
+    do {
+        started = latest;
+        uint64_t now = bh_now_ns();
+        uint64_t deadline = started + BH_MAC_CAPTURE_TIMEOUT_NS;
+        if (bh_mac_wait_semaphore(_settled, deadline > now ? (double)(deadline - now) / 1e9 : 0.0)) {
+            return;
+        }
+        latest = [self changeStartedNs];
+    } while (latest != started);
 }
 
 - (void)close {
@@ -44,20 +128,25 @@
             return;
         }
         _closed = YES;
-        _change(NO);
+        [self requestLocked:NO];
     }
+    [self waitUntilSettled];
     bh_mac_activity_release();
 }
 @end
 
-static bool bh_mac_install_switch(BhMacSource *source, void (^change)(BOOL active)) {
-    BhMacCaptureSwitch *control = [[BhMacCaptureSwitch alloc] initWithChange:change];
+static bool bh_mac_install_switch(BhMacSource *source, BhMacCaptureChange change) {
+    BhMacCaptureSwitch *control = [[BhMacCaptureSwitch alloc] initWithSource:source->handle change:change];
     bh_mac_activity_retain();
-    return bh_mac_source_install(source, ^(BOOL active) {
+    bool installed = bh_mac_source_install(source, ^(BOOL active) {
         [control setActive:active];
     }, ^{
         [control close];
     }, nil);
+    bh_mac_source_on_starting(source, ^BOOL {
+        return [control isStarting];
+    });
+    return installed;
 }
 
 static bool bh_mac_packed_float_audio(CMSampleBufferRef sample) {
@@ -441,10 +530,11 @@ bool bh_mac_capture_attach(BhMacSource *source, const BhSourceDesc *desc, NSStri
         bh_common_set_error("ScreenCaptureKit could not start the stream");
         return false;
     }
-    __block BOOL running = YES;
-    return bh_mac_install_switch(source, ^(BOOL active) {
-        if (active != running && bh_mac_change_capture(screen->stream, active)) {
-            running = active;
+    return bh_mac_install_switch(source, ^(BOOL active, void (^finished)(NSError *)) {
+        if (active) {
+            [screen->stream startCaptureWithCompletionHandler:finished];
+        } else {
+            [screen->stream stopCaptureWithCompletionHandler:finished];
         }
     });
 }
@@ -641,11 +731,14 @@ bool bh_mac_camera_attach(BhMacSource *source, const BhSourceDesc *desc, NSStrin
         bh_common_set_error("AVFoundation could not start the camera");
         return false;
     }
-    return bh_mac_install_switch(source, ^(BOOL active) {
-        if (active && !stream->session.isRunning) {
+    return bh_mac_install_switch(source, ^(BOOL active, void (^finished)(NSError *)) {
+        if (active) {
             [stream->session startRunning];
-        } else if (!active && stream->session.isRunning) {
+        } else {
             [stream->session stopRunning];
         }
+        finished(stream->session.isRunning == active
+                     ? nil
+                     : [NSError errorWithDomain:AVFoundationErrorDomain code:AVErrorSessionNotRunning userInfo:nil]);
     });
 }

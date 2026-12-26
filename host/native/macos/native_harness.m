@@ -1,3 +1,4 @@
+#include "capture_sck.m"
 #include "fxplug_mac.m"
 #include "hotkey_mac.m"
 #import <ImageIO/ImageIO.h>
@@ -500,6 +501,142 @@ static void harness_check_png_alpha(void) {
     CFRelease(source);
 }
 
+typedef struct HarnessCapture {
+    _Atomic uint32_t starts;
+    _Atomic uint32_t stops;
+    _Atomic uint32_t overlaps;
+    _Atomic uint32_t running;
+    _Atomic uint32_t changing;
+    _Atomic uint32_t failures_left;
+    _Atomic uint32_t stuck;
+    useconds_t change_us;
+} HarnessCapture;
+
+static uint64_t harness_open_capture(HarnessCapture *capture) {
+    BhMacSource *source = bh_mac_source_create(BH_SRC_DISPLAY);
+    EXPECT(source != nil);
+    atomic_store(&capture->running, 1u);
+    EXPECT(bh_mac_install_switch(source, ^(BOOL active, void (^finished)(NSError *)) {
+        atomic_fetch_add(active ? &capture->starts : &capture->stops, 1u);
+        atomic_fetch_add(&capture->overlaps, atomic_exchange(&capture->changing, 1u));
+        if (atomic_load(&capture->stuck) != 0u) {
+            return;
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)capture->change_us * 1000),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            bool refused = active && atomic_load(&capture->failures_left) > 0u;
+            if (refused) {
+                atomic_fetch_sub(&capture->failures_left, 1u);
+            }
+            atomic_store(&capture->running, active && !refused ? 1u : 0u);
+            atomic_store(&capture->changing, 0u);
+            finished(refused ? [NSError errorWithDomain:SCStreamErrorDomain code:SCStreamErrorFailedToStart userInfo:nil] : nil);
+        });
+    }));
+    return source->handle;
+}
+
+static void harness_wait_until_settled(uint64_t source) {
+    uint64_t deadline = bh_now_ns() + HARNESS_EVENT_TIMEOUT_NS;
+    while (bh_source_starting(source) != 0u) {
+        EXPECT(bh_now_ns() < deadline);
+        usleep(500);
+    }
+}
+
+static void harness_check_capture_switch(void) {
+    enum { SOURCES = 4, SWITCHES = 201 };
+    static HarnessCapture captures[SOURCES];
+    uint64_t sources[SOURCES];
+    harness_start();
+    for (uint32_t index = 0; index < SOURCES; ++index) {
+        captures[index].change_us = 20000u;
+        sources[index] = harness_open_capture(&captures[index]);
+        EXPECT(bh_source_starting(sources[index]) == 0u);
+        EXPECT(bh_source_active(sources[index], 0u) == 1u);
+        EXPECT(atomic_load(&captures[index].running) == 1u);
+        EXPECT(bh_source_active(sources[index], 1u) == 1u);
+        EXPECT(bh_source_starting(sources[index]) == 1u);
+    }
+    for (uint32_t index = 0; index < SOURCES; ++index) {
+        harness_wait_until_settled(sources[index]);
+        EXPECT(atomic_load(&captures[index].running) == 1u);
+        EXPECT(atomic_load(&captures[index].stops) == 1u && atomic_load(&captures[index].starts) == 1u);
+    }
+    for (uint32_t change = 0; change < SWITCHES; ++change) {
+        for (uint32_t index = 0; index < SOURCES; ++index) {
+            EXPECT(bh_source_active(sources[index], (change + index) % 2u) == 1u);
+        }
+        usleep(1000);
+    }
+    for (uint32_t index = 0; index < SOURCES; ++index) {
+        harness_wait_until_settled(sources[index]);
+        EXPECT(index % 2u == 0u || atomic_load(&captures[index].running) == 1u);
+        EXPECT(bh_source_active(sources[index], index < 2u ? 1u : 0u) == 1u);
+    }
+    for (uint32_t index = 0; index < SOURCES; ++index) {
+        bh_source_close(sources[index]);
+        EXPECT(atomic_load(&captures[index].running) == 0u && atomic_load(&captures[index].changing) == 0u);
+        EXPECT(atomic_load(&captures[index].overlaps) == 0u);
+        EXPECT(atomic_load(&captures[index].starts) + 1u == atomic_load(&captures[index].stops));
+        EXPECT(bh_source_active(sources[index], 1u) == 0u && bh_source_starting(sources[index]) == 0u);
+    }
+    bh_shutdown();
+}
+
+static uint32_t harness_source_failures(uint64_t source) {
+    BhEvent events[BH_EVENT_RING_CAP];
+    uint64_t count = bh_events_poll(events, BH_EVENT_RING_CAP);
+    uint32_t failures = 0u;
+    for (uint64_t index = 0; index < count; ++index) {
+        if (events[index].kind == BH_EV_SOURCE_STATE && events[index].subject == source) {
+            EXPECT(events[index].code == (uint32_t)SCStreamErrorFailedToStart);
+            failures += 1u;
+        }
+    }
+    return failures;
+}
+
+static void harness_check_capture_switch_failure(void) {
+    static HarnessCapture capture = {.change_us = 5000u};
+    harness_start();
+    uint64_t source = harness_open_capture(&capture);
+    atomic_store(&capture.failures_left, 1u);
+    bh_source_active(source, 0u);
+    bh_source_active(source, 1u);
+    harness_wait_until_settled(source);
+    EXPECT(atomic_load(&capture.starts) == 1u && atomic_load(&capture.running) == 0u);
+    EXPECT(harness_source_failures(source) == 1u);
+    bh_source_active(source, 0u);
+    bh_source_active(source, 1u);
+    harness_wait_until_settled(source);
+    EXPECT(atomic_load(&capture.starts) == 2u && atomic_load(&capture.running) == 1u);
+    EXPECT(harness_source_failures(source) == 0u);
+    bh_source_close(source);
+    EXPECT(atomic_load(&capture.running) == 0u);
+    bh_shutdown();
+}
+
+static void harness_check_capture_switch_stuck(void) {
+    enum { SOURCES = 4 };
+    static HarnessCapture captures[SOURCES];
+    uint64_t sources[SOURCES];
+    harness_start();
+    for (uint32_t index = 0; index < SOURCES; ++index) {
+        sources[index] = harness_open_capture(&captures[index]);
+        bh_source_active(sources[index], 0u);
+        usleep(20000);
+        EXPECT(atomic_load(&captures[index].running) == 0u);
+        atomic_store(&captures[index].stuck, 1u);
+        bh_source_active(sources[index], 1u);
+        EXPECT(bh_source_starting(sources[index]) == 1u);
+    }
+    uint64_t began = bh_now_ns();
+    bh_shutdown();
+    uint64_t waited = bh_now_ns() - began;
+    EXPECT(waited > BH_MAC_CAPTURE_TIMEOUT_NS / 2u && waited < BH_MAC_CAPTURE_TIMEOUT_NS * 3u / 2u);
+}
+
 int main(int argc, char **argv) {
     static const struct {
         const char *name;
@@ -514,7 +651,10 @@ int main(int argc, char **argv) {
         {"stalled-drawable", harness_check_stalled_drawable},
         {"preview-order", harness_check_preview_order},
         {"text-timer", harness_check_text_timer},
-        {"png-alpha", harness_check_png_alpha}
+        {"png-alpha", harness_check_png_alpha},
+        {"capture-switch", harness_check_capture_switch},
+        {"capture-switch-failure", harness_check_capture_switch_failure},
+        {"capture-switch-stuck", harness_check_capture_switch_stuck}
     };
     @autoreleasepool {
         for (size_t index = 0; index < sizeof(checks) / sizeof(checks[0]); ++index) {

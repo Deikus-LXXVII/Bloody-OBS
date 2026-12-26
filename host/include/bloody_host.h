@@ -164,6 +164,7 @@ void bh_clock_close(uint64_t clock_handle);
 uint64_t bh_source_open(const BhSourceDesc *desc, const uint8_t *config, size_t config_len);
 uint32_t bh_source_update(uint64_t source, const uint8_t *config, size_t config_len);
 uint32_t bh_source_active(uint64_t source, uint32_t active);
+uint32_t bh_source_starting(uint64_t source);
 void bh_source_close(uint64_t source);
 uint64_t bh_sources_latch(BhSourceFrame *frames, size_t cap);
 
