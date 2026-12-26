@@ -1150,8 +1150,8 @@ pub fn SourceSet.update_image_path(mut set: SourceSet, source: bobs.base.SourceI
     false
 }
 
-priv fn silence_page(kind_tag: u8, handle: bobs.port.Handle, silent: bool) needs { bobs.port.Web } {
-    if kind_tag == bobs.hostabi.SRC_WEB.to_u8() {
+priv fn silence_page(kind_tag: u8, signature: str, handle: bobs.port.Handle, silent: bool) needs { bobs.port.Web } {
+    if kind_tag == bobs.hostabi.SRC_WEB.to_u8() && signature.split(":")[2u64] != "${bobs.hostabi.ENGINE_SERVO}" {
         let _ = bobs.port.Web.command(handle, bobs.hostabi.WEB_CMD_SET_MUTED, [if silent { 1u8 } else { 0u8 }])
     }
 }
@@ -1163,7 +1163,7 @@ priv fn retire_source(mut retired: Vec<RetiredSource>, live: LiveSource, os: bob
     if os == bobs.base.Os.Windows {
         bobs.port.Sources.close(live.handle)
     } else {
-        silence_page(live.kind_tag, live.handle, true)
+        silence_page(live.kind_tag, live.signature, live.handle, true)
         retired.push(RetiredSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, signature: live.signature.clone(), retired_at_rev: std.u64.MAX })
     }
 }
@@ -1174,7 +1174,7 @@ priv fn SourceSet.revive(mut set: SourceSet, index: u64) needs { bobs.port.Web }
         if unpublished && set.retired[at].source == set.open[index].source && set.retired[at].kind_tag == set.open[index].kind_tag && set.retired[at].signature == set.open[index].signature {
             let handle = set.retired[at].handle
             set.open[index].handle = handle
-            silence_page(set.open[index].kind_tag, handle, false)
+            silence_page(set.open[index].kind_tag, set.open[index].signature, handle, false)
             set.retired.retain { retired => retired.handle != handle }
             return
         }
@@ -1252,6 +1252,17 @@ fn SourceSet.overdue_ns(set: SourceSet) -> Option<u64> {
         }
     }
     due_ns
+}
+
+fn SourceSet.reports_failed_start(mut set: SourceSet, handle: u64) -> bool {
+    for live in mut set.open {
+        let is_capture = live.kind_tag >= bobs.hostabi.SRC_DISPLAY.to_u8() && live.kind_tag <= bobs.hostabi.SRC_CAMERA.to_u8()
+        if handle != 0u64 && live.handle.raw == handle && is_capture && !live.refusal_shown {
+            live.refusal_shown = true
+            return true
+        }
+    }
+    false
 }
 
 fn SourceSet.keeps_retired(set: SourceSet, handle: u64) -> bool {
@@ -1346,6 +1357,7 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
                 let _ = bobs.port.Sources.set_active(handle, wanted_active)
                 set.open[index].active = wanted_active
                 set.open[index].awaits_start = true
+                set.open[index].refusal_shown = false
                 if lifecycle.restart_on_activate && set.activity.is_active(doc, source) {
                     let _ = bobs.port.Sources.update(handle, media_restart_config())
                 }
@@ -2168,12 +2180,14 @@ struct TransitionWake {
     wait_ms: u64
 }
 
-fn finish_transition_wake(mut stage: Stage, doc: bobs.doc.Document, control_loop: bobs.engine.LoopControl, web_settled_rev: u64, os: bobs.base.Os, activity: WindowActivity, desk: Shared<CaptureDesk>, mut watch: TransitionWatch, socket_wait_ms: u64, now_ns: u64) -> TransitionWake needs { bobs.port.Clock } {
+fn finish_transition_wake(mut stage: Stage, doc: bobs.doc.Document, control_loop: bobs.engine.LoopControl, web_settled_rev: u64, os: bobs.base.Os, activity: WindowActivity, desk: Shared<CaptureDesk>, mut watch: TransitionWatch, socket_wait_ms: u64, now_ns: u64) -> TransitionWake needs { bobs.port.Clock, bobs.port.Sources } {
+    let clock_ns = bobs.port.Clock.now_ns()
+    stage.sources.close_overdue(clock_ns)
     let live_settled_rev = control_loop.settled_rev.load(.Acquire)
     stage.sync_transition_settled(doc, live_settled_rev)
     let wake_now = needs_transition_wake(doc, stage.sources.activity, web_settled_rev, live_settled_rev)
-    let base_wait_ms = stage.handover_wait_ms(bobs.port.Clock.now_ns()) ?? idle_wait_budget_ms(os, activity, mut stage.sources, desk, doc, mut watch, control_loop.exited.load(.Acquire), now_ns)
-    TransitionWake { wake_now, wait_ms: std.num.min(base_wait_ms, socket_wait_ms) }
+    let base_wait_ms = stage.handover_wait_ms(clock_ns) ?? idle_wait_budget_ms(os, activity, mut stage.sources, desk, doc, mut watch, control_loop.exited.load(.Acquire), now_ns)
+    TransitionWake { wake_now, wait_ms: wait_until_ms(std.num.min(base_wait_ms, socket_wait_ms), stage.sources.overdue_ns(), clock_ns) }
 }
 
 fn idle_wait_budget_ms(os: bobs.base.Os, activity: WindowActivity, mut set: SourceSet, desk: Shared<CaptureDesk>, doc: bobs.doc.Document, mut watch: TransitionWatch, renderer_exited: bool, now_ns: u64) -> u64 {
@@ -2437,7 +2451,6 @@ fn Stage.refresh(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.
 
 priv fn sync_stage(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, seen_rev: u64, window: ui.Size, scale: f32, ui_host: u64, os: bobs.base.Os, servo_installed: bool, mut targets: TargetList) -> bool needs { bobs.port.Devices, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx } {
     stage.reclaim_retired(seen_rev)
-    stage.sources.close_overdue(bobs.port.Clock.now_ns())
     let redraw = false
     let moved = state.place_preview(window, scale)
     if stage.preview is .Some(preview) {
@@ -2646,7 +2659,7 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             follows_targets: stage.sources.awaits_targets(desktop.shell.doc) || follows_audio_apps(desktop.shell.doc)
             target_wait_ms: scanner.wait_ms(now_ns)
             websocket: control.websocket_activity(now_ns < traffic_until_ns)
-            deadline_ns: earliest(earliest(store.save_due_ns(now_ns), stage.idle_targets_due_ns(now_ns)), stage.sources.overdue_ns())
+            deadline_ns: earliest(store.save_due_ns(now_ns), stage.idle_targets_due_ns(now_ns))
         }
         let wake = finish_transition_wake(mut stage, desktop.shell.doc, control_loop, web_settled_rev, os, activity, desk, mut transition_watch, socket_wait_ms, now_ns)
         if wake.wake_now {

@@ -521,6 +521,13 @@ priv fn turn(mut stage: Stage, mut state: bobs.shell.ShellState, link: bobs.engi
     let _ = sync_stage(mut stage, mut state, link, control_loop, seen_rev, ui.Size { w: WINDOW_W, h: WINDOW_H }, 2.0f32, 0u64, .MacOs, false, mut TargetList.fresh())
 }
 
+priv fn idle_loop_wait_ms(mut stage: Stage, doc: bobs.doc.Document, control_loop: bobs.engine.LoopControl) -> u64 needs { bobs.port.Clock, bobs.port.Sources } {
+    let desk = CaptureDesk.open()
+    defer Shared.release(move desk)
+    let watch = TransitionWatch {}
+    finish_transition_wake(mut stage, doc, control_loop, control_loop.settled_rev.load(.Acquire), .MacOs, WindowActivity {}, desk, mut watch, ui.app.DEFAULT_IDLE_WAIT_MS, 0u64).wait_ms
+}
+
 test "a held scene keeps every layer until the next scene has replaced it" {
     provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.Sim, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
         provide { CaptureStarts.Switched, bobs.port.Sources.SlowStart } {
@@ -742,14 +749,16 @@ test "a renderer that never answers does not keep the window loop on its short w
             assert stage.handover_wait_ms(published_ns + TEST_SECOND_NS).is_none()
             let clock = bobs.port.Clock.open(bobs.base.Rational { num: 60u32, den: 1u32 })?
             control_loop.clock.store(clock.raw, .Release)
-            assert stage.sources.overdue_ns() == .Some(published_ns + 5u64 * TEST_SECOND_NS)
-            while bobs.port.Clock.now_ns() < published_ns + 5u64 * TEST_SECOND_NS {
-                turn(mut stage, mut state, link, control_loop, seen_rev)
+            let due_ns = published_ns + 5u64 * TEST_SECOND_NS
+            while bobs.port.Clock.now_ns() < due_ns {
+                let now_ns = bobs.port.Clock.now_ns()
+                let expected_ms = if now_ns < published_ns + TEST_SECOND_NS { STAGE_HANDOVER_WAIT_MS } else { (due_ns - now_ns + NANOS_PER_MILLI - 1u64) / NANOS_PER_MILLI }
+                assert idle_loop_wait_ms(mut stage, state.doc, control_loop) == expected_ms
                 assert CaptureStarts.closed() == 0u64
                 let _ = bobs.port.Clock.wait(clock)
             }
-            turn(mut stage, mut state, link, control_loop, seen_rev)
-            assert CaptureStarts.closed() == 1u64 && stage.sources.overdue_ns().is_none()
+            assert idle_loop_wait_ms(mut stage, state.doc, control_loop) == ui.app.DEFAULT_IDLE_WAIT_MS
+            assert CaptureStarts.closed() == 1u64
 
             CaptureStarts.set_pending(true)
             let _ = add_placed(mut state.doc, scene, "Screen", bobs.doc.SourceKind.Display { display: "primary", cursor: true })?
@@ -789,6 +798,81 @@ test "a page that a switch closes falls silent at once and sounds again when its
                 stage.release_all()
             }
         }
+    }
+}
+
+test "a Servo page gets no sound command when a switch closes it and its scene returns" {
+    provide { bobs.port.Devices.Sim, bobs.port.Sources.Sim, bobs.port.Web.Sim } {
+        provide { CaptureStarts.Switched, bobs.port.Web.Muting } {
+            let doc = bobs.shell.ShellState.new().doc.clone()
+            let pages = doc.program_scene
+            let _ = add_placed(mut doc, pages, "Page", bobs.doc.SourceKind.Browser { url: "https://example.test/", w: 800u32, h: 600u32, fps: 30u32, css: "", engine: .Servo, stop_when_hidden: true })?
+            let _ = doc.apply(bobs.doc.Cmd.AddScene { name: "Empty" })?
+            let empty = bobs.base.SceneId { raw: doc.last_created }
+            let set = SourceSet { open: [] }
+            let bindings: Vec<bobs.compose.SourceBinding> = []
+            let _ = set.reconcile(doc, .None, .MacOs, true, mut bindings, mut TargetList.fresh())
+            let playing = bindings[0u64].handle
+            CaptureStarts.note_muted(7u64)
+            cut_to(mut doc, empty)?
+            let _ = set.reconcile(doc, .None, .MacOs, true, mut bindings, mut TargetList.fresh())
+            assert bindings.is_empty() && set.keeps_retired(playing) && CaptureStarts.muted() == 7u64
+            cut_to(mut doc, pages)?
+            let _ = set.reconcile(doc, .None, .MacOs, true, mut bindings, mut TargetList.fresh())
+            assert bindings[0u64].handle == playing && CaptureStarts.muted() == 7u64
+            set.close_all()
+        }
+    }
+}
+
+priv fn failure_shows_notice(mut events: HostEvents, mut desktop: Desktop, mut stage: Stage, handle: u64) -> bool needs { bobs.port.Events, bobs.port.Hotkeys, bobs.port.Web, bobs.port.Sources, EventFeed } {
+    desktop.shell.status_notice = ""
+    EventFeed.send(bobs.hostabi.EV_SOURCE_STATE, 7u32, handle, 0u64)
+    let redraw = events.tick(mut desktop, mut stage, OutputFlags {}, 1u64)
+    let shown = desktop.shell.status_notice == "A source could not be opened"
+    assert shown == redraw
+    shown
+}
+
+test "a capture that fails to start late shows the notice of a refused open one time" {
+    provide { bobs.port.Events.Slot, bobs.port.Hotkeys.Sim, bobs.port.Devices.Workspace, bobs.port.Sources.Sim, bobs.port.Web.Sim, bobs.port.Gfx.Sim } {
+        let shell = bobs.shell.ShellState.new()
+        let devices = shell.doc.program_scene
+        let camera = add_placed(mut shell.doc, devices, "Camera", camera_named("Desk camera"))?
+        let clip = add_placed(mut shell.doc, devices, "Clip", bobs.doc.SourceKind.Media { path: "/clip.mp4", looping: false })?
+        let screen = add_placed(mut shell.doc, devices, "Screen", display_named("Side"))?
+        let _ = shell.doc.apply(bobs.doc.Cmd.AddScene { name: "Empty" })?
+        let empty = bobs.base.SceneId { raw: shell.doc.last_created }
+        let desktop = Desktop.new(move shell)
+        let stage = Stage.open(desktop.shell.doc)?
+        let _ = stage.sources.reconcile(desktop.shell.doc, .None, .MacOs, false, mut stage.bindings, mut TargetList.fresh())
+        let camera_handle = live_handle(stage, camera)
+        let screen_handle = live_handle(stage, screen)
+        assert camera_handle != 0u64 && screen_handle != 0u64
+        let windows_events = HostEvents.new(.Windows, false, bobs.studio.SafeModePolicy.normal())
+        assert !failure_shows_notice(mut windows_events, mut desktop, mut stage, camera_handle)
+        let events = HostEvents.new(.MacOs, false, bobs.studio.SafeModePolicy.normal())
+        assert !failure_shows_notice(mut events, mut desktop, mut stage, live_handle(stage, clip))
+        assert !failure_shows_notice(mut events, mut desktop, mut stage, 0u64)
+        assert !failure_shows_notice(mut events, mut desktop, mut stage, 987_654u64)
+        assert failure_shows_notice(mut events, mut desktop, mut stage, camera_handle)
+        assert !failure_shows_notice(mut events, mut desktop, mut stage, camera_handle)
+
+        for scene in [empty, devices] {
+            cut_to(mut desktop.shell.doc, scene)?
+            let _ = stage.sources.reconcile(desktop.shell.doc, .None, .MacOs, false, mut stage.bindings, mut TargetList.fresh())
+        }
+        assert failure_shows_notice(mut events, mut desktop, mut stage, live_handle(stage, camera))
+
+        let _ = desktop.shell.doc.apply(bobs.doc.Cmd.RemoveSource { source: screen })?
+        let _ = stage.sources.reconcile(desktop.shell.doc, .None, .MacOs, false, mut stage.bindings, mut TargetList.fresh())
+        assert stage.sources.keeps_retired(screen_handle)
+        assert !failure_shows_notice(mut events, mut desktop, mut stage, screen_handle)
+        stage.reclaim_retired(std.u64.MAX)
+        assert !failure_shows_notice(mut events, mut desktop, mut stage, screen_handle)
+        events.close()
+        windows_events.close()
+        stage.release_all()
     }
 }
 
@@ -918,10 +1002,12 @@ test "a renderer that takes no more scenes keeps closed sources open for five se
             control_loop.clock.store(clock.raw, .Release)
             while bobs.port.Clock.now_ns() < refused_ns + 5u64 * TEST_SECOND_NS {
                 turn(mut stage, mut state, link, control_loop, current.rev)
+                let _ = idle_loop_wait_ms(mut stage, state.doc, control_loop)
                 assert stage.stale && CaptureStarts.closed() == 0u64
                 let _ = bobs.port.Clock.wait(clock)
             }
             turn(mut stage, mut state, link, control_loop, current.rev)
+            let _ = idle_loop_wait_ms(mut stage, state.doc, control_loop)
             assert stage.stale && CaptureStarts.closed() == 1u64
             stage.release_all()
         }
