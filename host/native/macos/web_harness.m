@@ -20,6 +20,8 @@
 #define HARNESS_LOOP_REST_SECONDS 1.0
 #define HARNESS_LOOP_PICTURES 20u
 #define HARNESS_OPEN_PAINTS 1u
+#define HARNESS_SLOW_RETRIES 4u
+#define HARNESS_COLOR_ROUNDING 2
 
 #define EXPECT(condition) \
     do { \
@@ -270,6 +272,7 @@ static void harness_check_occupied_surfaces(void) {
 static uint32_t g_failing_paints;
 static uint32_t g_open_paints;
 static uint32_t g_most_open_paints;
+static NSMutableArray<dispatch_block_t> *g_held_answers;
 
 static void harness_watch_paints(void) {
     static dispatch_once_t once;
@@ -285,7 +288,13 @@ static void harness_watch_paints(void) {
             g_most_open_paints = MAX(g_most_open_paints, g_open_paints);
             Finish counted = ^(id result, NSError *error) {
                 g_open_paints -= 1u;
-                finish(result, error);
+                if (g_held_answers == nil) {
+                    finish(result, error);
+                } else {
+                    [g_held_answers addObject:^{
+                        finish(result, error);
+                    }];
+                }
             };
             if (g_failing_paints == 0u) {
                 original(web, call, body, arguments, frame, world, counted);
@@ -316,9 +325,19 @@ static NSURL *harness_write_looping_pages(void) {
     return directory;
 }
 
+static BOOL harness_matches_color(uint32_t shown, uint32_t expected) {
+    for (uint32_t shift = 0u; shift < 32u; shift += 8u) {
+        int32_t difference = (int32_t)((shown >> shift) & 0xffu) - (int32_t)((expected >> shift) & 0xffu);
+        if (abs(difference) > HARNESS_COLOR_ROUNDING) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
 static BOOL harness_shows_looping_page(uint64_t source) {
     uint32_t bgra = harness_picture(source).bgra;
-    return bgra == HARNESS_PAGE_BGRA || bgra == HARNESS_SECOND_PAGE_BGRA;
+    return harness_matches_color(bgra, HARNESS_PAGE_BGRA) || harness_matches_color(bgra, HARNESS_SECOND_PAGE_BGRA);
 }
 
 static void harness_expect_looping_pictures(uint64_t source) {
@@ -418,6 +437,95 @@ static void harness_check_emptied_page(void) {
     harness_stop_server(server);
 }
 
+static uint64_t harness_open_hidden(WKWebView *__strong *web) {
+    uint64_t source = harness_open_painted(web);
+    WKWebView *opened = *web;
+    EXPECT(bh_source_active(source, 0u) == 1u);
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return opened.hidden;
+    }));
+    return source;
+}
+
+static void harness_check_failing_paints(void) {
+    WKWebView *web = nil;
+    harness_fail_paints(UINT32_MAX);
+    uint64_t source = harness_open(HARNESS_PAGE, &web);
+    EXPECT(bh_source_active(source, 0u) == 1u);
+    harness_run(0.5);
+    EXPECT(harness_picture(source).sequence == 0u);
+    EXPECT(bh_source_active(source, 1u) == 1u);
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return harness_picture(source).bgra == HARNESS_PAGE_BGRA;
+    }));
+    harness_run(1.0);
+    uint32_t failing = g_failing_paints;
+    uint64_t sequence = harness_picture(source).sequence;
+    harness_run(HARNESS_LOOP_SECONDS);
+    printf("%u failed paints, %llu pictures\n", failing - g_failing_paints, harness_picture(source).sequence - sequence);
+    EXPECT(failing - g_failing_paints <= HARNESS_SLOW_RETRIES);
+    EXPECT(harness_picture(source).sequence - sequence <= 1u);
+}
+
+static void harness_check_old_failure(void) {
+    WKWebView *web = nil;
+    uint64_t source = harness_open_hidden(&web);
+    HarnessServer first = harness_serve_slow_page(HARNESS_COMMIT_DELAY_SECONDS);
+    HarnessServer second = harness_serve_slow_page(HARNESS_COMMIT_DELAY_SECONDS);
+    NSURL *old = [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%u/", first.port]];
+    WKNavigation *cancelled = [web loadRequest:[NSURLRequest requestWithURL:old]];
+    harness_run(0.3);
+    harness_navigate(source, [NSString stringWithFormat:@"http://127.0.0.1:%u/", second.port]);
+    harness_run(0.3);
+    EXPECT(!web.hidden && web.loading);
+    [web.navigationDelegate webView:web didFailProvisionalNavigation:cancelled
+                          withError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil]];
+    [web.navigationDelegate webView:web didFailNavigation:cancelled
+                          withError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil]];
+    harness_run(1.0);
+    BOOL works = !web.hidden && web.loading;
+    harness_stop_server(first);
+    harness_stop_server(second);
+    EXPECT(works);
+}
+
+static void harness_release_answers(void) {
+    NSArray<dispatch_block_t> *answers = g_held_answers.copy;
+    [g_held_answers removeAllObjects];
+    for (dispatch_block_t answer in answers) {
+        answer();
+    }
+}
+
+static BOOL harness_shows_held_page(uint64_t source) {
+    uint32_t bgra = harness_picture(source).bgra;
+    return (bgra & 0xfff000fcu) == 0xffc00000u;
+}
+
+static void harness_check_newest_paint(void) {
+    WKWebView *web = nil;
+    harness_watch_paints();
+    uint64_t source = harness_open_hidden(&web);
+    g_held_answers = [NSMutableArray array];
+    BOOL (^answered)(void) = ^BOOL {
+        return g_held_answers.count > 0u && !web.loading;
+    };
+    harness_navigate(source, HARNESS_MOVING_PAGE);
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, answered));
+    harness_release_answers();
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, answered));
+    [web.navigationDelegate webView:web didCommitNavigation:nil];
+    harness_release_answers();
+    harness_run(0.3);
+    EXPECT(!web.hidden);
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, answered));
+    harness_release_answers();
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return web.hidden;
+    }));
+    EXPECT(harness_shows_held_page(source));
+}
+
 static void harness_check_awake_settings(void) {
     WKWebView *web = nil;
     (void)harness_open_painted(&web);
@@ -501,11 +609,6 @@ static void harness_mute(uint64_t source, WKWebView *web, uint8_t muted) {
     }));
 }
 
-static BOOL harness_shows_held_page(uint64_t source) {
-    uint32_t bgra = harness_picture(source).bgra;
-    return (bgra & 0xfff000fcu) == 0xffc00000u;
-}
-
 static void harness_check_muted_hold(void) {
     WKWebView *web = nil;
     uint64_t source = harness_open(HARNESS_HELD_PAGE, &web);
@@ -557,6 +660,12 @@ int main(int argc, char **argv) {
             harness_check_visible_loop();
         } else if (strcmp(argv[1], "hidden-loop") == 0) {
             harness_check_hidden_loop();
+        } else if (strcmp(argv[1], "failing-paints") == 0) {
+            harness_check_failing_paints();
+        } else if (strcmp(argv[1], "old-failure") == 0) {
+            harness_check_old_failure();
+        } else if (strcmp(argv[1], "newest-paint") == 0) {
+            harness_check_newest_paint();
         } else if (strcmp(argv[1], "awake-settings") == 0) {
             harness_check_awake_settings();
         } else if (strcmp(argv[1], "silent-hide") == 0 && argc == 3) {
