@@ -22,6 +22,7 @@
 #define HARNESS_OPEN_PAINTS 1u
 #define HARNESS_SLOW_RETRIES 4u
 #define HARNESS_COLOR_ROUNDING 2
+#define HARNESS_SCREEN_TIME_DELAY_NS (500 * (int64_t)NSEC_PER_MSEC)
 
 #define EXPECT(condition) \
     do { \
@@ -641,6 +642,55 @@ static void harness_check_muted_hold(void) {
     bh_source_close(source);
 }
 
+static void harness_replace_screen_time_call(NSString *name, void (^replacement)(id observer, dispatch_block_t original)) {
+    SEL call = NSSelectorFromString(name);
+    Method method = class_getInstanceMethod(NSClassFromString(@"STScreenTimeConfigurationObserver"), call);
+    EXPECT(method != NULL);
+    void (*original)(id, SEL) = (void (*)(id, SEL))method_getImplementation(method);
+    method_setImplementation(method, imp_implementationWithBlock(^(id observer) {
+        replacement(observer, ^{
+            original(observer, call);
+        });
+    }));
+}
+
+static void harness_check_close_before_screen_time(void) {
+    __block uint64_t source = 0u;
+    __block uint32_t removals = 0u;
+    __block uint32_t unsettledRemovals = 0u;
+    EXPECT([[NSBundle bundleWithPath:@"/System/Library/Frameworks/ScreenTime.framework"] load]);
+    harness_replace_screen_time_call(@"startObserving", ^(id observer, dispatch_block_t original) {
+        (void)observer;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, HARNESS_SCREEN_TIME_DELAY_NS), dispatch_get_main_queue(), original);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            bh_source_close(source);
+            source = 0u;
+        });
+    });
+    harness_replace_screen_time_call(@"stopObserving", ^(id observer, dispatch_block_t original) {
+        unsettledRemovals += [observer valueForKey:@"configuration"] == nil ? 1u : 0u;
+        original();
+        removals += 1u;
+    });
+    __weak WKWebView *closed = nil;
+    HarnessServer server = harness_serve_slow_page(0.0);
+    @autoreleasepool {
+        WKWebView *web = nil;
+        source = harness_open([NSString stringWithFormat:@"http://127.0.0.1:%u/", server.port], &web);
+        closed = web;
+        EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+            web.hidden = !web.hidden;
+            return source == 0u;
+        }));
+    }
+    harness_stop_server(server);
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return removals > 0u && closed == nil;
+    }));
+    printf("%u Screen Time observers removed, %u before their settings arrived\n", removals, unsettledRemovals);
+    EXPECT(removals == 1u && unsettledRemovals == 0u);
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         signal(SIGPIPE, SIG_IGN);
@@ -674,6 +724,8 @@ int main(int argc, char **argv) {
             harness_check_muted_sound();
         } else if (strcmp(argv[1], "muted-hold") == 0) {
             harness_check_muted_hold();
+        } else if (strcmp(argv[1], "close-before-screen-time") == 0) {
+            harness_check_close_before_screen_time();
         } else {
             return 2;
         }
