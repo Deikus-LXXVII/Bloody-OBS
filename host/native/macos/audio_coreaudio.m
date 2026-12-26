@@ -10,6 +10,16 @@
 #define BH_MAC_AUDIO_RATE_MIN 100u
 #define BH_MAC_AUDIO_RATE_MAX 384000u
 #define BH_MAC_AUDIO_CHANNELS_MAX 8u
+#define BH_MAC_AUDIO_PACED_LEAD_NS 5000000ll
+
+typedef struct BhMacPlayback {
+    uint64_t hostNs;
+    uint64_t mediaNs;
+    double speed;
+    uint64_t firstFrame;
+    uint64_t discards;
+    uint64_t finalFrame;
+} BhMacPlayback;
 
 static _Atomic uint32_t g_audio_wake_pending;
 
@@ -40,6 +50,10 @@ static void bh_mac_dispose_queue(AudioQueueRef queue) {
     os_unfair_lock anchorLock;
     uint64_t anchorFrame;
     uint64_t anchorNs;
+    BhMacPlayback playback;
+    double playedFraction;
+    uint64_t appliedDiscards;
+    _Atomic uint32_t paced;
     uint64_t capturedFrames;
     uint64_t readSamples;
     BhMacStop stopCapture;
@@ -153,12 +167,6 @@ static uint64_t bh_mac_audio_frame_ns(BhMacAudioPort *port, uint64_t frame) {
 }
 
 static void bh_mac_audio_store(BhMacAudioPort *port, const float *pcm, uint64_t frames, bool timed, uint64_t pts_ns) {
-    if (timed) {
-        os_unfair_lock_lock(&port->anchorLock);
-        port->anchorFrame = port->capturedFrames;
-        port->anchorNs = pts_ns;
-        os_unfair_lock_unlock(&port->anchorLock);
-    }
     size_t samples = (size_t)frames * port->channels;
     size_t capacity = port->ring.capacity_mask + 1u;
     uint64_t w = atomic_load_explicit(&port->ring.write_pos, memory_order_relaxed);
@@ -166,6 +174,12 @@ static void bh_mac_audio_store(BhMacAudioPort *port, const float *pcm, uint64_t 
     size_t free_samples = capacity - (size_t)(w - r);
     size_t aligned_free = (free_samples / port->channels) * port->channels;
     size_t to_write = samples < aligned_free ? samples : aligned_free;
+    if (timed && to_write > 0u) {
+        os_unfair_lock_lock(&port->anchorLock);
+        port->anchorFrame = port->capturedFrames;
+        port->anchorNs = pts_ns;
+        os_unfair_lock_unlock(&port->anchorLock);
+    }
     if (to_write < samples) {
         atomic_fetch_add_explicit(&port->ring.dropped_samples, (uint64_t)(samples - to_write), memory_order_relaxed);
     }
@@ -249,6 +263,79 @@ void bh_mac_audio_feed_passive(uint64_t port_handle, const float *pcm, size_t fr
         return;
     }
     bh_mac_audio_store(port, pcm, frames, true, pts_ns);
+}
+
+void bh_mac_audio_pace_passive(uint64_t port_handle, uint64_t host_ns, uint64_t media_ns, double speed, bool discard) {
+    BhMacAudioPort *port = bh_mac_lookup(port_handle, BhMacAudioPort.class);
+    if (port == nil) {
+        return;
+    }
+    os_unfair_lock_lock(&port->anchorLock);
+    port->playback = (BhMacPlayback){
+        .hostNs = host_ns,
+        .mediaNs = media_ns,
+        .speed = speed,
+        .firstFrame = discard ? port->capturedFrames : port->playback.firstFrame,
+        .discards = port->playback.discards + (discard ? 1u : 0u),
+        .finalFrame = port->playback.finalFrame
+    };
+    os_unfair_lock_unlock(&port->anchorLock);
+    atomic_store_explicit(&port->paced, 1u, memory_order_release);
+}
+
+void bh_mac_audio_finish_passive(uint64_t port_handle) {
+    BhMacAudioPort *port = bh_mac_lookup(port_handle, BhMacAudioPort.class);
+    if (port == nil) {
+        return;
+    }
+    os_unfair_lock_lock(&port->anchorLock);
+    port->playback.finalFrame = port->capturedFrames;
+    os_unfair_lock_unlock(&port->anchorLock);
+}
+
+static size_t bh_mac_audio_read_paced(BhMacAudioPort *port, float *pcm, size_t capacity, uint64_t *first_ns) {
+    uint64_t now = bh_now_ns();
+    os_unfair_lock_lock(&port->anchorLock);
+    BhMacPlayback playback = port->playback;
+    uint64_t anchor_frame = port->anchorFrame;
+    uint64_t anchor_ns = port->anchorNs;
+    os_unfair_lock_unlock(&port->anchorLock);
+    uint32_t channels = port->channels;
+    size_t mask = port->ring.capacity_mask;
+    const float *ring = port->ring.samples;
+    uint64_t written = atomic_load_explicit(&port->ring.write_pos, memory_order_acquire) / channels;
+    uint64_t start = atomic_load_explicit(&port->ring.read_pos, memory_order_relaxed) / channels;
+    if (port->appliedDiscards != playback.discards) {
+        start = MAX(start, playback.firstFrame);
+        port->appliedDiscards = playback.discards;
+        port->playedFraction = 0.0;
+    }
+    bool ends_here = playback.speed == 1.0 || playback.finalFrame == written;
+    double elapsed_ns = (double)((int64_t)(now - playback.hostNs) + BH_MAC_AUDIO_PACED_LEAD_NS) * playback.speed;
+    double due_ns = elapsed_ns + (double)((int64_t)(playback.mediaNs - anchor_ns));
+    double due = (double)((int64_t)(anchor_frame - start)) + due_ns * port->rate / (double)BH_MAC_NS_PER_SECOND;
+    double limit = MIN(due, (double)(written - start) - (ends_here ? 0.0 : 1.0));
+    double position = playback.speed == 1.0 ? 0.0 : port->playedFraction;
+    *first_ns = now;
+    if (playback.speed > 0.0 && position < limit) {
+        double late_ns = (due - position) / playback.speed * (double)BH_MAC_NS_PER_SECOND / port->rate;
+        *first_ns = now + BH_MAC_AUDIO_PACED_LEAD_NS - (uint64_t)MIN(late_ns, (double)now);
+    }
+    size_t frames = 0u;
+    for (; playback.speed > 0.0 && frames < capacity / channels && position < limit; position += playback.speed, ++frames) {
+        uint64_t frame = start + (uint64_t)position;
+        uint64_t next = MIN(frame + 1u, written - 1u);
+        float mix = (float)(position - (double)(uint64_t)position);
+        for (uint32_t channel = 0; channel < channels; ++channel) {
+            float here = ring[(frame * channels + channel) & mask];
+            float there = ring[(next * channels + channel) & mask];
+            pcm[frames * channels + channel] = here + (there - here) * mix;
+        }
+    }
+    uint64_t consumed = MIN((uint64_t)position, written - start);
+    port->playedFraction = position - (double)consumed;
+    atomic_store_explicit(&port->ring.read_pos, (start + consumed) * channels, memory_order_release);
+    return frames * channels;
 }
 
 static AudioStreamBasicDescription bh_mac_float_format(uint32_t rate, uint32_t channels) {
@@ -422,10 +509,14 @@ uint64_t bh_audio_read(uint64_t port, float *pcm, size_t cap_samples, BhAudioSta
         if (capture == nil || pcm == NULL) {
             return 0u;
         }
-        size_t read = bh_pcm_ring_read(&capture->ring, pcm, cap_samples - cap_samples % capture->channels);
+        size_t capacity = cap_samples - cap_samples % capture->channels;
+        uint64_t frames_before = capture->readSamples / capture->channels;
+        uint64_t first_ns = 0u;
+        bool paced = atomic_load_explicit(&capture->paced, memory_order_acquire) != 0u;
+        size_t read = paced ? bh_mac_audio_read_paced(capture, pcm, capacity, &first_ns)
+                            : bh_pcm_ring_read(&capture->ring, pcm, capacity);
         if (stamp != NULL) {
-            uint64_t frames_before = capture->readSamples / capture->channels;
-            stamp->pts_ns = bh_mac_audio_frame_ns(capture, frames_before);
+            stamp->pts_ns = paced ? first_ns : bh_mac_audio_frame_ns(capture, frames_before);
             stamp->frames_total = frames_before + read / capture->channels;
             stamp->rate = capture->rate;
             stamp->dropped = (uint32_t)(atomic_load_explicit(&capture->ring.dropped_samples, memory_order_relaxed) / capture->channels);

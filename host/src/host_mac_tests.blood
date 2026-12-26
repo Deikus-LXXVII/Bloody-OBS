@@ -6,6 +6,18 @@ extern service MacHost {
     fn measure_effect_state(effect: u64, out: u64, capacity: u64) -> u64 = "bh_fx_save_state";
 }
 
+const NUMBER_BASE: u64 = 32_768u64
+const NUMBERED_FRAMES: u64 = 96_000u64
+const SOUGHT_FRAME: u64 = 4_800u64
+const LOOPED_FRAMES: u64 = 6_000u64
+const LOOPED_PASSES: u64 = 12u64
+const READ_FRAMES: u64 = 2_048u64
+const JUST_AFTER_PASS_NS: u64 = 500_000u64
+const FRAMES_BEFORE_SEEK: u64 = 24_000u64
+const FRAMES_BEFORE_PAUSE: u64 = 4_800u64
+const EMPTY_READS_WHEN_HELD: u64 = 50u64
+const LARGEST_PAUSE_FRAMES: u64 = 96_000u64
+const LARGEST_SOUND_LEAD_NS: u64 = 10_000_000u64
 const NS_PER_SECOND: u64 = 1_000_000_000u64
 const LOAD_CLEAR: u32 = 1u32
 const PERMISSION_SCREEN: u32 = 1u32
@@ -1955,6 +1967,211 @@ fn assert_media_audio(clock: u64, port: u64) needs { Sys } {
     assert stamp.pts_ns > now - 5u64 * NS_PER_SECOND && stamp.pts_ns < now + NS_PER_SECOND
 }
 
+fn numbered_wav(frames: u64) -> std.bytes.Bytes {
+    let wav = std.bytes.Bytes.with_capacity(frames * 4u64 + 44u64)
+    let data_bytes = (frames * 4u64).to_u32()
+    wav.push_str("RIFF")
+    wav.push_u32_le(data_bytes + 36u32)
+    wav.push_str("WAVEfmt ")
+    wav.push_u32_le(16u32)
+    wav.push_u16_le(1u16)
+    wav.push_u16_le(2u16)
+    wav.push_u32_le(48_000u32)
+    wav.push_u32_le(192_000u32)
+    wav.push_u16_le(4u16)
+    wav.push_u16_le(16u16)
+    wav.push_str("data")
+    wav.push_u32_le(data_bytes)
+    for frame in 0u64..frames {
+        wav.push_u16_le((frame % NUMBER_BASE).to_u16())
+        wav.push_u16_le((frame / NUMBER_BASE).to_u16())
+    }
+    wav
+}
+
+fn numbered_frame(pcm: Vec<f32>, frame: u64) -> u64 {
+    let scale = NUMBER_BASE.to_f32()
+    (pcm[frame * 2u64] * scale + 0.5).to_u64() + (pcm[frame * 2u64 + 1u64] * scale + 0.5).to_u64() * NUMBER_BASE
+}
+
+fn frames_due_since(started_ns: u64) -> u64 needs { Sys } {
+    (Sys.now_ns() - started_ns + LARGEST_SOUND_LEAD_NS) * 48_000u64 / NS_PER_SECOND
+}
+
+fn wait_until(deadline_ns: u64) needs { Sys } {
+    while Sys.now_ns() < deadline_ns {
+        let _ = Sys.audio_wait(deadline_ns)
+    }
+}
+
+fn blank_stamp() -> bobs.hostabi.BhAudioStamp {
+    bobs.hostabi.BhAudioStamp { pts_ns: 0u64, frames_total: 0u64, rate: 0u32, dropped: 0u32 }
+}
+
+test "mac media source hands out each sound frame once and never before it is due, also after a seek" {
+    provide { Sys, std.sys.SystemFs } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let clip = "${workspace.path()}/numbered.wav"
+            let written: Option<()> = try std.sys.Fs.write_atomic(clip, numbered_wav(NUMBERED_FRAMES))
+            assert written.is_some()
+            let clock = Sys.clock_open(100u32, 1u32)
+            let opened_ns = Sys.now_ns()
+            let source = open_content(bobs.hostabi.SRC_MEDIA, 0u32, 0u32, "path=$clip\nloop=0")
+            assert source != 0u64
+            let announced = event_buffer(1u64)[0u64]
+            assert wait_for_host_event(clock, bobs.hostabi.EV_WEB_AUDIO_PORT, source, mut announced)
+            let pcm = silence(READ_FRAMES * 2u64)
+            let stamp = blank_stamp()
+            let sought_ns = 0u64
+            let expected = 0u64
+            let skipped = 0u64
+            let handed = 0u64
+            let jumped = false
+            let deadline = Sys.now_ns() + 30u64 * NS_PER_SECOND
+            while (!jumped || expected + stamp.dropped.to_u64() - skipped < NUMBERED_FRAMES) && Sys.now_ns() < deadline {
+                pause(clock, 1u64)
+                let frames = Sys.audio_read(announced.a, mut pcm, mut stamp) / 2u64
+                for frame in 0u64..frames {
+                    let number = numbered_frame(pcm, frame)
+                    if number < expected {
+                        assert sought_ns != 0u64 && !jumped
+                        jumped = true
+                        expected = SOUGHT_FRAME
+                    }
+                    assert number >= expected
+                    skipped += number - expected
+                    assert skipped <= stamp.dropped.to_u64()
+                    expected = number + 1u64
+                }
+                handed += frames
+                if jumped {
+                    assert expected <= SOUGHT_FRAME + frames_due_since(sought_ns)
+                } else {
+                    assert expected <= frames_due_since(opened_ns)
+                }
+                if sought_ns == 0u64 && handed >= FRAMES_BEFORE_SEEK {
+                    sought_ns = Sys.now_ns()
+                    assert source_update_with(source, "seek_ms=100") == 1u32
+                }
+            }
+            assert jumped
+            assert expected + stamp.dropped.to_u64() - skipped == NUMBERED_FRAMES
+            Sys.source_close(source)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+test "mac media source keeps no overdue sound back at a loop point and repeats every frame in order" {
+    provide { Sys, std.sys.SystemFs } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let clip = "${workspace.path()}/looped.wav"
+            let written: Option<()> = try std.sys.Fs.write_atomic(clip, numbered_wav(LOOPED_FRAMES))
+            assert written.is_some()
+            let clock = Sys.clock_open(100u32, 1u32)
+            let source = open_content(bobs.hostabi.SRC_MEDIA, 0u32, 0u32, "path=$clip\nloop=1")
+            assert source != 0u64
+            let announced = event_buffer(1u64)[0u64]
+            assert wait_for_host_event(clock, bobs.hostabi.EV_WEB_AUDIO_PORT, source, mut announced)
+            let pcm = silence(READ_FRAMES * 2u64)
+            let stamp = blank_stamp()
+            let expected = 0u64
+            let skipped = 0u64
+            let next_due_ns = 0u64
+            let deadline = Sys.now_ns() + 30u64 * NS_PER_SECOND
+            while expected < LOOPED_FRAMES * LOOPED_PASSES && Sys.now_ns() < deadline {
+                let left_in_pass = (LOOPED_FRAMES - expected % LOOPED_FRAMES) % LOOPED_FRAMES
+                if left_in_pass > 0u64 && left_in_pass < READ_FRAMES {
+                    wait_until(next_due_ns + left_in_pass * NS_PER_SECOND / 48_000u64 + JUST_AFTER_PASS_NS)
+                } else {
+                    pause(clock, 1u64)
+                }
+                let read_ns = Sys.now_ns()
+                let frames = Sys.audio_read(announced.a, mut pcm, mut stamp) / 2u64
+                for frame in 0u64..frames {
+                    let number = numbered_frame(pcm, frame)
+                    let gap = (number + LOOPED_FRAMES - expected % LOOPED_FRAMES) % LOOPED_FRAMES
+                    skipped += gap
+                    assert skipped <= stamp.dropped.to_u64()
+                    expected += gap + 1u64
+                }
+                if frames > 0u64 {
+                    next_due_ns = stamp.pts_ns + frames * NS_PER_SECOND / 48_000u64
+                }
+                if frames < READ_FRAMES && expected % LOOPED_FRAMES != 0u64 && skipped == stamp.dropped.to_u64() {
+                    assert next_due_ns + LARGEST_SOUND_LEAD_NS > read_ns
+                }
+            }
+            assert expected >= LOOPED_FRAMES * LOOPED_PASSES
+            Sys.source_close(source)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+test "mac media source keeps undelivered sound while it is paused and continues with the next frame" {
+    provide { Sys, std.sys.SystemFs } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let clip = "${workspace.path()}/numbered.wav"
+            let written: Option<()> = try std.sys.Fs.write_atomic(clip, numbered_wav(NUMBERED_FRAMES))
+            assert written.is_some()
+            let clock = Sys.clock_open(100u32, 1u32)
+            let source = open_content(bobs.hostabi.SRC_MEDIA, 0u32, 0u32, "path=$clip\nloop=0\nspeed=0.1")
+            let announced = event_buffer(1u64)[0u64]
+            assert wait_for_host_event(clock, bobs.hostabi.EV_WEB_AUDIO_PORT, source, mut announced)
+            let pcm = silence(READ_FRAMES * 2u64)
+            let stamp = blank_stamp()
+            let last: f32 = 0.0
+            let deadline = Sys.now_ns() + 30u64 * NS_PER_SECOND
+            while stamp.frames_total < FRAMES_BEFORE_PAUSE && Sys.now_ns() < deadline {
+                pause(clock, 1u64)
+                let samples = Sys.audio_read(announced.a, mut pcm, mut stamp)
+                if samples > 0u64 {
+                    last = pcm[samples - 2u64]
+                }
+            }
+            let playing = stamp.frames_total
+            assert playing >= FRAMES_BEFORE_PAUSE
+            assert source_update_with(source, "action=pause") == 1u32
+            let empty_reads = 0u64
+            while empty_reads < EMPTY_READS_WHEN_HELD && Sys.now_ns() < deadline {
+                pause(clock, 1u64)
+                let samples = Sys.audio_read(announced.a, mut pcm, mut stamp)
+                if samples > 0u64 {
+                    last = pcm[samples - 2u64]
+                    empty_reads = 0u64
+                } else {
+                    empty_reads += 1u64
+                }
+            }
+            assert empty_reads == EMPTY_READS_WHEN_HELD
+            assert stamp.frames_total - playing < LARGEST_PAUSE_FRAMES
+            assert source_update_with(source, "action=play") == 1u32
+            let resumed = loop (samples: u64 = 0u64) {
+                if samples > 0u64 || Sys.now_ns() > deadline {
+                    break samples
+                }
+                pause(clock, 1u64)
+                continue(Sys.audio_read(announced.a, mut pcm, mut stamp))
+            }
+            assert resumed > 0u64
+            let advance = (pcm[0u64] - last) * NUMBER_BASE.to_f32()
+            assert advance > 0.09 && advance < 0.11
+            Sys.source_close(source)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
 test "mac media source decodes h264 with zero readback and obeys play, pause, seek, speed, loop and restart" {
     provide { Sys, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
@@ -2760,7 +2977,7 @@ test "mac native harness delivers hotkey events, declines unknown hotkeys, check
             let workspace = mac_workspace()?
             let harness = "${workspace.path()}/native_harness"
             build_harness("native_harness", workspace.path(), harness)
-            for check in ["hotkey-events", "hotkey-handler", "render-callback", "preview-drawables", "stats-sorts", "shared-conversion", "stalled-drawable", "preview-order", "text-timer", "png-alpha", "capture-switch", "capture-switch-failure", "capture-switch-stuck"] {
+            for check in ["hotkey-events", "hotkey-handler", "render-callback", "preview-drawables", "stats-sorts", "shared-conversion", "stalled-drawable", "preview-order", "text-timer", "png-alpha", "capture-switch", "capture-switch-failure", "capture-switch-stuck", "paced-speed", "paced-hold", "paced-overflow", "unpaced-overflow", "paced-seek", "loop-tail"] {
                 let arguments: Vec<str> = [check.clone()]
                 run_clean(harness, arguments)
             }
