@@ -260,6 +260,10 @@ static NSString *bh_mac_css_script(NSString *css) {
     clear.colorAttachments[0].storeAction = MTLStoreActionStore;
     clear.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
     id<MTLCommandBuffer> before = [bh_mac_web_commands() commandBuffer];
+    if (before == nil) {
+        atomic_store_explicit(&busy[slot], 0u, memory_order_release);
+        return;
+    }
     [[before renderCommandEncoderWithDescriptor:clear] endEncoding];
     [before commit];
 
