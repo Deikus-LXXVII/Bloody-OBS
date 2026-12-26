@@ -1065,6 +1065,7 @@ static BhMacPreviewFrame *bh_mac_preview_frame(BhMacPreview *preview, NSMutableA
     frame->drawable = [preview->layer nextDrawable];
     if (frame->drawable == nil) {
         atomic_fetch_add_explicit(&g_skipped, 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_lost_frames, 1u, memory_order_relaxed);
     }
     [frames addObject:frame];
     return frame;

@@ -525,6 +525,68 @@ static uint64_t harness_wait_on_clock_ns(uint64_t clock) {
     return bh_now_ns() - began;
 }
 
+static _Atomic uint32_t g_withheld_drawables;
+
+static id harness_withholding_drawable(id layer, SEL selector) {
+    if (atomic_load(&g_withheld_drawables) > 0u) {
+        atomic_fetch_sub(&g_withheld_drawables, 1u);
+        return nil;
+    }
+    return harness_keep_drawable(layer, selector);
+}
+
+static void harness_check_missed_drawable(void) {
+    harness_start();
+    Method acquire = class_getInstanceMethod(CAMetalLayer.class, @selector(nextDrawable));
+    EXPECT(acquire != NULL);
+    g_next_drawable = method_setImplementation(acquire, (IMP)harness_withholding_drawable);
+    BhRect rect = {.w = HARNESS_EDGE, .h = HARNESS_EDGE};
+    uint64_t preview = bh_preview_open(0u, &rect);
+    BhMacPreview *shown = bh_mac_lookup(preview, BhMacPreview.class);
+    shown->layer.framebufferOnly = NO;
+    BhDrawItem red = harness_quad(harness_image(255u, 0u, 0u), 1.0f);
+    BhTargetPass pass = {.target = preview, .item_count = 1u, .load = 1u, .flags = BH_PASS_PRESENT};
+
+    uint64_t lost = bh_gfx_lost_frames();
+    atomic_store(&g_withheld_drawables, 1u);
+    harness_submit(&pass, 1u, &red, 1u);
+    EXPECT(g_last_drawable == nil && bh_gfx_lost_frames() == lost + 1u);
+    harness_submit(&pass, 1u, &red, 1u);
+    bh_mac_sleep_until(bh_now_ns() + 100000000u);
+    EXPECT(g_last_drawable != nil && bh_gfx_lost_frames() == lost + 1u);
+    EXPECT(harness_drawable_bgra(HARNESS_EDGE / 2u, HARNESS_EDGE / 2u) == 0xffff0000u);
+
+    atomic_store(&g_withheld_drawables, 3u);
+    for (uint32_t miss = 2u; miss <= 4u; ++miss) {
+        harness_submit(&pass, 1u, &red, 1u);
+        EXPECT(bh_gfx_lost_frames() == lost + miss);
+    }
+
+    EXPECT(bh_preview_place(preview, &rect, 0u) == 1u);
+    atomic_store(&g_withheld_drawables, 1u);
+    harness_submit(&pass, 1u, &red, 1u);
+    EXPECT(atomic_load(&g_withheld_drawables) == 1u && bh_gfx_lost_frames() == lost + 4u);
+
+    g_last_drawable = nil;
+    shown = nil;
+    bh_preview_close(preview);
+    bh_shutdown();
+}
+
+static void harness_check_preview_return_shutdown(void) {
+    harness_start();
+    bh_mac_announce_preview_return();
+    bh_shutdown();
+    harness_start();
+    uint64_t clock = bh_clock_open(60u, 1u);
+    harness_wait_on_clock_ns(clock);
+    bh_clock_demand(clock, 0u);
+    EXPECT(harness_wait_on_clock_ns(clock) >= BH_MAC_NS_PER_SECOND / 2u);
+    EXPECT(bh_gfx_take_preview_return() == 0u);
+    bh_clock_close(clock);
+    bh_shutdown();
+}
+
 static void harness_check_unseen_preview(void) {
     harness_start();
     uint64_t lost = bh_gfx_lost_frames();
@@ -1854,6 +1916,8 @@ int main(int argc, char **argv) {
         {"stalled-drawable", harness_check_stalled_drawable},
         {"preview-order", harness_check_preview_order},
         {"unseen-preview", harness_check_unseen_preview},
+        {"missed-drawable", harness_check_missed_drawable},
+        {"preview-return-shutdown", harness_check_preview_return_shutdown},
         {"lost-frames", harness_check_lost_frames},
         {"text-timer", harness_check_text_timer},
         {"png-alpha", harness_check_png_alpha},

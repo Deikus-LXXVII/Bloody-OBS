@@ -592,6 +592,7 @@ void bh_shutdown(void) {
         bh_mac_audio_close_all();
         bh_mac_encoders_close_all();
         bh_mac_preview_close_all();
+        atomic_store(&g_preview_returned, 0u);
         bh_mac_vcam_close_all();
         bh_mac_fx_close_all();
         bh_mac_gfx_release_scratch();
