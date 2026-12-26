@@ -1845,3 +1845,260 @@ test "a peer that reuses a closed peer's descriptor number gets a new watch id" 
         server.close()
     }
 }
+
+priv fn reference_event_frame(event: bobs.ctl.Event) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    payload.push_str("{\"op\":5,\"d\":{\"eventType\":")
+    std.json.push_str(mut payload, event.kind)
+    payload.push_str(",\"eventIntent\":")
+    payload.push_u64(event.intent)
+    payload.push_str(",\"eventData\":")
+    payload.push_str(event.data)
+    payload.push_str("}}")
+    let frame = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut frame, true, OPCODE_TEXT, payload.view_of(), Option<[u8; 4]>.None)
+    frame
+}
+
+priv fn fill_peer_outbox_until_blocked(mut server: WsServer, peer_index: u64, now: u64) needs { std.sys.Net } {
+    let chunk = repeated_letters(65_536u64)
+    for _ in 0u64..128u64 {
+        queue_text(mut server.peers[peer_index], chunk)
+        flush_peer(mut server.peers[peer_index], server.options, now)
+        if server.peers[peer_index].stage == .Dead || !server.peers[peer_index].outbox.is_empty() {
+            break
+        }
+    }
+}
+
+test "broadcast encodes each event once and matches reference frames across subscriptions" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_clients: 16u64, max_backlog_bytes: 1_048_576u64 })?
+        let clients = Vec.new_linear<SocketClient>()
+        for index in 0u64..15u64 {
+            let client = identified_client(mut server, mut state)
+            let mask: u64 = if index % 4u64 == 0u64 {
+                bobs.ctl.SUBSCRIPTIONS_ALL
+            } else if index % 4u64 == 1u64 {
+                bobs.ctl.SUBSCRIPTION_SCENES
+            } else if index % 4u64 == 2u64 {
+                bobs.ctl.SUBSCRIPTION_INPUTS
+            } else {
+                0u64
+            }
+            server.peers[index].session.subscriptions = mask
+            clients.push_linear(move client)
+        }
+        let awaiting = greeted_client(mut server, mut state)
+        clients.push_linear(move awaiting)
+
+        let event = bobs.ctl.Event { kind: "Current\"Scene\nChanged", intent: bobs.ctl.SUBSCRIPTION_SCENES, data: "{\"blob\":\"${repeated_letters(4_096u64)}\"}" }
+        let expected_frame = reference_event_frame(event)
+        let before_outgoing: Vec<u64> = []
+        for index in 0u64..server.peers.len() {
+            server.peers[index].outbox.clear()
+            before_outgoing.push(server.peers[index].session.traffic.outgoing)
+        }
+        server.broadcast(event)
+        for index in 0u64..server.peers.len() {
+            let wants = index < 15u64 && (index % 4u64 == 0u64 || index % 4u64 == 1u64)
+            if wants {
+                assert server.peers[index].outbox.bytes.view_of() == expected_frame.view_of()
+                assert server.peers[index].session.traffic.outgoing == before_outgoing[index] + 1u64
+            } else {
+                assert server.peers[index].outbox.is_empty()
+                assert server.peers[index].session.traffic.outgoing == before_outgoing[index]
+            }
+        }
+
+        let input_event = bobs.ctl.Event { kind: "InputMuteStateChanged", intent: bobs.ctl.SUBSCRIPTION_INPUTS, data: "{\"blob\":\"${repeated_letters(4_096u64)}\"}" }
+        for index in 0u64..server.peers.len() {
+            server.peers[index].session.subscriptions = bobs.ctl.SUBSCRIPTIONS_ALL
+            server.peers[index].outbox.clear()
+        }
+        server.broadcast(input_event)
+        for index in 0u64..15u64 {
+            server.peers[index].outbox.clear()
+        }
+
+        let allocs_before = std.perf.heap_allocs()
+        let bytes_before = std.perf.heap_bytes()
+        for _ in 0u64..40u64 {
+            server.broadcast(input_event)
+            for index in 0u64..15u64 {
+                server.peers[index].outbox.clear()
+            }
+        }
+        let allocs_used = std.perf.heap_allocs() - allocs_before
+        let bytes_used = std.perf.heap_bytes() - bytes_before
+        assert allocs_used <= 400u64
+        assert bytes_used <= 1_048_576u64
+
+        clients.drain_with(|move client| { hang_up(move client) })
+        server.close()
+    }
+}
+
+test "zero subscribers skip event encoding" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions {})?
+        let client = identified_client(mut server, mut state)
+        server.peers[0u64].session.subscriptions = bobs.ctl.SUBSCRIPTION_SCENES
+        let event = bobs.ctl.Event { kind: "InputMuteStateChanged", intent: bobs.ctl.SUBSCRIPTION_INPUTS, data: "{\"blob\":\"${repeated_letters(4_096u64)}\"}" }
+        let allocs_before = std.perf.heap_allocs()
+        server.broadcast(event)
+        let allocs_used = std.perf.heap_allocs() - allocs_before
+        assert allocs_used == 0u64
+        assert server.peers[0u64].outbox.is_empty()
+        hang_up(move client)
+        server.close()
+    }
+}
+
+test "blocked peer backs off instead of keeping has_pending_writes true" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 16_777_216u64, write_stall_timeout_ms: 30_000u64 })?
+        let client = identified_client(mut server, mut state)
+        let now = 1_000_000_000u64
+        fill_peer_outbox_until_blocked(mut server, 0u64, now)
+        assert server.peers[0u64].stage == .Open
+        assert !server.peers[0u64].outbox.is_empty()
+        flush_peer(mut server.peers[0u64], server.options, now + 1_000_000u64)
+        assert !server.has_pending_writes()
+        assert server.next_deadline_ns().is_some()
+        hang_up(move client)
+        server.close()
+    }
+}
+
+test "write backoff doubles to cap, resets on progress, and reaps stalled peers" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 16_777_216u64, write_stall_timeout_ms: 5_000u64 })?
+        let client = identified_client(mut server, mut state)
+        let now = 10_000_000_000u64
+        fill_peer_outbox_until_blocked(mut server, 0u64, now)
+        assert server.peers[0u64].stage == .Open
+        let cursor = server.peers[0u64].write_retry_ns ?? now
+        let saw_cap = false
+        for _ in 0u64..8u64 {
+            let previous_backoff = server.peers[0u64].write_backoff_ms
+            flush_peer(mut server.peers[0u64], server.options, cursor)
+            if server.peers[0u64].stage == .Dead {
+                break
+            }
+            let expected_backoff = if previous_backoff == 0u64 {
+                WRITE_BACKOFF_BASE_MS
+            } else {
+                std.num.min(previous_backoff * 2u64, WRITE_BACKOFF_CAP_MS)
+            }
+            assert server.peers[0u64].write_backoff_ms == expected_backoff
+            if expected_backoff == WRITE_BACKOFF_CAP_MS {
+                saw_cap = true
+            }
+            assert !server.has_pending_writes()
+            let next_retry = server.peers[0u64].write_retry_ns ?? 0u64
+            let stall_at = deadline_after(server.peers[0u64].write_stall_since_ns ?? now, server.options.write_stall_timeout_ms)
+            assert next_retry == std.num.min(deadline_after(cursor, expected_backoff), stall_at)
+            cursor = next_retry
+        }
+        assert saw_cap
+        assert server.peers[0u64].stage == .Dead
+        assert server.peers[0u64].outbox.is_empty()
+        hang_up(move client)
+        server.close()
+
+        let recovering = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 16_777_216u64, write_stall_timeout_ms: 30_000u64 })?
+        let reader = identified_client(mut recovering, mut state)
+        let start = 20_000_000_000u64
+        fill_peer_outbox_until_blocked(mut recovering, 0u64, start)
+        let expected_remaining = std.bytes.Bytes.new()
+        expected_remaining.push_bytes(recovering.peers[0u64].outbox.bytes.view_range(recovering.peers[0u64].outbox.sent_offset, recovering.peers[0u64].outbox.bytes.len()))
+        let retry_at = recovering.peers[0u64].write_retry_ns ?? start
+        flush_peer(mut recovering.peers[0u64], recovering.options, retry_at)
+        assert recovering.peers[0u64].write_backoff_ms >= WRITE_BACKOFF_BASE_MS
+        let drain_buf = std.bytes.Bytes.with_capacity(65_536u64)
+        let collected = std.bytes.Bytes.new()
+        let step_ns = recovering.peers[0u64].write_retry_ns ?? retry_at
+        for _ in 0u64..128u64 {
+            if reader.fd is .Some(socket) {
+                drain_buf.clear()
+                let got = try std.sys.Net.recv_upto(socket, mut drain_buf, 65_536u64)
+                if got is .Ok(count) && count > 0u64 {
+                    collected.push_bytes(drain_buf.view_of())
+                }
+            }
+            flush_peer(mut recovering.peers[0u64], recovering.options, step_ns)
+            step_ns = recovering.peers[0u64].write_retry_ns ?? (step_ns + millis_to_nanos(WRITE_PROGRESS_RETRY_MS))
+            if recovering.peers[0u64].outbox.is_empty() {
+                if reader.fd is .Some(socket) {
+                    for _ in 0u64..16u64 {
+                        drain_buf.clear()
+                        let tail = try std.sys.Net.recv_upto(socket, mut drain_buf, 65_536u64)
+                        if tail is .Ok(count) && count > 0u64 {
+                            collected.push_bytes(drain_buf.view_of())
+                        } else {
+                            break
+                        }
+                    }
+                }
+                break
+            }
+        }
+        assert recovering.peers[0u64].outbox.is_empty()
+        assert recovering.peers[0u64].write_backoff_ms == 0u64
+        assert recovering.peers[0u64].write_retry_ns.is_none()
+        assert recovering.peers[0u64].write_stall_since_ns.is_none()
+        assert collected.len() >= expected_remaining.len()
+        assert collected.view_range(collected.len() - expected_remaining.len(), collected.len()) == expected_remaining.view_of()
+        hang_up(move reader)
+        recovering.close()
+    }
+}
+
+test "total backlog cap evicts largest blocked peer and keeps fast peer alive" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_clients: 4u64, max_backlog_bytes: 2_048u64, max_total_backlog_bytes: 3_000u64 })?
+        let first = identified_client(mut server, mut state)
+        let second = identified_client(mut server, mut state)
+        let fast = identified_client(mut server, mut state)
+        for index in 0u64..3u64 {
+            server.peers[index].outbox.clear()
+        }
+        queue_text(mut server.peers[0u64], repeated_letters(1_400u64))
+        record_write_blocked(mut server.peers[0u64], server.options, 1_000_000_000u64, false)
+        queue_text(mut server.peers[1u64], repeated_letters(1_200u64))
+        record_write_blocked(mut server.peers[1u64], server.options, 1_000_000_000u64, false)
+        assert total_outbox_bytes(server.peers) <= 3_000u64
+
+        let frame = std.bytes.Bytes.new()
+        let big = repeated_letters(1_000u64)
+        http.ws_encode_frame_into(mut frame, true, OPCODE_TEXT, std.bytes.of_str(big).view_of(), Option<[u8; 4]>.None)
+        let _ = queue_encoded_frame(mut server.peers, 2u64, frame.view_of(), total_outbox_bytes(server.peers), server.options.max_total_backlog_bytes)
+        assert server.peers[0u64].stage == .Dead
+        assert server.peers[0u64].outbox.is_empty()
+        assert server.peers[1u64].stage == .Open
+        assert server.peers[2u64].stage == .Open
+        assert total_outbox_bytes(server.peers) <= 3_000u64
+
+        queue_text(mut server.peers[2u64], repeated_letters(900u64))
+        enforce_total_backlog(mut server.peers, 2u64, server.options.max_total_backlog_bytes)
+        assert server.peers[1u64].stage == .Dead
+        assert server.peers[2u64].stage == .Open
+        assert total_outbox_bytes(server.peers) <= 3_000u64
+
+        let max_png_base64 = ((37_748_736u64 + 2u64) / 3u64) * 4u64
+        let envelope_bytes = 256u64
+        assert max_png_base64 + envelope_bytes + 10u64 <= 58_720_256u64
+        assert 58_720_256u64 <= 67_108_864u64
+
+        hang_up(move first)
+        hang_up(move second)
+        hang_up(move fast)
+        server.close()
+    }
+}
