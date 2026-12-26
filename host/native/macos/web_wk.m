@@ -558,6 +558,7 @@ static void bh_mac_web_release_after_screen_time_settles(WKWebView *detached) {
     [web stopLoading];
     [window orderOut:nil];
     window.contentView = nil;
+    [web.configuration.userContentController removeAllUserScripts];
     if (newestNavigation != nil && !crashed) {
         [web loadHTMLString:@"" baseURL:nil];
     }
