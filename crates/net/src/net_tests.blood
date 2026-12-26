@@ -2390,3 +2390,62 @@ test "server stop sends queued data and the close reason to a backed off peer th
         hang_up(move client)
     }
 }
+
+test "a peer that drains one byte per poll is still shed after the stall window" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 16_777_216u64, max_total_backlog_bytes: 4_194_304u64 })?
+        let trickling = identified_client(mut server, mut state)
+        queue_text(mut server.peers[0u64], repeated_letters(10_485_760u64))
+        wedge_peer(mut server, 0u64)
+        assert server.peers[0u64].outbox.len() > server.options.max_total_backlog_bytes
+        let started = std.sys.Clock.now()
+        flush_and_reap(mut server.peers, server.options, started)
+        let elapsed_ns = millis_to_nanos(WRITE_PROGRESS_RETRY_MS)
+        while server.client_count() == 1u64 && elapsed_ns < millis_to_nanos(SHED_AFTER_STALL_MS) + SECOND_NS {
+            server.peers[0u64].outbox.advance(1u64)
+            record_write_blocked(mut server.peers[0u64], started + elapsed_ns, 1u64)
+            server.broadcast(custom_event(200u64))
+            flush_and_reap(mut server.peers, server.options, started + elapsed_ns)
+            if elapsed_ns < millis_to_nanos(SHED_AFTER_STALL_MS) {
+                assert server.client_count() == 1u64
+            }
+            elapsed_ns += millis_to_nanos(WRITE_PROGRESS_RETRY_MS)
+        }
+        assert server.client_count() == 0u64
+        hang_up(move trickling)
+        server.close()
+    }
+}
+
+test "the total backlog limit leaves retry times alone until a peer has stalled long enough to shed" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 16_777_216u64, max_total_backlog_bytes: 4_194_304u64 })?
+        let first = identified_client(mut server, mut state)
+        let second = identified_client(mut server, mut state)
+        queue_text(mut server.peers[0u64], repeated_letters(10_485_760u64))
+        queue_text(mut server.peers[1u64], repeated_letters(4_194_304u64))
+        wedge_peer(mut server, 0u64)
+        wedge_peer(mut server, 1u64)
+        let started = std.sys.Clock.now()
+        back_off_to_cap(mut server, 0u64)
+        back_off_to_cap(mut server, 1u64)
+        assert total_outbox_bytes(server.peers) > server.options.max_total_backlog_bytes
+        let retry_times: Vec<u64> = []
+        for index in 0u64..2u64 {
+            retry_times.push(server.peers[index].write_retry_ns ?? 0u64)
+        }
+        for poll in 1u64..5u64 {
+            flush_and_reap(mut server.peers, server.options, started + poll * millis_to_nanos(WRITE_PROGRESS_RETRY_MS))
+        }
+        assert server.client_count() == 2u64
+        for index in 0u64..2u64 {
+            assert server.peers[index].write_retry_ns == Option<u64>.Some(retry_times[index])
+            assert server.peers[index].write_backoff_ms == WRITE_BACKOFF_CAP_MS
+        }
+        hang_up(move first)
+        hang_up(move second)
+        server.close()
+    }
+}
