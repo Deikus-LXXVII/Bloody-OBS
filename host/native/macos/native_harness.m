@@ -1072,6 +1072,61 @@ static void *harness_encoder_target_thread(void *context) {
     return NULL;
 }
 
+static void harness_check_encoder_low_latency(void) {
+    harness_start();
+    BhVideoEncDesc h264_live = {.codec = BH_CODEC_H264, .backend = BH_BACKEND_VIDEOTOOLBOX, .w = 640u, .h = 360u,
+                                .fps_num = 60u, .fps_den = 1u, .bitrate_kbps = 6000u, .keyint_frames = 120u,
+                                .flags = 0u, .queue = 0u};
+    BhVideoEncDesc h264_file = h264_live;
+    h264_file.flags = BH_VENC_NO_LOW_LATENCY;
+    h264_file.queue = 1u;
+    BhVideoEncDesc hevc_live = h264_live;
+    hevc_live.codec = BH_CODEC_HEVC;
+    hevc_live.queue = 2u;
+    BhVideoEncDesc hevc_file = hevc_live;
+    hevc_file.flags = BH_VENC_NO_LOW_LATENCY;
+    hevc_file.queue = 3u;
+    BhVideoEncDesc with_bframes = h264_live;
+    with_bframes.bframes = 1u;
+    with_bframes.queue = 4u;
+
+    uint64_t live_h264 = bh_venc_open(&h264_live);
+    uint64_t file_h264 = bh_venc_open(&h264_file);
+    uint64_t live_hevc = bh_venc_open(&hevc_live);
+    uint64_t file_hevc = bh_venc_open(&hevc_file);
+    uint64_t bframe_h264 = bh_venc_open(&with_bframes);
+    EXPECT(live_h264 != 0u && file_h264 != 0u && live_hevc != 0u && file_hevc != 0u && bframe_h264 != 0u);
+    EXPECT(((BhMacVideoEncoder *)bh_mac_lookup(live_h264, BhMacVideoEncoder.class))->lowLatency == YES);
+    EXPECT(((BhMacVideoEncoder *)bh_mac_lookup(file_h264, BhMacVideoEncoder.class))->lowLatency == NO);
+    EXPECT(((BhMacVideoEncoder *)bh_mac_lookup(live_hevc, BhMacVideoEncoder.class))->lowLatency == YES);
+    EXPECT(((BhMacVideoEncoder *)bh_mac_lookup(file_hevc, BhMacVideoEncoder.class))->lowLatency == NO);
+    EXPECT(((BhMacVideoEncoder *)bh_mac_lookup(bframe_h264, BhMacVideoEncoder.class))->lowLatency == NO);
+
+    uint64_t image = harness_image(64u, 140u, 220u);
+    BhDrawItem item = harness_quad(image, 10.0f);
+    for (uint32_t frame = 0; frame < 4u; ++frame) {
+        BhTargetPass passes[2] = {
+            {.target = live_h264, .pts_ns = 1000000u + frame * 16666667u, .first_item = 0u, .item_count = 1u, .load = 1u, .flags = BH_PASS_ENCODE},
+            {.target = file_h264, .pts_ns = 1000000u + frame * 16666667u, .first_item = 0u, .item_count = 1u, .load = 1u, .flags = BH_PASS_ENCODE}
+        };
+        harness_submit(passes, 2u, &item, 1u);
+    }
+    EXPECT(bh_venc_control(live_h264, BH_MAC_VENC_FLUSH, 0u) == 1u);
+    EXPECT(bh_venc_control(file_h264, BH_MAC_VENC_FLUSH, 0u) == 1u);
+    BhPacket heads[8];
+    static uint8_t bytes[2000000];
+    EXPECT(bh_packets_read(0u, heads, 8u, bytes, sizeof(bytes)) == 4u);
+    EXPECT(bh_packets_read(1u, heads, 8u, bytes, sizeof(bytes)) == 4u);
+    BhGfxStats stats;
+    EXPECT(bh_gfx_stats(&stats) == 1u && stats.readback_bytes == 0u);
+    bh_enc_close(live_h264);
+    bh_enc_close(file_h264);
+    bh_enc_close(live_hevc);
+    bh_enc_close(file_hevc);
+    bh_enc_close(bframe_h264);
+    bh_shutdown();
+}
+
 static void harness_check_encoder_target_release(void) {
     harness_start();
     EXPECT(harness_run_on_worker(harness_encoder_target_thread) == 0u);
@@ -1670,6 +1725,7 @@ int main(int argc, char **argv) {
         {"capture-reopen", harness_check_capture_reopen},
         {"camera-reopen", harness_check_camera_reopen},
         {"camera-stuck", harness_check_camera_stuck},
+        {"encoder-low-latency", harness_check_encoder_low_latency},
         {"encoder-target-release", harness_check_encoder_target_release},
         {"preview-place-release", harness_check_preview_place_release},
         {"repeated-captures", harness_check_repeated_captures},

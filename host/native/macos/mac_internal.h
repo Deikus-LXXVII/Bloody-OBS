@@ -96,6 +96,7 @@ enum {
     uint32_t width;
     uint32_t height;
     BOOL fullRange;
+    BOOL lowLatency;
     BhMacTexture *composite;
     NSMutableDictionary<NSNumber *, BhMacPlanes *> *planesBySurface;
     dispatch_group_t gpuWork;

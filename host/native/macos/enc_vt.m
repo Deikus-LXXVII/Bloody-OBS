@@ -517,13 +517,19 @@ static VTCompressionSessionRef bh_mac_create_session(
 static VTCompressionSessionRef bh_mac_open_session(const BhVideoEncDesc *desc, BhMacVideoEncoder *encoder) {
     VTCompressionSessionRef session = NULL;
     if (desc->codec == BH_MAC_CODEC_PRORES) {
+        encoder->lowLatency = NO;
         return bh_mac_create_session(desc, encoder, kCMVideoCodecType_AppleProRes422, false);
     }
     CMVideoCodecType codec = desc->codec == BH_CODEC_HEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
-    if (desc->bframes == 0u) {
+    if (desc->bframes == 0u && (desc->flags & BH_VENC_NO_LOW_LATENCY) == 0u) {
         session = bh_mac_create_session(desc, encoder, codec, true);
+        if (session != NULL) {
+            encoder->lowLatency = YES;
+            return session;
+        }
     }
-    return session != NULL ? session : bh_mac_create_session(desc, encoder, codec, false);
+    encoder->lowLatency = NO;
+    return bh_mac_create_session(desc, encoder, codec, false);
 }
 
 uint64_t bh_venc_open(const BhVideoEncDesc *desc) {
