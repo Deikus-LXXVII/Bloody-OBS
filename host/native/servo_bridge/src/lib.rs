@@ -40,6 +40,7 @@ pub mod abi {
 
     pub const SURFACE_FORMAT_BGRA8: u32 = u32::from_be_bytes(*b"BGRA");
     pub const SURFACE_FLAG_PREMULTIPLIED_ALPHA: u32 = 1;
+    pub const SURFACE_FLAG_FLIP_Y: u32 = 2;
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug)]
@@ -174,6 +175,7 @@ pub mod abi {
 }
 
 #[cfg(target_os = "macos")]
+#[cfg_attr(feature = "servo-live", allow(dead_code))]
 mod surface {
     use crate::abi::{
         BhSurface, BH_SURFACE_IOSURFACE, SURFACE_FLAG_PREMULTIPLIED_ALPHA, SURFACE_FORMAT_BGRA8,
@@ -201,6 +203,8 @@ mod surface {
             value_callbacks: *const u8,
         ) -> CfRef;
         fn CFRelease(object: CfRef);
+        #[cfg(feature = "servo-live")]
+        fn CFRetain(object: CfRef) -> CfRef;
     }
 
     #[link(name = "IOSurface", kind = "framework")]
@@ -222,6 +226,7 @@ mod surface {
         raw: IoSurfaceRef,
         width: u32,
         height: u32,
+        flags: u32,
     }
 
     unsafe impl Send for SharedSurface {}
@@ -267,7 +272,23 @@ mod surface {
                         CFRelease(object);
                     }
                 }
-                (!raw.is_null()).then_some(Self { raw, width, height })
+                (!raw.is_null()).then_some(Self {
+                    raw,
+                    width,
+                    height,
+                    flags: SURFACE_FLAG_PREMULTIPLIED_ALPHA,
+                })
+            }
+        }
+
+        #[cfg(feature = "servo-live")]
+        pub unsafe fn sharing_gl_target(raw: IoSurfaceRef, width: u32, height: u32) -> Self {
+            CFRetain(raw);
+            Self {
+                raw,
+                width,
+                height,
+                flags: SURFACE_FLAG_PREMULTIPLIED_ALPHA | crate::abi::SURFACE_FLAG_FLIP_Y,
             }
         }
 
@@ -293,25 +314,6 @@ mod surface {
             true
         }
 
-        #[cfg(feature = "servo-live")]
-        pub fn upload_rgba(&self, rgba: &[u8]) -> bool {
-            let row_bytes = self.width as usize * BYTES_PER_PIXEL;
-            if rgba.len() != row_bytes * self.height as usize {
-                return false;
-            }
-            self.write(|pixels, stride| {
-                let rows = pixels.chunks_exact_mut(stride);
-                for (target, source) in rows.zip(rgba.chunks_exact(row_bytes)) {
-                    let pairs = target
-                        .chunks_exact_mut(BYTES_PER_PIXEL)
-                        .zip(source.chunks_exact(BYTES_PER_PIXEL));
-                    for (bgra, rgba) in pairs {
-                        bgra.copy_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
-                    }
-                }
-            })
-        }
-
         pub fn descriptor(&self) -> BhSurface {
             BhSurface {
                 kind: BH_SURFACE_IOSURFACE,
@@ -319,7 +321,7 @@ mod surface {
                 handle: u64::from(unsafe { IOSurfaceGetID(self.raw) }),
                 w: self.width,
                 h: self.height,
-                flags: SURFACE_FLAG_PREMULTIPLIED_ALPHA,
+                flags: self.flags,
                 reserved: 0,
             }
         }
@@ -375,11 +377,6 @@ mod surface {
             match *self {}
         }
 
-        #[cfg(feature = "servo-live")]
-        pub fn upload_rgba(&self, _rgba: &[u8]) -> bool {
-            match *self {}
-        }
-
         pub fn descriptor(&self) -> BhSurface {
             match *self {}
         }
@@ -391,7 +388,7 @@ mod backend {
     use crate::surface::SharedSurface;
     use std::sync::Arc;
 
-    const SURFACE_RING_LENGTH: usize = if cfg!(target_os = "windows") { 4 } else { 3 };
+    const SURFACE_RING_ROTATION: usize = if cfg!(target_os = "windows") { 4 } else { 3 };
     const SURFACE_RING_CAPACITY: usize = 4;
     const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
 
@@ -430,54 +427,105 @@ mod backend {
     pub struct SurfaceRing {
         width: u32,
         height: u32,
+        rotation: usize,
         surfaces: Vec<Arc<SharedSurface>>,
         cursor: usize,
         latest: Option<usize>,
     }
 
     impl SurfaceRing {
+        #[cfg_attr(all(feature = "servo-live", target_os = "macos"), allow(dead_code))]
         pub fn new(width: u32, height: u32) -> Self {
+            Self::with_rotation(width, height, SURFACE_RING_ROTATION)
+        }
+
+        #[cfg(all(target_os = "macos", any(test, feature = "servo-live")))]
+        pub fn reusing_idle_surfaces(width: u32, height: u32) -> Self {
+            Self::with_rotation(width, height, 1)
+        }
+
+        fn with_rotation(width: u32, height: u32, rotation: usize) -> Self {
             Self {
                 width,
                 height,
+                rotation,
                 surfaces: Vec::new(),
                 cursor: 0,
                 latest: None,
             }
         }
 
+        #[cfg_attr(feature = "servo-live", allow(dead_code))]
         pub fn publish(
             &mut self,
             write: impl FnOnce(&SharedSurface) -> bool,
         ) -> Option<Arc<SharedSurface>> {
-            let slot = self.claim()?;
-            let surface = self.surfaces.get(slot)?;
-            if !write(surface) {
+            let surface = self.claim(SharedSurface::create)?;
+            if !write(&surface) {
                 return None;
             }
-            self.cursor = slot + 1;
-            self.latest = Some(slot);
-            Some(Arc::clone(surface))
+            self.commit(&surface);
+            Some(surface)
         }
 
-        fn claim(&mut self) -> Option<usize> {
+        pub fn claim(
+            &mut self,
+            allocate: impl FnOnce(u32, u32) -> Option<SharedSurface>,
+        ) -> Option<Arc<SharedSurface>> {
             let allocated = self.surfaces.len();
-            if allocated >= SURFACE_RING_LENGTH {
-                let free = (0..allocated)
+            if allocated >= self.rotation {
+                let idle = (0..allocated)
                     .map(|offset| (self.cursor + offset) % allocated)
-                    .find(|&slot| {
-                        let surface = &self.surfaces[slot];
-                        self.latest != Some(slot)
-                            && Arc::strong_count(surface) == 1
-                            && !surface.in_use()
-                    });
-                if free.is_some() || allocated >= SURFACE_RING_CAPACITY {
-                    return free;
+                    .find(|&slot| self.is_idle(slot));
+                if let Some(slot) = idle {
+                    return Some(Arc::clone(&self.surfaces[slot]));
+                }
+                if allocated >= SURFACE_RING_CAPACITY {
+                    return None;
                 }
             }
-            self.surfaces
-                .push(Arc::new(SharedSurface::create(self.width, self.height)?));
-            Some(allocated)
+            let surface = Arc::new(allocate(self.width, self.height)?);
+            self.surfaces.push(Arc::clone(&surface));
+            Some(surface)
+        }
+
+        pub fn commit(&mut self, published: &Arc<SharedSurface>) {
+            self.latest = self
+                .surfaces
+                .iter()
+                .position(|surface| Arc::ptr_eq(surface, published));
+            self.cursor = self.latest.map_or(self.cursor, |slot| slot + 1);
+        }
+
+        #[cfg(feature = "servo-live")]
+        pub fn latest(&self) -> Option<&Arc<SharedSurface>> {
+            self.surfaces.get(self.latest?)
+        }
+
+        #[cfg(any(all(test, target_os = "macos"), feature = "servo-live"))]
+        pub fn evict(&mut self, unusable: &Arc<SharedSurface>) {
+            let Some(evicted) = self
+                .surfaces
+                .iter()
+                .position(|surface| Arc::ptr_eq(surface, unusable))
+            else {
+                return;
+            };
+            self.surfaces.remove(evicted);
+            let shifted = |slot: usize| if slot > evicted { slot - 1 } else { slot };
+            self.latest = self.latest.filter(|&slot| slot != evicted).map(shifted);
+            self.cursor = shifted(self.cursor);
+        }
+
+        pub fn release(&mut self) {
+            self.surfaces.clear();
+            self.cursor = 0;
+            self.latest = None;
+        }
+
+        fn is_idle(&self, slot: usize) -> bool {
+            let surface = &self.surfaces[slot];
+            self.latest != Some(slot) && Arc::strong_count(surface) == 1 && !surface.in_use()
         }
     }
 
@@ -757,6 +805,9 @@ mod deterministic {
                     if suspended != self.suspended {
                         self.suspended = suspended;
                         self.pacer.reset();
+                        if suspended {
+                            self.surfaces.release();
+                        }
                         self.pending_states.push(if suspended {
                             abi::WEB_STATE_SUSPENDED
                         } else {
@@ -805,6 +856,7 @@ mod deterministic {
                 .is_some_and(|limit| self.painted_frames >= limit)
             {
                 self.crashed = true;
+                self.surfaces.release();
                 outbox.push(Emission::State {
                     code: abi::WEB_STATE_CRASHED,
                     detail: self.url.clone().into_bytes(),
@@ -1707,6 +1759,93 @@ mod engine_tests {
         drop(second_held);
         assert_eq!(publish(), Some(second));
         drop((first_held, third_held));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_ring_can_reuse_an_idle_surface_before_growing() {
+        let mut ring = crate::backend::SurfaceRing::reusing_idle_surfaces(WIDTH, HEIGHT);
+        let mut publish = || {
+            ring.publish(|_| true)
+                .map(|surface| surface.descriptor().handle)
+        };
+        let first = publish().expect("first surface");
+        let second = publish().expect("second surface");
+        assert_ne!(first, second);
+        for _ in 0..3 {
+            assert_eq!(publish(), Some(first));
+            assert_eq!(publish(), Some(second));
+        }
+        let first_held = ConsumerHold::new(first);
+        let third = publish().expect("third surface");
+        assert!(![first, second].contains(&third));
+        let second_held = ConsumerHold::new(second);
+        let fourth = publish().expect("fourth surface");
+        assert!(![first, second, third].contains(&fourth));
+        let third_held = ConsumerHold::new(third);
+        assert_eq!(publish(), None);
+        drop(first_held);
+        assert_eq!(publish(), Some(first));
+        drop((second_held, third_held));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn evicting_a_surface_keeps_the_latest_one_protected() {
+        use crate::surface::SharedSurface;
+
+        let mut ring = crate::backend::SurfaceRing::new(WIDTH, HEIGHT);
+        let [first, second, third] =
+            [0; 3].map(|_| ring.publish(|_| true).expect("surface").descriptor().handle);
+        let unusable = ring.claim(SharedSurface::create).expect("idle surface");
+        assert_eq!(unusable.descriptor().handle, first);
+        ring.evict(&unusable);
+        ring.evict(&unusable);
+        let mut publish = || ring.publish(|_| true).expect("surface").descriptor().handle;
+        let replacement = publish();
+        assert!(![first, second, third].contains(&replacement));
+        assert_eq!(
+            [publish(), publish(), publish()],
+            [second, third, replacement]
+        );
+        drop(unusable);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn suspended_and_crashed_views_free_their_surfaces() {
+        use crate::test_harness::surface_is_alive;
+
+        let mut harness = start();
+        let suspended = harness.open("https://example.test/", 60);
+        let url = format!("{}3", crate::deterministic::CRASH_URL_PREFIX);
+        let crashing = harness.open(&url, 60);
+        for _ in 0..3 {
+            harness.tick(suspended);
+            harness.tick(crashing);
+        }
+        let handles = |harness: &Harness| -> Vec<u64> {
+            let log = harness.log();
+            log.frames
+                .iter()
+                .map(|frame| frame.surface.handle)
+                .collect()
+        };
+        let published = handles(&harness);
+        assert_eq!(published.len(), 6);
+        assert!(published.iter().all(|handle| surface_is_alive(*handle)));
+        assert_eq!(harness.command(suspended, WEB_CMD_SET_SUSPENDED, &[1]), 1);
+        assert_eq!(harness.tick(crashing), 0);
+        let started = std::time::Instant::now();
+        while published.iter().any(|handle| surface_is_alive(*handle)) {
+            assert!(started.elapsed() < DEADLOCK_PATIENCE, "surfaces leaked");
+            std::thread::yield_now();
+        }
+        assert_eq!(harness.command(suspended, WEB_CMD_SET_SUSPENDED, &[0]), 1);
+        assert_eq!(harness.command(crashing, WEB_CMD_RELOAD, b""), 1);
+        harness.tick(suspended);
+        harness.tick(crashing);
+        assert_eq!(handles(&harness).len(), 8);
     }
 
     #[test]

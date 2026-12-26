@@ -26,7 +26,24 @@ pub struct Recording {
 }
 
 #[cfg(target_os = "macos")]
-fn read_surface(surface: &BhSurface) -> Vec<u8> {
+pub fn surface_is_alive(handle: u64) -> bool {
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(object: *const c_void);
+    }
+    #[link(name = "IOSurface", kind = "framework")]
+    extern "C" {
+        fn IOSurfaceLookup(id: u32) -> *mut c_void;
+    }
+    let found = unsafe { IOSurfaceLookup(handle as u32) };
+    if !found.is_null() {
+        unsafe { CFRelease(found) };
+    }
+    !found.is_null()
+}
+
+#[cfg(target_os = "macos")]
+pub fn read_surface(surface: &BhSurface) -> Vec<u8> {
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         fn CFRelease(object: *const c_void);

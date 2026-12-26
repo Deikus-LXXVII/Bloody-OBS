@@ -1,4 +1,7 @@
-use super::{input_events, script_string_literal, ServoBackend, ServoView};
+use super::{
+    input_events, script_string_literal, turn_patience, PageActivity, ServoBackend, ServoView,
+    FRAME_POLL_INTERVAL, IDLE_SPIN_INTERVAL,
+};
 use crate::abi::*;
 use crate::backend::{BrowserView, Command, InputKind};
 use crate::page_state::{lock, Mailbox};
@@ -36,7 +39,12 @@ fn showcase() -> String {
 }
 
 fn rgba(frame: &CapturedFrame, column: u32, row: u32) -> [u8; 4] {
-    let offset = (row * frame.surface.w + column) as usize * 4;
+    let stored_row = if frame.surface.flags & SURFACE_FLAG_FLIP_Y == 0 {
+        row
+    } else {
+        frame.surface.h - 1 - row
+    };
+    let offset = (stored_row * frame.surface.w + column) as usize * 4;
     let [first, second, third, alpha]: [u8; 4] = frame.pixels[offset..offset + 4]
         .try_into()
         .expect("four channels");
@@ -146,7 +154,10 @@ fn transparent_page_renders_shared_frames_and_obeys_commands() {
         let frame = log.frames.last().expect("frame");
         assert_eq!((frame.surface.w, frame.surface.h), (WIDTH, HEIGHT));
         assert_ne!(frame.surface.handle, 0);
-        assert_eq!(frame.surface.flags, SURFACE_FLAG_PREMULTIPLIED_ALPHA);
+        assert_eq!(
+            frame.surface.flags,
+            SURFACE_FLAG_PREMULTIPLIED_ALPHA | SURFACE_FLAG_FLIP_Y
+        );
         if cfg!(target_os = "windows") {
             assert_eq!(frame.surface.kind, BH_SURFACE_DXGI_NT_HANDLE);
             assert_eq!(frame.surface.format, BH_IMAGE_RGBA8);
@@ -373,6 +384,100 @@ fn suspension_stops_frames_and_notifies_the_page() {
     assert_eq!(harness.command(view, WEB_CMD_SET_SUSPENDED, &[0]), 1);
     await_state(&mut harness, view, WEB_STATE_READY, 2);
     await_pixel(&mut harness, view, 20, 20, GREEN);
+}
+
+#[test]
+fn the_event_loop_polls_quickly_only_while_a_live_page_awaits_the_gpu() {
+    use PageActivity::{AwaitingGpu, Live, Parked};
+    let patience = |activities: &[PageActivity]| turn_patience(activities.iter().copied());
+    assert_eq!(patience(&[]), None);
+    assert_eq!(patience(&[Parked, Parked]), None);
+    assert_eq!(patience(&[Parked, Live]), Some(IDLE_SPIN_INTERVAL));
+    assert_eq!(
+        patience(&[Live, AwaitingGpu, Parked]),
+        Some(FRAME_POLL_INTERVAL)
+    );
+}
+
+#[test]
+fn an_alpha_probe_sent_before_the_first_frame_is_answered_once_by_that_frame() {
+    let mut harness = Harness::start(WIDTH, HEIGHT);
+    let view = harness.open(&showcase(), 60);
+    assert_eq!(harness.command(view, WEB_CMD_PROBE_ALPHA, b""), 1);
+    await_state(&mut harness, view, WEB_STATE_ALPHA, 1);
+    settle(&mut harness, view, 5);
+    assert_eq!(state_count(&harness, view, WEB_STATE_ALPHA), 1);
+}
+
+fn alpha_payload(harness: &Harness) -> Vec<u8> {
+    let log = harness.log();
+    log.payloads
+        .iter()
+        .rev()
+        .find(|payload| payload.1 == WEB_STATE_ALPHA)
+        .map(|payload| payload.2.clone())
+        .expect("alpha payload")
+}
+
+#[test]
+fn an_alpha_probe_on_a_suspended_page_describes_its_last_frame() {
+    let mut harness = Harness::start(WIDTH, HEIGHT);
+    let view = harness.open(&showcase(), 60);
+    await_state(&mut harness, view, WEB_STATE_READY, 1);
+    await_pixel(&mut harness, view, 20, 20, RED);
+    settle(&mut harness, view, 5);
+    assert_eq!(harness.command(view, WEB_CMD_SET_SUSPENDED, &[1]), 1);
+    await_state(&mut harness, view, WEB_STATE_SUSPENDED, 1);
+    settle(&mut harness, view, 5);
+    for answers in 1..=2 {
+        assert_eq!(harness.command(view, WEB_CMD_PROBE_ALPHA, b""), 1);
+        await_state(&mut harness, view, WEB_STATE_ALPHA, answers);
+        let expected = [16_400u64.to_ne_bytes(), 1_600u64.to_ne_bytes()].concat();
+        assert_eq!(alpha_payload(&harness), expected);
+    }
+}
+
+#[test]
+fn an_alpha_probe_on_a_page_suspended_before_its_first_frame_waits_for_resume() {
+    let mut harness = Harness::start(WIDTH, HEIGHT);
+    let view = harness.open(&showcase(), 60);
+    assert_eq!(harness.command(view, WEB_CMD_SET_SUSPENDED, &[1]), 1);
+    assert_eq!(harness.command(view, WEB_CMD_PROBE_ALPHA, b""), 1);
+    await_state(&mut harness, view, WEB_STATE_SUSPENDED, 1);
+    settle(&mut harness, view, 10);
+    assert_eq!(state_count(&harness, view, WEB_STATE_ALPHA), 0);
+    assert_eq!(harness.command(view, WEB_CMD_SET_SUSPENDED, &[0]), 1);
+    await_state(&mut harness, view, WEB_STATE_ALPHA, 1);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_suspended_page_frees_its_surfaces_and_paints_again_after_resume() {
+    use crate::test_harness::surface_is_alive;
+
+    let mut harness = Harness::start(WIDTH, HEIGHT);
+    let view = harness.open(&showcase(), 60);
+    await_pixel(&mut harness, view, 20, 20, RED);
+    let published: Vec<u64> = {
+        let log = harness.log();
+        assert!(log
+            .frames
+            .windows(2)
+            .all(|pair| pair[0].pts_ns < pair[1].pts_ns));
+        log.frames
+            .iter()
+            .map(|frame| frame.surface.handle)
+            .collect()
+    };
+    assert_eq!(harness.command(view, WEB_CMD_SET_SUSPENDED, &[1]), 1);
+    await_state(&mut harness, view, WEB_STATE_SUSPENDED, 1);
+    settle(&mut harness, view, 5);
+    assert!(!published.iter().any(|handle| surface_is_alive(*handle)));
+    let frames = harness.log().frames.len();
+    assert_eq!(harness.command(view, WEB_CMD_SET_SUSPENDED, &[0]), 1);
+    drive(&mut harness, view, "a frame after resume", |harness| {
+        harness.log().frames.len() > frames && latest_pixel(harness, view, 20, 20) == Some(RED)
+    });
 }
 
 #[cfg(feature = "servo-crash-test")]

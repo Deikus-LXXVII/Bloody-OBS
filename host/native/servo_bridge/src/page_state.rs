@@ -96,6 +96,11 @@ impl PageEvents {
         }
     }
 
+    #[cfg_attr(not(feature = "servo-live"), allow(dead_code))]
+    pub fn is_idle(&self) -> bool {
+        self.suspended.get() || self.crashed.get()
+    }
+
     pub fn suspend(&self) {
         self.suspended.set(true);
         let detail = self.detail();
@@ -131,6 +136,7 @@ impl PageEvents {
 pub trait HostedPage {
     fn advance(&mut self);
     fn quarantine(&self);
+    fn release_surfaces(&mut self);
 }
 
 pub fn contain(step: impl FnOnce()) -> bool {
@@ -145,6 +151,7 @@ pub fn advance_pages<P: HostedPage>(pages: &mut HashMap<u64, P>) {
     for page in pages.values_mut() {
         if !contain(|| page.advance()) {
             quarantine(page);
+            contain(|| page.release_surfaces());
         }
     }
 }
