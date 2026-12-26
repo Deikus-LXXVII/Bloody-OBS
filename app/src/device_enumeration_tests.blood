@@ -1,0 +1,93 @@
+namespace bobs.app;
+
+priv shareable service EnumerationTape {
+    fn enumerations() -> u64;
+}
+
+priv layer bobs.port.Devices.Counted: bobs.port.Devices, EnumerationTape needs { bobs.port.Devices } {
+    let counted: Atomic<u64> = Atomic.new(0u64)
+
+    fn enumerations() -> u64 {
+        counted.load(.Relaxed)
+    }
+
+    fn enumerate(kind: u32, mut out: [bobs.hostabi.BhDevice]) -> u64 {
+        let _ = counted.fetch_add(1u64, .Relaxed)
+        bobs.port.Devices.enumerate(kind, mut out)
+    }
+
+    fn permission(kind: u32, request: bool) -> u32 {
+        bobs.port.Devices.permission(kind, request)
+    }
+
+    fn last_error(mut msg: [u8]) -> u64 {
+        bobs.port.Devices.last_error(mut msg)
+    }
+}
+
+priv layer bobs.port.Gfx.NoCanvas: bobs.port.Gfx needs { bobs.port.Gfx } {
+    fn create_target(desc: bobs.hostabi.BhTargetDesc) -> bobs.port.Handle fails { bobs.port.HostError } {
+        let _ = desc
+        fail bobs.port.HostError { code: 3u32 }
+    }
+    ..
+}
+
+priv layer std.sys.Env.HomeAt(home: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "HOME" || name == "USERPROFILE" { .Some(home.clone()) } else { std.sys.Env.var(name) }
+    }
+    ..
+}
+
+test "starting the window lists no devices" {
+    provide { bobs.host.Sys, ui.WindowHost, std.tasks.PoolTasks, std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("bobs-startup-")?
+        defer home.close_quiet()
+        provide { bobs.host.Live } {
+            provide { std.sys.Env.HomeAt(home.path()), bobs.port.Devices.Workspace, bobs.port.Devices.Counted, bobs.port.Gfx.Sim, bobs.port.Gfx.NoCanvas } {
+                let started = try run_window(WindowOptions {})
+                assert started is .Err(refused) && refused.stage == "cannot create the canvas"
+                assert path_exists(home.join(".bloody-obs")?)
+                assert EnumerationTape.enumerations() == 0u64
+            }
+        }
+    }
+}
+
+test "idle passes with media and browser sources list no devices until a refresh asks" {
+    provide { std.sys.Host, bobs.port.Devices.Workspace, bobs.port.Devices.Counted, bobs.port.Clock.Sim, bobs.port.Events.Slot, bobs.port.Hotkeys.Sim, bobs.port.Web.Journal, bobs.port.Sources.Sim, bobs.port.Gfx.Sim } {
+        let shell = bobs.shell.ShellState.new()
+        let _ = add_source(mut shell, "Page", .Browser { url: "https://example.test/page", w: 640u32, h: 360u32, fps: 30u32, css: "", engine: .Auto, stop_when_hidden: false })
+        let _ = add_source(mut shell, "Clip", .Media { path: "/clip.mp4", looping: true })
+        let desktop = Desktop.new(move shell)
+        let store = SettingsStore.open("", false)
+        let rules = HostRules { os: .MacOs, record_dir: "", catalogs: [] }
+        let asked: Vec<OutputRequest> = []
+        let events = HostEvents.new(.MacOs, false, bobs.studio.SafeModePolicy.normal())
+        let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let control_loop = bobs.engine.LoopControl.new()
+        let stage = Stage.open(desktop.shell.doc)?
+        for pass in 1u64..6u64 {
+            let now_ns = pass * TARGET_RECHECK_NS
+            let _ = drain(mut desktop, mut store, rules, mut asked, false)
+            let _ = events.tick(mut desktop, mut stage, OutputFlags {}, now_ns)
+            follow_capture_targets(mut marks, mut desktop, mut stage, .MacOs, false, now_ns)
+            let _ = stage.refresh(mut desktop.shell, link, control_loop, 0u64, .MacOs, false)
+        }
+        let opened = stage.sources.open.len()
+        let listed_while_idle = EnumerationTape.enumerations()
+        tell(mut desktop.shell, .RefreshDevices)
+        let _ = drain(mut desktop, mut store, rules, mut asked, false)
+        let listed_on_refresh = EnumerationTape.enumerations() - listed_while_idle
+        events.close()
+        stage.release_all()
+        let listed = desktop.shell.available_devices
+        assert opened == 2u64 && listed_while_idle == 0u64
+        assert listed_on_refresh == 6u64
+        assert listed.displays.len() == 3u64 && listed.windows.len() == 7u64 && listed.apps.len() == 4u64
+        assert listed.cameras.len() == 2u64 && listed.audio_inputs.len() == 1u64 && listed.audio_outputs.len() == 1u64
+    }
+}
