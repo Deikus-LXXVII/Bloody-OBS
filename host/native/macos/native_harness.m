@@ -1107,6 +1107,119 @@ static BhSourceFrame harness_latched(uint64_t source) {
     return (BhSourceFrame){0};
 }
 
+#define HARNESS_CLIP_FRAMES 30u
+#define HARNESS_CLIP_FPS 30
+#define HARNESS_FRAMES_BEFORE_SOUND 20u
+
+static IMP g_copy_sample;
+static dispatch_group_t g_sound_held;
+
+static CMSampleBufferRef harness_copy_sample(id output, SEL selector) CF_RETURNS_RETAINED {
+    if ([output isKindOfClass:AVAssetReaderAudioMixOutput.class]) {
+        dispatch_group_wait(g_sound_held, DISPATCH_TIME_FOREVER);
+    }
+    return ((CMSampleBufferRef (*)(id, SEL))g_copy_sample)(output, selector);
+}
+
+static CMSampleBufferRef harness_silence(uint32_t frames) CF_RETURNS_RETAINED {
+    AudioStreamBasicDescription layout = {
+        .mSampleRate = HARNESS_RATE, .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+        .mBytesPerPacket = 2u, .mFramesPerPacket = 1u, .mBytesPerFrame = 2u, .mChannelsPerFrame = 1u, .mBitsPerChannel = 16u
+    };
+    CMFormatDescriptionRef format = NULL;
+    EXPECT(CMAudioFormatDescriptionCreate(NULL, &layout, 0, NULL, 0, NULL, NULL, &format) == noErr);
+    CMBlockBufferRef block = NULL;
+    EXPECT(CMBlockBufferCreateWithMemoryBlock(NULL, NULL, frames * 2u, NULL, NULL, 0, frames * 2u, kCMBlockBufferAssureMemoryNowFlag, &block) == noErr);
+    EXPECT(CMBlockBufferFillDataBytes(0, block, 0, frames * 2u) == noErr);
+    CMSampleBufferRef sample = NULL;
+    EXPECT(CMAudioSampleBufferCreateReadyWithPacketDescriptions(NULL, block, format, frames, kCMTimeZero, NULL, &sample) == noErr);
+    CFRelease(block);
+    CFRelease(format);
+    return sample;
+}
+
+static void harness_append(AVAssetWriterInput *input, CMSampleBufferRef CF_CONSUMED sample) {
+    uint64_t deadline = bh_now_ns() + HARNESS_EVENT_TIMEOUT_NS;
+    while (!input.readyForMoreMediaData) {
+        EXPECT(bh_now_ns() < deadline);
+        usleep(500);
+    }
+    EXPECT([input appendSampleBuffer:sample]);
+    CFRelease(sample);
+}
+
+static CMSampleBufferRef harness_clip_picture(uint32_t frame) CF_RETURNS_RETAINED {
+    CVPixelBufferRef picture = harness_picture(HARNESS_EDGE, HARNESS_EDGE, kCVPixelFormatType_32BGRA);
+    CMVideoFormatDescriptionRef format = NULL;
+    EXPECT(CMVideoFormatDescriptionCreateForImageBuffer(NULL, picture, &format) == noErr);
+    CMSampleTimingInfo timing = {CMTimeMake(1, HARNESS_CLIP_FPS), CMTimeMake(frame, HARNESS_CLIP_FPS), kCMTimeInvalid};
+    CMSampleBufferRef sample = NULL;
+    EXPECT(CMSampleBufferCreateReadyWithImageBuffer(NULL, picture, format, &timing, &sample) == noErr);
+    CFRelease(format);
+    CVPixelBufferRelease(picture);
+    return sample;
+}
+
+static NSString *harness_clip(void) {
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    path = [path stringByAppendingPathExtension:@"mov"];
+    AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:[NSURL fileURLWithPath:path] fileType:AVFileTypeQuickTimeMovie error:NULL];
+    NSDictionary *codec = @{AVVideoCodecKey: AVVideoCodecTypeH264, AVVideoWidthKey: @(HARNESS_EDGE), AVVideoHeightKey: @(HARNESS_EDGE)};
+    AVAssetWriterInput *video = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:codec];
+    CMSampleBufferRef silence = harness_silence(HARNESS_RATE * HARNESS_CLIP_FRAMES / HARNESS_CLIP_FPS);
+    AVAssetWriterInput *sound = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
+                                                                 outputSettings:nil
+                                                               sourceFormatHint:CMSampleBufferGetFormatDescription(silence)];
+    [writer addInput:video];
+    [writer addInput:sound];
+    EXPECT([writer startWriting]);
+    [writer startSessionAtSourceTime:kCMTimeZero];
+    harness_append(sound, silence);
+    [sound markAsFinished];
+    for (uint32_t frame = 0u; frame < HARNESS_CLIP_FRAMES; ++frame) {
+        harness_append(video, harness_clip_picture(frame));
+    }
+    [video markAsFinished];
+    dispatch_semaphore_t written = dispatch_semaphore_create(0);
+    [writer finishWritingWithCompletionHandler:^{
+        dispatch_semaphore_signal(written);
+    }];
+    EXPECT(dispatch_semaphore_wait(written, dispatch_time(DISPATCH_TIME_NOW, (int64_t)HARNESS_EVENT_TIMEOUT_NS)) == 0);
+    EXPECT(writer.status == AVAssetWriterStatusCompleted);
+    return path;
+}
+
+static void harness_wait_for_picture(uint64_t source, uint64_t sequence) {
+    uint64_t deadline = bh_now_ns() + HARNESS_EVENT_TIMEOUT_NS;
+    while (harness_latched(source).seq < sequence) {
+        EXPECT(bh_now_ns() < deadline);
+        usleep(500);
+    }
+}
+
+static void harness_check_held_sound(void) {
+    harness_start();
+    NSString *path = harness_clip();
+    Method copy = class_getInstanceMethod(AVAssetReaderAudioMixOutput.class, @selector(copyNextSampleBuffer));
+    g_copy_sample = method_setImplementation(copy, (IMP)harness_copy_sample);
+    g_sound_held = dispatch_group_create();
+    dispatch_group_enter(g_sound_held);
+    NSData *config = [[NSString stringWithFormat:@"path=%@\nloop=1", path] dataUsingEncoding:NSUTF8StringEncoding];
+    BhSourceDesc desc = {.kind = BH_SRC_MEDIA};
+    uint64_t source = bh_source_open(&desc, config.bytes, config.length);
+    uint64_t port = harness_announced_port(source);
+    EXPECT(port != 0u);
+    harness_wait_for_picture(source, HARNESS_FRAMES_BEFORE_SOUND);
+    dispatch_group_leave(g_sound_held);
+    harness_wait_for_picture(source, HARNESS_CLIP_FRAMES + HARNESS_FRAMES_BEFORE_SOUND);
+    BhAudioStamp stamp = {0};
+    EXPECT(bh_audio_read(port, g_harness_sound, HARNESS_RING_FRAMES * 2u, &stamp) > 0u);
+    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+    bh_source_close(source);
+    bh_shutdown();
+}
+
 static uint64_t harness_published(uint64_t source, uint64_t *pts_ns) {
     BhSourceFrame frame = harness_latched(source);
     *pts_ns = frame.pts_ns;
@@ -1586,6 +1699,7 @@ int main(int argc, char **argv) {
         {"unpaced-overflow", harness_check_unpaced_overflow},
         {"paced-seek", harness_check_paced_seek},
         {"loop-tail", harness_check_loop_tail},
+        {"held-sound", harness_check_held_sound},
         {"capture-switch", harness_check_capture_switch},
         {"capture-switch-failure", harness_check_capture_switch_failure},
         {"capture-close", harness_check_capture_close},
