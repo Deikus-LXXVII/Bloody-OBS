@@ -715,6 +715,7 @@ uint64_t bh_gfx_target(const BhTargetDesc *desc);
 void     bh_gfx_release(uint64_t object);
 uint64_t bh_gfx_submit(const BhFramePlanHead *head, const BhTargetPass *passes, size_t n_passes, const BhDrawItem *items, size_t n_items, const uint8_t *uniforms, size_t n_uniforms);
 uint32_t bh_gfx_stats(BhGfxStats *out);
+uint64_t bh_gfx_lost_frames(void);
 
 /* preview underlay: T0 */
 uint64_t bh_preview_open(uint64_t ui_host, const BhRect *rect_px);              /* returns a target */
