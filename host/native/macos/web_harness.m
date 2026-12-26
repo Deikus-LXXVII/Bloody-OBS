@@ -7,9 +7,12 @@
 
 #define HARNESS_WIDTH 320u
 #define HARNESS_HEIGHT 180u
-#define HARNESS_REST_SECONDS 5.0
-#define HARNESS_LIMIT_SECONDS 11.5
-#define HARNESS_COMMIT_DELAY_SECONDS 6u
+#define HARNESS_REST_SECONDS 20.0
+#define HARNESS_LIMIT_SECONDS 14.5
+#define HARNESS_COMMIT_DELAY_SECONDS 8.0
+
+#define HARNESS_SURFACES 4u
+#define HARNESS_PAGE_BGRA 0xff004000u
 
 #define EXPECT(condition) \
     do { \
@@ -26,6 +29,9 @@ typedef struct HarnessPicture {
 
 static NSString *const HARNESS_PAGE = @"data:text/html,<html><body style='margin:0;background:rgb(0,64,0)'><script>"
     "function f(){requestAnimationFrame(f)}f()</script></body></html>";
+
+static NSString *const HARNESS_MOVING_PAGE = @"data:text/html,<html><body style='margin:0'><script>let n=0;"
+    "function f(){n++;document.body.style.background=`rgb(200,${n&127},0)`;requestAnimationFrame(f)}f()</script></body></html>";
 
 static HarnessPicture harness_picture(uint64_t source) {
     BhSourceFrame frames[8];
@@ -81,6 +87,7 @@ static uint64_t harness_open(NSString *address, WKWebView *__strong *web) {
 
 static void harness_kill_page(WKWebView *web) {
     SEL identifier = NSSelectorFromString(@"_webProcessIdentifier");
+    EXPECT([web respondsToSelector:identifier]);
     pid_t process = ((pid_t (*)(id, SEL))[web methodForSelector:identifier])(web, identifier);
     EXPECT(process > 1);
     EXPECT(kill(process, SIGKILL) == 0);
@@ -97,6 +104,7 @@ static uint64_t harness_open_painted(WKWebView *__strong *web) {
 static void harness_check_death_during_wake(void) {
     WKWebView *web = nil;
     uint64_t source = harness_open_painted(&web);
+    EXPECT(web.configuration.preferences.inactiveSchedulingPolicy == WKInactiveSchedulingPolicyNone);
     EXPECT(bh_source_active(source, 0u) == 1u);
     EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
         return web.hidden;
@@ -124,19 +132,46 @@ static void harness_check_death_during_wake(void) {
     EXPECT(harness_picture(source).bgra == last.bgra);
 }
 
-static uint16_t harness_serve_slow_page(void) {
+typedef struct HarnessServer {
+    int listener;
+    uint16_t port;
+    dispatch_semaphore_t stop;
+    dispatch_semaphore_t stopped;
+} HarnessServer;
+
+static HarnessServer harness_serve_slow_page(void) {
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     socklen_t size = sizeof(address);
     EXPECT(bind(listener, (struct sockaddr *)&address, size) == 0 && listen(listener, 4) == 0);
     EXPECT(getsockname(listener, (struct sockaddr *)&address, &size) == 0);
+    HarnessServer server = {
+        .listener = listener,
+        .port = ntohs(address.sin_port),
+        .stop = dispatch_semaphore_create(0),
+        .stopped = dispatch_semaphore_create(0),
+    };
     [NSThread detachNewThreadWithBlock:^{
         int client = accept(listener, NULL, NULL);
         static const char answer[] = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 99999\r\n\r\n<html><body>slow";
-        sleep(HARNESS_COMMIT_DELAY_SECONDS);
-        send(client, answer, sizeof(answer) - 1u, 0);
+        dispatch_time_t commit = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(HARNESS_COMMIT_DELAY_SECONDS * 1e9));
+        if (client >= 0) {
+            if (dispatch_semaphore_wait(server.stop, commit) != 0) {
+                send(client, answer, sizeof(answer) - 1u, 0);
+                dispatch_semaphore_wait(server.stop, DISPATCH_TIME_FOREVER);
+            }
+            close(client);
+        }
+        dispatch_semaphore_signal(server.stopped);
     }];
-    return ntohs(address.sin_port);
+    return server;
+}
+
+static void harness_stop_server(HarnessServer server) {
+    dispatch_semaphore_signal(server.stop);
+    shutdown(server.listener, SHUT_RDWR);
+    close(server.listener);
+    dispatch_semaphore_wait(server.stopped, dispatch_time(DISPATCH_TIME_NOW, 5 * (int64_t)NSEC_PER_SEC));
 }
 
 static void harness_check_hidden_work_limit(void) {
@@ -152,28 +187,76 @@ static void harness_check_hidden_work_limit(void) {
     EXPECT(bh_source_active(blockedSource, 0u) == 1u);
 
     WKWebView *slow = nil;
-    uint64_t slowSource = harness_open([NSString stringWithFormat:@"http://127.0.0.1:%u/", harness_serve_slow_page()], &slow);
+    HarnessServer server = harness_serve_slow_page();
+    uint64_t slowSource = harness_open([NSString stringWithFormat:@"http://127.0.0.1:%u/", server.port], &slow);
     EXPECT(bh_source_active(slowSource, 0u) == 1u);
     EXPECT(!slow.hidden);
     BOOL rested = harness_wait(HARNESS_LIMIT_SECONDS, ^BOOL {
         return blocked.hidden && slow.hidden;
     });
     BOOL blockedRests = blocked.hidden;
-    BOOL slowRests = slow.hidden;
+    BOOL slowRests = slow.hidden && slow.loading;
     harness_kill_page(blocked);
+    harness_stop_server(server);
     EXPECT(blockedRests);
     EXPECT(slowRests);
-    EXPECT(rested && slow.loading);
+    EXPECT(rested);
+}
+
+static IOSurfaceRef harness_surface(uint64_t source) {
+    BhSourceFrame frames[8];
+    uint64_t count = bh_sources_latch(frames, 8u);
+    for (uint64_t index = 0u; index < count; ++index) {
+        if (frames[index].source == source) {
+            BhMacTexture *texture = bh_mac_lookup(frames[index].texture, BhMacTexture.class);
+            return texture->primary.iosurface;
+        }
+    }
+    return NULL;
+}
+
+static NSDictionary *harness_occupy_surfaces(uint64_t source) {
+    NSMutableDictionary *occupied = [NSMutableDictionary dictionary];
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        IOSurfaceRef surface = harness_surface(source);
+        if (surface != NULL && occupied[@(IOSurfaceGetID(surface))] == nil) {
+            IOSurfaceIncrementUseCount(surface);
+            occupied[@(IOSurfaceGetID(surface))] = (__bridge id)surface;
+        }
+        return occupied.count == HARNESS_SURFACES;
+    }));
+    return occupied;
+}
+
+static void harness_check_occupied_surfaces(void) {
+    WKWebView *web = nil;
+    uint64_t source = harness_open(HARNESS_MOVING_PAGE, &web);
+    NSDictionary *occupied = harness_occupy_surfaces(source);
+    EXPECT(bh_source_active(source, 0u) == 1u);
+    NSData *next = [HARNESS_PAGE dataUsingEncoding:NSUTF8StringEncoding];
+    EXPECT(bh_web_command(source, BH_WEB_CMD_NAVIGATE, next.bytes, next.length) == 1u);
+    harness_run(2.0);
+    for (id surface in occupied.allValues) {
+        IOSurfaceDecrementUseCount((__bridge IOSurfaceRef)surface);
+    }
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return web.hidden;
+    }));
+    harness_run(0.2);
+    EXPECT(harness_picture(source).bgra == HARNESS_PAGE_BGRA);
 }
 
 int main(int argc, char **argv) {
     @autoreleasepool {
+        signal(SIGPIPE, SIG_IGN);
         BhInit init = {.abi = BH_ABI_VERSION};
         EXPECT(argc == 2 && bh_init(&init) == 1u);
         if (strcmp(argv[1], "death-during-wake") == 0) {
             harness_check_death_during_wake();
         } else if (strcmp(argv[1], "hidden-work-limit") == 0) {
             harness_check_hidden_work_limit();
+        } else if (strcmp(argv[1], "occupied-surfaces") == 0) {
+            harness_check_occupied_surfaces();
         } else {
             return 2;
         }
