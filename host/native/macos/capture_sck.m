@@ -387,10 +387,23 @@ static bool bh_mac_comparable(CVPixelBufferRef published, CVPixelBufferRef captu
     uint32_t channels;
     NSMutableData *interleaved;
     BhMacRepeatFilter *repeats;
+    BOOL capturesDisplay;
     _Atomic uint64_t captureRun;
 }
 - (void)changeCapture:(BOOL)active finished:(void (^)(NSError *error))finished;
 @end
+
+static bool bh_mac_is_unscaled_display(NSDictionary<SCStreamFrameInfo, id> *info, CVPixelBufferRef buffer) {
+    CGRect content = CGRectZero;
+    CFDictionaryRef rectangle = (__bridge CFDictionaryRef)info[SCStreamFrameInfoContentRect];
+    if (rectangle == NULL || !CGRectMakeWithDictionaryRepresentation(rectangle, &content)) {
+        return false;
+    }
+    double pixelsPerPoint = [info[SCStreamFrameInfoScaleFactor] doubleValue];
+    return [info[SCStreamFrameInfoContentScale] doubleValue] == 1.0 && content.origin.x == 0.0 && content.origin.y == 0.0
+        && content.size.width * pixelsPerPoint == (double)CVPixelBufferGetWidth(buffer)
+        && content.size.height * pixelsPerPoint == (double)CVPixelBufferGetHeight(buffer);
+}
 
 @implementation BhMacScreenStream
 - (void)changeCapture:(BOOL)active finished:(void (^)(NSError *error))finished {
@@ -456,7 +469,10 @@ static bool bh_mac_comparable(CVPixelBufferRef published, CVPixelBufferRef captu
         }
         CMTime pts = CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(sample), (int32_t)BH_MAC_NS_PER_SECOND,
                                         kCMTimeRoundingMethod_RoundHalfAwayFromZero);
-        [source publishPixelBuffer:buffer ptsNs:(uint64_t)pts.value flags:BH_MAC_FRAME_PREMULTIPLIED];
+        bool isOpaque = capturesDisplay && bh_mac_is_unscaled_display(attachments.firstObject, buffer);
+        [source publishPixelBuffer:buffer
+                             ptsNs:(uint64_t)pts.value
+                             flags:BH_MAC_FRAME_PREMULTIPLIED | (isOpaque ? BH_MAC_FRAME_OPAQUE : 0u)];
     }
 }
 
@@ -731,6 +747,7 @@ bool bh_mac_capture_attach(BhMacSource *source, const BhSourceDesc *desc, NSStri
     BhMacScreenStream *screen = [[BhMacScreenStream alloc] init];
     screen->source = source;
     screen->sourceHandle = source->handle;
+    screen->capturesDisplay = desc->kind == BH_SRC_DISPLAY;
     screen->repeats = [[BhMacRepeatFilter alloc] init];
     screen->frames = dispatch_queue_create("bloody.capture", DISPATCH_QUEUE_SERIAL);
     dispatch_async(screen->frames, ^{

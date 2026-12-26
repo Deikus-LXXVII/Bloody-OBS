@@ -16,6 +16,7 @@
 #define BH_MAC_NS_PER_SECOND 1000000000ull
 #define BH_MAC_FRAME_PREMULTIPLIED 1u
 #define BH_MAC_FRAME_FLIP_Y 2u
+#define BH_MAC_FRAME_OPAQUE 8u
 #define BH_MAC_CODEC_PRORES BH_CODEC_PRORES
 #define BH_MAC_EV_HOTKEY BH_EV_HOTKEY
 #define BH_PASS_PROBE_TEXEL 0x80000000u
@@ -88,6 +89,7 @@ enum {
 @public
     id<MTLTexture> luma;
     id<MTLTexture> chroma;
+    uint64_t usedNs;
 }
 @end
 
@@ -130,12 +132,15 @@ enum {
     BhMacTexture *composite;
     BhMacConvertedFrame *lastConverted;
     NSMutableDictionary<NSNumber *, BhMacPlanes *> *planesBySurface;
+    uint64_t planesSweptNs;
+    uint32_t spareFlushSweeps;
     dispatch_group_t gpuWork;
     dispatch_queue_t encodeQueue;
 }
 - (uint64_t)mostBuffers;
 - (CVPixelBufferRef)beginGpuEncode CF_RETURNS_RETAINED;
 - (CVPixelBufferRef)beginSharedEncodeFromPool:(CVPixelBufferPoolRef)pool limit:(uint64_t)limit CF_RETURNS_RETAINED;
+- (void)releaseSpareBuffers;
 - (CVPixelBufferRef)joinGpuEncode:(CVPixelBufferRef)converted CF_RETURNS_RETAINED;
 - (void)leaveGpuEncode;
 - (BhMacConvertedFrame *)copyLastConverted;

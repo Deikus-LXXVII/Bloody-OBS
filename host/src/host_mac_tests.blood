@@ -2553,6 +2553,136 @@ test "mac image source decodes png alpha and jpeg through imageio and reloads on
     }
 }
 
+fn write_png(path: str, width: u32, height: u32, odd_pixel: Option<u64>, odd_alpha: u8) needs { bobs.port.Snapshots, std.sys.Fs } {
+    let rgba: Vec<u8> = []
+    for pixel in 0u64..width.to_u64() * height.to_u64() {
+        push_rgba(mut rgba, 0x2060A0FFu32)
+        if odd_pixel == Option<u64>.Some(pixel) {
+            rgba[pixel * 4u64 + 3u64] = odd_alpha
+        }
+    }
+    let png: Result<Vec<u8>, bobs.port.HostError> = try bobs.port.Snapshots.encode_png(rgba, width, height)
+    assert png.is_ok()
+    if png is .Ok(bytes) {
+        write_bytes(path, bytes)
+    }
+}
+
+fn clear_then_full_gif() -> Vec<u8> {
+    let bytes: Vec<u8> = [71u8, 73u8, 70u8, 56u8, 57u8, 97u8, 8u8, 0u8, 8u8, 0u8, 128u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 255u8]
+    for byte in [33u8, 255u8, 11u8, 78u8, 69u8, 84u8, 83u8, 67u8, 65u8, 80u8, 69u8, 50u8, 46u8, 48u8, 3u8, 1u8, 0u8, 0u8, 0u8] {
+        bytes.push(byte)
+    }
+    for control in [5u8, 4u8] {
+        for byte in [33u8, 249u8, 4u8, control, 10u8, 0u8, 0u8, 0u8] {
+            bytes.push(byte)
+        }
+        for byte in [44u8, 0u8, 0u8, 0u8, 0u8, 8u8, 0u8, 8u8, 0u8, 0u8, 2u8, 2u8, 132u8, 81u8, 0u8] {
+            bytes.push(byte)
+        }
+    }
+    bytes.push(59u8)
+    bytes
+}
+
+fn next_flags(clock: u64, source: u64, mut last_seq: u64) -> u32 needs { Sys } {
+    let frame = empty_frame()
+    wait_for_newer(clock, source, last_seq, mut frame)
+    last_seq = frame.seq
+    frame.flags
+}
+
+test "mac frames are marked opaque only when every pixel is proven opaque" {
+    provide { Sys, Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
+            let clock = Sys.clock_open(60u32, 1u32)
+            let picture = "$directory/picture.png"
+            let proven = bobs.hostabi.FRAME_PREMULTIPLIED | bobs.hostabi.FRAME_OPAQUE
+            write_png(picture, 67u32, 35u32, .None, 255u8)
+            let image = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$picture")
+            assert image != 0u64
+            let seq = 0u64
+            assert next_flags(clock, image, mut seq) == proven
+            for odd in [0u64, 66u64, 1000u64, 67u64 * 35u64 - 1u64] {
+                write_png(picture, 67u32, 35u32, .Some(odd), 254u8)
+                assert source_update_with(image, "") == 1u32
+                assert next_flags(clock, image, mut seq) == bobs.hostabi.FRAME_PREMULTIPLIED
+            }
+            let photo = "$directory/photo.jpg"
+            make_image(photo, 96u32, 48u32, 0xD0A020FFu32, 0xD0A020FFu32)
+            assert source_update_with(image, "path=$photo") == 1u32
+            assert next_flags(clock, image, mut seq) == proven
+            let clear = "$directory/clear.gif"
+            write_bytes(clear, clear_then_full_gif())
+            assert source_update_with(image, "path=$clear") == 1u32
+            let saw_clear = false
+            let saw_full = false
+            for _ in 0u64..6u64 {
+                let shown = empty_frame()
+                wait_for_newer(clock, image, seq, mut shown)
+                seq = shown.seq
+                let is_full = alpha_of(texel_at(shown.texture, 7u32, 7u32)) == 255u32
+                assert shown.flags == if is_full { proven } else { bobs.hostabi.FRAME_PREMULTIPLIED }
+                saw_full = saw_full || is_full
+                saw_clear = saw_clear || !is_full
+            }
+            assert saw_clear && saw_full
+            Sys.source_close(image)
+
+            let clip = "$directory/clip.mp4"
+            make_media(clip, 0u32, 30u32, 0u32)
+            let media = open_content(bobs.hostabi.SRC_MEDIA, 0u32, 0u32, "path=$clip\nloop=1")
+            assert media != 0u64
+            seq = 0u64
+            assert next_flags(clock, media, mut seq) == proven
+            Sys.source_close(media)
+
+            let url = std.bytes.of_str("data:text/html,<body style='background:red'>")
+            let page = Sys.web_open(bobs.hostabi.BhWebDesc { engine: bobs.hostabi.ENGINE_WEBKIT, w: 64u32, h: 64u32, fps: 60u32, flags: 0u32, reserved: 0u32 }, url)
+            assert page != 0u64
+            seq = 0u64
+            assert next_flags(clock, page, mut seq) == bobs.hostabi.FRAME_PREMULTIPLIED
+            Sys.source_close(page)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+test "mac display frames are marked opaque at their own size and never when they are scaled" {
+    provide { Sys, MacHost } {
+        if start_mac_host() {
+            if MacHost.permission(PERMISSION_SCREEN, 0u32) == 1u32 {
+                let clock = Sys.clock_open(60u32, 1u32)
+                let nothing: Vec<u8> = []
+                let whole = Sys.source_open(bobs.hostabi.BhSourceDesc { w: 0u32, h: 0u32, ..source_desc(bobs.hostabi.SRC_DISPLAY, 0u64) }, nothing)
+                assert whole != 0u64
+                let frame = empty_frame()
+                wait_for_newer(clock, whole, 0u64, mut frame)
+                assert frame.flags == bobs.hostabi.FRAME_PREMULTIPLIED | bobs.hostabi.FRAME_OPAQUE
+                for corner in [(0u32, 0u32), (frame.width - 1u32, 0u32), (0u32, frame.height - 1u32), (frame.width - 1u32, frame.height - 1u32), (frame.width / 2u32, frame.height - 1u32)] {
+                    assert alpha_of(texel_at(frame.texture, corner.0, corner.1)) == 255u32
+                }
+                Sys.source_close(whole)
+                let half = bobs.hostabi.BhSourceDesc { w: frame.width / 2u32, h: frame.height / 2u32, ..source_desc(bobs.hostabi.SRC_DISPLAY, 0u64) }
+                let scaled = Sys.source_open(half, nothing)
+                assert scaled != 0u64
+                let smaller = empty_frame()
+                wait_for_newer(clock, scaled, 0u64, mut smaller)
+                assert smaller.flags == bobs.hostabi.FRAME_PREMULTIPLIED
+                Sys.source_close(scaled)
+                Sys.clock_close(clock)
+            } else {
+                let _ = dbg("display opacity skipped: screen recording permission not granted")
+            }
+            Sys.shutdown()
+        }
+    }
+}
+
 fn color_seq(clock: u64, source: u64, red: u8, blue: u8, after_seq: u64) -> bobs.hostabi.BhSourceFrame needs { Sys } {
     let frame = empty_frame()
     let deadline = Sys.now_ns() + 5u64 * NS_PER_SECOND
@@ -2889,6 +3019,47 @@ fn same_texels(actual: [u32], expected: [u32]) -> bool {
     true
 }
 
+fn every_texel_is_opaque(texels: [u32]) -> bool {
+    for texel in texels {
+        if alpha_of(texel) != 255u32 {
+            return false
+        }
+    }
+    true
+}
+
+fn holed_gif(frames: u64, delay_centiseconds: u64) -> LayeredGif {
+    let bytes: Vec<u8> = []
+    push_gif_screen(mut bytes, LAYERED_GIF_WIDTH * LAYERED_GIF_BLOCK, LAYERED_GIF_HEIGHT * LAYERED_GIF_BLOCK, 145u8)
+    push_primary_colors(mut bytes)
+    push_endless_loop(mut bytes)
+    let frame_ends: Vec<u64> = []
+    let shown: Vec<Vec<u32>> = []
+    for index in 0u64..frames {
+        let has_hole = index % 5u64 == 1u64 || index % 5u64 == 2u64
+        let blocks: Vec<u8> = []
+        let texels: Vec<u32> = []
+        let remaining = index
+        for position in 0u64..LAYERED_GIF_WIDTH * LAYERED_GIF_HEIGHT {
+            let color = if has_hole && position == index { LAYERED_GIF_SEE_THROUGH } else { (remaining % 3u64).to_u8() }
+            remaining = remaining / 3u64
+            blocks.push(color)
+            texels.push(if color == LAYERED_GIF_SEE_THROUGH { 0u32 } else { palette_texel(color) })
+        }
+        let pixels: Vec<u8> = []
+        for y in 0u64..LAYERED_GIF_HEIGHT * LAYERED_GIF_BLOCK {
+            for x in 0u64..LAYERED_GIF_WIDTH * LAYERED_GIF_BLOCK {
+                pixels.push(blocks[y / LAYERED_GIF_BLOCK * LAYERED_GIF_WIDTH + x / LAYERED_GIF_BLOCK])
+            }
+        }
+        push_gif_frame(mut bytes, 9u8, delay_centiseconds, 0u64, 0u64, LAYERED_GIF_WIDTH * LAYERED_GIF_BLOCK, LAYERED_GIF_HEIGHT * LAYERED_GIF_BLOCK, pixels, LAYERED_GIF_CODE_BITS)
+        frame_ends.push(bytes.len())
+        shown.push(texels)
+    }
+    bytes.push(59u8)
+    LayeredGif { bytes, frame_ends, shown }
+}
+
 fn assert_frames_follow(clock: u64, source: u64, opened_ns: u64, delay_ns: u64, shown: [Vec<u32>]) needs { Sys } {
     let count = shown.len()
     let seen: Vec<bool> = []
@@ -2910,6 +3081,7 @@ fn assert_frames_follow(clock: u64, source: u64, opened_ns: u64, delay_ns: u64, 
             }
             continue(candidate + 1u64)
         }
+        assert frame.flags == if every_texel_is_opaque(shown[(previous + step) % count]) { bobs.hostabi.FRAME_PREMULTIPLIED | bobs.hostabi.FRAME_OPAQUE } else { bobs.hostabi.FRAME_PREMULTIPLIED }
         assert step <= furthest
         previous = (previous + step) % count
         seen[previous] = true
@@ -2952,6 +3124,34 @@ test "mac image source shows every gif frame as composited on each loop after it
             assert ended_early != 0u64
             assert_frames_follow(clock, ended_early, cut_opened_ns, 100_000_000u64, gif.shown.slice(0u64, 6u64))
             Sys.source_close(ended_early)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+test "mac streamed gif frames keep their own opaque flag on every loop" {
+    provide { Sys, MacImage, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let animation = "${workspace.path()}/holed.gif"
+            let gif = holed_gif(LAYERED_GIF_FRAMES, 10u64)
+            let opaque_frames: u64 = 0u64
+            for texels in gif.shown {
+                opaque_frames += if every_texel_is_opaque(texels) { 1u64 } else { 0u64 }
+            }
+            assert opaque_frames == 14u64
+            write_bytes(animation, gif.bytes)
+            let clock = Sys.clock_open(120u32, 1u32)
+            let decoded = MacImage.decoded_frames()
+            let opened_ns = Sys.now_ns()
+            let source = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$animation")
+            assert source != 0u64
+            assert MacImage.decoded_frames() - decoded < LAYERED_GIF_FRAMES
+            assert_frames_follow(clock, source, opened_ns, 100_000_000u64, gif.shown)
+            assert MacImage.decoded_frames() - decoded == LAYERED_GIF_FRAMES
+            Sys.source_close(source)
             Sys.clock_close(clock)
             Sys.shutdown()
             discard_workspace(workspace)?
@@ -3797,7 +3997,7 @@ fn run_native_harness(lanes: Vec<Vec<str>>) needs { Sys, std.sys.Fs, std.sys.Pro
 test "mac native harness delivers hotkey events, declines unknown hotkeys, checks render buffers, counts lost frames and presents each preview drawable once while its window is seen" {
     provide { Sys, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
-            run_native_harness([["hotkey-events", "hotkey-handler", "render-callback", "preview-drawables", "stats-sorts", "shared-conversion", "reuse-converted-frame", "reuse-bound", "encoder-isolation", "stalled-drawable", "preview-order", "unseen-preview", "missed-drawable", "preview-return-shutdown", "lost-frames", "text-timer", "png-alpha", "paced-speed", "paced-hold", "paced-overflow", "unpaced-overflow", "paced-seek", "loop-tail", "held-sound", "encoder-low-latency", "held-encoder", "encoder-target-release", "preview-place-release"]])?
+            run_native_harness([["hotkey-events", "hotkey-handler", "render-callback", "preview-drawables", "stats-sorts", "shared-conversion", "reuse-converted-frame", "reuse-bound", "encoder-isolation", "shared-pool-release", "stalled-drawable", "preview-order", "unseen-preview", "missed-drawable", "preview-return-shutdown", "lost-frames", "text-timer", "png-alpha", "paced-speed", "paced-hold", "paced-overflow", "unpaced-overflow", "paced-seek", "loop-tail", "held-sound", "encoder-low-latency", "held-encoder", "encoder-target-release", "preview-place-release"]])?
         }
     }
 }
@@ -5058,7 +5258,28 @@ test "mac web source that navigates while hidden shows the new page and rests" {
     }
 }
 
-test "mac obsstudio visibility callbacks run while the page is visible" {
+fn activity_messages(clock: u64, ticks: u64) -> Vec<u64> needs { Sys } {
+    let codes: Vec<u32> = []
+    let lengths: Vec<u64> = []
+    for _ in 0u64..ticks {
+        collect_web(clock, mut codes, mut lengths)
+    }
+    let messages: Vec<u64> = []
+    for index in 0u64..codes.len() {
+        if codes[index] == bobs.hostabi.WEB_STATE_MESSAGE {
+            messages.push(lengths[index])
+        }
+    }
+    messages
+}
+
+fn switch_activity(source: u64, states: [u32]) needs { Sys } {
+    for state in states {
+        assert Sys.source_active(source, state) == 1u32
+    }
+}
+
+test "mac obsstudio visibility callbacks run once for each change while the page is visible" {
     provide { Sys } {
         if start_mac_host() {
             let page = "data:text/html,<html><script>const send=n=>window.webkit.messageHandlers.bloody.postMessage('x'.repeat(n));window.obsstudio.onVisibilityChange=shown=>send((shown?20:30)+(document.visibilityState==='visible'?1:2));requestAnimationFrame(()=>send(10))</script></html>"
@@ -5067,14 +5288,16 @@ test "mac obsstudio visibility callbacks run while the page is visible" {
             let started: Vec<u64> = [10u64]
             assert wait_for_messages(clock, started)
             for _ in 0u32..3u32 {
-                assert Sys.source_active(source, 0u32) == 1u32
-                let hidden: Vec<u64> = [31u64]
-                assert wait_for_messages(clock, hidden)
-                pause(clock, 30u64)
-                assert Sys.source_active(source, 1u32) == 1u32
-                let shown: Vec<u64> = [21u64]
-                assert wait_for_messages(clock, shown)
-                pause(clock, 30u64)
+                switch_activity(source, [0u32])
+                assert activity_messages(clock, 60u64) == [31u64]
+                switch_activity(source, [1u32, 0u32])
+                let flipped = activity_messages(clock, 60u64)
+                assert flipped.is_empty() || flipped == [21u64, 31u64]
+                switch_activity(source, [1u32])
+                assert activity_messages(clock, 60u64) == [21u64]
+                switch_activity(source, [0u32, 1u32, 0u32, 1u32])
+                let flickered = activity_messages(clock, 60u64)
+                assert flickered == [31u64, 21u64] || flickered == [31u64, 21u64, 31u64, 21u64]
             }
             Sys.source_close(source)
             Sys.clock_close(clock)
@@ -5083,32 +5306,128 @@ test "mac obsstudio visibility callbacks run while the page is visible" {
     }
 }
 
-test "mac web pages fall silent when muted and sound again when unmuted" {
-    provide { Sys, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemProcess } {
+const SOUNDING_PAGE: str = "data:text/html,<html><script>const context=new AudioContext(),tone=context.createOscillator(),quiet=context.createGain();quiet.gain.value=0.0005;tone.connect(quiet);quiet.connect(context.destination);tone.start();let n=0,ticks=0;setInterval(()=>ticks++,100)</script></html>"
+
+fn page_number(clock: u64, page: u64, expression: str) -> u64 needs { Sys } {
+    web_command_with(page, bobs.hostabi.WEB_CMD_EVAL_JS, "window.webkit.messageHandlers.bloody.postMessage('x'.repeat(1+Math.floor($expression)))")
+    let message = event_buffer(1u64)[0u64]
+    assert wait_for_web_event(clock, bobs.hostabi.WEB_STATE_MESSAGE, mut message)
+    message.a - 1u64
+}
+
+const SILENT_PAGE: str = "data:text/html,<html><script>let n=0,ticks=0;setInterval(()=>ticks++,100)</script></html>"
+
+test "mac hidden web source without sound keeps its timers unthrottled" {
+    provide { Sys } {
         if start_mac_host() {
+            let clock = Sys.clock_open(60u32, 1u32)
+            let page = open_page(SILENT_PAGE, 320u32, 180u32)
+            let ready = event_buffer(1u64)[0u64]
+            assert wait_for_web_event(clock, bobs.hostabi.WEB_STATE_READY, mut ready)
+            assert Sys.source_active(page, 0u32) == 1u32
+            assert_page_becomes(clock, page, true)
+            let ticked = page_number(clock, page, "ticks")
+            pause(clock, 180u64)
+            assert page_number(clock, page, "ticks") >= ticked + 10u64
+            assert_page_becomes(clock, page, true)
+            Sys.source_close(page)
+            Sys.clock_close(clock)
             Sys.shutdown()
-            let workspace = mac_workspace()?
-            let harness = "${workspace.path()}/web_harness"
-            build_harness("web_harness fxplug_mac hotkey_mac capture_sck", workspace.path(), harness)
-            let arguments: Vec<str> = ["muted-sound"]
-            run_clean(harness, arguments)
-            discard_workspace(workspace)?
         }
     }
 }
 
-test "mac hidden web work ends after a process death, a blocked page and a load that never finishes" {
+test "mac hidden web source keeps its sound playing and its timers unthrottled" {
+    provide { Sys } {
+        if start_mac_host() {
+            let clock = Sys.clock_open(60u32, 1u32)
+            let page = open_page(SOUNDING_PAGE, 320u32, 180u32)
+            let ready = event_buffer(1u64)[0u64]
+            assert wait_for_web_event(clock, bobs.hostabi.WEB_STATE_READY, mut ready)
+            assert Sys.source_active(page, 0u32) == 1u32
+            assert_page_becomes(clock, page, true)
+            let sounded = page_number(clock, page, "context.currentTime*10")
+            let ticked = page_number(clock, page, "ticks")
+            pause(clock, 180u64)
+            assert page_number(clock, page, "ticks") >= ticked + 10u64
+            assert page_number(clock, page, "context.currentTime*10") >= sounded + 20u64
+            assert_page_becomes(clock, page, true)
+            Sys.source_close(page)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+        }
+    }
+}
+
+fn build_web_harness(workspace: str) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.r#test.Asserts } {
+    let harness = "$workspace/web_harness"
+    build_harness("web_harness fxplug_mac hotkey_mac capture_sck", workspace, harness)
+    harness
+}
+
+fn run_web_harness(checks: [str]) needs { Sys, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.r#test.Asserts } fails { std.sys.IoError } {
+    Sys.shutdown()
+    let workspace = mac_workspace()?
+    let harness = build_web_harness(workspace.path())
+    for check in checks {
+        let arguments: Vec<str> = [check.clone()]
+        run_clean(harness, arguments)
+    }
+    discard_workspace(workspace)?
+}
+
+fn harness_check_passes(harness: str, check: str) -> bool needs { std.sys.Process } {
+    let arguments: Vec<str> = [check.clone()]
+    let output = run_tool(harness, arguments)
+    let passed = exit_code(output) == 0u32
+    if !passed {
+        let _ = dbg("$check failed: ${output.stderr}")
+    }
+    passed
+}
+
+fn run_long_web_checks() needs { Sys, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.r#test.Asserts } fails { std.sys.IoError } {
+    Sys.shutdown()
+    let workspace = mac_workspace()?
+    let harness = build_web_harness(workspace.path())
+    let passed = scope {
+        let blocked = fork { harness_check_passes(harness, "hidden-work-limit") }
+        let emptied = fork { harness_check_passes(harness, "emptied-page") }
+        let looping = fork { harness_check_passes(harness, "hidden-loop") }
+        [blocked.join_ok(), emptied.join_ok(), looping.join_ok()]
+    }
+    assert passed == [true, true, true]
+    discard_workspace(workspace)?
+}
+
+test "mac web pages fall silent when muted and sound again when unmuted" {
     provide { Sys, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
-            Sys.shutdown()
-            let workspace = mac_workspace()?
-            let harness = "${workspace.path()}/web_harness"
-            build_harness("web_harness fxplug_mac hotkey_mac capture_sck", workspace.path(), harness)
-            for check in ["death-during-wake", "hidden-work-limit"] {
-                let arguments: Vec<str> = [check.clone()]
-                run_clean(harness, arguments)
-            }
-            discard_workspace(workspace)?
+            run_web_harness(["muted-sound", "muted-hold"])?
+        }
+    }
+}
+
+test "mac hidden web work ends for a blocked page, an endless load, an emptied page and a navigation loop" {
+    provide { Sys, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            run_long_web_checks()?
+        }
+    }
+}
+
+test "mac web pages keep their pictures after deaths, occupied surfaces, failed paints and navigation loops" {
+    provide { Sys, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            run_web_harness(["death-during-wake", "occupied-surfaces", "failed-paint", "awake-settings", "visible-loop"])?
+        }
+    }
+}
+
+test "mac web pages show when paints fail, ignore old failed loads and rest after their newest paint" {
+    provide { Sys, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            run_web_harness(["failing-paints", "old-failure", "newest-paint"])?
         }
     }
 }

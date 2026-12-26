@@ -3,6 +3,7 @@
 #include <string.h>
 #import "mac_internal.h"
 
+#define BH_MAC_MOST_IDLE_ENCODE_BUFFERS 4u
 #define BH_MAC_BLEND_MODES 7u
 #define BH_MAC_FRAMES_IN_FLIGHT 3
 #define BH_MAC_TIMING_SAMPLES 512u
@@ -696,6 +697,24 @@ static void bh_mac_release_shared_pool_dict(NSMutableDictionary<NSString *, NSVa
     }
 }
 
+static void bh_mac_shared_pool_flush(uint32_t width, uint32_t height, BOOL fullRange) {
+    NSString *key = bh_mac_shared_pool_key(width, height, fullRange);
+    CVPixelBufferPoolRef pool = NULL;
+    os_unfair_lock_lock(&g_shared_pool_lock);
+    NSValue *stored = g_shared_pools[key];
+    if (stored != nil) {
+        pool = (CVPixelBufferPoolRef)stored.pointerValue;
+        if (pool != NULL) {
+            CFRetain(pool);
+        }
+    }
+    os_unfair_lock_unlock(&g_shared_pool_lock);
+    if (pool != NULL) {
+        CVPixelBufferPoolFlush(pool, kCVPixelBufferPoolFlushExcessBuffers);
+        CFRelease(pool);
+    }
+}
+
 void bh_mac_shared_pools_prune(void) {
     NSArray *encoders = bh_mac_objects(BhMacVideoEncoder.class);
     NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
@@ -976,10 +995,47 @@ static id<MTLTexture> bh_mac_cached_plane(CVPixelBufferRef buffer, MTLPixelForma
     return texture;
 }
 
-static BhMacPlanes *bh_mac_encoder_planes(BhMacVideoEncoder *encoder, CVPixelBufferRef buffer) {
+static void bh_mac_touch_plane(BhMacVideoEncoder *encoder, CVPixelBufferRef buffer, uint64_t now) {
     NSNumber *key = @(IOSurfaceGetID(CVPixelBufferGetIOSurface(buffer)));
     BhMacPlanes *planes = encoder->planesBySurface[key];
     if (planes != nil) {
+        planes->usedNs = now;
+    }
+}
+
+static void bh_mac_forget_unused_planes(BhMacVideoEncoder *encoder, uint64_t now) {
+    if (now - encoder->planesSweptNs < BH_MAC_NS_PER_SECOND) {
+        return;
+    }
+    NSUInteger known = encoder->planesBySurface.count;
+    @autoreleasepool {
+        for (NSNumber *key in encoder->planesBySurface.allKeys) {
+            if (encoder->planesBySurface[key]->usedNs < encoder->planesSweptNs) {
+                [encoder->planesBySurface removeObjectForKey:key];
+            }
+        }
+    }
+    if (known - encoder->planesBySurface.count > BH_MAC_MOST_IDLE_ENCODE_BUFFERS) {
+        encoder->spareFlushSweeps = 2u;
+        CVMetalTextureCacheFlush(g_texture_cache, 0);
+        [encoder releaseSpareBuffers];
+        bh_mac_shared_pool_flush(encoder->width, encoder->height, encoder->fullRange);
+    } else if (encoder->spareFlushSweeps > 0u) {
+        encoder->spareFlushSweeps -= 1u;
+        CVMetalTextureCacheFlush(g_texture_cache, 0);
+        [encoder releaseSpareBuffers];
+        bh_mac_shared_pool_flush(encoder->width, encoder->height, encoder->fullRange);
+    }
+    encoder->planesSweptNs = now;
+}
+
+static BhMacPlanes *bh_mac_encoder_planes(BhMacVideoEncoder *encoder, CVPixelBufferRef buffer) {
+    uint64_t now = bh_now_ns();
+    bh_mac_forget_unused_planes(encoder, now);
+    NSNumber *key = @(IOSurfaceGetID(CVPixelBufferGetIOSurface(buffer)));
+    BhMacPlanes *planes = encoder->planesBySurface[key];
+    if (planes != nil) {
+        planes->usedNs = now;
         return planes;
     }
     planes = [[BhMacPlanes alloc] init];
@@ -988,9 +1044,7 @@ static BhMacPlanes *bh_mac_encoder_planes(BhMacVideoEncoder *encoder, CVPixelBuf
     if (planes->luma == nil || planes->chroma == nil) {
         return nil;
     }
-    if (encoder->planesBySurface.count >= 16u) {
-        [encoder->planesBySurface removeAllObjects];
-    }
+    planes->usedNs = now;
     encoder->planesBySurface[key] = planes;
     return planes;
 }
@@ -1100,6 +1154,9 @@ static BhMacConvertedFrame *bh_mac_make_converted_frame(
 }
 
 static BhMacEncodeJob *bh_mac_encode_pass(BhMacFrameWork *work, BhMacVideoEncoder *encoder, const BhTargetPass *pass, size_t passIndex) {
+    if (work->commands == nil) {
+        return nil;
+    }
     BhMacTexture *direct = bh_mac_passthrough_source(work, encoder, pass);
     const BhDrawItem *item = direct != nil ? &work->items[pass->first_item] : NULL;
     BhMacEncodeJob *converted = direct != nil ? bh_mac_converted_job(work, direct, encoder, pass->convert) : nil;
@@ -1142,12 +1199,18 @@ static BhMacEncodeJob *bh_mac_encode_pass(BhMacFrameWork *work, BhMacVideoEncode
     job->fromSharedPool = fromSharedPool;
     job->keyframe = (pass->flags & BH_PASS_KEYFRAME) != 0u;
     if (converted != nil) {
+        uint64_t now = bh_now_ns();
+        bh_mac_touch_plane(encoder, buffer, now);
+        bh_mac_forget_unused_planes(encoder, now);
         job->convertedSource = direct;
         job->convertedFrame = converted->convertedFrame;
         job->reusedConverted = converted->convertedFrame != nil;
         return job;
     }
     if (reused != nil) {
+        uint64_t now = bh_now_ns();
+        bh_mac_touch_plane(encoder, buffer, now);
+        bh_mac_forget_unused_planes(encoder, now);
         job->convertedSource = direct;
         job->convertedFrame = reused;
         job->reusedConverted = YES;

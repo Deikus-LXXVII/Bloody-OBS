@@ -482,6 +482,8 @@ pub struct DamageTracker {
     pub observed: Vec<SourceSeq>
     pub observed_animated: bool
     pub observed_item_moving: bool = false
+    hidden_frames: u64 = 0u64
+    hidden_frames_before: u64 = 0u64
 }
 
 pub fn DamageTracker.with_capacity(drawn_sources: u64) -> DamageTracker {
@@ -504,55 +506,85 @@ priv fn DamageTracker.begin(mut damage: DamageTracker) {
     damage.observed.clear()
     damage.observed_animated = false
     damage.observed_item_moving = false
+    damage.hidden_frames_before = damage.hidden_frames
+    damage.hidden_frames = 0u64
 }
 
-priv fn DamageTracker.observe_scene(mut damage: DamageTracker, snap: SceneSnapshot, motions: ItemTransitions, frames: [bobs.hostabi.BhSourceFrame], scene: bobs.base.SceneId) {
+priv fn DamageTracker.observe_scene(mut damage: DamageTracker, snap: SceneSnapshot, motions: ItemTransitions, frames: [bobs.hostabi.BhSourceFrame], scene: bobs.base.SceneId, view: Viewport, mut covers: SceneCovers) {
     let .Some(range) = snap.scene_range(scene) else {
         return
     }
-    for index in range.first_item..range.first_item + range.item_count {
+    let index = range.first_item + range.item_count
+    while index > range.first_item {
+        index -= 1u32
         let item = snap.items[index.to_u64()]
-        if motions.motion(item.item).is_some() {
+        let is_moving = motions.motion(item.item).is_some()
+        if is_moving {
             damage.observed_item_moving = true
         }
-        if !motions.draws(item) || item.solid {
+        if !(item.visible || is_moving) || item.solid {
             continue
         }
-        damage.observe_source(snap, frames, item.source)
+        let .Some(frame) = damage.observe_source(snap, frames, item.source) else {
+            continue
+        }
+        if !is_moving && resting_item_hides_view(snap, item, frame, view) {
+            covers.add(scene, view, index)
+            damage.observe_hidden_items(snap, frames, range.first_item, index)
+            return
+        }
     }
 }
 
-priv fn DamageTracker.observe_source(mut damage: DamageTracker, snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], source: bobs.base.SourceId) {
+priv fn DamageTracker.observe_hidden_items(mut damage: DamageTracker, snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], first_item: u32, cover: u32) {
+    for index in first_item..cover {
+        let item = snap.items[index.to_u64()]
+        if item.visible && !item.solid && snap.binding(item.source) is .Some(binding) && latched_frame(frames, binding.handle) is .Some(frame) {
+            damage.hidden_frames = mix_fingerprint(mix_fingerprint(damage.hidden_frames, frame.source), frame.seq)
+        }
+    }
+}
+
+priv fn DamageTracker.observe_source(mut damage: DamageTracker, snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], source: bobs.base.SourceId) -> Option<bobs.hostabi.BhSourceFrame> {
     let .Some(binding) = snap.binding(source) else {
-        return
+        return .None
     }
     if binding.animated {
         damage.observed_animated = true
     }
-    if latched_frame(frames, binding.handle) is .Some(frame) {
+    let latched = latched_frame(frames, binding.handle)
+    if latched is .Some(frame) {
         damage.observed.push(SourceSeq { handle: binding.handle, seq: frame.seq, width: frame.width, height: frame.height })
     }
+    latched
 }
 
-priv fn DamageTracker.observe_preview(mut damage: DamageTracker, snap: SceneSnapshot, motions: ItemTransitions, frames: [bobs.hostabi.BhSourceFrame]) {
-    if snap.preview_scene is .Some(scene) {
-        damage.observe_scene(snap, motions, frames, scene)
+priv fn DamageTracker.observe_scene_view(mut damage: DamageTracker, snap: SceneSnapshot, motions: ItemTransitions, frames: [bobs.hostabi.BhSourceFrame], rendered: Rendered, scene: bobs.base.SceneId, area: Area, output: EncodeTarget, mut covers: SceneCovers) {
+    if !rendered.holds(scene) {
+        damage.observe_scene(snap, motions, frames, scene, scene_viewport(snap, area, output), mut covers)
     }
 }
 
-priv fn DamageTracker.observe_views(mut damage: DamageTracker, snap: SceneSnapshot, motions: ItemTransitions, frames: [bobs.hostabi.BhSourceFrame]) {
+priv fn DamageTracker.observe_views(mut damage: DamageTracker, snap: SceneSnapshot, motions: ItemTransitions, frames: [bobs.hostabi.BhSourceFrame], rendered: Rendered, mut covers: SceneCovers) {
     for projector in snap.targets.projectors {
+        let area = projector_area(snap, projector)
         match projector.view {
             .Program => {}
-            .Preview => damage.observe_preview(snap, motions, frames)
-            .Scene { scene } => damage.observe_scene(snap, motions, frames, scene)
-            .Source { source } => damage.observe_source(snap, frames, source)
+            .Preview => if snap.preview_scene is .Some(scene) {
+                damage.observe_scene_view(snap, motions, frames, rendered, scene, area, projector, mut covers)
+            }
+            .Scene { scene } => damage.observe_scene_view(snap, motions, frames, rendered, scene, area, projector, mut covers)
+            .Source { source } => {
+                let _ = damage.observe_source(snap, frames, source)
+            }
         }
     }
-    if snap.targets.multiview is .Some(_) {
-        damage.observe_preview(snap, motions, frames)
+    if snap.targets.multiview is .Some(grid) {
+        if snap.preview_scene is .Some(scene) {
+            damage.observe_scene_view(snap, motions, frames, rendered, scene, multiview_preview_area(snap, grid), grid, mut covers)
+        }
         for index in 0u64..std.num.min(MULTIVIEW_SCENE_TILES, snap.scenes.len()) {
-            damage.observe_scene(snap, motions, frames, snap.scenes[index].scene)
+            damage.observe_scene_view(snap, motions, frames, rendered, snap.scenes[index].scene, multiview_tile_area(snap, grid, index), grid, mut covers)
         }
     }
 }
@@ -596,13 +628,19 @@ pub struct PlannerState {
     pub damage: DamageTracker
     pub item_transitions: ItemTransitions
     pub filters: FilterTextures
+    covers: SceneCovers
+    hides_new_frames: bool = false
     lost_frames: u64 = 0u64
     frame_was_lost: bool = false
     loss_repaints: u32 = 0u32
 }
 
 pub fn PlannerState.with_capacity(capacity: PlanCapacity) -> PlannerState {
-    PlannerState { program: ProgramState.new(), damage: DamageTracker.with_capacity(capacity.drawn_sources), item_transitions: ItemTransitions.with_capacity(capacity.item_transitions), filters: FilterTextures.holding(capacity.held_filter_canvases) }
+    PlannerState { program: ProgramState.new(), damage: DamageTracker.with_capacity(capacity.drawn_sources), item_transitions: ItemTransitions.with_capacity(capacity.item_transitions), filters: FilterTextures.holding(capacity.held_filter_canvases), covers: SceneCovers.empty() }
+}
+
+pub fn PlannerState.hides_new_frames(state: PlannerState) -> bool {
+    state.hides_new_frames
 }
 
 pub fn PlannerState.note_lost_frames(mut state: PlannerState, lost_frames: u64) {
@@ -667,6 +705,10 @@ priv struct Viewport {
 priv struct Rendered {
     program_scene: Option<bobs.base.SceneId>
     studio_scene: Option<bobs.base.SceneId>
+}
+
+priv fn Rendered.holds(rendered: Rendered, scene: bobs.base.SceneId) -> bool {
+    rendered.program_scene == Option<bobs.base.SceneId>.Some(scene) || rendered.studio_scene == Option<bobs.base.SceneId>.Some(scene)
 }
 
 @derive(Copy)
@@ -777,6 +819,7 @@ priv fn encoder_fingerprint(encoders: [EncodeTarget]) -> u64 {
 }
 
 pub fn plan_frame(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], tick: bobs.hostabi.BhTick, mut state: PlannerState, mut plan: FramePlan) -> PlanOutcome {
+    state.hides_new_frames = false
     if snap.rev == 0u64 || snap.targets.canvas == 0u64 || snap.canvas_w == 0u32 || snap.canvas_h == 0u32 {
         return PlanOutcome.SkipUnchanged
     }
@@ -788,20 +831,25 @@ pub fn plan_frame(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], tic
     let still_scene: u32 = 0u32
     state.item_transitions.advance(snap, tick.target_ns)
     state.damage.begin()
+    state.covers.clear()
+    let rendered = Rendered { program_scene: .None, studio_scene: studio }
     match shot {
         .Still { scene } => {
             still_scene = scene.raw
-            state.damage.observe_scene(snap, state.item_transitions, frames, scene)
+            rendered.program_scene = .Some(scene)
+            state.damage.observe_scene(snap, state.item_transitions, frames, scene, canvas_viewport(snap), mut state.covers)
         }
         .Blend { from, to, .. } => {
-            state.damage.observe_scene(snap, state.item_transitions, frames, from)
-            state.damage.observe_scene(snap, state.item_transitions, frames, to)
+            state.damage.observe_scene(snap, state.item_transitions, frames, from, canvas_viewport(snap), mut state.covers)
+            state.damage.observe_scene(snap, state.item_transitions, frames, to, canvas_viewport(snap), mut state.covers)
+            state.covers.clear()
         }
     }
     if studio is .Some(scene) {
-        state.damage.observe_scene(snap, state.item_transitions, frames, scene)
+        state.damage.observe_scene(snap, state.item_transitions, frames, scene, canvas_viewport(snap), mut state.covers)
     }
-    state.damage.observe_views(snap, state.item_transitions, frames)
+    state.damage.observe_views(snap, state.item_transitions, frames, rendered, mut state.covers)
+    state.hides_new_frames = state.damage.hidden_frames != state.damage.hidden_frames_before
     let items_moving = state.damage.observed_item_moving
     let signature = TargetSignature { canvas_w: snap.canvas_w, canvas_h: snap.canvas_h, canvas: snap.targets.canvas, studio_canvas: snap.targets.studio_canvas, preview: snap.targets.preview, preview_w: snap.targets.preview_w, preview_h: snap.targets.preview_h, still_scene, views: view_fingerprint(snap.targets), encoders: encoder_fingerprint(snap.targets.encoders) }
     let scene_changed = !state.damage.primed || state.damage.rev != snap.rev || running || items_moving || state.damage.transition_active || state.damage.observed_animated || state.damage.signature != signature || !state.damage.matches_latched()
@@ -819,23 +867,18 @@ pub fn plan_frame(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], tic
     plan.reset(tick.index, tick.target_ns + snap.rate.frame_ns(1u64))
     state.filters.begin_plan(SourceSize { w: snap.canvas_w, h: snap.canvas_h })
     plan.uniforms.push_bytes(snap.uniforms.view_of())
-    plan_canvas(snap, state.item_transitions, frames, shot, tick.target_ns, mut state.filters, mut plan)
+    plan_canvas(snap, state.item_transitions, state.covers, frames, shot, tick.target_ns, mut state.filters, mut plan)
     if studio is .Some(scene) {
-        plan_scene_pass(snap, state.item_transitions, frames, scene, snap.targets.studio_canvas, tick.target_ns, mut state.filters, mut plan)
+        plan_scene_pass(snap, state.item_transitions, state.covers, frames, scene, snap.targets.studio_canvas, tick.target_ns, mut state.filters, mut plan)
     }
     if snap.targets.preview != 0u64 {
         plan_present(snap, studio.is_some(), tick.target_ns, mut plan)
     }
-    let program_scene: Option<bobs.base.SceneId> = match shot {
-        .Still { scene } => .Some(scene)
-        .Blend { .. } => .None
-    }
-    let rendered = Rendered { program_scene, studio_scene: studio }
     for projector in snap.targets.projectors {
-        plan_projector(snap, state.item_transitions, frames, rendered, projector, tick.target_ns, mut state.filters, mut plan)
+        plan_projector(snap, state.item_transitions, state.covers, frames, rendered, projector, tick.target_ns, mut state.filters, mut plan)
     }
     if snap.targets.multiview is .Some(grid) {
-        plan_multiview(snap, state.item_transitions, frames, rendered, grid, tick.target_ns, mut state.filters, mut plan)
+        plan_multiview(snap, state.item_transitions, state.covers, frames, rendered, grid, tick.target_ns, mut state.filters, mut plan)
     }
     for encoder in snap.targets.encoders {
         plan_encode(snap, encoder, tick.target_ns, mut plan)
@@ -902,18 +945,18 @@ priv fn canvas_viewport(snap: SceneSnapshot) -> Viewport {
     Viewport { place: bobs.base.Affine.identity(), target_w: snap.canvas_w, target_h: snap.canvas_h, scissor: [0u32, 0u32, snap.canvas_w, snap.canvas_h] }
 }
 
-priv fn plan_scene_pass(snap: SceneSnapshot, motions: ItemTransitions, frames: [bobs.hostabi.BhSourceFrame], scene: bobs.base.SceneId, target: u64, pts_ns: u64, mut filters: FilterTextures, mut plan: FramePlan) {
-    paint_scene_chains(snap, motions, frames, scene, pts_ns, mut filters, mut plan)
+priv fn plan_scene_pass(snap: SceneSnapshot, motions: ItemTransitions, covers: SceneCovers, frames: [bobs.hostabi.BhSourceFrame], scene: bobs.base.SceneId, target: u64, pts_ns: u64, mut filters: FilterTextures, mut plan: FramePlan) {
+    paint_scene_chains(snap, motions, covers, frames, scene, pts_ns, mut filters, mut plan)
     let pass = open_pass(plan, target, pts_ns, bobs.hostabi.CONVERT_NONE, 0u32, CANVAS_CLEAR)
-    append_scene_draws(snap, motions, frames, scene, canvas_viewport(snap), mut pass, mut filters, mut plan)
+    append_scene_draws(snap, motions, covers, frames, scene, canvas_viewport(snap), mut pass, mut filters, mut plan)
     finish_pass(mut plan, pass)
 }
 
-priv fn append_scene_draws(snap: SceneSnapshot, motions: ItemTransitions, frames: [bobs.hostabi.BhSourceFrame], scene: bobs.base.SceneId, view: Viewport, mut pass: OpenPass, mut filters: FilterTextures, mut plan: FramePlan) {
+priv fn append_scene_draws(snap: SceneSnapshot, motions: ItemTransitions, covers: SceneCovers, frames: [bobs.hostabi.BhSourceFrame], scene: bobs.base.SceneId, view: Viewport, mut pass: OpenPass, mut filters: FilterTextures, mut plan: FramePlan) {
     let .Some(range) = snap.scene_range(scene) else {
         return
     }
-    for index in range.first_item..range.first_item + range.item_count {
+    for index in covers.lowest_seen(range, view)..range.first_item + range.item_count {
         let item = snap.items[index.to_u64()]
         if !motions.draws(item) {
             continue
@@ -1022,14 +1065,14 @@ priv fn chain_inputs(snap: SceneSnapshot, item: SnapItem, input: ItemInput, fit:
     FilterChainInputs { source: item.source, size: fit.texels, key, is_large }
 }
 
-priv fn paint_scene_chains(snap: SceneSnapshot, motions: ItemTransitions, frames: [bobs.hostabi.BhSourceFrame], scene: bobs.base.SceneId, pts_ns: u64, mut filters: FilterTextures, mut plan: FramePlan) {
+priv fn paint_scene_chains(snap: SceneSnapshot, motions: ItemTransitions, covers: SceneCovers, frames: [bobs.hostabi.BhSourceFrame], scene: bobs.base.SceneId, pts_ns: u64, mut filters: FilterTextures, mut plan: FramePlan) {
     let .Some(range) = snap.scene_range(scene) else {
         return
     }
     if filters.refused || !filters.holds_results() {
         return
     }
-    for index in range.first_item..range.first_item + range.item_count {
+    for index in covers.lowest_seen(range, canvas_viewport(snap))..range.first_item + range.item_count {
         let item = snap.items[index.to_u64()]
         if !motions.draws(item) {
             continue
@@ -1271,17 +1314,17 @@ priv fn rgba_clear(rgba: u32) -> [f32; 4] {
     ]
 }
 
-priv fn plan_canvas(snap: SceneSnapshot, motions: ItemTransitions, frames: [bobs.hostabi.BhSourceFrame], shot: Shot, now_ns: u64, mut filters: FilterTextures, mut plan: FramePlan) {
+priv fn plan_canvas(snap: SceneSnapshot, motions: ItemTransitions, covers: SceneCovers, frames: [bobs.hostabi.BhSourceFrame], shot: Shot, now_ns: u64, mut filters: FilterTextures, mut plan: FramePlan) {
     match shot {
-        .Still { scene } => plan_scene_pass(snap, motions, frames, scene, snap.targets.canvas, now_ns, mut filters, mut plan)
+        .Still { scene } => plan_scene_pass(snap, motions, covers, frames, scene, snap.targets.canvas, now_ns, mut filters, mut plan)
         .Blend { from, to, kind, progress, manual } => {
             if snap.targets.transition_from == 0u64 || snap.targets.transition_to == 0u64 {
                 let shown = if manual && progress < 0.5f32 { from } else { to }
-                plan_scene_pass(snap, motions, frames, shown, snap.targets.canvas, now_ns, mut filters, mut plan)
+                plan_scene_pass(snap, motions, covers, frames, shown, snap.targets.canvas, now_ns, mut filters, mut plan)
                 return
             }
-            plan_scene_pass(snap, motions, frames, from, snap.targets.transition_from, now_ns, mut filters, mut plan)
-            plan_scene_pass(snap, motions, frames, to, snap.targets.transition_to, now_ns, mut filters, mut plan)
+            plan_scene_pass(snap, motions, covers, frames, from, snap.targets.transition_from, now_ns, mut filters, mut plan)
+            plan_scene_pass(snap, motions, covers, frames, to, snap.targets.transition_to, now_ns, mut filters, mut plan)
             let clear = if kind == bobs.doc.TransitionKind.FadeToColor { rgba_clear(snap.targets.transition_assets.fade_color) } else { CANVAS_CLEAR }
             let pass = open_pass(plan, snap.targets.canvas, now_ns, bobs.hostabi.CONVERT_NONE, 0u32, clear)
             append_transition_layers(snap, frames, kind, progress, mut plan)
@@ -1408,7 +1451,16 @@ priv fn plan_present(snap: SceneSnapshot, studio: bool, pts_ns: u64, mut plan: F
     close_pass(mut plan, pass)
 }
 
-priv fn append_scene_view(snap: SceneSnapshot, motions: ItemTransitions, frames: [bobs.hostabi.BhSourceFrame], rendered: Rendered, scene: bobs.base.SceneId, area: Area, output: EncodeTarget, mut pass: OpenPass, mut filters: FilterTextures, mut plan: FramePlan) {
+priv fn scene_viewport(snap: SceneSnapshot, area: Area, output: EncodeTarget) -> Viewport {
+    Viewport {
+        place: affine_place(area.x, area.y, area.w / snap.canvas_w.to_f32())
+        target_w: output.w
+        target_h: output.h
+        scissor: [area.x.to_u32_sat(), area.y.to_u32_sat(), area.w.to_u32_sat(), area.h.to_u32_sat()]
+    }
+}
+
+priv fn append_scene_view(snap: SceneSnapshot, motions: ItemTransitions, covers: SceneCovers, frames: [bobs.hostabi.BhSourceFrame], rendered: Rendered, scene: bobs.base.SceneId, area: Area, output: EncodeTarget, mut pass: OpenPass, mut filters: FilterTextures, mut plan: FramePlan) {
     if rendered.studio_scene is .Some(studio) && studio == scene {
         append_layer(snap, snap.targets.studio_canvas, area, 1.0f32, output.w, output.h, mut plan)
         return
@@ -1417,18 +1469,12 @@ priv fn append_scene_view(snap: SceneSnapshot, motions: ItemTransitions, frames:
         append_layer(snap, snap.targets.canvas, area, 1.0f32, output.w, output.h, mut plan)
         return
     }
-    let view = Viewport {
-        place: affine_place(area.x, area.y, area.w / snap.canvas_w.to_f32())
-        target_w: output.w
-        target_h: output.h
-        scissor: [area.x.to_u32_sat(), area.y.to_u32_sat(), area.w.to_u32_sat(), area.h.to_u32_sat()]
-    }
-    append_scene_draws(snap, motions, frames, scene, view, mut pass, mut filters, mut plan)
+    append_scene_draws(snap, motions, covers, frames, scene, scene_viewport(snap, area, output), mut pass, mut filters, mut plan)
 }
 
-priv fn append_preview_view(snap: SceneSnapshot, motions: ItemTransitions, frames: [bobs.hostabi.BhSourceFrame], rendered: Rendered, area: Area, output: EncodeTarget, mut pass: OpenPass, mut filters: FilterTextures, mut plan: FramePlan) {
+priv fn append_preview_view(snap: SceneSnapshot, motions: ItemTransitions, covers: SceneCovers, frames: [bobs.hostabi.BhSourceFrame], rendered: Rendered, area: Area, output: EncodeTarget, mut pass: OpenPass, mut filters: FilterTextures, mut plan: FramePlan) {
     if snap.preview_scene is .Some(scene) {
-        append_scene_view(snap, motions, frames, rendered, scene, area, output, mut pass, mut filters, mut plan)
+        append_scene_view(snap, motions, covers, frames, rendered, scene, area, output, mut pass, mut filters, mut plan)
     } else {
         append_layer(snap, snap.targets.canvas, area, 1.0f32, output.w, output.h, mut plan)
     }
@@ -1471,43 +1517,54 @@ priv fn append_source_view(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFr
     append_item_draw(snap, frames, shown, .None, view, mut pass, mut filters, mut plan)
 }
 
+priv fn projector_area(snap: SceneSnapshot, projector: EncodeTarget) -> Area {
+    fit_canvas(snap, Area { x: 0.0f32, y: 0.0f32, w: projector.w.to_f32(), h: projector.h.to_f32() })
+}
+
+priv fn multiview_preview_area(snap: SceneSnapshot, grid: EncodeTarget) -> Area {
+    fit_canvas(snap, Area { x: 0.0f32, y: 0.0f32, w: grid.w.to_f32() * 0.5f32, h: grid.h.to_f32() * 0.5f32 })
+}
+
+priv fn multiview_tile_area(snap: SceneSnapshot, grid: EncodeTarget, index: u64) -> Area {
+    let half_h = grid.h.to_f32() * 0.5f32
+    let tile_w = grid.w.to_f32() * 0.5f32 * 0.5f32
+    let tile_h = half_h * 0.5f32
+    let column = (index % 4u64).to_f32()
+    let row = (index / 4u64).to_f32()
+    fit_canvas(snap, Area { x: column * tile_w, y: half_h + row * tile_h, w: tile_w, h: tile_h })
+}
+
 priv fn is_drawable(output: EncodeTarget) -> bool {
     output.target != 0u64 && output.w > 0u32 && output.h > 0u32
 }
 
-priv fn plan_projector(snap: SceneSnapshot, motions: ItemTransitions, frames: [bobs.hostabi.BhSourceFrame], rendered: Rendered, projector: EncodeTarget, pts_ns: u64, mut filters: FilterTextures, mut plan: FramePlan) {
+priv fn plan_projector(snap: SceneSnapshot, motions: ItemTransitions, covers: SceneCovers, frames: [bobs.hostabi.BhSourceFrame], rendered: Rendered, projector: EncodeTarget, pts_ns: u64, mut filters: FilterTextures, mut plan: FramePlan) {
     if !is_drawable(projector) {
         return
     }
     let pass = open_pass(plan, projector.target, pts_ns, bobs.hostabi.CONVERT_NONE, bobs.hostabi.PASS_PRESENT, CANVAS_CLEAR)
-    let area = fit_canvas(snap, Area { x: 0.0f32, y: 0.0f32, w: projector.w.to_f32(), h: projector.h.to_f32() })
+    let area = projector_area(snap, projector)
     match projector.view {
         .Program => append_layer(snap, snap.targets.canvas, area, 1.0f32, projector.w, projector.h, mut plan)
-        .Preview => append_preview_view(snap, motions, frames, rendered, area, projector, mut pass, mut filters, mut plan)
-        .Scene { scene } => append_scene_view(snap, motions, frames, rendered, scene, area, projector, mut pass, mut filters, mut plan)
+        .Preview => append_preview_view(snap, motions, covers, frames, rendered, area, projector, mut pass, mut filters, mut plan)
+        .Scene { scene } => append_scene_view(snap, motions, covers, frames, rendered, scene, area, projector, mut pass, mut filters, mut plan)
         .Source { source } => append_source_view(snap, frames, source, projector, mut pass, mut filters, mut plan)
     }
     finish_pass(mut plan, pass)
 }
 
-priv fn plan_multiview(snap: SceneSnapshot, motions: ItemTransitions, frames: [bobs.hostabi.BhSourceFrame], rendered: Rendered, grid: EncodeTarget, pts_ns: u64, mut filters: FilterTextures, mut plan: FramePlan) {
+priv fn plan_multiview(snap: SceneSnapshot, motions: ItemTransitions, covers: SceneCovers, frames: [bobs.hostabi.BhSourceFrame], rendered: Rendered, grid: EncodeTarget, pts_ns: u64, mut filters: FilterTextures, mut plan: FramePlan) {
     if !is_drawable(grid) {
         return
     }
     let pass = open_pass(plan, grid.target, pts_ns, bobs.hostabi.CONVERT_NONE, bobs.hostabi.PASS_PRESENT, CANVAS_CLEAR)
     let half_w = grid.w.to_f32() * 0.5f32
     let half_h = grid.h.to_f32() * 0.5f32
-    let tile_w = half_w * 0.5f32
-    let tile_h = half_h * 0.5f32
-    let preview = fit_canvas(snap, Area { x: 0.0f32, y: 0.0f32, w: half_w, h: half_h })
     let program = fit_canvas(snap, Area { x: half_w, y: 0.0f32, w: half_w, h: half_h })
-    append_preview_view(snap, motions, frames, rendered, preview, grid, mut pass, mut filters, mut plan)
+    append_preview_view(snap, motions, covers, frames, rendered, multiview_preview_area(snap, grid), grid, mut pass, mut filters, mut plan)
     append_layer(snap, snap.targets.canvas, program, 1.0f32, grid.w, grid.h, mut plan)
     for index in 0u64..std.num.min(MULTIVIEW_SCENE_TILES, snap.scenes.len()) {
-        let column = (index % 4u64).to_f32()
-        let row = (index / 4u64).to_f32()
-        let tile = fit_canvas(snap, Area { x: column * tile_w, y: half_h + row * tile_h, w: tile_w, h: tile_h })
-        append_scene_view(snap, motions, frames, rendered, snap.scenes[index].scene, tile, grid, mut pass, mut filters, mut plan)
+        append_scene_view(snap, motions, covers, frames, rendered, snap.scenes[index].scene, multiview_tile_area(snap, grid, index), grid, mut pass, mut filters, mut plan)
     }
     finish_pass(mut plan, pass)
 }

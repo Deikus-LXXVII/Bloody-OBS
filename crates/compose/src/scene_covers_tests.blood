@@ -1,0 +1,830 @@
+namespace bobs.compose;
+
+priv const SMALL_W: u32 = 16u32
+priv const SMALL_H: u32 = 10u32
+priv const FEED_COUNT: u64 = 5u64
+priv const FEED_HANDLE: u64 = 100u64
+priv const FEED_TEXTURE: u64 = 1000u64
+priv const FIRST_SCRATCH: u64 = 5000u64
+priv const RANDOM_WORLDS: u64 = 160u64
+priv const STEPS_PER_WORLD: u64 = 50u64
+priv const STEP_NS: u64 = 40u64
+
+@derive(Copy)
+priv struct Feed {
+    source: bobs.base.SourceId
+    seq: u64
+    w: u32
+    h: u32
+    is_opaque: bool
+    has_frame: bool
+}
+
+priv struct Picture {
+    handle: u64
+    w: u32
+    h: u32
+    texels: Vec<[f32; 4]>
+}
+
+priv struct SoftScreen {
+    state: PlannerState
+    plan: FramePlan
+    pictures: Vec<Picture>
+    next_scratch: u64
+    drawn_items: u64
+    renders: u64
+}
+
+priv struct CoverWorld {
+    doc: bobs.doc.Document
+    main: bobs.base.SceneId
+    other: bobs.base.SceneId
+    feeds: Vec<Feed>
+    snap: SceneSnapshot
+    projectors: Vec<EncodeTarget>
+    multiview: Option<EncodeTarget>
+    has_encoder: bool
+    tbar: Option<f32>
+    now_ns: u64
+    lost_frames: u64
+}
+
+priv fn SoftScreen.new() -> SoftScreen {
+    SoftScreen { state: planner(), plan: empty_plan(), pictures: [], next_scratch: FIRST_SCRATCH, drawn_items: 0u64, renders: 0u64 }
+}
+
+priv fn SoftScreen.picture_at(screen: SoftScreen, handle: u64) -> Option<u64> {
+    for at in 0u64..screen.pictures.len() {
+        if screen.pictures[at].handle == handle {
+            return .Some(at)
+        }
+    }
+    .None
+}
+
+priv fn one_in(mut dice: std.rand.Rng, bound: u64) -> bool {
+    dice.below(bound) == 0u64
+}
+
+priv fn fraction(mut dice: std.rand.Rng) -> f32 {
+    dice.below(64u64).to_f32() / 128.0f32
+}
+
+priv fn SoftScreen.drop_picture(mut screen: SoftScreen, at: u64) {
+    let last = screen.pictures.len() - 1u64
+    screen.pictures.swap(at, last)
+    screen.pictures.truncate(last)
+}
+
+priv fn SoftScreen.prepare(mut screen: SoftScreen, handle: u64, w: u32, h: u32) {
+    if screen.picture_at(handle) is .Some(at) {
+        if screen.pictures[at].w == w && screen.pictures[at].h == h {
+            return
+        }
+        screen.drop_picture(at)
+    }
+    let texels: Vec<[f32; 4]> = []
+    for _ in 0u64..w.to_u64() * h.to_u64() {
+        texels.push([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    }
+    screen.pictures.push(Picture { handle, w, h, texels })
+}
+
+priv fn feed_texel(feed: Feed, at: u64, x: u64, y: u64) -> [f32; 4] {
+    let mark = at * 31u64 + feed.seq * 17u64 + x * 5u64 + y * 11u64
+    let alpha = if feed.is_opaque { 1.0f32 } else { (mark % 4u64).to_f32() / 4.0f32 }
+    [(mark % 13u64).to_f32() / 13.0f32 * alpha, (mark % 7u64).to_f32() / 7.0f32 * alpha, (mark % 5u64).to_f32() / 5.0f32 * alpha, alpha]
+}
+
+priv fn unit(value: f32) -> f32 {
+    std.f32.clamp(value, 0.0f32, 1.0f32)
+}
+
+priv fn blended(source: [f32; 4], under: [f32; 4], blend: u32) -> [f32; 4] {
+    let keep = 1.0f32 - source[3]
+    let out = under
+    for channel in 0u64..3u64 {
+        let top = source[channel]
+        let below = under[channel]
+        out[channel] = unit(match blend {
+            1u32 => top + below
+            2u32 => below - top
+            3u32 => top + below * (1.0f32 - top)
+            4u32 => top * below + below * keep
+            5u32 => std.num.max(top, below)
+            6u32 => std.num.min(top, below)
+            _ => top + below * keep
+        })
+    }
+    out[3] = if blend == 2u32 { under[3] } else if blend == 1u32 { unit(source[3] + under[3]) } else { unit(source[3] + under[3] * keep) }
+    out
+}
+
+priv fn effect_strength(plan: FramePlan, draw: bobs.hostabi.BhDrawItem) -> f32 {
+    let sum = draw.effect.to_u64()
+    for at in draw.uniform_off..draw.uniform_off + draw.uniform_len {
+        sum += plan.uniforms[at.to_u64()].to_u64()
+    }
+    (1u64 + sum % 7u64).to_f32() / 8.0f32
+}
+
+priv fn SoftScreen.texture_size(screen: SoftScreen, texture: u64, feeds: Vec<Feed>) -> SourceSize {
+    if texture >= FEED_TEXTURE && texture < FEED_TEXTURE + FEED_COUNT {
+        let feed = feeds[texture - FEED_TEXTURE]
+        return SourceSize { w: feed.w, h: feed.h }
+    }
+    let .Some(at) = screen.picture_at(texture) else {
+        return SourceSize { w: 0u32, h: 0u32 }
+    }
+    SourceSize { w: screen.pictures[at].w, h: screen.pictures[at].h }
+}
+
+priv fn SoftScreen.sample(screen: SoftScreen, texture: u64, size: SourceSize, u: f32, v: f32, feeds: Vec<Feed>) -> [f32; 4] {
+    let x = std.num.min((u * size.w.to_f32()).to_u32_sat(), size.w - 1u32).to_u64()
+    let y = std.num.min((v * size.h.to_f32()).to_u32_sat(), size.h - 1u32).to_u64()
+    if texture >= FEED_TEXTURE && texture < FEED_TEXTURE + FEED_COUNT {
+        return feed_texel(feeds[texture - FEED_TEXTURE], texture - FEED_TEXTURE, x, y)
+    }
+    let .Some(at) = screen.picture_at(texture) else {
+        return [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+    screen.pictures[at].texels[y * size.w.to_u64() + x]
+}
+
+priv fn SoftScreen.rasterize(mut screen: SoftScreen, target_at: u64, draw: bobs.hostabi.BhDrawItem, feeds: Vec<Feed>) {
+    let target_w = screen.pictures[target_at].w
+    let target_h = screen.pictures[target_at].h
+    let is_solid = draw.effect == bobs.hostabi.EFFECT_SOLID
+    let size = if is_solid { SourceSize { w: target_w, h: target_h } } else { screen.texture_size(draw.texture, feeds) }
+    let determinant = draw.xform[0] * draw.xform[3] - draw.xform[1] * draw.xform[2]
+    if size.w == 0u32 || size.h == 0u32 || determinant == 0.0f32 {
+        return
+    }
+    let span_w = size.w.to_f32() * (draw.uv[2] - draw.uv[0])
+    let span_h = size.h.to_f32() * (draw.uv[3] - draw.uv[1])
+    let strength = if draw.effect >= bobs.hostabi.EFFECT_FX_BASE { effect_strength(screen.plan, draw) } else { 1.0f32 }
+    let last_x = std.num.min(draw.scissor[0] + draw.scissor[2], target_w)
+    let last_y = std.num.min(draw.scissor[1] + draw.scissor[3], target_h)
+    for y in draw.scissor[1]..std.num.max(last_y, draw.scissor[1]) {
+        for x in draw.scissor[0]..std.num.max(last_x, draw.scissor[0]) {
+            let from_x = x.to_f32() + 0.5f32 - draw.xform[4]
+            let from_y = y.to_f32() + 0.5f32 - draw.xform[5]
+            let across = (draw.xform[3] * from_x - draw.xform[2] * from_y) / determinant / span_w
+            let down = (draw.xform[0] * from_y - draw.xform[1] * from_x) / determinant / span_h
+            if !(across >= 0.0f32 && across < 1.0f32 && down >= 0.0f32 && down < 1.0f32) {
+                continue
+            }
+            let color = if is_solid {
+                let at = draw.uniform_off.to_u64()
+                let alpha = screen.plan.uniforms[at + 3u64].to_f32() / 255.0f32
+                [screen.plan.uniforms[at].to_f32() / 255.0f32 * alpha, screen.plan.uniforms[at + 1u64].to_f32() / 255.0f32 * alpha, screen.plan.uniforms[at + 2u64].to_f32() / 255.0f32 * alpha, alpha]
+            } else {
+                screen.sample(draw.texture, size, draw.uv[0] + (draw.uv[2] - draw.uv[0]) * across, draw.uv[1] + (draw.uv[3] - draw.uv[1]) * down, feeds)
+            }
+            for channel in 0u64..4u64 {
+                color[channel] *= draw.opacity * strength
+            }
+            let pixel = y.to_u64() * target_w.to_u64() + x.to_u64()
+            screen.pictures[target_at].texels[pixel] = blended(color, screen.pictures[target_at].texels[pixel], draw.blend)
+        }
+    }
+}
+
+priv fn SoftScreen.show(mut screen: SoftScreen, world: CoverWorld, frames: [bobs.hostabi.BhSourceFrame]) -> PlanOutcome {
+    screen.state.note_lost_frames(world.lost_frames)
+    let outcome = plan_frame(world.snap, frames, tick_at(world.now_ns / STEP_NS, world.now_ns), mut screen.state, mut screen.plan)
+    if outcome == PlanOutcome.SkipUnchanged {
+        return outcome
+    }
+    screen.renders += 1u64
+    while screen.state.filters.missing() is .Some(wanted) {
+        screen.prepare(screen.next_scratch, wanted.w, wanted.h)
+        screen.state.filters.supply(screen.next_scratch, mut screen.plan)
+        screen.next_scratch += 1u64
+    }
+    for pass_at in 0u64..screen.plan.passes.len() {
+        let pass = screen.plan.passes[pass_at]
+        let .Some(target_at) = screen.picture_at(pass.target) else {
+            continue
+        }
+        if pass.load == LOAD_CLEAR {
+            for pixel in 0u64..screen.pictures[target_at].texels.len() {
+                screen.pictures[target_at].texels[pixel] = pass.clear
+            }
+        }
+        for index in pass.first_item..pass.first_item + pass.item_count {
+            let draw = screen.plan.items[index.to_u64()]
+            screen.rasterize(target_at, draw, world.feeds)
+            screen.drawn_items += 1u64
+        }
+    }
+    screen.state.filters.age()
+    while screen.state.filters.take_retired() is .Some(handle) {
+        if screen.picture_at(handle) is .Some(at) {
+            screen.drop_picture(at)
+        }
+    }
+    outcome
+}
+
+priv fn SoftScreen.shows_same(screen: SoftScreen, other: SoftScreen, target: u64) -> bool {
+    let .Some(left_at) = screen.picture_at(target) else {
+        return other.picture_at(target).is_none()
+    }
+    let .Some(right_at) = other.picture_at(target) else {
+        return false
+    }
+    for pixel in 0u64..screen.pictures[left_at].texels.len() {
+        for channel in 0u64..4u64 {
+            if screen.pictures[left_at].texels[pixel][channel] != other.pictures[right_at].texels[pixel][channel] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn cover_world(kinds: u64) -> CoverWorld fails { bobs.doc.Rejected } {
+    let doc = bobs.doc.Document.new(SMALL_W, SMALL_H, bobs.base.Rational { num: 60u32, den: 1u32 })
+    let main = doc.scenes[0].id
+    let other = bobs.base.SceneId { raw: apply(mut doc, bobs.doc.Cmd.AddScene { name: "Other" })? }
+    let feeds: Vec<Feed> = []
+    for at in 0u64..FEED_COUNT {
+        let source = add_source(mut doc, "Feed $at", bobs.doc.SourceKind.Image { path: "" })?
+        feeds.push(Feed { source, seq: 1u64, w: SMALL_W, h: SMALL_H, is_opaque: at < 3u64, has_frame: true })
+    }
+    for at in 0u64..kinds {
+        let _ = add_item(mut doc, main, feeds[at % FEED_COUNT].source)?
+    }
+    CoverWorld { doc, main, other, feeds, snap: SceneSnapshot.with_capacity(SnapshotCapacity {}), projectors: [], multiview: .None, has_encoder: false, tbar: .None, now_ns: 0u64, lost_frames: 0u64 }
+}
+
+priv fn CoverWorld.refresh(mut world: CoverWorld) {
+    build_snapshot(world.doc, mut world.snap)
+    world.snap.targets.copy_from(RenderTargets { canvas: 1u64, studio_canvas: 2u64, transition_from: 3u64, transition_to: 4u64, preview: 5u64, preview_w: 24u32, preview_h: 10u32, encoders: [] })
+    for projector in world.projectors {
+        world.snap.targets.projectors.push(projector)
+    }
+    world.snap.targets.multiview = world.multiview
+    if world.has_encoder {
+        world.snap.targets.encoders.push(EncodeTarget { target: 6u64, w: SMALL_W, h: SMALL_H })
+    }
+    world.snap.tbar_progress = world.tbar
+    world.snap.bindings.clear()
+    for at in 0u64..FEED_COUNT {
+        world.snap.bindings.push(SourceBinding { source: world.feeds[at].source, handle: FEED_HANDLE + at, animated: false })
+    }
+}
+
+priv fn CoverWorld.frames(world: CoverWorld, proven: bool) -> Vec<bobs.hostabi.BhSourceFrame> {
+    let frames: Vec<bobs.hostabi.BhSourceFrame> = []
+    for at in 0u64..FEED_COUNT {
+        let feed = world.feeds[at]
+        if feed.has_frame {
+            let flags = bobs.hostabi.FRAME_PREMULTIPLIED | if proven && feed.is_opaque { bobs.hostabi.FRAME_OPAQUE } else { 0u32 }
+            frames.push(bobs.hostabi.BhSourceFrame { source: FEED_HANDLE + at, texture: FEED_TEXTURE + at, pts_ns: 0u64, seq: feed.seq, width: feed.w, height: feed.h, format: 0u32, color: 0u32, flags, rotation: 0u32 })
+        }
+    }
+    frames
+}
+
+priv fn CoverWorld.show_on(world: CoverWorld, mut screen: SoftScreen, proven: bool) -> PlanOutcome {
+    for target in 1u64..=4u64 {
+        screen.prepare(target, SMALL_W, SMALL_H)
+    }
+    screen.prepare(5u64, 24u32, 10u32)
+    screen.prepare(6u64, SMALL_W, SMALL_H)
+    for projector in world.projectors {
+        screen.prepare(projector.target, projector.w, projector.h)
+    }
+    if world.multiview is .Some(grid) {
+        screen.prepare(grid.target, grid.w, grid.h)
+    }
+    screen.show(world, world.frames(proven))
+}
+
+priv fn random_xform(mut dice: std.rand.Rng, feed: Feed) -> bobs.base.Affine {
+    let across = SMALL_W.to_f32() / feed.w.to_f32()
+    let down = SMALL_H.to_f32() / feed.h.to_f32()
+    let full = bobs.base.Affine { a: across, b: 0.0f32, c: 0.0f32, d: down, tx: 0.0f32, ty: 0.0f32 }
+    match dice.below(14u64) {
+        0u64 => bobs.base.Affine { a: 0.0f32 - across, tx: SMALL_W.to_f32(), ..full }
+        1u64 => bobs.base.Affine { d: 0.0f32 - down, ty: SMALL_H.to_f32(), ..full }
+        2u64 => bobs.base.Affine { a: 0.0f32 - across, ..full }
+        3u64 => bobs.base.Affine { b: 0.05f32, ..full }
+        4u64 => bobs.base.Affine { c: 0.05f32, ..full }
+        5u64 => bobs.base.Affine { a: 0.0f32, b: SMALL_H.to_f32() / feed.w.to_f32(), c: 0.0f32 - SMALL_W.to_f32() / feed.h.to_f32(), d: 0.0f32, tx: SMALL_W.to_f32(), ty: 0.0f32 }
+        6u64 => bobs.base.Affine { tx: 0.2f32, ..full }
+        7u64 => bobs.base.Affine { ty: 0.6f32, ..full }
+        8u64 => bobs.base.Affine { tx: 0.0f32 - 0.6f32, ..full }
+        9u64 => bobs.base.Affine { a: across * 0.5f32, d: down * 0.5f32, tx: fraction(mut dice) * 16.0f32, ty: fraction(mut dice) * 10.0f32, ..full }
+        10u64 => bobs.base.Affine { a: across * 1.5f32, d: down * 1.5f32, tx: 0.0f32 - fraction(mut dice) * 8.0f32, ty: 0.0f32 - fraction(mut dice) * 5.0f32, ..full }
+        _ => full
+    }
+}
+
+priv fn random_transform(mut dice: std.rand.Rng, feed: Feed) -> bobs.doc.Transform {
+    let kinds: [bobs.doc.BoundsType; 3] = [bobs.doc.BoundsType.Stretch, bobs.doc.BoundsType.ScaleInner, bobs.doc.BoundsType.ScaleOuter]
+    bobs.doc.Transform {
+        bounds_type: kinds[dice.below(3u64)]
+        bounds_w: SMALL_W.to_f32()
+        bounds_h: SMALL_H.to_f32()
+        flip_h: one_in(mut dice, 3u64)
+        rot_deg: if one_in(mut dice, 4u64) { 90.0f32 } else { 0.0f32 }
+        crop_l: if one_in(mut dice, 3u64) { feed.w.to_f32() * 0.25f32 } else { 0.0f32 }
+        crop_b: if one_in(mut dice, 3u64) { feed.h.to_f32() * 0.25f32 } else { 0.0f32 }
+        pos_x: if one_in(mut dice, 4u64) { 0.4f32 } else { 0.0f32 }
+    }
+}
+
+priv fn random_spec(mut dice: std.rand.Rng) -> Option<bobs.doc.TransitionSpec> {
+    let kinds: [bobs.doc.TransitionKind; 4] = [bobs.doc.TransitionKind.Fade, bobs.doc.TransitionKind.Swipe, bobs.doc.TransitionKind.Slide, bobs.doc.TransitionKind.Cut]
+    if one_in(mut dice, 3u64) { .None } else { .Some(bobs.doc.TransitionSpec { kind: kinds[dice.below(4u64)], dur_ns: 3u64 * STEP_NS }) }
+}
+
+priv fn CoverWorld.feed_of(world: CoverWorld, source: bobs.base.SourceId) -> Feed {
+    for feed in world.feeds {
+        if feed.source == source {
+            return feed
+        }
+    }
+    world.feeds[0]
+}
+
+priv fn CoverWorld.edit_item(mut world: CoverWorld, mut dice: std.rand.Rng) {
+    let at = dice.below(world.doc.items.len())
+    let feed = world.feed_of(world.doc.items[at].source)
+    let blends: [bobs.base.BlendMode; 7] = [.Normal, .Additive, .Subtract, .Screen, .Multiply, .Lighten, .Darken]
+    match dice.below(9u64) {
+        0u64 | 1u64 => {
+            world.doc.items[at].has_raw_xform = true
+            world.doc.items[at].xform = random_xform(mut dice, feed)
+        }
+        2u64 => {
+            world.doc.items[at].has_raw_xform = false
+            world.doc.items[at].transform = random_transform(mut dice, feed)
+        }
+        3u64 => world.doc.items[at].crop = if one_in(mut dice, 2u64) { bobs.doc.Crop.none() } else { bobs.doc.Crop { left: fraction(mut dice) / 2.0f32, top: 0.0f32, right: 0.0f32, bottom: fraction(mut dice) / 2.0f32 } }
+        4u64 => world.doc.items[at].blend = if one_in(mut dice, 2u64) { bobs.base.BlendMode.Normal } else { blends[dice.below(7u64)] }
+        5u64 => world.doc.items[at].opacity = if one_in(mut dice, 2u64) { 1.0f32 } else { 0.5f32 + fraction(mut dice) }
+        6u64 | 7u64 => {
+            world.doc.items[at].show_transition = random_spec(mut dice)
+            world.doc.items[at].hide_transition = random_spec(mut dice)
+            world.doc.items[at].visible = !world.doc.items[at].visible
+        }
+        _ => {
+            let last = world.doc.items.len() - 1u64
+            let moved = world.doc.items[at].clone()
+            world.doc.items[at] = world.doc.items[last].clone()
+            world.doc.items[last] = moved
+        }
+    }
+    world.doc.rev += 1u64
+}
+
+priv fn CoverWorld.edit_filters(mut world: CoverWorld, mut dice: std.rand.Rng) fails { bobs.doc.Rejected } {
+    let effects: [str; 5] = ["color_correction", "crop_pad", "scroll", "gain", "luma_key"]
+    if world.doc.filters.len() > 2u64 {
+        let filter = world.doc.filters[dice.below(world.doc.filters.len())].id
+        let _ = apply(mut world.doc, bobs.doc.Cmd.RemoveFilter { filter })?
+        return
+    }
+    let _ = apply(mut world.doc, bobs.doc.Cmd.AddFilter { source: world.feeds[dice.below(FEED_COUNT)].source, effect: effects[dice.below(5u64)].clone() })?
+}
+
+priv fn CoverWorld.edit_views(mut world: CoverWorld, mut dice: std.rand.Rng) {
+    let widths: [u32; 3] = [16u32, 25u32, 33u32]
+    let scene = if one_in(mut dice, 2u64) { world.main } else { world.other }
+    world.projectors.clear()
+    if one_in(mut dice, 2u64) {
+        world.projectors.push(EncodeTarget { target: 30u64, w: widths[dice.below(3u64)], h: 14u32, view: ProjectorView.Scene { scene } })
+    }
+    if one_in(mut dice, 3u64) {
+        world.projectors.push(EncodeTarget { target: 31u64, w: 16u32, h: 10u32, view: ProjectorView.Source { source: world.feeds[dice.below(FEED_COUNT)].source } })
+    }
+    if one_in(mut dice, 3u64) {
+        world.projectors.push(EncodeTarget { target: 32u64, w: 21u32, h: 13u32, view: ProjectorView.Preview })
+    }
+    world.multiview = if one_in(mut dice, 3u64) { .Some(EncodeTarget { target: 40u64, w: if one_in(mut dice, 2u64) { 64u32 } else { 51u32 }, h: 40u32 }) } else { .None }
+    world.has_encoder = one_in(mut dice, 3u64)
+}
+
+priv fn CoverWorld.edit_program(mut world: CoverWorld, mut dice: std.rand.Rng) fails { bobs.doc.Rejected } {
+    let kinds: [bobs.doc.TransitionKind; 7] = [.Cut, .Fade, .Swipe, .Slide, .Stinger, .FadeToColor, .LumaWipe]
+    match dice.below(4u64) {
+        0u64 => {
+            let scene: Option<bobs.base.SceneId> = if one_in(mut dice, 3u64) { .None } else if one_in(mut dice, 2u64) { .Some(world.main) } else { .Some(world.other) }
+            let _ = apply(mut world.doc, bobs.doc.Cmd.SetPreview { scene })?
+        }
+        1u64 => world.tbar = if one_in(mut dice, 2u64) { .Some(fraction(mut dice) * 2.0f32) } else { .None }
+        _ => {
+            let scene = if world.doc.program_scene == world.main && one_in(mut dice, 2u64) { world.other } else { world.main }
+            let _ = apply(mut world.doc, bobs.doc.Cmd.SetProgram { scene, kind: kinds[dice.below(7u64)], dur_ns: 3u64 * STEP_NS })?
+        }
+    }
+}
+
+priv fn CoverWorld.edit_feed(mut world: CoverWorld, mut dice: std.rand.Rng) {
+    let sizes: [(u32, u32); 4] = [(16u32, 10u32), (32u32, 20u32), (8u32, 5u32), (20u32, 10u32)]
+    let at = dice.below(FEED_COUNT)
+    world.feeds[at].seq += 1u64
+    match dice.below(8u64) {
+        0u64 => world.feeds[at].is_opaque = !world.feeds[at].is_opaque
+        1u64 => world.feeds[at].has_frame = !world.feeds[at].has_frame
+        2u64 => {
+            let size = sizes[dice.below(4u64)]
+            world.feeds[at].w = size.0
+            world.feeds[at].h = size.1
+        }
+        _ => {}
+    }
+}
+
+priv fn random_cover_world(mut dice: std.rand.Rng) -> CoverWorld fails { bobs.doc.Rejected } {
+    let world = cover_world(2u64 + dice.below(4u64))?
+    let paint = add_source(mut world.doc, "Paint", bobs.doc.SourceKind.Color { rgba: 0x4080c0a0u32 })?
+    let nest = add_source(mut world.doc, "Nest", bobs.doc.SourceKind.Nested { scene: world.main })?
+    let group = add_source(mut world.doc, "Group", bobs.doc.SourceKind.Group)?
+    let _ = add_item(mut world.doc, world.other, world.feeds[dice.below(FEED_COUNT)].source)?
+    let _ = add_item(mut world.doc, world.other, paint)?
+    let _ = add_item(mut world.doc, world.other, nest)?
+    let _ = add_item(mut world.doc, world.other, world.feeds[dice.below(FEED_COUNT)].source)?
+    let parent = add_item(mut world.doc, world.main, group)?
+    let _ = apply(mut world.doc, bobs.doc.Cmd.SetItemGroup { item: world.doc.items[0].id, group: .Some(parent) })?
+    world
+}
+
+@derive(Copy)
+priv struct Savings {
+    renders: u64
+    draws: u64
+}
+
+priv fn random_scenes_match(seed: u64) -> Savings fails { bobs.doc.Rejected } {
+    let dice = std.rand.seeded(seed)
+    let world = random_cover_world(mut dice)?
+    let covered = SoftScreen.new()
+    let reference = SoftScreen.new()
+    for step in 0u64..STEPS_PER_WORLD {
+        match dice.below(12u64) {
+            0u64 | 1u64 | 2u64 => world.edit_item(mut dice)
+            3u64 => world.edit_filters(mut dice)?
+            4u64 => world.edit_views(mut dice)
+            5u64 => world.edit_program(mut dice)?
+            6u64 => world.lost_frames += if one_in(mut dice, 4u64) { 1u64 } else { 0u64 }
+            _ => world.edit_feed(mut dice)
+        }
+        world.refresh()
+        world.now_ns += STEP_NS
+        let _ = world.show_on(mut covered, true)
+        let _ = world.show_on(mut reference, false)
+        for target in [1u64, 5u64, 6u64, 30u64, 31u64, 32u64, 40u64] {
+            if !covered.shows_same(reference, target) {
+                let _ = dbg("seed $seed step $step target $target differs")
+                assert false
+            }
+        }
+    }
+    Savings { renders: reference.renders - covered.renders, draws: reference.drawn_items - covered.drawn_items }
+}
+
+test "random scenes with covers show the same pixels as a planner that knows no cover" {
+    let saved = Savings { renders: 0u64, draws: 0u64 }
+    for seed in 1u64..=RANDOM_WORLDS {
+        let one = random_scenes_match(seed)?
+        saved.renders += one.renders
+        saved.draws += one.draws
+    }
+    let _ = dbg("saved ${saved.renders} renders and ${saved.draws} draws")
+    assert saved.renders >= 200u64 && saved.draws >= 5_000u64
+}
+
+priv const BELOW: u64 = 3u64
+priv const COVER: u64 = 0u64
+
+priv struct Curtain {
+    world: CoverWorld
+    screen: SoftScreen
+}
+
+priv fn curtain() -> Curtain fails { bobs.doc.Rejected } {
+    let world = cover_world(0u64)?
+    let _ = add_item(mut world.doc, world.main, world.feeds[BELOW].source)?
+    let _ = add_item(mut world.doc, world.main, world.feeds[COVER].source)?
+    let _ = add_item(mut world.doc, world.other, world.feeds[BELOW].source)?
+    Curtain { world, screen: SoftScreen.new() }
+}
+
+priv fn Curtain.present(mut curtain: Curtain) -> PlanOutcome {
+    curtain.world.refresh()
+    curtain.world.now_ns += STEP_NS
+    curtain.world.show_on(mut curtain.screen, true)
+}
+
+priv fn Curtain.edited(mut curtain: Curtain) -> PlanOutcome {
+    curtain.world.doc.rev += 1u64
+    curtain.present()
+}
+
+priv fn Curtain.renders_of(mut curtain: Curtain, feed: u64, ticks: u64) -> u64 {
+    let before = curtain.screen.renders
+    for _ in 0u64..ticks {
+        curtain.world.feeds[feed].seq += 1u64
+        let _ = curtain.present()
+    }
+    curtain.screen.renders - before
+}
+
+priv fn Curtain.items_in(curtain: Curtain, target: u64) -> u32 {
+    let count: u32 = 0u32
+    for pass in curtain.screen.plan.passes {
+        if pass.target == target {
+            count += pass.item_count
+        }
+    }
+    count
+}
+
+priv fn Curtain.hides_below(mut curtain: Curtain) -> bool {
+    let _ = curtain.edited()
+    let _ = curtain.present()
+    let drawn = curtain.items_in(1u64)
+    let renders = curtain.renders_of(BELOW, 5u64)
+    assert (drawn == 1u32 && renders == 0u64) || (drawn == 2u32 && renders == 5u64)
+    drawn == 1u32
+}
+
+priv fn Curtain.hides_when_placed(mut curtain: Curtain, xform: bobs.base.Affine) -> bool {
+    curtain.world.doc.items[1].has_raw_xform = true
+    curtain.world.doc.items[1].xform = xform
+    curtain.hides_below()
+}
+
+priv fn Curtain.hides_when_laid_out(mut curtain: Curtain, transform: bobs.doc.Transform) -> bool {
+    curtain.world.doc.items[1].has_raw_xform = false
+    curtain.world.doc.items[1].transform = transform
+    curtain.hides_below()
+}
+
+test "a source that changes below an opaque full canvas picture plans no frame and no draw" {
+    let curtain = curtain()?
+    assert curtain.present() == PlanOutcome.Render
+    assert curtain.items_in(1u64) == 1u32
+    assert curtain.screen.plan.items[0].texture == FEED_TEXTURE + COVER
+    assert curtain.renders_of(BELOW, 60u64) == 0u64
+    assert curtain.renders_of(COVER, 60u64) == 60u64
+}
+
+test "an unproven, unsized or missing frame never covers" {
+    let curtain = curtain()?
+    assert curtain.hides_below()
+    curtain.world.feeds[COVER].is_opaque = false
+    assert !curtain.hides_below()
+    curtain.world.feeds[COVER].is_opaque = true
+    curtain.world.feeds[COVER].w = 0u32
+    assert !curtain.hides_below()
+    curtain.world.feeds[COVER].w = SMALL_W
+    assert curtain.hides_below()
+    curtain.world.feeds[COVER].has_frame = false
+    let _ = curtain.present()
+    assert curtain.renders_of(BELOW, 5u64) == 5u64
+}
+
+test "a hidden, faded or blended item never covers" {
+    let curtain = curtain()?
+    curtain.world.doc.items[1].visible = false
+    let _ = curtain.edited()
+    assert curtain.renders_of(BELOW, 5u64) == 5u64
+    curtain.world.doc.items[1].visible = true
+    assert curtain.hides_below()
+    curtain.world.doc.items[1].opacity = 0.996f32
+    assert !curtain.hides_below()
+    curtain.world.doc.items[1].opacity = 1.0f32
+    let blends: [bobs.base.BlendMode; 6] = [.Additive, .Subtract, .Screen, .Multiply, .Lighten, .Darken]
+    for blend in blends {
+        curtain.world.doc.items[1].blend = blend
+        assert !curtain.hides_below()
+    }
+}
+
+test "an item below an opacity of one through its nested scene never covers" {
+    let curtain = curtain()?
+    let nest = add_source(mut curtain.world.doc, "Nest", bobs.doc.SourceKind.Nested { scene: curtain.world.main })?
+    let _ = add_item(mut curtain.world.doc, curtain.world.other, nest)?
+    curtain.world.doc.program_scene = curtain.world.other
+    let _ = curtain.edited()
+    assert curtain.items_in(1u64) == 1u32 && curtain.renders_of(BELOW, 5u64) == 0u64
+    let nested = curtain.world.doc.items.len() - 1u64
+    curtain.world.doc.items[nested].opacity = 0.5f32
+    let _ = curtain.edited()
+    assert curtain.items_in(1u64) == 3u32 && curtain.renders_of(BELOW, 5u64) == 5u64
+    curtain.world.doc.items[nested].opacity = 1.0f32
+    curtain.world.doc.items[nested].has_raw_xform = true
+    curtain.world.doc.items[nested].xform = bobs.base.Affine { tx: 1.0f32, ..bobs.base.Affine.identity() }
+    let _ = curtain.edited()
+    assert curtain.items_in(1u64) == 3u32 && curtain.renders_of(BELOW, 5u64) == 5u64
+}
+
+test "a video filter stops an item from covering and an audio filter does not" {
+    let curtain = curtain()?
+    let gain = apply(mut curtain.world.doc, bobs.doc.Cmd.AddFilter { source: curtain.world.feeds[COVER].source, effect: "gain" })?
+    assert gain != 0u32 && curtain.hides_below()
+    for name in filter_names() {
+        let filter = bobs.base.FilterId { raw: apply(mut curtain.world.doc, bobs.doc.Cmd.AddFilter { source: curtain.world.feeds[COVER].source, effect: name.clone() })? }
+        let _ = curtain.edited()
+        assert curtain.renders_of(BELOW, 5u64) == 5u64
+        let _ = apply(mut curtain.world.doc, bobs.doc.Cmd.RemoveFilter { filter })?
+        assert curtain.hides_below()
+    }
+}
+
+test "an item covers only after its own transition ends and never while its scene transition runs" {
+    let curtain = curtain()?
+    curtain.world.doc.items[1].visible = false
+    curtain.world.doc.items[1].show_transition = .Some(bobs.doc.TransitionSpec { kind: bobs.doc.TransitionKind.Fade, dur_ns: 4u64 * STEP_NS })
+    let _ = curtain.edited()
+    curtain.world.doc.items[1].visible = true
+    let _ = curtain.edited()
+    for _ in 0u64..3u64 {
+        assert curtain.present() == PlanOutcome.Render && curtain.items_in(1u64) == 2u32
+    }
+    assert curtain.present() == PlanOutcome.Render && curtain.items_in(1u64) == 1u32
+    let _ = curtain.present()
+    assert curtain.renders_of(BELOW, 5u64) == 0u64
+
+    let _ = apply(mut curtain.world.doc, bobs.doc.Cmd.SetProgram { scene: curtain.world.other, kind: bobs.doc.TransitionKind.Fade, dur_ns: 4u64 * STEP_NS })?
+    for _ in 0u64..4u64 {
+        assert curtain.present() == PlanOutcome.Render && curtain.items_in(3u64) == 2u32
+    }
+    let _ = curtain.present()
+    let _ = curtain.present()
+    assert curtain.renders_of(BELOW, 5u64) == 5u64
+}
+
+test "only an upright rectangle over every pixel of the canvas covers" {
+    let curtain = curtain()?
+    let full = bobs.base.Affine.identity()
+    let width = SMALL_W.to_f32()
+    let height = SMALL_H.to_f32()
+    assert curtain.hides_when_placed(full)
+    assert curtain.hides_when_placed(bobs.base.Affine { a: 0.0f32 - 1.0f32, tx: width, ..full })
+    assert curtain.hides_when_placed(bobs.base.Affine { d: 0.0f32 - 1.0f32, ty: height, ..full })
+    assert curtain.hides_when_placed(bobs.base.Affine { a: 3.0f32, d: 3.0f32, tx: 0.0f32 - 9.0f32, ty: 0.0f32 - 9.0f32, ..full })
+    assert curtain.hides_when_placed(bobs.base.Affine { tx: 0.01f32, ty: 0.0f32 - 0.01f32, ..full })
+    let uncovering: [bobs.base.Affine; 13] = [
+        bobs.base.Affine { a: 0.0f32 - 1.0f32, ..full },
+        bobs.base.Affine { d: 0.0f32 - 1.0f32, ..full },
+        bobs.base.Affine { a: 0.95f32, ..full },
+        bobs.base.Affine { d: 0.92f32, ..full },
+        bobs.base.Affine { tx: 0.6f32, ..full },
+        bobs.base.Affine { tx: 0.0f32 - 0.6f32, ..full },
+        bobs.base.Affine { ty: 0.6f32, ..full },
+        bobs.base.Affine { ty: 0.0f32 - 0.6f32, ..full },
+        bobs.base.Affine { a: 0.0f32 - 1.0f32, tx: width - 0.6f32, ..full },
+        bobs.base.Affine { a: 2.0f32, d: 2.0f32, b: 0.3f32, tx: 0.0f32 - 4.0f32, ty: 0.0f32 - 4.0f32, ..full },
+        bobs.base.Affine { a: 2.0f32, d: 2.0f32, c: 0.3f32, tx: 0.0f32 - 4.0f32, ty: 0.0f32 - 4.0f32, ..full },
+        bobs.base.Affine { a: 0.0f32, d: 0.0f32, b: 2.0f32, c: 0.0f32 - 2.0f32, tx: width, ty: 0.0f32, ..full },
+        bobs.base.Affine { a: 0.0f32, ..full }
+    ]
+    for xform in uncovering {
+        assert !curtain.hides_when_placed(xform)
+    }
+}
+
+test "a crop, an alignment and bounds count for the covered rectangle" {
+    let curtain = curtain()?
+    let width = SMALL_W.to_f32()
+    let height = SMALL_H.to_f32()
+    curtain.world.doc.items[1].crop = bobs.doc.Crop { left: 0.25f32, top: 0.0f32, right: 0.25f32, bottom: 0.0f32 }
+    assert !curtain.hides_when_placed(bobs.base.Affine.identity())
+    assert curtain.hides_when_placed(bobs.base.Affine { a: 2.0f32, ..bobs.base.Affine.identity() })
+    curtain.world.doc.items[1].crop = bobs.doc.Crop { left: 0.0f32, top: 0.5f32, right: 0.0f32, bottom: 0.0f32 }
+    assert !curtain.hides_when_placed(bobs.base.Affine.identity())
+    assert curtain.hides_when_placed(bobs.base.Affine { d: 2.0f32, ..bobs.base.Affine.identity() })
+    curtain.world.doc.items[1].crop = bobs.doc.Crop.none()
+    assert curtain.hides_when_laid_out(bobs.doc.Transform { align: 0u32, pos_x: width / 2.0f32, pos_y: height / 2.0f32 })
+    assert !curtain.hides_when_laid_out(bobs.doc.Transform { align: 0u32 })
+    let bounded = bobs.doc.Transform { bounds_type: bobs.doc.BoundsType.ScaleInner, bounds_w: width, bounds_h: height }
+    assert curtain.hides_when_laid_out(bounded)
+    curtain.world.feeds[COVER].w = 2u32 * SMALL_W
+    assert !curtain.hides_when_laid_out(bounded)
+    assert curtain.hides_when_laid_out(bobs.doc.Transform { bounds_type: bobs.doc.BoundsType.Stretch, ..bounded })
+}
+
+test "a view of the lower source or of a scene without the cover still gets every frame" {
+    let curtain = curtain()?
+    let covered_scene = EncodeTarget { target: 30u64, w: SMALL_W, h: SMALL_H, view: ProjectorView.Scene { scene: curtain.world.main } }
+    curtain.world.projectors.push(covered_scene)
+    let _ = curtain.present()
+    assert curtain.renders_of(BELOW, 5u64) == 0u64
+    curtain.world.projectors.push(EncodeTarget { target: 31u64, w: 20u32, h: 12u32, view: ProjectorView.Source { source: curtain.world.feeds[BELOW].source } })
+    let _ = curtain.present()
+    assert curtain.renders_of(BELOW, 5u64) == 5u64 && curtain.items_in(1u64) == 1u32 && curtain.items_in(31u64) == 1u32
+    curtain.world.projectors.truncate(1u64)
+    curtain.world.projectors.push(EncodeTarget { view: ProjectorView.Scene { scene: curtain.world.other }, ..covered_scene })
+    let _ = curtain.present()
+    assert curtain.renders_of(BELOW, 5u64) == 5u64
+    curtain.world.projectors.clear()
+    let _ = curtain.present()
+    assert curtain.renders_of(BELOW, 5u64) == 0u64
+    curtain.world.doc.preview_scene = .Some(curtain.world.other)
+    let _ = curtain.edited()
+    assert curtain.renders_of(BELOW, 5u64) == 5u64 && curtain.items_in(1u64) == 1u32 && curtain.items_in(2u64) == 1u32
+    curtain.world.doc.preview_scene = .Some(curtain.world.main)
+    let _ = curtain.edited()
+    assert curtain.renders_of(BELOW, 5u64) == 0u64
+    curtain.world.multiview = .Some(EncodeTarget { target: 40u64, w: 64u32, h: 40u32 })
+    let _ = curtain.present()
+    assert curtain.renders_of(BELOW, 5u64) == 5u64
+}
+
+test "a scene projector whose pixels the cover does not reach draws the lower items" {
+    let curtain = curtain()?
+    curtain.world.doc.program_scene = curtain.world.other
+    curtain.world.doc.items[0].has_raw_xform = true
+    curtain.world.doc.items[0].xform = bobs.base.Affine { a: 3.0f32, b: 0.0f32, c: 0.0f32, d: 3.0f32, tx: 0.0f32 - 10.0f32, ty: 0.0f32 - 10.0f32 }
+    curtain.world.projectors.push(EncodeTarget { target: 30u64, w: 32u32, h: 20u32, view: ProjectorView.Scene { scene: curtain.world.main } })
+    let _ = curtain.edited()
+    assert curtain.items_in(30u64) == 1u32
+    curtain.world.projectors[0] = EncodeTarget { target: 30u64, w: 25u32, h: 14u32, view: ProjectorView.Scene { scene: curtain.world.main } }
+    let _ = curtain.present()
+    assert curtain.items_in(30u64) == 2u32
+}
+
+test "the first frame after a cover leaves shows the current picture of the lower item" {
+    for way in 0u64..6u64 {
+        let curtain = curtain()?
+        let _ = curtain.present()
+        assert curtain.renders_of(BELOW, 20u64) == 0u64
+        match way {
+            0u64 => curtain.world.doc.items[1].visible = false
+            1u64 => {
+                curtain.world.doc.items[1].has_raw_xform = true
+                curtain.world.doc.items[1].xform = bobs.base.Affine { tx: 5.0f32, ..bobs.base.Affine.identity() }
+            }
+            2u64 => curtain.world.doc.items[1].opacity = 0.5f32
+            3u64 => curtain.world.feeds[COVER].has_frame = false
+            4u64 => curtain.world.feeds[COVER].w = SMALL_W / 2u32
+            _ => {
+                curtain.world.feeds[COVER].is_opaque = false
+                curtain.world.feeds[COVER].seq += 1u64
+            }
+        }
+        if way < 3u64 {
+            curtain.world.doc.rev += 1u64
+        }
+        assert curtain.present() == PlanOutcome.Render
+        let fresh = SoftScreen.new()
+        assert curtain.world.show_on(mut fresh, false) == PlanOutcome.Render
+        assert curtain.screen.shows_same(fresh, 1u64)
+    }
+}
+
+test "filter chains below a cover are not painted and return with the current picture" {
+    let curtain = curtain()?
+    for name in ["color_correction", "luma_key"] {
+        let _ = apply(mut curtain.world.doc, bobs.doc.Cmd.AddFilter { source: curtain.world.feeds[BELOW].source, effect: name.clone() })?
+    }
+    let _ = curtain.present()
+    assert curtain.screen.plan.passes.len() == 2u64
+    assert curtain.renders_of(COVER, 40u64) == 40u64
+    curtain.world.feeds[BELOW].seq += 1u64
+    curtain.world.doc.items[1].visible = false
+    assert curtain.edited() == PlanOutcome.Render
+    let fresh = SoftScreen.new()
+    let _ = curtain.world.show_on(mut fresh, false)
+    assert curtain.screen.shows_same(fresh, 1u64)
+}
+
+test "a cover that changes on every plan allocates nothing once warm" {
+    let curtain = curtain()?
+    curtain.world.projectors.push(EncodeTarget { target: 30u64, w: 32u32, h: 20u32, view: ProjectorView.Scene { scene: curtain.world.main } })
+    curtain.world.refresh()
+    let frames = curtain.world.frames(true)
+    let state = planner()
+    let plan = empty_plan()
+    let _ = replan(curtain.world.snap, mut frames, 0u64, 4u64, mut state, mut plan)
+    assert replan(curtain.world.snap, mut frames, 4u64, 50u64, mut state, mut plan) == 50u64
+}
+
+test "only a new frame of a visible item below a cover counts as a hidden new frame" {
+    let curtain = curtain()?
+    let _ = curtain.present()
+    let _ = curtain.present()
+    assert !curtain.screen.state.hides_new_frames()
+    curtain.world.feeds[BELOW].seq += 1u64
+    assert curtain.present() == PlanOutcome.SkipUnchanged && curtain.screen.state.hides_new_frames()
+    assert curtain.present() == PlanOutcome.SkipUnchanged && !curtain.screen.state.hides_new_frames()
+    curtain.world.feeds[1].seq += 1u64
+    assert curtain.present() == PlanOutcome.SkipUnchanged && !curtain.screen.state.hides_new_frames()
+    curtain.world.doc.items[0].visible = false
+    let _ = curtain.edited()
+    let _ = curtain.present()
+    curtain.world.feeds[BELOW].seq += 1u64
+    assert curtain.present() == PlanOutcome.SkipUnchanged && !curtain.screen.state.hides_new_frames()
+    curtain.world.feeds[BELOW].seq += 1u64
+    curtain.world.snap.rev = 0u64
+    curtain.world.now_ns += STEP_NS
+    assert curtain.world.show_on(mut curtain.screen, true) == PlanOutcome.SkipUnchanged && !curtain.screen.state.hides_new_frames()
+}

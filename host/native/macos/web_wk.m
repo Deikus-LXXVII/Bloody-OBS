@@ -8,6 +8,10 @@
 #define BH_MAC_OFFSCREEN_ORIGIN (-20000.0)
 #define BH_MAC_WEB_MAX_POINTER_BUTTON 4u
 #define BH_MAC_WEB_MAX_FPS 240u
+#define BH_MAC_WEB_RETRY_NS (NSEC_PER_SEC / 60)
+#define BH_MAC_WEB_PAINT_RETRY_SECONDS (1.0 / 60.0)
+#define BH_MAC_WEB_PAINT_ANSWER_SECONDS 1.0
+#define BH_MAC_WEB_PAINT_FAILURE_LIMIT 12u
 #define BH_MAC_WEB_HIDDEN_WORK_LIMIT_NS (10 * (int64_t)NSEC_PER_SEC)
 
 static NSString *const BH_MAC_OBS_SHIM = @""
@@ -64,6 +68,10 @@ static NSString *const BH_MAC_INPUT_SCRIPT = @""
     "if(!text||!target.dispatchEvent(new KeyboardEvent('keypress',keyboard)))return;"
     "document.execCommand('insertText',false,text);";
 
+static NSString *const BH_MAC_PAINT_SCRIPT = @""
+    "return await new Promise(finish=>{const leave=()=>finish(false);addEventListener('pagehide',leave);"
+    "requestAnimationFrame(()=>requestAnimationFrame(()=>{removeEventListener('pagehide',leave);finish(true);}));})";
+
 typedef void (^BhMacWebDelivery)(BOOL rendered);
 
 @interface BhMacWebFrameBatch : NSObject {
@@ -83,6 +91,7 @@ typedef void (^BhMacWebDelivery)(BOOL rendered);
     BhWebHost host;
     NSWindow *window;
     WKWebView *web;
+    WKNavigation *newestNavigation;
     CARenderer *renderer;
     IOSurfaceRef surfaces[BH_MAC_WEB_SURFACES];
     id<MTLTexture> targets[BH_MAC_WEB_SURFACES];
@@ -91,28 +100,40 @@ typedef void (^BhMacWebDelivery)(BOOL rendered);
     _Atomic BOOL closed;
     _Atomic BOOL needsRedraw;
     NSString *css;
-    uint64_t navigations;
-    uint64_t parkings;
-    uint64_t hiddenWorks;
+    uint64_t paintsWanted;
+    uint64_t paintsSettled;
+    uint64_t paintAsked;
+    uint32_t paintFailures;
+    uint64_t paintEndingLoad;
+    uint64_t hiddenWorkDeadline;
     BOOL active;
     BOOL loading;
     BOOL waking;
-    BOOL hiddenWork;
+    BOOL publishing;
+    BOOL crashed;
     BOOL parked;
     BOOL layersStale;
 }
 - (void)installScripts;
 - (void)setActive:(BOOL)wanted;
+- (BOOL)awaitsPaint;
+- (BOOL)hiddenWorkSpent;
 - (void)parkOrPresent;
 - (void)showOrHideWeb;
 - (void)limitHiddenWork;
+- (void)renewHiddenWork;
 - (void)abandonWork;
 - (void)beginLoading;
-- (void)finishLoading;
+- (void)finishLoadingAfterPaint;
+- (void)wantPaint;
+- (void)askForPaint;
+- (void)askForPaintAfter:(NSTimeInterval)delay;
+- (void)forgetPaints;
+- (void)finishPaint:(uint64_t)paint result:(NSNumber *)result;
 - (void)settle;
-- (void)attachRendererAfterPaint;
+- (void)finishPublishing:(BOOL)rendered paint:(uint64_t)paint;
 - (void)requestRedraw;
-- (void)renderAtTime:(uint64_t)targetNs batch:(BhMacWebFrameBatch *)batch;
+- (BOOL)renderAtTime:(uint64_t)targetNs batch:(BhMacWebFrameBatch *)batch;
 - (void)close;
 @end
 
@@ -216,12 +237,19 @@ static NSString *bh_mac_css_script(NSString *css) {
 }
 
 - (void)setActive:(BOOL)wanted {
+    if (wanted && !active) {
+        paintFailures = 0u;
+    }
     active = wanted;
     [self parkOrPresent];
 }
 
+- (BOOL)awaitsPaint {
+    return paintsWanted != paintsSettled && ![self hiddenWorkSpent];
+}
+
 - (void)parkOrPresent {
-    BOOL idle = !active && !loading && !waking;
+    BOOL idle = !active && !loading && !waking && ![self awaitsPaint];
     if (idle != parked) {
         parked = idle;
         [self showOrHideWeb];
@@ -231,118 +259,194 @@ static NSString *bh_mac_css_script(NSString *css) {
 
 - (void)showOrHideWeb {
     if (parked) {
-        parkings += 1u;
+        [self forgetPaints];
         layersStale = YES;
         web.hidden = YES;
     } else {
-        waking = YES;
+        waking = !crashed;
         web.hidden = NO;
-        [self attachRendererAfterPaint];
+        [self wantPaint];
     }
 }
 
+- (BOOL)hiddenWorkSpent {
+    return hiddenWorkDeadline != 0u && bh_now_ns() >= hiddenWorkDeadline;
+}
+
 - (void)limitHiddenWork {
-    BOOL working = !active && !parked;
-    if (working == hiddenWork) {
+    if (active) {
+        hiddenWorkDeadline = 0u;
+    }
+    if (active || parked || hiddenWorkDeadline != 0u) {
         return;
     }
-    hiddenWork = working;
-    if (!working) {
-        return;
-    }
-    hiddenWorks += 1u;
+    uint64_t deadline = bh_now_ns() + BH_MAC_WEB_HIDDEN_WORK_LIMIT_NS;
+    hiddenWorkDeadline = deadline;
     __weak BhMacWebView *pending = self;
-    uint64_t work = hiddenWorks;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, BH_MAC_WEB_HIDDEN_WORK_LIMIT_NS), dispatch_get_main_queue(), ^{
         BhMacWebView *late = pending;
-        if (late != nil && late->hiddenWork && late->hiddenWorks == work) {
+        if (late == nil || late->hiddenWorkDeadline != deadline) {
+            return;
+        }
+        if (late->parked) {
+            late->hiddenWorkDeadline = 0u;
+        } else {
             [late abandonWork];
         }
     });
 }
 
+- (void)renewHiddenWork {
+    hiddenWorkDeadline = 0u;
+    paintFailures = 0u;
+    [self limitHiddenWork];
+}
+
 - (void)abandonWork {
     loading = NO;
     waking = NO;
+    [self forgetPaints];
     [self settle];
 }
 
-- (void)afterPaint:(void (^)(BhMacWebView *painted))handler {
+- (void)wantPaint {
+    if (parked || crashed || renderer == nil) {
+        return;
+    }
+    BOOL idle = paintsWanted == paintsSettled;
+    BOOL answerCurrent = paintAsked == paintsWanted;
+    paintsWanted += 1u;
+    if (idle) {
+        [self askForPaint];
+    } else if (answerCurrent) {
+        [self askForPaintAfter:BH_MAC_WEB_PAINT_ANSWER_SECONDS];
+    }
+}
+
+- (void)askForPaintAfter:(NSTimeInterval)delay {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(askForPaint) object:nil];
+    [self performSelector:@selector(askForPaint) withObject:nil afterDelay:delay inModes:@[NSRunLoopCommonModes]];
+}
+
+- (void)forgetPaints {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(askForPaint) object:nil];
+    paintsSettled = paintsWanted;
+    paintAsked = 0u;
+    paintEndingLoad = 0u;
+    paintFailures = 0u;
+}
+
+- (void)askForPaint {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(askForPaint) object:nil];
+    uint64_t paint = paintsWanted;
+    paintAsked = paint;
     __weak BhMacWebView *pending = self;
-    uint64_t parkingsBefore = parkings;
-    [web callAsyncJavaScript:@"await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))"
+    [web callAsyncJavaScript:BH_MAC_PAINT_SCRIPT
                    arguments:nil
                      inFrame:nil
               inContentWorld:WKContentWorld.defaultClientWorld
            completionHandler:^(id result, NSError *error) {
-        (void)result;
-        BhMacWebView *painted = pending;
-        if (painted == nil || painted->renderer == nil || painted->parkings != parkingsBefore) {
-            return;
-        }
-        if (error != nil && painted->layersStale) {
-            painted->waking = NO;
-            [painted settle];
-            return;
-        }
-        handler(painted);
+        [pending finishPaint:paint result:error == nil ? result : nil];
     }];
 }
 
-- (void)attachRendererAfterPaint {
-    [self afterPaint:^(BhMacWebView *painted) {
-        painted->layersStale = NO;
-        if (painted->renderer.layer == nil) {
-            painted->renderer.layer = painted->web.layer;
+- (void)finishPaint:(uint64_t)paint result:(NSNumber *)result {
+    if (paint != paintAsked) {
+        return;
+    }
+    paintAsked = 0u;
+    BOOL drawn = result.boolValue;
+    paintFailures = drawn ? 0u : paintFailures + 1u;
+    BOOL failing = paintFailures >= BH_MAC_WEB_PAINT_FAILURE_LIMIT;
+    BOOL presentable = drawn || (active && (!layersStale || failing));
+    BOOL changed = result != nil || layersStale || renderer.layer == nil;
+    layersStale = !presentable;
+    if (presentable && changed) {
+        if (renderer.layer == nil) {
+            renderer.layer = web.layer;
         }
-        [painted requestRedraw];
-        if (painted->waking) {
-            painted->waking = NO;
-            [painted settle];
-        }
-    }];
+        [self requestRedraw];
+    }
+    if (!drawn) {
+        [self askForPaintAfter:result == nil && failing ? BH_MAC_WEB_PAINT_ANSWER_SECONDS : BH_MAC_WEB_PAINT_RETRY_SECONDS];
+        return;
+    }
+    paintsSettled = paint;
+    waking = NO;
+    if (paintEndingLoad != 0u && paint >= paintEndingLoad) {
+        paintEndingLoad = 0u;
+        loading = NO;
+    }
+    if (paintsWanted > paint) {
+        [self askForPaint];
+    }
+    [self settle];
 }
 
 - (void)settle {
-    if (!active && !loading && !waking && !parked && !layersStale) {
-        BhMacWebFrameBatch *batch = [[BhMacWebFrameBatch alloc] init];
-        [self requestRedraw];
-        [self renderAtTime:bh_now_ns() batch:batch];
-        [batch commit];
+    if (active || loading || waking || parked || layersStale || [self awaitsPaint]) {
+        [self parkOrPresent];
+        return;
     }
-    [self parkOrPresent];
+    if (publishing) {
+        return;
+    }
+    publishing = YES;
+    __weak BhMacWebView *pending = self;
+    uint64_t paint = paintsWanted;
+    BhMacWebDelivery finish = ^(BOOL rendered) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, rendered ? 0 : BH_MAC_WEB_RETRY_NS), dispatch_get_main_queue(), ^{
+            [pending finishPublishing:rendered paint:paint];
+        });
+    };
+    BhMacWebFrameBatch *batch = [[BhMacWebFrameBatch alloc] init];
+    [self requestRedraw];
+    if ([self renderAtTime:bh_now_ns() batch:batch]) {
+        [batch->deliveries addObject:finish];
+        [batch commit];
+    } else {
+        finish(NO);
+    }
 }
 
-- (void)beginLoading {
-    loading = YES;
-    navigations += 1u;
-    [self parkOrPresent];
-}
-
-- (void)finishLoading {
-    if (loading) {
-        loading = NO;
+- (void)finishPublishing:(BOOL)rendered paint:(uint64_t)paint {
+    publishing = NO;
+    if (rendered ? paint == paintsWanted : [self hiddenWorkSpent]) {
+        [self parkOrPresent];
+    } else {
         [self settle];
     }
 }
 
+- (void)beginLoading {
+    crashed = NO;
+    loading = ![self hiddenWorkSpent];
+    paintEndingLoad = 0u;
+    [self parkOrPresent];
+}
+
 - (void)finishLoadingAfterPaint {
-    [self attachRendererAfterPaint];
-    uint64_t navigation = navigations;
-    [self afterPaint:^(BhMacWebView *painted) {
-        if (painted->navigations == navigation) {
-            [painted finishLoading];
-        }
-    }];
+    [self wantPaint];
+    paintEndingLoad = loading ? paintsWanted : 0u;
+}
+
+- (void)failNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    if (navigation != nil && newestNavigation != nil && navigation != newestNavigation) {
+        return;
+    }
+    [self finishLoadingAfterPaint];
+    bh_mac_web_emit(self, BH_WEB_STATE_FAILED, error.localizedDescription);
 }
 
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    newestNavigation = navigation;
     [self beginLoading];
     bh_mac_web_emit(self, BH_WEB_STATE_LOADING, @"");
 }
 
 - (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
-    [self attachRendererAfterPaint];
+    layersStale = layersStale || !active;
+    [self wantPaint];
 }
 
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
@@ -355,17 +459,16 @@ static NSString *bh_mac_css_script(NSString *css) {
 }
 
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    [self finishLoadingAfterPaint];
-    bh_mac_web_emit(self, BH_WEB_STATE_FAILED, error.localizedDescription);
+    [self failNavigation:navigation withError:error];
 }
 
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    [self finishLoadingAfterPaint];
-    bh_mac_web_emit(self, BH_WEB_STATE_FAILED, error.localizedDescription);
+    [self failNavigation:navigation withError:error];
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     layersStale = YES;
+    crashed = YES;
     [self abandonWork];
     bh_mac_web_emit(self, BH_WEB_STATE_CRASHED, @"");
 }
@@ -381,23 +484,26 @@ static NSString *bh_mac_css_script(NSString *css) {
     return -1;
 }
 
-- (void)renderAtTime:(uint64_t)targetNs batch:(BhMacWebFrameBatch *)batch {
+- (BOOL)renderAtTime:(uint64_t)targetNs batch:(BhMacWebFrameBatch *)batch {
     int32_t slot = [self freeSurface];
-    if (slot < 0 || layersStale || renderer.layer == nil) {
-        return;
+    if (layersStale || renderer.layer == nil) {
+        return YES;
+    }
+    if (slot < 0) {
+        return NO;
     }
     [batch flushLayersOnce];
     [renderer beginFrameAtTime:CACurrentMediaTime() timeStamp:NULL];
     BOOL forced = atomic_exchange_explicit(&needsRedraw, NO, memory_order_acq_rel);
     if (!forced && CGRectIsEmpty(renderer.updateBounds)) {
         [renderer endFrame];
-        return;
+        return YES;
     }
     id<MTLCommandBuffer> before = [bh_mac_web_commands() commandBuffer];
     if (before == nil) {
         [renderer endFrame];
         [self requestRedraw];
-        return;
+        return NO;
     }
     atomic_store_explicit(&busy[slot], 1u, memory_order_release);
 
@@ -432,10 +538,12 @@ static NSString *bh_mac_css_script(NSString *css) {
         }
         atomic_store_explicit(&owner->busy[slot], 0u, memory_order_release);
     }];
+    return YES;
 }
 
 - (void)close {
     atomic_store_explicit(&closed, YES, memory_order_release);
+    [self forgetPaints];
     renderer.layer = nil;
     renderer = nil;
     web.navigationDelegate = nil;
@@ -505,17 +613,26 @@ static void bh_mac_web_keep_rendering_offscreen(BhMacWebView *view) {
     }
 }
 
+static void bh_mac_web_keep_running_while_hidden(WKPreferences *preferences) {
+    preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicyNone;
+    SEL throttling = NSSelectorFromString(@"_setHiddenPageDOMTimerThrottlingEnabled:");
+    if ([preferences respondsToSelector:throttling]) {
+        ((void (*)(id, SEL, BOOL))[preferences methodForSelector:throttling])(preferences, throttling, NO);
+    }
+}
+
 static BOOL bh_mac_web_load(BhMacWebView *view, const uint8_t *url, size_t url_len) {
     NSString *text = [[NSString alloc] initWithBytes:url length:url_len encoding:NSUTF8StringEncoding];
     NSURL *address = text.length > 0 ? [NSURL URLWithString:text] : nil;
     if (address == nil) {
         return NO;
     }
+    [view renewHiddenWork];
     [view beginLoading];
     if (address.isFileURL) {
-        [view->web loadFileURL:address allowingReadAccessToURL:address.URLByDeletingLastPathComponent];
+        view->newestNavigation = [view->web loadFileURL:address allowingReadAccessToURL:address.URLByDeletingLastPathComponent];
     } else {
-        [view->web loadRequest:[NSURLRequest requestWithURL:address]];
+        view->newestNavigation = [view->web loadRequest:[NSURLRequest requestWithURL:address]];
     }
     return YES;
 }
@@ -540,6 +657,7 @@ static uint64_t bh_mac_engine_open(const BhWebDesc *desc, const uint8_t *url, si
             NSRect frame = NSMakeRect(0, 0, desc->w, desc->h);
             WKWebViewConfiguration *configuration = [[WKWebViewConfiguration alloc] init];
             configuration.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+            bh_mac_web_keep_running_while_hidden(configuration.preferences);
             BhMacScriptProxy *proxy = [[BhMacScriptProxy alloc] init];
             proxy->owner = view;
             [configuration.userContentController addScriptMessageHandler:proxy name:@"bloody"];
@@ -640,7 +758,8 @@ static uint32_t bh_mac_engine_command(uint64_t view_id, uint32_t op, const uint8
                     accepted = bh_mac_web_load(view, arg, len) ? 1u : 0u;
                     break;
                 case BH_WEB_CMD_RELOAD:
-                    [view->web reload];
+                    [view renewHiddenWork];
+                    view->newestNavigation = [view->web reload];
                     [view requestRedraw];
                     break;
                 case BH_WEB_CMD_SET_CSS:
@@ -878,7 +997,7 @@ static void bh_mac_web_frame(void *context, uint64_t view, const BhSurface *surf
         }
         CVPixelBufferRef buffer = NULL;
         if (CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, shared, NULL, &buffer) == kCVReturnSuccess) {
-            [source publishPixelBuffer:buffer ptsNs:pts_ns flags:surface->flags];
+            [source publishPixelBuffer:buffer ptsNs:pts_ns flags:surface->flags & ~BH_MAC_FRAME_OPAQUE];
             CVPixelBufferRelease(buffer);
         }
         CFRelease(shared);
@@ -1189,6 +1308,7 @@ static uint64_t bh_mac_web_open_on_main(const BhWebDesc *desc, uint32_t engine, 
     uint32_t fps = desc->fps != 0u ? desc->fps : 60u;
     binding->refreshIntervalNs = BH_MAC_NS_PER_SECOND / MIN(fps, BH_MAC_WEB_MAX_FPS);
     __block BOOL running = YES;
+    __block BOOL announced = YES;
     bh_mac_activity_retain();
     bool installed = bh_mac_source_install(source, ^(BOOL active) {
         bh_mac_on_main(^{
@@ -1200,12 +1320,16 @@ static uint64_t bh_mac_web_open_on_main(const BhWebDesc *desc, uint32_t engine, 
                 if (active) {
                     bh_mac_engine_set_active(view, YES);
                     bh_mac_after_visibility_update(^{
-                        if (running && !binding->closing) {
+                        if (running && !announced && !binding->closing) {
+                            announced = YES;
                             bh_mac_web_announce_activity(&api, view, YES);
                         }
                     });
                 } else {
-                    bh_mac_web_announce_activity(&api, view, NO);
+                    if (announced) {
+                        announced = NO;
+                        bh_mac_web_announce_activity(&api, view, NO);
+                    }
                     bh_mac_engine_set_active(view, NO);
                 }
             }
