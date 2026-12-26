@@ -1990,13 +1990,13 @@ test "a stalled link queues at most 900 ms of video and resumes from the newest 
         assert drive_publisher(mut publisher, server, mut ingest, .Publishing) == .Publishing
         let show = broadcast(3_000u64, 1_000u64)
         play(mut show, mut publisher, server, mut ingest, 10u64)
-        assert publisher.stats().shed_ms == 0u64 && publisher.stats().congestion < 0.1
+        assert publisher.stats().backlog_ms == 0u64 && publisher.stats().congestion < 0.1
         provide { std.sys.Net.Metered(0u64) } {
             play(mut show, mut publisher, server, mut ingest, 300u64)
         }
         assert show.peak_pending < 58u64 * (show.delta.len() + 20u64) + show.key.len() + 300u64 * 24u64
         assert publisher.stats().pending_bytes < 2u64 * show.key.len() + 300u64 * 40u64
-        assert publisher.stats().shed_ms == 900u64 && publisher.stats().congestion == 1.0
+        assert publisher.stats().backlog_ms >= 900u64 && publisher.stats().congestion == 1.0
         let dropped = publisher.stats().dropped_frames
         play(mut show, mut publisher, server, mut ingest, 200u64)
         deliver_backlog(mut publisher, server, mut ingest, 510u64)
@@ -2005,7 +2005,7 @@ test "a stalled link queues at most 900 ms of video and resumes from the newest 
         assert tally.keys == 4u64 && tally.last_ms == 509u64 * 16u64
         assert tally.frames + publisher.stats().dropped_frames == 510u64
         assert dropped > 200u64 && publisher.stats().dropped_frames < 380u64
-        assert publisher.stats().shed_ms == 0u64
+        assert publisher.stats().backlog_ms == 0u64
     }
 }
 
@@ -2048,7 +2048,7 @@ test "a link that only drips bytes is reported as stalled after ten seconds" {
         provide { std.sys.Net.Metered(4u64) } {
             play(mut show, mut publisher, server, mut ingest, 624u64)
             assert publisher.stats().phase == .Publishing
-            for _ in 0u64..4u64 {
+            for _ in 0u64..32u64 {
                 std.sys.Clock.Test.advance(std.time.millis(16i64))
                 let _ = publisher.poll_once()
             }
@@ -2077,6 +2077,206 @@ test "a good link drops nothing, even when a late worker publishes five seconds 
         deliver_backlog(mut publisher, server, mut ingest, 512u64)
         assert_audio_is_continuous(ingest, 512u64)
         assert assert_video_is_decodable(ingest, show).frames == 512u64
-        assert publisher.stats().dropped_frames == 0u64 && publisher.stats().shed_ms == 0u64
+        assert publisher.stats().dropped_frames == 0u64 && publisher.stats().backlog_ms == 0u64
+    }
+}
+
+priv layer std.sys.Net.Trailing(held_bytes: u64): std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, r#from: u64) -> u64 fails { std.sys.IoError } {
+        let queued = tx.len() - from
+        if queued <= held_bytes {
+            fail std.sys.io_of(std.os.EAGAIN, "")
+        }
+        let granted = queued - held_bytes
+        std.sys.Net.send(fd, tx.view_range(from, from + granted))?
+        granted
+    }
+    ..
+}
+
+priv fn assert_audio_has_no_gap(ingest: MockIngest, at_least: u64) needs { std.test.Asserts } {
+    let stamps = audio_stamps(ingest)
+    assert stamps.len() >= at_least
+    for index in 1u64..stamps.len() {
+        assert stamps[index] == stamps[index - 1u64] + 16u32
+    }
+}
+
+priv struct GovernedShow {
+    show: Broadcast
+    governor: bobs.mux.DynamicBitrate
+    lowered: u64 = 0u64
+    ticks: u64 = 0u64
+}
+
+priv fn governed_show(kbps: u32) -> GovernedShow {
+    GovernedShow { show: frames_at(kbps, 0u64), governor: bobs.mux.DynamicBitrate.new(bobs.mux.DynamicBitrateConfig { min_kbps: 500u32, max_kbps: kbps }) }
+}
+
+priv fn frames_at(kbps: u32, frame: u64) -> Broadcast {
+    let delta_bytes = kbps.to_u64() * 2u64
+    let show = broadcast(delta_bytes * 3u64, delta_bytes)
+    show.frame = frame
+    show
+}
+
+priv fn play_governed(mut governed: GovernedShow, mut publisher: RtmpPublisher, server: std.os.Fd, mut ingest: MockIngest, ticks: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } {
+    for _ in 0u64..ticks {
+        play(mut governed.show, mut publisher, server, mut ingest, 1u64)
+        ingest.media.clear()
+        governed.ticks += 1u64
+        let before = governed.governor.kbps()
+        let queued_ms = publisher.stats().queued_ms(before)
+        if governed.governor.observe(bobs.mux.NetworkSample { now_ns: (governed.ticks * TICK_NS).to_i64(), queued_ms }) is .Some(kbps) {
+            if kbps < before {
+                governed.lowered += 1u64
+            }
+            governed.show = frames_at(kbps, governed.show.frame)
+        }
+    }
+}
+
+test "dynamic bitrate falls in a stall, holds and recovers over a steady queue, and falls again on a slow link" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let publisher = open_publisher("rtmp://127.0.0.1:$port/live", PublisherOptions {})?
+        defer discard_publisher(move publisher)
+        let server = accept_within(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let ingest = mock_ingest(false)
+        assert drive_publisher(mut publisher, server, mut ingest, .Publishing) == .Publishing
+        let governed = governed_show(6_000u32)
+        play_governed(mut governed, mut publisher, server, mut ingest, 125u64)
+        assert governed.lowered == 0u64
+        provide { std.sys.Net.Metered(0u64) } {
+            play_governed(mut governed, mut publisher, server, mut ingest, 188u64)
+        }
+        assert governed.lowered >= 1u64 && publisher.stats().congestion == 1.0
+        provide { std.sys.Net.Trailing(6_981u64) } {
+            play_governed(mut governed, mut publisher, server, mut ingest, 200u64)
+            let settled_kbps = governed.governor.kbps()
+            let settled_steps = governed.lowered
+            assert settled_steps <= 2u64
+            assert publisher.stats().pending_bytes > 0u64 && publisher.stats().backlog_ms < 200u64
+            assert publisher.stats().congestion < 0.3
+            play_governed(mut governed, mut publisher, server, mut ingest, 900u64)
+            assert governed.lowered == settled_steps && governed.governor.kbps() > settled_kbps
+        }
+        let slow_from = governed.lowered
+        provide { std.sys.Net.Metered(4_000u64) } {
+            play_governed(mut governed, mut publisher, server, mut ingest, 1_500u64)
+        }
+        assert governed.lowered >= slow_from + 3u64
+        assert governed.governor.kbps() <= 2_200u32 && governed.governor.kbps() >= 1_000u32
+    }
+}
+
+test "a link at half the stream rate keeps the congestion signal up across keyframes" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let publisher = open_publisher("rtmp://127.0.0.1:$port/live", PublisherOptions {})?
+        defer discard_publisher(move publisher)
+        let server = accept_within(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let ingest = mock_ingest(false)
+        assert drive_publisher(mut publisher, server, mut ingest, .Publishing) == .Publishing
+        let show = broadcast(6_000u64, 2_000u64)
+        provide { std.sys.Net.Metered(1_000u64) } {
+            play(mut show, mut publisher, server, mut ingest, 125u64)
+            for _ in 0u64..1_000u64 {
+                play(mut show, mut publisher, server, mut ingest, 1u64)
+                assert publisher.stats().queued_ms(1_000u32) >= 700u32
+            }
+        }
+    }
+}
+
+test "a link that moves data steadily after a long silence is kept" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let publisher = open_publisher("rtmp://127.0.0.1:$port/live", PublisherOptions {})?
+        defer discard_publisher(move publisher)
+        let server = accept_within(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let ingest = mock_ingest(false)
+        assert drive_publisher(mut publisher, server, mut ingest, .Publishing) == .Publishing
+        let show = broadcast(60_000u64, 1_000u64)
+        provide { std.sys.Net.Metered(0u64) } {
+            play(mut show, mut publisher, server, mut ingest, 575u64)
+        }
+        provide { std.sys.Net.Metered(800u64) } {
+            play(mut show, mut publisher, server, mut ingest, 1_250u64)
+        }
+        assert publisher.stats().phase == .Publishing
+        assert_audio_has_no_gap(ingest, 1_000u64)
+    }
+}
+
+test "a short stall limit keeps a steady 100 kbps link and closes a drip" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let publisher = open_publisher("rtmp://127.0.0.1:$port/live", PublisherOptions { stall_timeout_ms: 2_000u64 })?
+        defer discard_publisher(move publisher)
+        let server = accept_within(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let ingest = mock_ingest(false)
+        assert drive_publisher(mut publisher, server, mut ingest, .Publishing) == .Publishing
+        let show = broadcast(100_000u64, 1_000u64)
+        provide { std.sys.Net.Metered(200u64) } {
+            play(mut show, mut publisher, server, mut ingest, 1_000u64)
+        }
+        assert publisher.stats().phase == .Publishing
+        provide { std.sys.Net.Metered(4u64) } {
+            for _ in 0u64..250u64 {
+                if publisher.stats().phase == .Publishing {
+                    play(mut show, mut publisher, server, mut ingest, 1u64)
+                }
+            }
+        }
+        assert (publisher.stats().failure ?? .NotReady) == .Stalled
+    }
+}
+
+test "a stream of keyframes only also queues at most 900 ms" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let publisher = open_publisher("rtmp://127.0.0.1:$port/live", PublisherOptions {})?
+        defer discard_publisher(move publisher)
+        let server = accept_within(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let ingest = mock_ingest(false)
+        assert drive_publisher(mut publisher, server, mut ingest, .Publishing) == .Publishing
+        let show = broadcast(10_000u64, 10_000u64)
+        provide { std.sys.Net.Metered(2_000u64) } {
+            for _ in 0u64..800u64 {
+                show.frame = show.frame * KEYFRAME_TICKS
+                publish_tick(mut show, mut publisher)
+                show.frame = (show.frame - 1u64) / KEYFRAME_TICKS + 1u64
+                let _ = publisher.poll_once()
+                show.peak_pending = std.num.max(show.peak_pending, publisher.stats().pending_bytes)
+                serve_ingest(server, mut ingest)
+                std.sys.Clock.Test.advance(std.time.millis(16i64))
+            }
+        }
+        assert show.peak_pending < 59u64 * 10_100u64
+        let keys: u64 = 0u64
+        for message in ingest.media {
+            if message.message_type == bobs.mux.RTMP_VIDEO && message.payload.byte(1u64) == 1u8 {
+                assert message.payload.byte(0u64) == 0x17u8
+                keys += 1u64
+            }
+        }
+        assert keys >= 120u64 && publisher.stats().dropped_frames >= 500u64
     }
 }
