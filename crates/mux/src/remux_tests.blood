@@ -897,3 +897,324 @@ test "a source that ends before its stated length is refused as unreadable" {
         }
     }
 }
+
+service ReadMeter {
+    fn bytes_read() -> u64;
+}
+
+struct SourcePiece {
+    at: u64
+    bytes: std.bytes.Bytes
+}
+
+layer RemuxSource.Patchwork(pieces: [SourcePiece], zeros: [u8]): RemuxSource, ReadMeter {
+    let total: Atomic<u64> = Atomic.new(0u64)
+
+    fn read_at(at: u64, length: u64, mut into: std.bytes.Bytes) -> u64 {
+        let _ = total.fetch_add(length, .Relaxed)
+        let base = into.len()
+        let filled: u64 = 0u64
+        while filled < length {
+            let step = std.num.min(length - filled, zeros.len())
+            into.push_bytes(zeros[0u64..step])
+            filled += step
+        }
+        for piece in pieces {
+            let from = std.num.max(at, piece.at)
+            let to = std.num.min(at + length, piece.at + piece.bytes.len())
+            if from < to {
+                into.copy_from_slice(base + from - at, piece.bytes.view_of(), from - piece.at, to - from)
+            }
+        }
+        length
+    }
+
+    fn bytes_read() -> u64 {
+        total.load(.Relaxed)
+    }
+}
+
+@derive(Copy)
+struct MeteredRemux {
+    kind: Option<MuxErrorKind>
+    video_packets: u64
+    bytes_read: u64
+    bytes_allocated: u64
+}
+
+priv fn repeated(pattern: [u8], count: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(pattern.len() * count)
+    for _ in 0u64..count {
+        out.push_bytes(pattern)
+    }
+    out
+}
+
+priv fn metered_remux(pieces: [SourcePiece], length: u64) -> MeteredRemux {
+    let zeros = repeated([0u8], 65_536u64)
+    provide { RemuxSource.Patchwork(pieces, zeros.view_of()) } {
+        let before = std.perf.heap_bytes()
+        let planned = plan_remux(length, RemuxSourceFormat.Auto)
+        let bytes_allocated = std.perf.heap_bytes() - before
+        let bytes_read = ReadMeter.bytes_read()
+        match move planned {
+            .Ok(plan) => MeteredRemux { kind: Option<MuxErrorKind>.None, video_packets: plan.report.video_packets, bytes_read, bytes_allocated }
+            .Err(refused) => MeteredRemux { kind: Option<MuxErrorKind>.Some(refused.kind), video_packets: 0u64, bytes_read, bytes_allocated }
+        }
+    }
+}
+
+priv fn metered_file(file: [u8]) -> MeteredRemux {
+    metered_remux([SourcePiece { at: 0u64, bytes: bytes_of(file) }], file.len())
+}
+
+priv const CHAPTER_SPOT_COUNT: u64 = 5u64
+priv const CHAPTER_SPOT_GAP: u64 = 132_000u64
+
+priv fn scattered_chapters_mp4(chapter_count: u64, table_padding: u64) -> std.bytes.Bytes fails { MuxError } {
+    let out = std.bytes.Bytes.new()
+    let ftyp = open_box(mut out, "ftyp")
+    out.push_str("isom")
+    out.push_u32_be(0u32)
+    close_box(mut out, ftyp)
+    let mdat = open_box(mut out, "mdat")
+    let sound_at = out.len()
+    out.push_bytes(OPUS_PACKET)
+    let spots: Vec<u64> = []
+    for spot in 0u64..CHAPTER_SPOT_COUNT {
+        push_zeros(mut out, CHAPTER_SPOT_GAP)
+        spots.push(out.len())
+        out.push_u16_be(2u16)
+        out.push_str("c${spot}")
+    }
+    close_box(mut out, mdat)
+    let moov = open_box(mut out, "moov")
+    push_movie_header(mut out, 20u64, 4u32)
+    let boxes = open_audio_track(mut out, AudioConfig { codec: AudioCodec.Opus }, AudioFormat {}, 20u64, 960u64, 0u64, 0u64)?
+    for _ in 0u64..6u64 {
+        if table_padding > 0u64 {
+            let padding = open_box(mut out, "free")
+            push_zeros(mut out, table_padding)
+            close_box(mut out, padding)
+        }
+    }
+    push_run_table(mut out, "stts", 0u8, [960u32])
+    push_chunk_tables(mut out, [IndexedSample { ticks: 0i64, size: OPUS_PACKET.len().to_u32(), duration: 960u32 }], [IndexedChunk { offset: sound_at, samples: 1u32 }])
+    close_track(mut out, boxes)
+    let chapters: Vec<Chapter> = []
+    let samples: Vec<IndexedSample> = []
+    for index in 0u64..chapter_count {
+        chapters.push(Chapter { title: "", at_ns: index.to_i64() * NANOS_PER_CHAPTER_MS })
+        samples.push(IndexedSample { ticks: spots[index % CHAPTER_SPOT_COUNT].to_i64(), size: 4u32 })
+    }
+    let trak = out.len()
+    push_chapter_track(mut out, CHAPTER_TRACK_ID, chapters, samples, chapter_count)?
+    let tref = open_box(mut out, "tref")
+    let chap = open_box(mut out, "chap")
+    out.push_u32_be(CHAPTER_TRACK_ID)
+    close_box(mut out, chap)
+    close_box(mut out, tref)
+    close_box(mut out, trak)
+    close_box(mut out, moov)
+    out
+}
+
+test "ten thousand scattered chapter packets do not multiply the bytes read" {
+    let file = scattered_chapters_mp4(10_000u64, 0u64)?
+    let done = metered_file(file.view_of())
+    let padded = scattered_chapters_mp4(300u64, 40_000u64)?
+    let walked = metered_file(padded.view_of())
+    assert done.kind.is_none() && walked.kind.is_none()
+    assert done.bytes_read <= file.len()
+    assert walked.bytes_read <= padded.len()
+    assert remux_fold(file.view_of()) == 9_399_929_613_847_134_772u64
+    assert remux_fold(padded.view_of()) == 9_399_929_613_847_134_772u64
+}
+
+priv fn matroska_with_text(codec_id: [u8], title: [u8]) -> std.bytes.Bytes fails { MuxError } {
+    let muxer = MkvMuxer.new(test_video(), Option<AudioConfig>.None)
+    let file = std.bytes.Bytes.new()
+    let _ = muxer.push_video(access_unit(0u64, GROUP).view_of(), 0i64, 0i64, mut file)?
+    apply_patches(mut file, muxer.finalize(mut file)?)
+    let segment = segment_of(file.view_of())
+    let body = std.bytes.Bytes.new()
+    if !codec_id.is_empty() {
+        let entry = std.bytes.Bytes.new()
+        append_element(mut entry, MKV_CODEC_ID, codec_id)
+        let tracks = std.bytes.Bytes.new()
+        append_element(mut tracks, MKV_TRACK_ENTRY, entry.view_of())
+        append_element(mut body, MKV_TRACKS, tracks.view_of())
+    }
+    let display = std.bytes.Bytes.new()
+    append_element(mut display, MKV_CHAPTER_STRING, title)
+    let atom = std.bytes.Bytes.new()
+    push_uint_element(mut atom, MKV_CHAPTER_TIME_START, 0u64)
+    append_element(mut atom, MKV_CHAPTER_DISPLAY, display.view_of())
+    let edition = std.bytes.Bytes.new()
+    append_element(mut edition, MKV_CHAPTER_ATOM, atom.view_of())
+    let chapters = std.bytes.Bytes.new()
+    append_element(mut chapters, MKV_EDITION_ENTRY, edition.view_of())
+    append_element(mut body, MKV_CHAPTERS, chapters.view_of())
+    body.push_bytes(file.view_of()[segment.body..segment.end])
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(file.view_of()[0u64..segment.start])
+    append_element(mut out, MKV_SEGMENT, body.view_of())
+    out
+}
+
+priv fn long_title_folds() -> Vec<u64> fails { MuxError } {
+    let folds: Vec<u64> = []
+    for lead in 0u64..4u64 {
+        for pattern in ["a", "\u{e9}", "\u{20ac}", "\u{1f600}"] {
+            for bytes in [254u64, 256u64, 510u64, 516u64, 2_000u64] {
+                let title = repeated("x", lead)
+                title.push_bytes(repeated(pattern, bytes / pattern.len()).view_of())
+                folds.push(remux_fold(matroska_with_text([], title.view_of())?.view_of()))
+            }
+        }
+        let broken = repeated("x", lead)
+        broken.push_bytes(repeated([0xf0u8, 0x9fu8, 0xffu8, 0x41u8], 400u64).view_of())
+        folds.push(remux_fold(matroska_with_text([], broken.view_of())?.view_of()))
+    }
+    folds
+}
+
+test "invalid text is bounded before it expands" {
+    let folded = FOLD_SEED
+    for value in long_title_folds()? {
+        folded = fold_bytes(folded, std.bytes.of_str("${value}").view_of())
+    }
+    assert folded == 11_106_208_776_037_823_401u64
+    let noise = repeated([0xffu8], 16_000_000u64)
+    let titled = metered_file(matroska_with_text([], noise.view_of())?.view_of())
+    let named = metered_file(matroska_with_text(noise.view_of(), "A")?.view_of())
+    assert titled.kind.is_none() && titled.video_packets == 1u64
+    assert named.kind is .Some(kind) && kind == MuxErrorKind.UnsupportedContainer
+    assert titled.bytes_allocated < 1_048_576u64
+    assert named.bytes_allocated < 1_048_576u64
+}
+
+priv fn push_wide_header(mut out: std.bytes.Bytes, id: u32, body_bytes: u64) {
+    push_element_id(mut out, id)
+    out.push_u64_be(0x0100_0000_0000_0000u64 | body_bytes)
+}
+
+priv fn tracks_with_sparse_records(track_count: u64, record_bytes: u64) -> MeteredRemux {
+    let entries: Vec<std.bytes.Bytes> = []
+    let tracks_bytes: u64 = 0u64
+    for index in 0u64..track_count {
+        let fields = std.bytes.Bytes.new()
+        push_uint_element(mut fields, MKV_TRACK_NUMBER, index + 1u64)
+        push_uint_element(mut fields, MKV_TRACK_TYPE, 1u64)
+        append_element(mut fields, MKV_CODEC_ID, "V_MPEG4/ISO/AVC")
+        push_wide_header(mut fields, MKV_CODEC_PRIVATE, record_bytes)
+        let entry = std.bytes.Bytes.new()
+        push_wide_header(mut entry, MKV_TRACK_ENTRY, fields.len() + record_bytes)
+        entry.push_bytes(fields.view_of())
+        tracks_bytes += entry.len() + record_bytes
+        entries.push(entry)
+    }
+    let pieces: Vec<SourcePiece> = []
+    let head = std.bytes.Bytes.new()
+    append_element(mut head, EBML_HEADER, [])
+    push_element_id(mut head, MKV_SEGMENT)
+    head.push_byte(0xffu8)
+    push_wide_header(mut head, MKV_TRACKS, tracks_bytes)
+    let at = head.len()
+    pieces.push(SourcePiece { at: 0u64, bytes: head })
+    for entry in entries {
+        pieces.push(SourcePiece { at, bytes: entry.clone() })
+        at += entry.len() + record_bytes
+    }
+    let cluster = std.bytes.Bytes.new()
+    push_uint_element(mut cluster, MKV_CLUSTER_TIMESTAMP, 0u64)
+    append_element(mut cluster, MKV_SIMPLE_BLOCK, [0x81u8, 0u8, 0u8, 0x80u8, 1u8, 2u8, 3u8])
+    let tail = std.bytes.Bytes.new()
+    append_element(mut tail, MKV_CLUSTER, cluster.view_of())
+    let length = at + tail.len()
+    pieces.push(SourcePiece { at, bytes: tail })
+    metered_remux(pieces.view_of(), length)
+}
+
+priv fn is_malformed(done: MeteredRemux) -> bool {
+    done.kind is .Some(kind) && kind == MuxErrorKind.MalformedContainer
+}
+
+test "one metadata field may hold sixteen mebibytes and no more" {
+    let full = tracks_with_sparse_records(1u64, 16_777_216u64)
+    assert full.kind.is_none() && full.video_packets == 1u64
+    let over = tracks_with_sparse_records(1u64, 16_777_217u64)
+    assert is_malformed(over) && over.bytes_allocated < 1_048_576u64
+}
+
+test "kept metadata stops at sixty four mebibytes across all tracks" {
+    let full = tracks_with_sparse_records(4u64, 16_777_152u64)
+    assert full.kind.is_none() && full.video_packets == 1u64
+    assert is_malformed(tracks_with_sparse_records(4u64, 16_777_153u64))
+}
+
+priv fn matroska_with_children(count: u64) -> std.bytes.Bytes fails { MuxError } {
+    let file = matroska_with_text([], "A")?
+    let segment = segment_of(file.view_of())
+    let out = std.bytes.Bytes.with_capacity(2u64 * count + 4_096u64)
+    out.push_bytes(file.view_of()[0u64..segment.start])
+    push_element_id(mut out, MKV_SEGMENT)
+    out.push_byte(0xffu8)
+    push_wide_header(mut out, MKV_INFO, 2u64 * count)
+    out.push_bytes(repeated([0xecu8, 0x80u8], count).view_of())
+    out.push_bytes(file.view_of()[segment.body..segment.end])
+    out
+}
+
+test "one element may hold four million children and no more" {
+    let over = metered_file(matroska_with_children(4_194_305u64)?.view_of())
+    assert is_malformed(over) && over.bytes_read >= 2u64 * 4_194_304u64
+}
+
+test "matroska and flv demuxers stop at the packet limit" {
+    let files = record_everything(12u64)?
+    assert open_source(1u64).packets_left == 33_554_432u64
+    for source in [files.mkv.view_of(), files.flv.view_of()] {
+        let matroska = same_bytes(source, files.mkv.view_of())
+        let whole = remuxed(source, RemuxSourceFormat.Auto)?
+        let packets = whole.report.video_packets + whole.report.audio_packets
+        provide { RemuxSource.Memory(source) } {
+            for spare in [0u64, 1u64] {
+                let reader = open_source(source.len())
+                reader.packets_left = packets - spare
+                let read = if matroska { try demux_matroska(mut reader) } else { try demux_flv(mut reader) }
+                if spare == 0u64 {
+                    assert read.is_ok() && reader.packets_left == 0u64
+                } else {
+                    assert (move read) is .Err(refused) && refused.kind == MuxErrorKind.MalformedContainer
+                }
+            }
+        }
+    }
+}
+
+priv fn mp4_with_sparse_payload(move file: std.bytes.Bytes, payload_bytes: u64) -> MeteredRemux {
+    let mdat = file.len() - 8u64
+    file.put_u32_be(mdat, (8u64 + payload_bytes).to_u32())
+    metered_remux([SourcePiece { at: 0u64, bytes: file.clone() }], mdat + 8u64 + payload_bytes)
+}
+
+test "mp4 sample tables and fragments stop at sixteen million packets" {
+    let over: u32 = 16_777_217u32
+    let payload: u64 = 20_000_000u64
+    let listed = crafted_opus_stsz_mp4(960u32, 1u32, 1_000u32, [], [])?
+    assert mp4_with_sparse_payload(move listed, payload).kind.is_none()
+    let flood = crafted_opus_stsz_mp4(960u32, 1u32, over, [], [])?
+    let offsets = find_bytes(flood.view_of(), "stco", 0u64)
+    flood.put_u32_be(offsets + 12u64, 0xffff_ffffu32)
+    let refused = mp4_with_sparse_payload(move flood, payload)
+    assert is_malformed(refused) && refused.bytes_allocated < 1_048_576u64
+
+    for count in [16_777_216u32, over] {
+        let fragment = crafted_opus_fmp4_prefix(1u32)?
+        push_fragment(mut fragment, 0u64, 1_000_000u32, 0u32, count, [], [])
+        let done = mp4_with_sparse_payload(move fragment, payload)
+        assert if count == over { is_malformed(done) } else { done.kind.is_none() }
+        assert done.bytes_allocated < 1_048_576u64
+    }
+}
