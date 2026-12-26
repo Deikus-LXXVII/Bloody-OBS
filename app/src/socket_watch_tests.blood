@@ -17,8 +17,69 @@ priv fn is_open_watch(handle: u64) -> bool needs { ui.WindowHost } {
     ui.WindowHost.rearm_fd(handle) == 1u64
 }
 
+priv fn has_live_watches() -> bool {
+    std.os.target() is .MacOs
+}
+
+priv struct StubWatchHost {
+    open: Vec<u64> = []
+    attaches: u64 = 0u64
+    rearms: u64 = 0u64
+}
+
+priv fn StubWatchHost.answer(mut host: StubWatchHost, call: WatchCall) -> u64 {
+    match call {
+        .Attach { window, fd } => {
+            if window == 0u64 || fd < 0i32 {
+                return 0u64
+            }
+            host.attaches += 1u64
+            host.open.push(host.attaches)
+            host.attaches
+        }
+        .Rearm { handle } => {
+            host.rearms += 1u64
+            if host.open.contains(handle) { 1u64 } else { 0u64 }
+        }
+        .Detach { handle } => {
+            let still_open: Vec<u64> = []
+            for other in host.open {
+                if other != handle {
+                    still_open.push(other)
+                }
+            }
+            host.open = move still_open
+            1u64
+        }
+    }
+}
+
 test "socket watches are kept, replaced for a reused descriptor, retried after a refusal and all closed" {
+    let listener = bobs.net.WatchedFd { fd: 7i32, id: 0u64 }
+    let gone = bobs.net.WatchedFd { fd: 8i32, id: 1u64 }
+    let fresh = bobs.net.WatchedFd { fd: 8i32, id: 2u64 }
+    let refused = bobs.net.WatchedFd { fd: -1i32, id: 3u64 }
+    let host = StubWatchHost {}
+    let watches = SocketWatches {}
+    assert watches.follow_through(5u64, [listener, gone], { call => host.answer(call) }) && host.open == [1u64, 2u64] && host.rearms == 0u64
+    assert watches.follow_through(5u64, [listener, gone], { call => host.answer(call) }) && host.open == [1u64, 2u64] && host.rearms == 2u64
+    assert watches.follow_through(5u64, [listener, fresh], { call => host.answer(call) }) && host.open == [1u64, 3u64]
+    assert handle_of(watches, listener) == 1u64 && handle_of(watches, fresh) == 3u64
+    assert !watches.follow_through(5u64, [listener, fresh, refused], { call => host.answer(call) }) && host.open == [1u64, 3u64] && watches.attached.len() == 2u64
+    let _ = host.answer(.Detach { handle: 1u64 })
+    assert watches.follow_through(5u64, [listener, fresh], { call => host.answer(call) }) && host.open == [3u64, 4u64] && handle_of(watches, listener) == 4u64
+    assert watches.follow_through(6u64, [listener, fresh], { call => host.answer(call) }) && host.open == [5u64, 6u64]
+    assert !watches.follow_through(0u64, [listener, fresh], { call => host.answer(call) }) && host.open.is_empty() && watches.attached.is_empty()
+    assert watches.follow_through(5u64, [listener, fresh], { call => host.answer(call) }) && host.open == [7u64, 8u64]
+    assert watches.follow_through(0u64, [], { call => host.answer(call) }) && host.open.is_empty() && watches.attached.is_empty()
+}
+
+test "live socket watches are kept, replaced for a reused descriptor, retried after a refusal and all closed" {
     provide { std.sys.Host, ui.WindowHost } {
+        if !has_live_watches() {
+            assert ui.WindowHost.watch_fd(1u64, 0i32, ui.app.FD_WAKE_EVENT_KIND) == 0u64
+            return
+        }
         let first = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move first)
         let second = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
@@ -44,12 +105,17 @@ test "socket watches are kept, replaced for a reused descriptor, retried after a
         assert watches.follow(host, [fresh])
         let last_handle = handle_of(watches, fresh)
         watches.close()
+        window.close()
         assert last_handle != 0u64 && !is_open_watch(last_handle) && watches.attached.is_empty()
     }
 }
 
 test "read requests wake window turns that answer without a single redraw" {
     provide { std.sys.Host, ui.WindowHost } {
+        if !has_live_watches() {
+            assert ui.WindowHost.watch_fd(1u64, 0i32, ui.app.FD_WAKE_EVENT_KIND) == 0u64
+            return
+        }
         let desktop = Desktop.new(bobs.shell.ShellState.new())
         let store = SettingsStore.open("", false)
         let control = ControlRuntime.new(desktop.shell.doc, bobs.studio.SafeModePolicy.normal())
@@ -106,7 +172,7 @@ test "read requests wake window turns that answer without a single redraw" {
                 std.sys.Net.close_quiet(move socket)
                 assert upgraded && identified && all_watched
                 assert answers == TEST_REQUESTS
-                assert settled_draws > 0u64 && draws == settled_draws
+                assert settled_draws > 0u64 && draws == settled_draws && desktop.edits == 0u64
             }
             .Err(_) => assert false
         }

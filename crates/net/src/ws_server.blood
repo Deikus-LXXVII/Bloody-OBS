@@ -12,7 +12,7 @@ priv const MAX_PAUSE_NS: u64 = 10_000_000_000_000u64
 priv const LOCAL_ORIGIN_HOSTS: [str; 3] = ["localhost", "127.0.0.1", "[::1]"]
 priv const REG_NAME_PUNCTUATION: str = r"-._~!$&'()*+,;="
 priv const SINGLE_VALUE_HEADERS: [str; 3] = ["Upgrade", "Sec-WebSocket-Key", "Sec-WebSocket-Version"]
-priv const HANG_UP_PROBE_BYTES: u64 = 4_096u64
+priv const ACCEPT_RETRY_MS: u64 = 100u64
 priv const LISTENER_WATCH_ID: u64 = 0u64
 
 priv const FINAL_TEXT_HEADER: u8 = 0x81u8
@@ -322,6 +322,7 @@ pub linear struct WsServer {
     priv peers: Vec<WsPeer>
     priv last_peer_id: u64
     priv frames_left: bool
+    priv accept_retry_ns: Option<u64>
 }
 
 @derive(Copy, Eq)
@@ -361,6 +362,7 @@ pub fn WsServer.listen(port: u16, password: Option<str>, options: WsServerOption
                     peers: Vec.new_linear<WsPeer>(),
                     last_peer_id: LISTENER_WATCH_ID,
                     frames_left: false,
+                    accept_retry_ns: .None,
                 }
                 .Err(_) => {
                     std.sys.Net.close_quiet(move listener)
@@ -386,7 +388,9 @@ priv fn reads_socket(peer: WsPeer) -> bool {
 
 pub fn WsServer.watched_fds(server: WsServer) -> Vec<WatchedFd> {
     let watched: Vec<WatchedFd> = Vec.with_capacity(1u64 + server.peers.len())
-    watched.push(WatchedFd { fd: server.listener.borrow().raw_fd(), id: LISTENER_WATCH_ID })
+    if server.accept_retry_ns.is_none() {
+        watched.push(WatchedFd { fd: server.listener.borrow().raw_fd(), id: LISTENER_WATCH_ID })
+    }
     for index in 0u64..server.peers.len() {
         if reads_socket(server.peers[index]) {
             watched.push(WatchedFd { fd: server.peers[index].fd.borrow().raw_fd(), id: server.peers[index].id })
@@ -432,7 +436,7 @@ priv fn earlier_deadline(current: Option<u64>, candidate: u64) -> Option<u64> {
 }
 
 pub fn WsServer.next_deadline_ns(server: WsServer) -> Option<u64> {
-    let earliest: Option<u64> = Option<u64>.None
+    let earliest = server.accept_retry_ns
     for index in 0u64..server.peers.len() {
         let stage = server.peers[index].stage
         if stage == .Dead {
@@ -496,24 +500,30 @@ priv fn admit(mut server: WsServer, platform: bobs.ctl.Platform, move fd: std.os
 }
 
 priv fn accept_pending(mut server: WsServer, platform: bobs.ctl.Platform, now: u64) needs { std.sys.Net, std.sys.Random } {
+    server.accept_retry_ns = .None
     for _ in 0u64..server.options.max_clients {
         let accepted = try std.sys.Net.accept_nonblocking(server.listener)
         match move accepted {
             .Ok(fd) => admit(mut server, platform, move fd, now)
-            .Err(_) => break
+            .Err(error) => {
+                if !would_block(error) {
+                    server.accept_retry_ns = .Some(deadline_after(now, ACCEPT_RETRY_MS))
+                }
+                break
+            }
         }
     }
 }
 
 priv fn probe_for_hang_up(mut peer: WsPeer) needs { std.sys.Net } {
-    let discarded = std.bytes.Bytes.with_capacity(HANG_UP_PROBE_BYTES)
-    let received = try std.sys.Net.recv_upto(peer.fd, mut discarded, HANG_UP_PROBE_BYTES)
-    match received {
-        .Ok(count) => {
-            peer.peer_closed = count == 0u64
+    let discarded = std.bytes.Bytes.new()
+    let drained = try read_available(peer.fd, mut discarded)
+    match drained {
+        .Ok(closed) => {
+            peer.peer_closed = closed
         }
-        .Err(error) => {
-            peer.peer_closed = !would_block(error)
+        .Err(_) => {
+            peer.peer_closed = true
         }
     }
 }
@@ -943,7 +953,7 @@ pub fn WsServer.broadcast(mut server: WsServer, event: bobs.ctl.Event) {
 }
 
 pub fn WsServer.close(move server: WsServer) needs { std.sys.Net, std.sys.Clock } {
-    let WsServer { listener, port: _, password: _, options, peers, last_peer_id: _, frames_left: _ } = move server
+    let WsServer { listener, port: _, password: _, options, peers, last_peer_id: _, frames_left: _, accept_retry_ns: _ } = move server
     let now = std.sys.Clock.now()
     peers.drain_with() { move peer =>
         if peer.stage == .Open {

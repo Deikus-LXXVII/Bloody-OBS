@@ -1882,3 +1882,72 @@ test "requests beyond one poll are reported until the last one is answered" {
         server.close()
     }
 }
+
+priv layer std.sys.Net.WithoutFreeDescriptors: std.sys.Net needs { std.sys.Net } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let _ = listener
+        fail std.sys.io_of(std.os.EMFILE, "")
+    }
+    ..
+}
+
+test "a listener that cannot accept is left out of the watched sockets until its retry is due" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions {})?
+        let client = dial_server(server.port())
+        let before = std.sys.Clock.now()
+        provide { std.sys.Net.Live, std.sys.Net.WithoutFreeDescriptors } {
+            let _ = server.poll_once(mut state)
+        }
+        let after = std.sys.Clock.now()
+        assert server.watched_fds().is_empty() && !server.has_peers()
+        let retry_ns = server.next_deadline_ns() ?? 0u64
+        assert retry_ns >= before + 10_000_000u64 && retry_ns <= after + 1_000_000_000u64
+        let started = std.sys.Clock.now()
+        while !server.has_peers() && still_waiting(started) {
+            let _ = server.poll_once(mut state)
+        }
+        assert server.has_peers() && server.watched_fds().len() == 2u64
+        assert server.next_deadline_ns() == .Some(server.peers[0u64].deadline_ns)
+        hang_up(move client)
+        server.close()
+    }
+}
+
+layer std.sys.Net.StillSending: std.sys.Net needs { std.sys.Net } {
+    let unread: Atomic<u64> = Atomic.new(32_768u64)
+
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let _ = fd
+        let count = std.num.min(unread.load(.Acquire), max_bytes)
+        if count == 0u64 {
+            fail std.sys.io_of(std.os.EAGAIN, "")
+        }
+        let _ = unread.fetch_sub(count, .AcqRel)
+        for _ in 0u64..count {
+            into.push_byte(0u8)
+        }
+        count
+    }
+    ..
+}
+
+test "one poll drains what a closing peer still sends" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state = studio_state()
+        let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions {})?
+        let client = identified_client(mut server, mut state)
+        enter_closing(mut server.peers[0u64], server.options, std.sys.Clock.now())
+        server.peers[0u64].outbox = Outbox.new()
+        provide { std.sys.Net.Live, std.sys.Net.StillSending } {
+            let _ = server.poll_once(mut state)
+            let rest = std.bytes.Bytes.new()
+            let left = try std.sys.Net.recv_upto(server.peers[0u64].fd, mut rest, 65_536u64)
+            assert left.is_err() && rest.is_empty()
+        }
+        assert !server.peers[0u64].peer_closed && server.watched_fds().len() == 2u64
+        hang_up(move client)
+        server.close()
+    }
+}
