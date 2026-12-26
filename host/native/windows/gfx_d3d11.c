@@ -19,7 +19,8 @@
 #define BH_EFFECT_GENERATION_MASK 0x3fffffu
 #define BH_EFFECT_UNIFORM_LIMIT 65536u
 #define BH_EFFECT_TEXTURE_LIMIT 2u
-#define BH_SCRATCH_SLOTS 8u
+#define BH_SCRATCH_SLOTS 64u
+#define BH_SCRATCH_IDLE_SUBMITS 8u
 #define BH_SCRATCH_INPUT 0u
 #define BH_SCRATCH_OUTPUT 1u
 #define BH_PERCENTILE_MIN_SAMPLES 8u
@@ -109,7 +110,7 @@ typedef struct BhGfxState {
     BhEffect effects[BH_EFFECT_SLOTS];
     uint32_t effect_generation;
     BhScratch scratch[BH_SCRATCH_SLOTS];
-    uint64_t scratch_clock;
+    uint64_t submit_clock;
     uint32_t vendor;
     bool multithread_protected;
 } BhGfxState;
@@ -1409,7 +1410,7 @@ static BhScratch *bh_gfx_scratch_locked(uint32_t width, uint32_t height) {
     for (uint32_t i = 0; i < BH_SCRATCH_SLOTS; ++i) {
         BhScratch *candidate = &g_gfx.scratch[i];
         if (candidate->width == width && candidate->height == height) {
-            candidate->used_at = ++g_gfx.scratch_clock;
+            candidate->used_at = g_gfx.submit_clock;
             return candidate;
         }
         if (candidate->used_at < chosen->used_at) {
@@ -1448,8 +1449,17 @@ static BhScratch *bh_gfx_scratch_locked(uint32_t width, uint32_t height) {
         bh_gfx_scratch_destroy_locked(chosen);
         return NULL;
     }
-    chosen->used_at = ++g_gfx.scratch_clock;
+    chosen->used_at = g_gfx.submit_clock;
     return chosen;
+}
+
+static void bh_gfx_trim_scratch_locked(void) {
+    for (uint32_t i = 0; i < BH_SCRATCH_SLOTS; ++i) {
+        BhScratch *scratch = &g_gfx.scratch[i];
+        if (scratch->width != 0u && g_gfx.submit_clock - scratch->used_at > BH_SCRATCH_IDLE_SUBMITS) {
+            bh_gfx_scratch_destroy_locked(scratch);
+        }
+    }
 }
 
 static bool bh_gfx_cover_target_locked(ID3D11RenderTargetView *view, uint32_t width, uint32_t height, uint32_t mode, bool flip) {
@@ -1716,6 +1726,7 @@ uint64_t bh_gfx_submit(
     if (timed) {
         ID3D11DeviceContext_Begin(g_gfx.context, (ID3D11Asynchronous *)query->disjoint);
     }
+    g_gfx.submit_clock += 1u;
     bh_gfx_bind_pipeline_locked();
     if (timed) {
         ID3D11DeviceContext_End(g_gfx.context, (ID3D11Asynchronous *)query->begin);
@@ -1728,6 +1739,7 @@ uint64_t bh_gfx_submit(
         ok = bh_gfx_pass_locked(&passes[i], items, n_items, uniforms, n_uniforms, presents, &present_count, &share);
     }
     bh_nv12_share_drop(&share);
+    bh_gfx_trim_scratch_locked();
     if (timed) {
         ID3D11DeviceContext_End(g_gfx.context, (ID3D11Asynchronous *)query->end);
         ID3D11DeviceContext_End(g_gfx.context, (ID3D11Asynchronous *)query->disjoint);
