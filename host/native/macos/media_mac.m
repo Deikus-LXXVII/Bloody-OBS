@@ -5,7 +5,8 @@
 
 #define BH_MAC_MEDIA_AUDIO_RATE 48000u
 #define BH_MAC_MEDIA_AUDIO_CHANNELS 2u
-#define BH_MAC_MEDIA_AUDIO_LEAD_NS 100000000ull
+#define BH_MAC_MEDIA_AUDIO_READ_AHEAD_NS 500000000ull
+#define BH_MAC_MEDIA_AUDIO_MIN_READ_AHEAD_NS 100000000ull
 #define BH_MAC_MEDIA_LOAD_TIMEOUT_SECONDS 10.0
 #define BH_MAC_MEDIA_MIN_SPEED 0.1
 #define BH_MAC_MEDIA_MAX_SPEED 8.0
@@ -16,6 +17,7 @@
 @interface BhMacMediaFile : NSObject {
 @public
     AVURLAsset *asset;
+    AVURLAsset *soundAsset;
     AVAssetTrack *video;
     NSArray<AVAssetTrack *> *audio;
     BOOL wantsBgra;
@@ -88,7 +90,8 @@ static BhMacMediaFile *bh_mac_media_load(NSDictionary<NSString *, NSString *> *s
     BhMacMediaFile *file = [[BhMacMediaFile alloc] init];
     file->asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
     file->video = bh_mac_media_tracks(file->asset, AVMediaTypeVideo).firstObject;
-    file->audio = bh_mac_media_tracks(file->asset, AVMediaTypeAudio);
+    file->soundAsset = [AVURLAsset URLAssetWithURL:file->asset.URL options:nil];
+    file->audio = bh_mac_media_tracks(file->soundAsset, AVMediaTypeAudio);
     if (file->video == nil && file->audio.count == 0u) {
         bh_common_set_error("media file has no decodable video or audio track");
         return nil;
@@ -186,7 +189,7 @@ static BhMacTrackReader *bh_mac_media_audio_reader(BhMacMediaFile *file, uint64_
     };
     AVAssetReaderAudioMixOutput *output =
         [AVAssetReaderAudioMixOutput assetReaderAudioMixOutputWithAudioTracks:file->audio audioSettings:settings];
-    return bh_mac_media_start_reader(file->asset, output, from_ns);
+    return bh_mac_media_start_reader(file->soundAsset, output, from_ns);
 }
 
 static uint64_t bh_mac_media_time_ns(CMTime time) {
@@ -222,7 +225,6 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
     uint64_t _readFromNs;
     uint64_t _mediaEndNs;
     double _speed;
-    double _resamplePhase;
     BOOL _running;
     BOOL _needsPoster;
     BOOL _delivered;
@@ -263,7 +265,6 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
     _audio = bh_mac_media_audio_reader(_file, fromNs);
     _readFromNs = fromNs;
     _mediaEndNs = fromNs;
-    _resamplePhase = 0.0;
     _delivered = NO;
 }
 
@@ -277,6 +278,7 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
         _anchorMediaNs = position;
         _running = shouldRun;
         _speed = requestedSpeed;
+        bh_mac_audio_pace_passive(audioPort, now, position, _running || ended ? _speed : 0.0, reopen);
     }
     if (reopen) {
         _file = requestedFile;
@@ -295,7 +297,7 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
     _delivered = YES;
 }
 
-- (void)feedAudio:(CMSampleBufferRef)sample dueNs:(uint64_t)dueNs port:(uint64_t)port {
+- (void)feedAudio:(CMSampleBufferRef)sample mediaNs:(uint64_t)mediaNs port:(uint64_t)port {
     CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
     size_t bytes = block != NULL ? CMBlockBufferGetDataLength(block) : 0u;
     size_t frames = bytes / (sizeof(float) * BH_MAC_MEDIA_AUDIO_CHANNELS);
@@ -307,28 +309,7 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
         return;
     }
     _delivered = YES;
-    const float *input = decoded.bytes;
-    if (_speed == 1.0) {
-        bh_mac_audio_feed_passive(port, input, frames, BH_MAC_MEDIA_AUDIO_CHANNELS, dueNs);
-        return;
-    }
-    size_t capacity = (size_t)((double)frames / _speed) + 2u;
-    NSMutableData *resampled = [NSMutableData dataWithLength:capacity * sizeof(float) * BH_MAC_MEDIA_AUDIO_CHANNELS];
-    float *output = resampled.mutableBytes;
-    size_t produced = 0u;
-    double phase = _resamplePhase;
-    for (; phase < (double)frames && produced < capacity; phase += _speed, ++produced) {
-        size_t first = (size_t)phase;
-        size_t second = MIN(first + 1u, frames - 1u);
-        float mix = (float)(phase - (double)first);
-        for (uint32_t channel = 0; channel < BH_MAC_MEDIA_AUDIO_CHANNELS; ++channel) {
-            float a = input[first * BH_MAC_MEDIA_AUDIO_CHANNELS + channel];
-            float b = input[second * BH_MAC_MEDIA_AUDIO_CHANNELS + channel];
-            output[produced * BH_MAC_MEDIA_AUDIO_CHANNELS + channel] = a + (b - a) * mix;
-        }
-    }
-    _resamplePhase = phase - (double)frames;
-    bh_mac_audio_feed_passive(port, output, produced, BH_MAC_MEDIA_AUDIO_CHANNELS, dueNs);
+    bh_mac_audio_feed_passive(port, decoded.bytes, frames, BH_MAC_MEDIA_AUDIO_CHANNELS, mediaNs);
 }
 
 - (void)stopWithCode:(uint32_t)code detail:(uint64_t)detail {
@@ -367,6 +348,9 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
 - (void)restartLoop {
     _anchorHostNs = MAX([self hostTimeOf:_mediaEndNs], _anchorHostNs);
     _anchorMediaNs = 0u;
+    pthread_mutex_lock(&lock);
+    bh_mac_audio_pace_passive(audioPort, _anchorHostNs, 0u, _speed, false);
+    pthread_mutex_unlock(&lock);
     [self openReadersFrom:0u];
 }
 
@@ -401,8 +385,18 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
         [self openReadersFrom:_anchorMediaNs];
         return YES;
     }
+    BOOL posterFirst = _needsPoster && _video != nil && !_video->finished;
+    CMSampleBufferRef sound = _running && !posterFirst ? [_audio peek] : NULL;
+    uint64_t soundNs = sound != NULL ? bh_mac_media_time_ns(CMSampleBufferGetPresentationTimeStamp(sound)) : 0u;
+    uint64_t readAhead = MAX(BH_MAC_MEDIA_AUDIO_READ_AHEAD_NS, (uint64_t)(BH_MAC_MEDIA_AUDIO_MIN_READ_AHEAD_NS * _speed));
+    uint64_t soundWake = sound != NULL ? [self hostTimeOf:soundNs > readAhead ? soundNs - readAhead : 0u] : UINT64_MAX;
+    if (soundWake <= bh_now_ns()) {
+        _mediaEndNs = MAX(_mediaEndNs, soundNs + bh_mac_media_time_ns(CMSampleBufferGetDuration(sound)));
+        [self feedAudio:sound mediaNs:soundNs port:port];
+        [_audio dropSample];
+        return YES;
+    }
     CMSampleBufferRef picture = [_video peek];
-    CMSampleBufferRef sound = _running ? [_audio peek] : NULL;
     if (picture == NULL && (_video == nil || _video->finished)) {
         _needsPoster = NO;
     }
@@ -411,6 +405,9 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
             [self publishVideo:picture dueNs:bh_now_ns()];
             [_video dropSample];
         }
+        return YES;
+    }
+    if (picture == NULL && posterFirst) {
         return YES;
     }
     if (picture == NULL && sound == NULL) {
@@ -424,27 +421,19 @@ static uint64_t bh_mac_media_time_ns(CMTime time) {
         return YES;
     }
     uint64_t pictureNs = picture != NULL ? bh_mac_media_time_ns(CMSampleBufferGetPresentationTimeStamp(picture)) : 0u;
-    uint64_t soundNs = sound != NULL ? bh_mac_media_time_ns(CMSampleBufferGetPresentationTimeStamp(sound)) : 0u;
     uint64_t pictureDue = picture != NULL ? [self hostTimeOf:pictureNs] : UINT64_MAX;
-    uint64_t soundDue = sound != NULL ? [self hostTimeOf:soundNs] : UINT64_MAX;
-    uint64_t soundWake = sound != NULL && soundDue > BH_MAC_MEDIA_AUDIO_LEAD_NS ? soundDue - BH_MAC_MEDIA_AUDIO_LEAD_NS
-                                                                               : soundDue;
-    uint64_t wake = MIN(pictureDue, soundWake);
     uint64_t now = bh_now_ns();
-    if (wake > now && !(_needsPoster && picture != NULL)) {
-        [self sleepUnlessChangedFor:wake - now];
-        return YES;
-    }
-    if (picture != NULL && (pictureDue <= soundWake || _needsPoster)) {
+    if (picture != NULL && (pictureDue <= now || _needsPoster)) {
         CMTime length = CMSampleBufferGetDuration(picture);
         _mediaEndNs = MAX(_mediaEndNs, pictureNs + bh_mac_media_time_ns(length));
         [self publishVideo:picture dueNs:pictureDue];
         [_video dropSample];
         return YES;
     }
-    _mediaEndNs = MAX(_mediaEndNs, soundNs + bh_mac_media_time_ns(CMSampleBufferGetDuration(sound)));
-    [self feedAudio:sound dueNs:soundDue port:port];
-    [_audio dropSample];
+    uint64_t wake = MIN(pictureDue, soundWake);
+    if (wake > now) {
+        [self sleepUnlessChangedFor:wake - now];
+    }
     return YES;
 }
 
