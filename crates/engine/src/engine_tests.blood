@@ -883,3 +883,177 @@ test "waking a parked render loop raises demand at once and lets it park again" 
         assert control.failed.load(.Relaxed) == 0u64
     }
 }
+
+priv shareable service GfxGate {
+    fn fail_next(fail: bool);
+}
+
+priv layer bobs.port.Gfx.Gated: bobs.port.Gfx, GfxGate needs { bobs.port.Gfx } {
+    let should_fail: Atomic<bool> = Atomic.new(false)
+
+    fn create_effect(desc: bobs.hostabi.BhEffectDesc, code: [u8]) -> bobs.port.Handle fails { bobs.port.HostError } {
+        bobs.port.Gfx.create_effect(desc, code)?
+    }
+
+    fn create_target(desc: bobs.hostabi.BhTargetDesc) -> bobs.port.Handle fails { bobs.port.HostError } {
+        bobs.port.Gfx.create_target(desc)?
+    }
+
+    fn create_image(desc: bobs.hostabi.BhImageDesc, pixels: [u8]) -> bobs.port.Handle fails { bobs.port.HostError } {
+        bobs.port.Gfx.create_image(desc, pixels)?
+    }
+
+    fn release(object: bobs.port.Handle) {
+        bobs.port.Gfx.release(object)
+    }
+
+    fn submit(head: bobs.hostabi.BhFramePlanHead, passes: [bobs.hostabi.BhTargetPass], items: [bobs.hostabi.BhDrawItem], uniforms: [u8]) -> bobs.port.Fence fails { bobs.port.HostError } {
+        if should_fail.swap(false, .AcqRel) {
+            fail bobs.port.HostError { code: 7u32 }
+        }
+        bobs.port.Gfx.submit(head, passes, items, uniforms)?
+    }
+
+    fn stats() -> bobs.hostabi.BhGfxStats {
+        bobs.port.Gfx.stats()
+    }
+
+    fn fail_next(fail: bool) {
+        should_fail.store(fail, .Release)
+    }
+}
+
+priv shareable service StepClock {
+    fn step();
+    fn entered() -> u64;
+    fn reset();
+}
+
+priv layer bobs.port.Clock.Manual: bobs.port.Clock, StepClock {
+    let released: Atomic<u64> = Atomic.new(0u64)
+    let consumed: Atomic<u64> = Atomic.new(0u64)
+    let waiting: Atomic<u64> = Atomic.new(0u64)
+
+    fn open(rate: bobs.base.Rational) -> bobs.port.ClockId fails { bobs.port.HostError } {
+        if rate.num == 0u32 {
+            fail bobs.port.HostError { code: 1u32 }
+        }
+        bobs.port.ClockId { raw: 1u64 }
+    }
+
+    fn wait(clock: bobs.port.ClockId) -> bobs.hostabi.BhTick {
+        let _ = clock
+        let index = consumed.fetch_add(1u64, .AcqRel)
+        let _ = waiting.fetch_add(1u64, .AcqRel)
+        let deadline = std.perf.now_ns() + DEMAND_WAIT_LIMIT_NS
+        while released.load(.Acquire) <= index {
+            if std.perf.now_ns() > deadline {
+                break
+            }
+        }
+        tick_at(index)
+    }
+
+    fn demand(clock: bobs.port.ClockId, consumers: u32) -> bool {
+        let _ = clock
+        let _ = consumers
+        true
+    }
+
+    fn follow(clock: bobs.port.ClockId, source: bobs.port.Handle, guard_ns: i64) -> bool {
+        let _ = clock
+        let _ = source
+        let _ = guard_ns
+        true
+    }
+
+    fn close(clock: bobs.port.ClockId) {
+        let _ = clock
+    }
+
+    fn now_ns() -> u64 {
+        tick_at(consumed.load(.Acquire)).target_ns
+    }
+
+    fn step() {
+        let _ = released.fetch_add(1u64, .AcqRel)
+    }
+
+    fn entered() -> u64 {
+        waiting.load(.Acquire)
+    }
+
+    fn reset() {
+        released.store(0u64, .Release)
+        consumed.store(0u64, .Release)
+        waiting.store(0u64, .Release)
+    }
+}
+
+priv fn step_and_wait(control: LoopControl, tick_target: u64) needs { StepClock, std.r#test.Asserts } {
+    StepClock.step()
+    let deadline = std.perf.now_ns() + 1_000_000_000u64
+    while control.ticks.load(.Acquire) < tick_target {
+        if std.perf.now_ns() > deadline {
+            let ticks = control.ticks.load(.Acquire)
+            let entered = StepClock.entered()
+            let seen = control.seen_rev.load(.Acquire)
+            let settled = control.settled_rev.load(.Acquire)
+            assert ticks == tick_target && entered == tick_target && seen == tick_target && settled == tick_target
+            return
+        }
+    }
+}
+
+priv fn fade_and_publish(control: LoopControl, link: SnapshotLink, mut show: Show, dur_ns: u64, rev_offset: u64) -> u64 needs { bobs.port.Clock } {
+    let applied = try show.doc.apply(bobs.doc.Cmd.SetProgram { scene: show.other, kind: bobs.doc.TransitionKind.Fade, dur_ns })
+    if applied is .Err(_) {
+        return 0u64
+    }
+    let original_rev = show.doc.rev
+    if !control.publish_at(link, show.doc, show.bindings, show.targets, original_rev + rev_offset) || show.doc.rev != original_rev {
+        return 0u64
+    }
+    original_rev + rev_offset
+}
+
+test "render_loop reports settled_rev only after the transition ends and its final frame submits, and sets exited" {
+    provide { std.tasks.PoolTasks, bobs.port.Clock.Manual, bobs.port.Sources.Sim, bobs.port.Gfx.Sim, bobs.port.Gfx.Gated } {
+        StepClock.reset()
+        GfxGate.fail_next(false)
+        let show = show()?
+        let initial_rev = show.doc.rev
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let control = LoopControl.new()
+        assert publish(link, show)
+        let fade_rev: u64 = 0u64
+        let original_rev = show.doc.rev
+        let finished = scope {
+            let task = fork { loop_finished_cleanly(link, control) }
+            step_and_wait(control, 1u64)
+            assert control.settled_rev.load(.Acquire) == initial_rev
+            assert !control.exited.load(.Acquire)
+            fade_rev = fade_and_publish(control, link, mut show, 50_000_000u64, 10u64)
+            original_rev = show.doc.rev
+            step_and_wait(control, 2u64)
+            assert control.seen_rev.load(.Acquire) == original_rev + 10u64
+            assert control.settled_rev.load(.Acquire) == initial_rev
+            step_and_wait(control, 3u64)
+            step_and_wait(control, 4u64)
+            assert control.settled_rev.load(.Acquire) == initial_rev
+            GfxGate.fail_next(true)
+            step_and_wait(control, 5u64)
+            assert control.failed.load(.Acquire) == 1u64
+            assert control.settled_rev.load(.Acquire) == initial_rev
+            step_and_wait(control, 6u64)
+            assert control.settled_rev.load(.Acquire) == fade_rev
+            control.stop.store(true, .Release)
+            step_and_wait(control, 7u64)
+            task.join_ok()
+        }
+        assert fade_rev == original_rev + 10u64
+        assert finished
+        assert control.exited.load(.Acquire)
+    }
+}
