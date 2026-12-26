@@ -244,6 +244,50 @@ test "a clock that steps back ends a rest instead of stretching it" {
     assert watches.rest_ms(4u64 * TEST_SECOND_NS) == 0u64
 }
 
+test "a clock that steps back starts a new budget window" {
+    let watches = SocketWatches {}
+    watches.charge(9u64 * TEST_SECOND_NS, 9u64 * TEST_SECOND_NS + 900_000u64)
+    watches.charge(4u64 * TEST_SECOND_NS, 4u64 * TEST_SECOND_NS + 100_000u64)
+    assert watches.served_ns == 100_000u64 + TURN_OVERHEAD_NS && watches.rest_ms(4u64 * TEST_SECOND_NS + 100_000u64) == 0u64
+    watches.charge(5u64 * TEST_SECOND_NS, 5u64 * TEST_SECOND_NS + 2_000_000u64)
+    for step in 0u64..50u64 {
+        let began_ns = 3u64 * TEST_SECOND_NS + step * 10_000_000u64
+        watches.charge(began_ns, began_ns + 100_000u64)
+        assert watches.rest_ms(began_ns + 100_000u64) == 0u64
+    }
+}
+
+test "one very long poll is followed by a rest of at most a tenth of a second" {
+    let watches = SocketWatches {}
+    watches.charge(9u64 * TEST_SECOND_NS, 11u64 * TEST_SECOND_NS)
+    assert watches.rest_ms(11u64 * TEST_SECOND_NS) == 100u64
+    assert watches.rest_ms(11u64 * TEST_SECOND_NS + 100_000_000u64) == 0u64
+}
+
+test "the work of a script is not charged to the sockets" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-slow-script-")?
+        defer folder.close_quiet()
+        let path = folder.join("slow.lua")?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("function script_tick(dt)\n  local total = 0\n  for i = 1, 3000 do\n    total = total + i\n  end\nend\n"))?
+        let desktop = Desktop.new(bobs.shell.ShellState.new())
+        let store = SettingsStore.open("", false)
+        let control = ControlRuntime.new(desktop.shell.doc, bobs.studio.SafeModePolicy.normal())
+        assert (try control.load_script(path)).is_ok() && (try control.listen(0u16, .None)).is_ok()
+        let charges_little = false
+        for _ in 0u64..10u64 {
+            let began_ns = std.sys.Clock.now()
+            poll_desktop(mut control, mut desktop, mut store)
+            let whole_ns = std.sys.Clock.now() - began_ns
+            let serve_ns = control.socket_poll().serve_ns
+            charges_little = charges_little || (serve_ns > 0u64 && serve_ns < whole_ns / 2u64)
+        }
+        assert control.take_notices().is_empty()
+        assert charges_little
+        control.close()
+    }
+}
+
 test "floods and resumed batches leave the window thread at least half of the time" {
     provide { std.sys.Host } {
         if !has_live_watches() {
@@ -273,6 +317,7 @@ test "floods and resumed batches leave the window thread at least half of the ti
                     let watches = SocketWatches {}
                     let answers: u64 = 0u64
                     let served_ns: u64 = 0u64
+                    let working_polls: u64 = 0u64
                     let started = std.sys.Clock.now()
                     let ended_ns = started
                     while answers < count && ended_ns - started < 10u64 * TEST_SECOND_NS {
@@ -284,18 +329,21 @@ test "floods and resumed batches leave the window thread at least half of the ti
                         assert watches.wakes_of(control, true, began_ns).is_some()
                         poll_desktop(mut control, mut desktop, mut store)
                         ended_ns = std.sys.Clock.now()
-                        served_ns += ended_ns - began_ns
-                        if control.had_socket_work() {
-                            watches.charge(began_ns, ended_ns)
+                        let socket_poll = control.socket_poll()
+                        if socket_poll.did_work {
+                            served_ns += std.num.min(socket_poll.serve_ns, LONGEST_REST_NS)
+                            working_polls += 1u64
                         }
+                        let _ = watches.finish_turn(.MacOs, socket_poll, ended_ns)
                         let _ = try std.sys.Net.recv_upto(socket, mut client.inbound, 1_048_576u64)
                         while take_frame(mut client) is .Some(frame) {
                             answers += if frame.contains(marker) { 1u64 } else { 0u64 }
                         }
                     }
                     std.test.assert_eq("answers to $marker", answers, count)
+                    assert marker == "\"op\":7" || working_polls >= count
                     let last_rest_ns = watches.rest_ns
-                    assert last_rest_ns >= SERVE_REST_NS && served_ns < (ended_ns - started + last_rest_ns) / 2u64 + SERVE_BUDGET_NS
+                    assert served_ns > 0u64 && last_rest_ns >= SERVE_REST_NS && served_ns < (ended_ns - started + last_rest_ns) / 2u64 + SERVE_BUDGET_NS
                 }
                 std.sys.Net.close_quiet(move socket)
             }
@@ -421,22 +469,21 @@ test "every request that acts asks for a redraw and no reading request does" {
 test "frames left unserved on Windows wake the window at once without a rest" {
     let watches = SocketWatches {}
     for _ in 0u64..100u64 {
-        let turn = watches.finish_turn(.Windows, SocketPoll { did_work: true, has_unserved_requests: true }, TEST_SECOND_NS, TEST_SECOND_NS + SERVE_BUDGET_NS)
+        let turn = watches.finish_turn(.Windows, SocketPoll { did_work: true, has_unserved_requests: true, serve_ns: SERVE_BUDGET_NS }, TEST_SECOND_NS)
         assert turn.wake_now && turn.wait_ms == 0u64 && !turn.follow
     }
-    let drained = watches.finish_turn(.Windows, SocketPoll { did_work: true, has_unserved_requests: false }, TEST_SECOND_NS, TEST_SECOND_NS + SERVE_BUDGET_NS)
+    let drained = watches.finish_turn(.Windows, SocketPoll { did_work: true, has_unserved_requests: false, serve_ns: SERVE_BUDGET_NS }, TEST_SECOND_NS)
     assert !drained.wake_now && drained.wait_ms == ui.app.DEFAULT_IDLE_WAIT_MS && !drained.follow
     assert watches.served_ns == 0u64 && watches.rest_ns == 0u64
 }
 
 test "a macOS turn wakes for unserved frames and follows sockets only outside a rest" {
     let watches = SocketWatches {}
-    let began_ns = TEST_SECOND_NS
-    let brief = watches.finish_turn(.MacOs, SocketPoll { did_work: true, has_unserved_requests: true }, began_ns, began_ns + 1_000u64)
+    let brief = watches.finish_turn(.MacOs, SocketPoll { did_work: true, has_unserved_requests: true, serve_ns: 1_000u64 }, TEST_SECOND_NS)
     assert brief.wake_now && brief.follow && brief.wait_ms == ui.app.DEFAULT_IDLE_WAIT_MS
-    let idle = watches.finish_turn(.MacOs, SocketPoll { did_work: false, has_unserved_requests: false }, began_ns, began_ns + SERVE_BUDGET_NS)
+    let idle = watches.finish_turn(.MacOs, SocketPoll { did_work: false, has_unserved_requests: false, serve_ns: SERVE_BUDGET_NS }, TEST_SECOND_NS)
     assert !idle.wake_now && idle.follow && idle.wait_ms == ui.app.DEFAULT_IDLE_WAIT_MS
-    let spent = watches.finish_turn(.MacOs, SocketPoll { did_work: true, has_unserved_requests: true }, began_ns, began_ns + SERVE_BUDGET_NS)
+    let spent = watches.finish_turn(.MacOs, SocketPoll { did_work: true, has_unserved_requests: true, serve_ns: SERVE_BUDGET_NS }, TEST_SECOND_NS)
     assert !spent.wake_now && !spent.follow && spent.wait_ms == SERVE_REST_NS / NANOS_PER_MILLI
 }
 
@@ -458,14 +505,15 @@ test "socket turns that redraw are charged to the serving budget" {
                 send_text(socket, request_text("ToggleStudioMode", "{}"))
                 let watches = SocketWatches {}
                 let redraws_charged = false
-                let began_ns = TEST_SECOND_NS
                 let started = std.sys.Clock.now()
                 while !redraws_charged && std.sys.Clock.now() - started < SOCKET_WAIT_NS {
                     let before = desktop.mark()
                     poll_desktop(mut control, mut desktop, mut store)
                     if needs_redraw(control, before, desktop, .MacOs) {
-                        let socket_poll = SocketPoll { did_work: control.had_socket_work(), has_unserved_requests: control.has_unserved_requests() }
-                        let turn = watches.finish_turn(.MacOs, socket_poll, began_ns, began_ns + SERVE_BUDGET_NS)
+                        let socket_poll = control.socket_poll()
+                        assert socket_poll.serve_ns > 0u64
+                        socket_poll.serve_ns = SERVE_BUDGET_NS
+                        let turn = watches.finish_turn(.MacOs, socket_poll, TEST_SECOND_NS)
                         redraws_charged = !turn.follow && turn.wait_ms == SERVE_REST_NS / NANOS_PER_MILLI
                     }
                 }
