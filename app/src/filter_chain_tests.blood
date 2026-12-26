@@ -381,7 +381,7 @@ priv fn wait_for_finished_handlers(idle_texture_bytes: u64) needs { bobs.port.Gf
 priv fn build_loss_plugin(folder: std.r#test.TempDir) -> str needs { std.sys.Process } fails { std.sys.IoError } {
     let library = folder.join("loss.dylib")?
     let command = std.sys.command("clang")
-    for argument in ["-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-dynamiclib", "-I", "host/include", "host/native/macos/loss_plugin.m", "-framework", "Foundation", "-framework", "Metal", "-o"] {
+    for argument in ["-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-dynamiclib", "-I", "host/include", "host/native/macos/loss_plugin.m", "-framework", "Foundation", "-framework", "Metal", "-framework", "QuartzCore", "-o"] {
         std.sys.arg(mut command, argument)
     }
     std.sys.arg(mut command, library)
@@ -454,6 +454,61 @@ test "a frame that metal loses is painted again, also when the scene is idle, an
                 assert bobs.engine.render_tick(snap, mut renderer, tick)? == bobs.compose.PlanOutcome.Render
                 assert renderer.plan.head.pass_count == 4u32
                 assert same_bytes(bobs.port.Snapshots.readback_rgba(canvas, 320u32, 180u32)?.view_of(), right.view_of())
+            }
+        }
+    }
+}
+
+test "a preview that gets no drawable is drawn again, and one that never gets it lets a still scene rest" {
+    provide { std.sys.Host, bobs.host.Sys } {
+        if host_os() != bobs.base.Os.MacOs {
+            return
+        }
+        assert bobs.host.Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        defer bobs.host.Sys.shutdown()
+        let folder = std.r#test.TempDir.with_prefix("bobs-drawable-")?
+        defer folder.close_quiet()
+        let plugin = bobs.host.Sys.fx_open_plugin(std.bytes.of_str(build_loss_plugin(folder)?), 48_000u32, 2u32)
+        assert plugin != 0u64
+        defer bobs.host.Sys.fx_close(plugin)
+        provide { bobs.host.Live } {
+            let idle_texture_bytes = bobs.port.Gfx.stats().texture_bytes
+            defer wait_for_finished_handlers(idle_texture_bytes)
+            let stages: Vec<ChainStage> = []
+            let doc = filtered_document(bobs.doc.SourceKind.Image { path: "" }, stages.view_of())?
+            let cache = FxCache.new(host_os())
+            assert cache.load_active(doc) == 0u64
+            defer cache.release_all()
+            let canvas = bobs.port.Gfx.create_target(canvas_description(bobs.hostabi.TARGET_CANVAS, 320u32, 180u32))?
+            defer bobs.port.Gfx.release(canvas)
+            let picture = bobs.port.Gfx.create_image(bobs.hostabi.BhImageDesc { w: PICTURE_W.to_u32(), h: PICTURE_H.to_u32(), format: 0u32, flags: 0u32 }, block_picture(PICTURE_W, PICTURE_H))?
+            defer bobs.port.Gfx.release(picture)
+            let preview = bobs.port.Preview.open(0u64, bobs.hostabi.BhRect { x: 0i32, y: 0i32, w: 320u32, h: 180u32 })?
+            defer bobs.port.Preview.close(preview)
+            let snap = filtered_snapshot(doc, stages.view_of(), cache, canvas.raw)?
+            snap.targets.preview = preview.raw
+            snap.targets.preview_w = 320u32
+            snap.targets.preview_h = 180u32
+            let renderer = bobs.engine.Renderer.with_capacity(bobs.compose.PlanCapacity.on(.MacOs))
+            defer renderer.release_filter_textures()
+            provide { bobs.port.Sources.StillFrame(still_frame(picture.raw, PICTURE_W, PICTURE_H)) } {
+                let tick = bobs.hostabi.BhTick { index: 0u64, target_ns: 0u64, woke_ns: 0u64, missed: 0u32, flags: 0u32 }
+                assert bobs.engine.render_tick(snap, mut renderer, tick)? == bobs.compose.PlanOutcome.Render
+                assert bobs.engine.render_tick(snap, mut renderer, tick)? == bobs.compose.PlanOutcome.SkipUnchanged
+                for withheld in [1u32, 1000u32, 1u32] {
+                    let redraws = std.num.min(withheld, bobs.compose.LOSS_REPAINT_LIMIT)
+                    assert bobs.host.Sys.fx_set_param(plugin, 1u32, withheld.to_f32()) == 1u32
+                    let missed = bobs.port.Gfx.stats().skipped
+                    snap.rev += 1u64
+                    let rendered: u32 = 0u32
+                    while bobs.engine.render_tick(snap, mut renderer, tick)? == bobs.compose.PlanOutcome.Render {
+                        rendered += 1u32
+                        assert rendered <= 1u32 + bobs.compose.LOSS_REPAINT_LIMIT
+                    }
+                    assert rendered == 1u32 + redraws
+                    assert bobs.port.Gfx.stats().skipped == missed + std.num.min(withheld, rendered).to_u64()
+                    assert bobs.host.Sys.fx_set_param(plugin, 1u32, 0.0f32) == 1u32
+                }
             }
         }
     }
