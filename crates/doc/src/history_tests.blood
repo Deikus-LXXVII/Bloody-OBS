@@ -1,0 +1,491 @@
+namespace bobs.doc;
+
+priv const VARIANT_COUNT: u64 = 50u64
+priv const SEEDS: u64 = 24u64
+priv const STEPS_PER_SEED: u64 = 220u64
+
+priv struct Snapshot {
+    scenes: Vec<Scene>
+    sources: Vec<Source>
+    items: Vec<Item>
+    filters: Vec<Filter>
+    audio_strips: Vec<AudioStrip>
+}
+
+priv struct Reference {
+    doc: Document
+    undo: Vec<Snapshot>
+    redo: Vec<Snapshot>
+}
+
+@derive(Copy)
+priv struct Cast {
+    main: bobs.base.SceneId
+    nested_scene: bobs.base.SceneId
+    spare: bobs.base.SceneId
+    web: bobs.base.SourceId
+    mic: bobs.base.SourceId
+    camera: bobs.base.SourceId
+    nested: bobs.base.SourceId
+    folder: bobs.base.SourceId
+    web_item: bobs.base.ItemId
+    group_item: bobs.base.ItemId
+    child_item: bobs.base.ItemId
+    filter: bobs.base.FilterId
+    output: bobs.base.OutputId
+}
+
+priv fn take_snapshot(d: Document) -> Snapshot {
+    Snapshot { scenes: d.scenes.clone(), sources: d.sources.clone(), items: d.items.clone(), filters: d.filters.clone(), audio_strips: d.audio_strips.clone() }
+}
+
+priv fn put_snapshot(mut d: Document, move snapshot: Snapshot) {
+    let Snapshot { scenes, sources, items, filters, audio_strips } = move snapshot
+    d.scenes = scenes
+    d.sources = sources
+    d.items = items
+    d.filters = filters
+    d.audio_strips = audio_strips
+    repair_scene_selection(mut d)
+}
+
+priv fn keep_bounded(mut stack: Vec<Snapshot>, move snapshot: Snapshot) {
+    if stack.len() >= MAX_HISTORY {
+        let _ = stack.try_remove(0u64)
+    }
+    stack.push(move snapshot)
+}
+
+priv fn reference_step(mut r: Reference, move cmd: Cmd) fails { Rejected } {
+    r.doc.last_created = 0u32
+    match cmd {
+        .Undo => {
+            let entry = r.undo.pop() catch {
+                std.NotFound { .. } => fail Rejected { why: "nothing to undo" }
+            }
+            let current = take_snapshot(r.doc)
+            keep_bounded(mut r.redo, move current)
+            put_snapshot(mut r.doc, move entry)
+        }
+        .Redo => {
+            let entry = r.redo.pop() catch {
+                std.NotFound { .. } => fail Rejected { why: "nothing to redo" }
+            }
+            let current = take_snapshot(r.doc)
+            keep_bounded(mut r.undo, move current)
+            put_snapshot(mut r.doc, move entry)
+        }
+        _ => {
+            if cmd.is_undoable() {
+                let before = take_snapshot(r.doc)
+                reduce(mut r.doc, move cmd)?
+                keep_bounded(mut r.undo, move before)
+                r.redo.clear()
+            } else {
+                reduce(mut r.doc, move cmd)?
+            }
+        }
+    }
+    r.doc.rev += 1u64
+}
+
+priv fn reference_continue(mut r: Reference, move cmd: Cmd) fails { Rejected } {
+    let previous_created = r.doc.last_created
+    r.doc.last_created = 0u32
+    errdefer r.doc.last_created = previous_created
+    match cmd {
+        .Undo | .Redo => fail Rejected { why: "history command cannot continue a gesture" }
+        _ => {
+            let undoable = cmd.is_undoable()
+            reduce(mut r.doc, move cmd)?
+            if undoable {
+                r.redo.clear()
+            }
+        }
+    }
+    r.doc.rev += 1u64
+}
+
+priv fn reference_merge(mut r: Reference, follow_ups: u64) {
+    for _ in 0u64..follow_ups {
+        let _ = (try r.undo.pop()).ok()
+    }
+}
+
+priv fn accepted(mut d: Document, move cmd: Cmd) -> bool {
+    (try d.apply(move cmd)).is_ok()
+}
+
+priv fn reference_accepted(mut r: Reference, move cmd: Cmd) -> bool {
+    (try reference_step(mut r, move cmd)).is_ok()
+}
+
+priv fn continued(mut d: Document, move cmd: Cmd) -> bool {
+    (try d.apply_continuing(move cmd)).is_ok()
+}
+
+priv fn reference_continued(mut r: Reference, move cmd: Cmd) -> bool {
+    (try reference_continue(mut r, move cmd)).is_ok()
+}
+
+priv fn running_outputs(d: Document) -> u64 {
+    let running: u64 = 0u64
+    for output in d.outputs {
+        if output.on {
+            running += 1u64
+        }
+    }
+    running
+}
+
+priv fn matches_reference(d: Document, r: Reference) -> bool {
+    running_outputs(d) == running_outputs(r.doc) && d.to_json() == r.doc.to_json() && d.rev == r.doc.rev && d.last_created == r.doc.last_created && d.undo_stack.len() == r.undo.len() && d.redo_stack.len() == r.redo.len() && d.program_switch.serial == r.doc.program_switch.serial
+}
+
+priv fn built(mut d: Document, move cmd: Cmd) -> u32 fails { Rejected } {
+    let _ = d.apply(move cmd)?
+    d.last_created
+}
+
+priv fn stage_cast(mut d: Document) -> Cast fails { Rejected } {
+    let main = d.scenes[0].id
+    let nested_scene = bobs.base.SceneId { raw: built(mut d, Cmd.AddScene { name: "Inner" })? }
+    let spare = bobs.base.SceneId { raw: built(mut d, Cmd.AddScene { name: "Spare" })? }
+    let web = bobs.base.SourceId { raw: built(mut d, Cmd.AddSource { name: "Web", kind: SourceKind.Browser { url: "https://example.test/", w: 1280u32, h: 720u32, fps: 60u32, css: "", engine: bobs.base.EngineChoice.Auto, stop_when_hidden: true } })? }
+    let mic = bobs.base.SourceId { raw: built(mut d, Cmd.AddSource { name: "Mic", kind: SourceKind.AudioInput { device: "default" } })? }
+    let camera = bobs.base.SourceId { raw: built(mut d, Cmd.AddSource { name: "Camera", kind: SourceKind.Camera { device: "cam", w: 1280u32, h: 720u32, rate: bobs.base.Rational { num: 30u32, den: 1u32 } } })? }
+    let nested = bobs.base.SourceId { raw: built(mut d, Cmd.AddSource { name: "Nested", kind: SourceKind.Nested { scene: nested_scene } })? }
+    let folder = bobs.base.SourceId { raw: built(mut d, Cmd.AddSource { name: "Folder", kind: SourceKind.Group })? }
+    let web_item = bobs.base.ItemId { raw: built(mut d, Cmd.AddItem { scene: main, source: web })? }
+    let group_item = bobs.base.ItemId { raw: built(mut d, Cmd.AddItem { scene: main, source: folder })? }
+    let child_item = bobs.base.ItemId { raw: built(mut d, Cmd.AddItem { scene: main, source: camera })? }
+    let _ = built(mut d, Cmd.SetItemGroup { item: child_item, group: .Some(group_item) })?
+    let _ = built(mut d, Cmd.AddItem { scene: main, source: nested })?
+    let _ = built(mut d, Cmd.AddItem { scene: main, source: mic })?
+    let _ = built(mut d, Cmd.AddItem { scene: nested_scene, source: mic })?
+    let filter = bobs.base.FilterId { raw: built(mut d, Cmd.AddFilter { source: camera, effect: "chroma_key" })? }
+    let _ = built(mut d, Cmd.AddFilter { source: nested, effect: "color_correction" })?
+    let _ = built(mut d, Cmd.SetFilterParam { filter, name: "similarity", value: "0.4" })?
+    let output = bobs.base.OutputId { raw: built(mut d, Cmd.AddOutput { name: "Record", kind: OutputKind.Record { path: "out.mp4" } })? }
+    Cast { main, nested_scene, spare, web, mic, camera, nested, folder, web_item, group_item, child_item, filter, output }
+}
+
+priv fn blank() -> Document {
+    Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+}
+
+priv fn staged() -> (Document, Reference, Cast) fails { Rejected } {
+    let d = blank()
+    let cast = stage_cast(mut d)?
+    d.undo_stack.clear()
+    let r = Reference { doc: blank(), undo: [], redo: [] }
+    let _ = stage_cast(mut r.doc)?
+    r.doc.undo_stack.clear()
+    assert r.doc.to_json() == d.to_json()
+    (d, r, cast)
+}
+
+priv fn command(variant: u64, cast: Cast) -> Cmd {
+    let size = 640.0f32
+    match variant {
+        0u64 => Cmd.AddScene { name: "Added" }
+        1u64 => Cmd.RenameScene { scene: cast.main, name: "Renamed" }
+        2u64 => Cmd.RemoveScene { scene: cast.nested_scene }
+        3u64 => Cmd.MoveScene { scene: cast.main, position: 2u64 }
+        4u64 => Cmd.DuplicateScene { scene: cast.main, name: "Copy" }
+        5u64 => Cmd.SetProgram { scene: cast.spare, kind: TransitionKind.Fade, dur_ns: 5u64 }
+        6u64 => Cmd.SetPreview { scene: .Some(cast.spare) }
+        7u64 => Cmd.AddSource { name: "Second mic", kind: SourceKind.AudioInput { device: "other" } }
+        8u64 => Cmd.RenameSource { source: cast.web, name: "Overlay" }
+        9u64 => Cmd.SetSourceKind { source: cast.mic, kind: SourceKind.AudioInput { device: "uid-2" } }
+        10u64 => Cmd.SetBrowserEngine { source: cast.web, engine: bobs.base.EngineChoice.Servo }
+        11u64 => Cmd.RemoveSource { source: cast.camera }
+        12u64 => Cmd.AddItem { scene: cast.spare, source: cast.web }
+        13u64 => Cmd.RemoveItem { item: cast.group_item }
+        14u64 => Cmd.MoveItem { item: cast.web_item, position: 2u64 }
+        15u64 => Cmd.SetItemXform { item: cast.group_item, xform: bobs.base.Affine { a: 0.5f32, b: 0.0f32, c: 0.0f32, d: 0.5f32, tx: 3.0f32, ty: 4.0f32 } }
+        16u64 => Cmd.SetItemCrop { item: cast.web_item, crop: Crop { left: 0.1f32, top: 0.2f32, right: 0.1f32, bottom: 0.0f32 } }
+        17u64 => Cmd.SetItemBlend { item: cast.web_item, blend: bobs.base.BlendMode.Screen, opacity: 0.25f32 }
+        18u64 => Cmd.SetItemScale { item: cast.web_item, scale: bobs.base.ScaleFilter.Lanczos }
+        19u64 => Cmd.SetItemVisible { item: cast.web_item, visible: false }
+        20u64 => Cmd.SetItemTransitions { item: cast.web_item, show: .Some(TransitionSpec { kind: TransitionKind.Fade, dur_ns: 5u64 }), hide: .Some(TransitionSpec { kind: TransitionKind.Swipe, dur_ns: 7u64 }) }
+        21u64 => Cmd.SetSceneTransitionOverride { scene: cast.main, spec: .Some(TransitionSpec { kind: TransitionKind.Slide, dur_ns: 9u64 }) }
+        22u64 => Cmd.AddFilter { source: cast.web, effect: "sharpen" }
+        23u64 => Cmd.RemoveFilter { filter: cast.filter }
+        24u64 => Cmd.SetFilterEnabled { filter: cast.filter, enabled: false }
+        25u64 => Cmd.SetFilterParam { filter: cast.filter, name: "similarity", value: "0.9" }
+        26u64 => Cmd.SetStrip { source: cast.mic, gain_db: -6.0f32, muted: true, tracks: 5u8, sync_ns: -20000000i64 }
+        27u64 => Cmd.SetItemTransform { item: cast.web_item, transform: Transform { pos_x: 10.0f32, pos_y: 20.0f32, rot_deg: 15.0f32 }, source_w: size, source_h: size }
+        28u64 => Cmd.ResetItemTransform { item: cast.child_item, source_w: size, source_h: size }
+        29u64 => Cmd.FitItemToCanvas { item: cast.web_item, source_w: size, source_h: size }
+        30u64 => Cmd.StretchItemToCanvas { item: cast.web_item, source_w: size, source_h: size }
+        31u64 => Cmd.CenterItemToCanvas { item: cast.web_item, source_w: size, source_h: size }
+        32u64 => Cmd.SetItemLocked { item: cast.web_item, locked: true }
+        33u64 => Cmd.DuplicateItem { item: cast.web_item, duplicate_source: false }
+        34u64 => Cmd.DuplicateItem { item: cast.group_item, duplicate_source: true }
+        35u64 => Cmd.SetItemGroup { item: cast.web_item, group: .Some(cast.group_item) }
+        36u64 => Cmd.SetAudioBalance { source: cast.mic, balance: 0.5f32 }
+        37u64 => Cmd.SetAudioMono { source: cast.mic, mono: true }
+        38u64 => Cmd.SetAudioMonitor { source: cast.mic, monitor: MonitorMode.MonitorOnly }
+        39u64 => Cmd.SetAudioHidden { source: cast.mic, hidden: true }
+        40u64 => Cmd.SetAudioPinned { source: cast.mic, pinned: true }
+        41u64 => Cmd.SetAudioTracks { source: cast.mic, tracks: 9u8 }
+        42u64 => Cmd.SetAudioSyncNs { source: cast.mic, sync_ns: 5000000i64 }
+        43u64 => Cmd.SetAudioPushToTalk { source: cast.mic, enabled: true }
+        44u64 => Cmd.SetAudioPushToMute { source: cast.mic, enabled: true }
+        45u64 => Cmd.SetAudioPttDelay { source: cast.mic, delay_ms: 250u32 }
+        46u64 => Cmd.SetAudioLoudness { source: cast.mic, enabled: true }
+        47u64 => Cmd.AddOutput { name: "Stream", kind: OutputKind.Stream { url: "rtmp://example.test/live" } }
+        48u64 => Cmd.RemoveOutput { output: cast.output }
+        _ => Cmd.SetOutput { output: cast.output, on: true }
+    }
+}
+
+priv fn pick_scene(mut rng: std.rand.Rng, d: Document) -> bobs.base.SceneId {
+    d.scenes[rng.below(d.scenes.len())].id
+}
+
+priv fn pick_source(mut rng: std.rand.Rng, d: Document) -> bobs.base.SourceId {
+    if d.sources.is_empty() {
+        return bobs.base.SourceId { raw: 9999u32 }
+    }
+    d.sources[rng.below(d.sources.len())].id
+}
+
+priv fn pick_strip(mut rng: std.rand.Rng, d: Document) -> bobs.base.SourceId {
+    if d.audio_strips.is_empty() {
+        return bobs.base.SourceId { raw: 9999u32 }
+    }
+    d.audio_strips[rng.below(d.audio_strips.len())].source
+}
+
+priv fn pick_item(mut rng: std.rand.Rng, d: Document) -> bobs.base.ItemId {
+    if d.items.is_empty() {
+        return bobs.base.ItemId { raw: 9999u32 }
+    }
+    d.items[rng.below(d.items.len())].id
+}
+
+priv fn pick_filter(mut rng: std.rand.Rng, d: Document) -> bobs.base.FilterId {
+    if d.filters.is_empty() {
+        return bobs.base.FilterId { raw: 9999u32 }
+    }
+    d.filters[rng.below(d.filters.len())].id
+}
+
+priv fn pick_output(mut rng: std.rand.Rng, d: Document) -> bobs.base.OutputId {
+    if d.outputs.is_empty() {
+        return bobs.base.OutputId { raw: 9999u32 }
+    }
+    d.outputs[rng.below(d.outputs.len())].id
+}
+
+priv fn folder_source(d: Document) -> bobs.base.SourceId {
+    for source in d.sources {
+        if source.kind is .Group {
+            return source.id
+        }
+    }
+    bobs.base.SourceId { raw: 9999u32 }
+}
+
+priv fn folder_item(d: Document) -> bobs.base.ItemId {
+    for item in d.items {
+        if d.source_index(item.source) is .Some(at) && d.sources[at].kind is .Group {
+            return item.id
+        }
+    }
+    bobs.base.ItemId { raw: 9999u32 }
+}
+
+priv fn random_command(mut rng: std.rand.Rng, variant: u64, d: Document) -> Cmd {
+    let fresh_number = d.next_id.to_u64() + rng.below(3u64)
+    let cast = Cast {
+        main: pick_scene(mut rng, d)
+        nested_scene: pick_scene(mut rng, d)
+        spare: pick_scene(mut rng, d)
+        web: pick_source(mut rng, d)
+        mic: pick_strip(mut rng, d)
+        camera: pick_source(mut rng, d)
+        nested: pick_source(mut rng, d)
+        folder: folder_source(d)
+        web_item: pick_item(mut rng, d)
+        group_item: if rng.below(2u64) == 0u64 { folder_item(d) } else { pick_item(mut rng, d) }
+        child_item: pick_item(mut rng, d)
+        filter: pick_filter(mut rng, d)
+        output: pick_output(mut rng, d)
+    }
+    match variant {
+        0u64 => Cmd.AddScene { name: "Scene ${fresh_number}" }
+        1u64 => Cmd.RenameScene { scene: cast.main, name: "Scene ${fresh_number}" }
+        3u64 => Cmd.MoveScene { scene: cast.main, position: rng.below(d.scenes.len()) }
+        4u64 => Cmd.DuplicateScene { scene: cast.main, name: "Copy ${fresh_number}" }
+        7u64 => {
+            let kind = match rng.below(4u64) {
+                0u64 => SourceKind.AudioInput { device: "other" }
+                1u64 => SourceKind.Group
+                2u64 => SourceKind.Nested { scene: cast.nested_scene }
+                _ => SourceKind.Color { rgba: 0xffffffffu32 }
+            }
+            Cmd.AddSource { name: "Source ${fresh_number}", kind }
+        }
+        8u64 => Cmd.RenameSource { source: cast.web, name: "Source ${fresh_number}" }
+        12u64 => Cmd.AddItem { scene: cast.spare, source: cast.web }
+        14u64 => Cmd.MoveItem { item: cast.web_item, position: rng.below(3u64) }
+        35u64 => Cmd.SetItemGroup { item: cast.web_item, group: if rng.below(3u64) == 0u64 { .None } else { .Some(folder_item(d)) } }
+        _ => command(variant, cast)
+    }
+}
+
+priv fn section_count(entry: History) -> u64 {
+    let held = sections_of(entry)
+    let count: u64 = 0u64
+    for present in [held.scenes, held.sources, held.items, held.filters, held.audio_strips] {
+        if present {
+            count += 1u64
+        }
+    }
+    count
+}
+
+test "every command variant undoes and redoes exactly like a full document snapshot" {
+    for variant in 0u64..VARIANT_COUNT {
+        let (d, r, cast) = staged()?
+        let before = d.to_json()
+        let cmd = command(variant, cast)
+        let undoable = cmd.is_undoable()
+        let wanted = touched_sections(cmd)
+        assert accepted(mut d, move cmd) && reference_accepted(mut r, command(variant, cast))
+        assert d.to_json() != before || running_outputs(d) == 1u64
+        assert matches_reference(d, r)
+        if undoable {
+            assert sections_of(d.undo_stack[0u64]) == wanted
+            assert accepted(mut d, Cmd.Undo) && reference_accepted(mut r, Cmd.Undo)
+            assert matches_reference(d, r)
+            assert accepted(mut d, Cmd.Redo) && reference_accepted(mut r, Cmd.Redo)
+            assert matches_reference(d, r)
+            assert accepted(mut d, Cmd.Undo) && reference_accepted(mut r, Cmd.Undo)
+            assert matches_reference(d, r)
+        } else {
+            assert d.undo_stack.is_empty() && r.undo.is_empty()
+        }
+    }
+}
+
+test "random edit, gesture, merge and history sequences match the full snapshot model" {
+    let applied: Set<u64> = []
+    let gestures: u64 = 0u64
+    let merges: u64 = 0u64
+    let travelled: u64 = 0u64
+    for seed in 0u64..SEEDS {
+        let rng = std.rand.seeded(seed)
+        let (d, r, _) = staged()?
+        for step in 0u64..STEPS_PER_SEED {
+            let roll = rng.below(100u64)
+            if roll < 14u64 {
+                let ok = accepted(mut d, Cmd.Undo)
+                assert reference_accepted(mut r, Cmd.Undo) == ok
+                travelled += 1u64
+            } else if roll < 24u64 {
+                let ok = accepted(mut d, Cmd.Redo)
+                assert reference_accepted(mut r, Cmd.Redo) == ok
+                travelled += 1u64
+            } else if roll < 29u64 && d.undo_stack.len() > 1u64 {
+                let follow_ups = rng.range_u64(1u64, std.num.min(3u64, d.undo_stack.len() - 1u64))
+                d.merge_history(follow_ups)
+                reference_merge(mut r, follow_ups)
+                merges += 1u64
+            } else {
+                let variant = rng.below(VARIANT_COUNT)
+                let replay = std.rand.seeded(seed.wrapping_mul(1009u64).wrapping_add(step))
+                let again = std.rand.seeded(seed.wrapping_mul(1009u64).wrapping_add(step))
+                if roll < 44u64 {
+                    let ok = continued(mut d, random_command(mut replay, variant, d))
+                    assert reference_continued(mut r, random_command(mut again, variant, r.doc)) == ok
+                    if ok {
+                        gestures += 1u64
+                    }
+                } else {
+                    let ok = accepted(mut d, random_command(mut replay, variant, d))
+                    assert reference_accepted(mut r, random_command(mut again, variant, r.doc)) == ok
+                    if ok {
+                        let _ = applied.insert(variant)
+                    }
+                }
+            }
+            assert matches_reference(d, r)
+        }
+        while !d.undo_stack.is_empty() {
+            assert accepted(mut d, Cmd.Undo) && reference_accepted(mut r, Cmd.Undo)
+            assert matches_reference(d, r)
+        }
+    }
+    assert applied.len() == VARIANT_COUNT
+    assert gestures > 100u64 && merges > 50u64 && travelled > 500u64
+}
+
+test "an undo entry holds only the sections its command touched" {
+    let (d, _, cast) = staged()?
+    let single = [19u64, 26u64, 25u64, 8u64, 1u64]
+    for variant in single {
+        assert accepted(mut d, command(variant, cast))
+        assert section_count(d.undo_stack[d.undo_stack.len() - 1u64]) == 1u64
+    }
+}
+
+test "a continued gesture widens its entry so one undo restores every section it reached" {
+    let (d, _, cast) = staged()?
+    let before = d.to_json()
+    let depth = d.undo_stack.len()
+    assert accepted(mut d, command(26u64, cast))
+    assert continued(mut d, command(27u64, cast))
+    assert continued(mut d, command(8u64, cast))
+    assert continued(mut d, command(25u64, cast))
+    assert d.undo_stack.len() == depth + 1u64 && section_count(d.undo_stack[depth]) == 4u64
+    assert accepted(mut d, Cmd.Undo)
+    assert d.to_json().replace("\"next_id\"", "") == before.replace("\"next_id\"", "")
+}
+
+test "merging follow up removals leaves one entry that restores items, sources, filters and strips" {
+    let (d, _, cast) = staged()?
+    let before = d.to_json()
+    let depth = d.undo_stack.len()
+    assert accepted(mut d, Cmd.RemoveItem { item: cast.group_item })
+    assert accepted(mut d, Cmd.RemoveSource { source: cast.folder })
+    assert accepted(mut d, Cmd.RemoveSource { source: cast.camera })
+    d.merge_history(2u64)
+    assert d.undo_stack.len() == depth + 1u64 && d.source_index(cast.camera).is_none()
+    assert accepted(mut d, Cmd.Undo)
+    assert d.to_json() == before
+    assert d.undo_stack.len() == depth
+}
+
+test "a kept redo stack returns after a cancelled edit and is forgotten when dropped" {
+    let (d, _, cast) = staged()?
+    assert accepted(mut d, command(19u64, cast))
+    let edited = d.to_json()
+    assert accepted(mut d, Cmd.Undo)
+    let original = d.to_json()
+    d.keep_redo()
+    assert d.redo_stack.len() == 1u64
+    assert accepted(mut d, command(26u64, cast)) && accepted(mut d, command(17u64, cast))
+    assert d.redo_stack.is_empty()
+    assert accepted(mut d, Cmd.Undo) && accepted(mut d, Cmd.Undo)
+    assert d.to_json() == original && d.redo_stack.len() == 2u64
+    d.restore_kept_redo()
+    assert d.redo_stack.len() == 1u64
+    assert accepted(mut d, Cmd.Redo)
+    assert d.to_json() == edited
+
+    assert accepted(mut d, Cmd.Undo)
+    d.keep_redo()
+    assert accepted(mut d, command(26u64, cast))
+    d.drop_kept_redo()
+    d.restore_kept_redo()
+    assert d.redo_stack.is_empty()
+
+    assert accepted(mut d, Cmd.Undo)
+    d.keep_redo()
+    d.restore_kept_redo()
+    assert d.redo_stack.len() == 1u64
+}

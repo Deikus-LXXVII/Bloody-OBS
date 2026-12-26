@@ -184,12 +184,27 @@ pub struct ProgramSwitch {
     pub dur_ns: u64
 }
 
+@derive(Copy, Eq)
+priv struct Sections {
+    scenes: bool = false
+    sources: bool = false
+    items: bool = false
+    filters: bool = false
+    audio_strips: bool = false
+}
+
 pub struct History {
-    scenes: Vec<Scene>
-    sources: Vec<Source>
-    items: Vec<Item>
-    filters: Vec<Filter>
-    audio_strips: Vec<AudioStrip>
+    scenes: Option<Vec<Scene>> = .None
+    sources: Option<Vec<Source>> = .None
+    items: Option<Vec<Item>> = .None
+    filters: Option<Vec<Filter>> = .None
+    audio_strips: Option<Vec<AudioStrip>> = .None
+}
+
+priv enum KeptRedo {
+    Off
+    Armed
+    Saved { entries: Vec<History> }
 }
 
 pub struct Document {
@@ -211,6 +226,7 @@ pub struct Document {
     pub undo_stack: Vec<History>
     pub redo_stack: Vec<History>
     pub devices: GlobalAudioDevices = GlobalAudioDevices {}
+    priv kept_redo: KeptRedo = .Off
 }
 
 pub enum Cmd {
@@ -274,6 +290,24 @@ pub fn Cmd.is_undoable(cmd: Cmd) -> bool {
     }
 }
 
+priv fn touched_sections(cmd: Cmd) -> Sections {
+    match cmd {
+        .AddScene { .. } | .RenameScene { .. } | .MoveScene { .. } | .SetSceneTransitionOverride { .. } => Sections { scenes: true }
+        .RemoveScene { .. } => Sections { scenes: true, sources: true, items: true, filters: true, audio_strips: true }
+        .DuplicateScene { .. } => Sections { scenes: true, items: true }
+        .AddSource { .. } => Sections { sources: true, audio_strips: true }
+        .RenameSource { .. } | .SetSourceKind { .. } | .SetBrowserEngine { .. } => Sections { sources: true }
+        .RemoveSource { .. } => Sections { sources: true, items: true, filters: true, audio_strips: true }
+        .AddItem { .. } | .RemoveItem { .. } | .MoveItem { .. } | .SetItemXform { .. } | .SetItemCrop { .. } | .SetItemBlend { .. } | .SetItemScale { .. } | .SetItemVisible { .. } | .SetItemTransitions { .. } => Sections { items: true }
+        .SetItemTransform { .. } | .ResetItemTransform { .. } | .FitItemToCanvas { .. } | .StretchItemToCanvas { .. } | .CenterItemToCanvas { .. } | .SetItemLocked { .. } | .SetItemGroup { .. } => Sections { items: true }
+        .DuplicateItem { duplicate_source, .. } => Sections { items: true, sources: duplicate_source, filters: duplicate_source, audio_strips: duplicate_source }
+        .AddFilter { .. } | .RemoveFilter { .. } | .SetFilterEnabled { .. } | .SetFilterParam { .. } => Sections { filters: true }
+        .SetStrip { .. } | .SetAudioBalance { .. } | .SetAudioMono { .. } | .SetAudioMonitor { .. } | .SetAudioHidden { .. } | .SetAudioPinned { .. } => Sections { audio_strips: true }
+        .SetAudioTracks { .. } | .SetAudioSyncNs { .. } | .SetAudioPushToTalk { .. } | .SetAudioPushToMute { .. } | .SetAudioPttDelay { .. } | .SetAudioLoudness { .. } => Sections { audio_strips: true }
+        .SetProgram { .. } | .SetPreview { .. } | .AddOutput { .. } | .RemoveOutput { .. } | .SetOutput { .. } | .Undo | .Redo => Sections {}
+    }
+}
+
 pub fn Document.new(canvas_w: u32, canvas_h: u32, rate: bobs.base.Rational) -> Document {
     let first_scene = bobs.base.SceneId { raw: 1u32 }
     let scenes: Vec<Scene> = []
@@ -306,10 +340,10 @@ pub fn Document.apply(mut d: Document, move cmd: Cmd) -> u64 fails { Rejected } 
         .Redo => redo(mut d)?
         _ => {
             if cmd.is_undoable() {
-                let before = capture(d)
+                let before = capture(d, touched_sections(cmd))
                 reduce(mut d, move cmd)?
                 push_bounded(mut d.undo_stack, move before)
-                d.redo_stack.clear()
+                forget_redo(mut d)
             } else {
                 reduce(mut d, move cmd)?
             }
@@ -327,9 +361,11 @@ pub fn Document.apply_continuing(mut d: Document, move cmd: Cmd) -> u64 fails { 
         .Undo | .Redo => fail Rejected { why: "history command cannot continue a gesture" }
         _ => {
             let undoable = cmd.is_undoable()
+            let uncovered = capture_uncovered(d, touched_sections(cmd))
             reduce(mut d, move cmd)?
             if undoable {
-                d.redo_stack.clear()
+                widen_latest(mut d.undo_stack, move uncovered)
+                forget_redo(mut d)
             }
         }
     }
@@ -943,23 +979,94 @@ priv fn move_scene(mut d: Document, scene: bobs.base.SceneId, position: u64) fai
     }
 }
 
-priv fn capture(d: Document) -> History {
+priv fn capture(d: Document, wanted: Sections) -> History {
     History {
-        scenes: d.scenes.clone()
-        sources: d.sources.clone()
-        items: d.items.clone()
-        filters: d.filters.clone()
-        audio_strips: d.audio_strips.clone()
+        scenes: if wanted.scenes { .Some(d.scenes.clone()) } else { .None }
+        sources: if wanted.sources { .Some(d.sources.clone()) } else { .None }
+        items: if wanted.items { .Some(d.items.clone()) } else { .None }
+        filters: if wanted.filters { .Some(d.filters.clone()) } else { .None }
+        audio_strips: if wanted.audio_strips { .Some(d.audio_strips.clone()) } else { .None }
     }
 }
 
-priv fn restore(mut d: Document, move entry: History) {
-    d.scenes = entry.scenes.clone()
-    d.sources = entry.sources.clone()
-    d.items = entry.items.clone()
-    d.filters = entry.filters.clone()
-    d.audio_strips = entry.audio_strips.clone()
+priv fn sections_of(entry: History) -> Sections {
+    Sections {
+        scenes: entry.scenes.is_some()
+        sources: entry.sources.is_some()
+        items: entry.items.is_some()
+        filters: entry.filters.is_some()
+        audio_strips: entry.audio_strips.is_some()
+    }
+}
+
+priv fn capture_uncovered(d: Document, wanted: Sections) -> History {
+    if d.undo_stack.is_empty() {
+        return History {}
+    }
+    let covered = sections_of(d.undo_stack[d.undo_stack.len() - 1u64])
+    capture(d, Sections {
+        scenes: wanted.scenes && !covered.scenes
+        sources: wanted.sources && !covered.sources
+        items: wanted.items && !covered.items
+        filters: wanted.filters && !covered.filters
+        audio_strips: wanted.audio_strips && !covered.audio_strips
+    })
+}
+
+priv fn absorb_newer(mut older: History, move newer: History) {
+    let History { scenes, sources, items, filters, audio_strips } = move newer
+    if older.scenes.is_none() {
+        older.scenes = scenes
+    }
+    if older.sources.is_none() {
+        older.sources = sources
+    }
+    if older.items.is_none() {
+        older.items = items
+    }
+    if older.filters.is_none() {
+        older.filters = filters
+    }
+    if older.audio_strips.is_none() {
+        older.audio_strips = audio_strips
+    }
+}
+
+priv fn widen_latest(mut stack: Vec<History>, move newer: History) {
+    if stack.is_empty() {
+        return
+    }
+    let latest = stack.len() - 1u64
+    absorb_newer(mut stack[latest], move newer)
+}
+
+pub fn Document.merge_history(mut d: Document, follow_ups: u64) {
+    for _ in 0u64..follow_ups {
+        let newer = d.undo_stack.pop() catch {
+            std.NotFound { .. } => return
+        }
+        widen_latest(mut d.undo_stack, move newer)
+    }
+}
+
+priv fn exchange_section<T: std.Default + std.Storable>(mut current: T, move stored: Option<T>) -> Option<T> {
+    match move stored {
+        .Some(kept) => .Some(std.mem.replace(mut current, move kept))
+        .None => .None
+    }
+}
+
+priv fn exchange(mut d: Document, move entry: History) -> History {
+    let History { scenes, sources, items, filters, audio_strips } = move entry
+    let displaced = History {
+        scenes: exchange_section(mut d.scenes, move scenes)
+        sources: exchange_section(mut d.sources, move sources)
+        items: exchange_section(mut d.items, move items)
+        filters: exchange_section(mut d.filters, move filters)
+        audio_strips: exchange_section(mut d.audio_strips, move audio_strips)
+    }
     repair_scene_selection(mut d)
+    displaced
 }
 
 priv fn push_bounded(mut stack: Vec<History>, move entry: History) {
@@ -969,20 +1076,41 @@ priv fn push_bounded(mut stack: Vec<History>, move entry: History) {
     stack.push(move entry)
 }
 
+priv fn forget_redo(mut d: Document) {
+    if d.kept_redo is .Armed {
+        d.kept_redo = .Saved { entries: std.mem.take(mut d.redo_stack) }
+    } else {
+        d.redo_stack.clear()
+    }
+}
+
+pub fn Document.keep_redo(mut d: Document) {
+    d.kept_redo = .Armed
+}
+
+pub fn Document.restore_kept_redo(mut d: Document) {
+    match std.mem.replace(mut d.kept_redo, KeptRedo.Off) {
+        .Saved { entries } => d.redo_stack = entries
+        .Off | .Armed => {}
+    }
+}
+
+pub fn Document.drop_kept_redo(mut d: Document) {
+    d.kept_redo = .Off
+}
+
 priv fn undo(mut d: Document) fails { Rejected } {
     let entry = d.undo_stack.pop() catch {
         std.NotFound { .. } => fail Rejected { why: "nothing to undo" }
     }
-    let current = capture(d)
-    push_bounded(mut d.redo_stack, move current)
-    restore(mut d, move entry)
+    let displaced = exchange(mut d, move entry)
+    push_bounded(mut d.redo_stack, move displaced)
 }
 
 priv fn redo(mut d: Document) fails { Rejected } {
     let entry = d.redo_stack.pop() catch {
         std.NotFound { .. } => fail Rejected { why: "nothing to redo" }
     }
-    let current = capture(d)
-    push_bounded(mut d.undo_stack, move current)
-    restore(mut d, move entry)
+    let displaced = exchange(mut d, move entry)
+    push_bounded(mut d.undo_stack, move displaced)
 }
