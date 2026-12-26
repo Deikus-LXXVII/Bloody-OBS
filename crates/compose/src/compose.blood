@@ -151,6 +151,7 @@ pub struct SceneSnapshot {
     pub tbar_progress: Option<f32> = .None
     pub tbar_kind: bobs.doc.TransitionKind = bobs.doc.TransitionKind.Fade
     layouts: Vec<FilterLayout> = []
+    index: SnapshotIndex
 }
 
 @derive(Copy)
@@ -186,6 +187,7 @@ pub fn SceneSnapshot.with_capacity(capacity: SnapshotCapacity) -> SceneSnapshot 
         bindings: Vec.with_capacity<SourceBinding>(capacity.bindings)
         targets
         layouts: filter_layouts()
+        index: SnapshotIndex.with_capacity(capacity)
     }
 }
 
@@ -269,6 +271,7 @@ pub fn build_snapshot(doc: bobs.doc.Document, mut out: SceneSnapshot) {
     out.items.clear()
     out.filters.clear()
     out.uniforms.clear()
+    out.index.rebuild(doc)
     for scene in doc.scenes {
         let first_item = out.items.len().to_u32()
         append_scene_items(doc, scene.id, bobs.base.Affine.identity(), 1.0f32, MAX_NEST_DEPTH, mut out)
@@ -277,15 +280,16 @@ pub fn build_snapshot(doc: bobs.doc.Document, mut out: SceneSnapshot) {
 }
 
 priv fn append_scene_items(doc: bobs.doc.Document, scene: bobs.base.SceneId, parent: bobs.base.Affine, parent_opacity: f32, depth: u32, mut out: SceneSnapshot) {
-    for item_at in 0u64..doc.items.len() {
+    let cursor = out.index.scene_head.lookup(scene.raw) ?? ABSENT
+    while cursor != ABSENT {
+        let item_at = cursor.to_u64()
+        cursor = out.index.item_next[item_at]
         let item = doc.items[item_at]
-        if item.scene != scene {
+        let shown = out.index.item_shown(doc, item_at)
+        let .Some(found) = out.index.source_at.lookup(item.source.raw) else {
             continue
         }
-        let shown = doc.item_shown(item_at)
-        let .Some(source_at) = doc.source_index(item.source) else {
-            continue
-        }
+        let source_at = found.to_u64()
         let xform = affine_compose(parent, item.xform)
         let opacity = parent_opacity * item.opacity
         match doc.sources[source_at].kind {
@@ -297,32 +301,18 @@ priv fn append_scene_items(doc: bobs.doc.Document, scene: bobs.base.SceneId, par
             .Color { rgba } => {
                 let uniform_off = out.uniforms.len().to_u32()
                 out.uniforms.push_u32_be(rgba)
-                append_item(doc, item, parent, xform, opacity, uniform_off, 4u32, true, shown, mut out)
+                append_item(doc, item, source_at, parent, xform, opacity, uniform_off, 4u32, true, shown, mut out)
             }
-            .Display { .. } | .Window { .. } | .AppCapture { .. } | .Camera { .. } | .Image { .. } | .Text { .. } | .Media { .. } | .Browser { .. } => append_item(doc, item, parent, xform, opacity, 0u32, 0u32, false, shown, mut out)
+            .Display { .. } | .Window { .. } | .AppCapture { .. } | .Camera { .. } | .Image { .. } | .Text { .. } | .Media { .. } | .Browser { .. } => append_item(doc, item, source_at, parent, xform, opacity, 0u32, 0u32, false, shown, mut out)
             .AudioInput { .. } | .AudioOutput { .. } | .AppAudio { .. } | .Group => {}
         }
     }
 }
 
-priv fn append_item(doc: bobs.doc.Document, item: bobs.doc.Item, parent: bobs.base.Affine, xform: bobs.base.Affine, opacity: f32, uniform_off: u32, uniform_len: u32, solid: bool, shown: bool, mut out: SceneSnapshot) {
-    let filter_first = out.filters.len().to_u32()
-    for filter_at in 0u64..doc.filters.len() {
-        if doc.filters[filter_at].source != item.source || !doc.filters[filter_at].enabled {
-            continue
-        }
-        let effect = effect_code(doc.filters[filter_at].effect)
-        let packed_off: u32 = 0u32
-        let packed_len: u32 = 0u32
-        if is_video_effect(effect) {
-            let kind_index = (effect - bobs.hostabi.EFFECT_FX_BASE).to_u64()
-            packed_off = append_filter_uniforms(out.layouts, kind_index, doc.filters[filter_at].params, mut out.uniforms)
-            packed_len = out.uniforms.len().to_u32() - packed_off
-        }
-        out.filters.push(SnapFilter { filter: doc.filters[filter_at].id, effect, uniform_off: packed_off, uniform_len: packed_len, aux_texture: 0u64 })
-    }
+priv fn append_item(doc: bobs.doc.Document, item: bobs.doc.Item, source_at: u64, parent: bobs.base.Affine, xform: bobs.base.Affine, opacity: f32, uniform_off: u32, uniform_len: u32, solid: bool, shown: bool, mut out: SceneSnapshot) {
+    let filters = pack_source_filters(doc, source_at, mut out)
     let dynamic_transform = !solid && item.follows_source_size()
-    let parent_xform = if dynamic_transform { affine_compose(parent, doc.parent_frame(item.parent_group)) } else { parent }
+    let parent_xform = if dynamic_transform { affine_compose(parent, out.index.parent_frame(doc, item.parent_group)) } else { parent }
     out.items.push(SnapItem {
         item: item.id
         source: item.source
@@ -332,8 +322,8 @@ priv fn append_item(doc: bobs.doc.Document, item: bobs.doc.Item, parent: bobs.ba
         blend: item.blend
         scale: item.scale
         opacity
-        filter_first
-        filter_count: out.filters.len().to_u32() - filter_first
+        filter_first: filters.first
+        filter_count: filters.count
         uniform_off
         uniform_len
         solid
@@ -795,9 +785,7 @@ pub fn plan_frame(snap: SceneSnapshot, frames: [bobs.hostabi.BhSourceFrame], tic
     }
     plan.reset(tick.index, tick.target_ns + snap.rate.frame_ns(1u64))
     state.filters.begin_plan(tick.target_ns)
-    for byte in snap.uniforms {
-        plan.uniforms.push(byte)
-    }
+    plan.uniforms.push_bytes(snap.uniforms.view_of())
     plan_canvas(snap, state.item_transitions, frames, shot, tick.target_ns, mut state.filters, mut plan)
     if studio is .Some(scene) {
         plan_scene_pass(snap, state.item_transitions, frames, scene, snap.targets.studio_canvas, tick.target_ns, mut state.filters, mut plan)
