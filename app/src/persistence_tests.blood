@@ -377,6 +377,53 @@ test "a refused autosave is shown once, retried and finally written" {
     }
 }
 
+fn queue_first_save(folder: str, link: SaveLink) -> bool needs { std.sys.Fs } {
+    let drafts = SaveLink.new()
+    let shell = bobs.shell.ShellState.new()
+    let store = SettingsStore.open(folder, true)
+    store.load(mut shell)
+    let _ = store.autosave(mut shell, 0u64, drafts, TEST_SECOND_NS)
+    let _ = store.autosave(mut shell, 0u64, drafts, 3u64 * TEST_SECOND_NS)
+    let queued = match move drafts.jobs.try_recv() {
+        .Ok(job) => link.jobs.try_send(job).is_ok()
+        .Err(_) => false
+    }
+    drafts.close()
+    queued
+}
+
+test "the save worker keeps a finished report until there is room and stops when nobody listens" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-report-")?
+        defer folder.close_quiet()
+        let link = SaveLink.new()
+        defer link.close()
+        assert queue_first_save(folder.path(), link)
+        assert run_pending_save(link) == 3u64 && link.reports.len() == 1u64
+        assert queue_first_save(folder.path(), link)
+        let (waited, delivered) = scope {
+            let saving = fork { save_worker(link) }
+            let give_up_ns = std.sys.Clock.now() + 5u64 * TEST_SECOND_NS
+            while link.jobs.len() != 0u64 && std.sys.Clock.now() < give_up_ns {}
+            let queued = queue_first_save(folder.path(), link)
+            let watched_until_ns = std.sys.Clock.now() + TEST_SECOND_NS / 4u64
+            while link.jobs.len() == 1u64 && std.sys.Clock.now() < watched_until_ns {}
+            let waited = queued && link.jobs.len() == 1u64
+            let delivered: u64 = 0u64
+            for _ in 0u64..3u64 {
+                if link.reports.recv_timeout(5u64 * TEST_SECOND_NS).is_ok() {
+                    delivered += 1u64
+                }
+            }
+            std.sync.Channel.close(link.reports)
+            let _ = queue_first_save(folder.path(), link)
+            saving.join_ok()
+            (waited, delivered)
+        }
+        assert waited && delivered == 3u64
+    }
+}
+
 test "closing the window right after an edit loses nothing" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         for submitted in [false, true] {

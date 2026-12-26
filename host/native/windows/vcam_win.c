@@ -27,8 +27,6 @@ struct BhVcam {
     bool claimed;
     int pending;
     int reading;
-    bool serving;
-    bool retiring;
     uint64_t pending_pts_ns;
     uint64_t handle;
 };
@@ -212,7 +210,7 @@ static bool bh_vcam_publish_secured(BhVcam *vcam, SECURITY_ATTRIBUTES *security,
         bh_win_fail("virtual camera reader heartbeat", HRESULT_FROM_WIN32(error));
         return false;
     }
-    atomic_store_explicit(&vcam->reader->heartbeat_ms, GetTickCount64() + BH_VCAM_OPEN_GRACE_MS, memory_order_relaxed);
+    atomic_store_explicit(&vcam->reader->heartbeat_ms, BH_VCAM_OPENING_HEARTBEAT(GetTickCount64()), memory_order_relaxed);
     vcam->reader->version = BH_VCAM_READER_VERSION;
     atomic_store_explicit(&vcam->reader->magic, BH_VCAM_MAGIC, memory_order_release);
     BhVcamRing *ring = vcam->ring;
@@ -278,16 +276,8 @@ static bool bh_vcam_create_staging(BhVcam *vcam) {
 void bh_vcam_frame_locked(BhVcam *vcam, ID3D11Texture2D *source, uint64_t pts_ns) {
     uint64_t heartbeat_ms = atomic_load_explicit(&vcam->reader->heartbeat_ms, memory_order_acquire);
     if (!BH_VCAM_READER_ACTIVE(GetTickCount64(), heartbeat_ms)) {
-        if (vcam->serving) {
-            vcam->serving = false;
-            vcam->pending = -1;
-            vcam->retiring = true;
-            bh_worker_wake(&vcam->worker);
-        }
         return;
     }
-    vcam->serving = true;
-    vcam->retiring = false;
     int slot = vcam->reading == 0 ? 1 : 0;
     ID3D11DeviceContext_CopyResource(bh_gfx_context(), (ID3D11Resource *)vcam->staging[slot], (ID3D11Resource *)source);
     vcam->pending = slot;
@@ -314,10 +304,6 @@ static void bh_vcam_write(BhVcam *vcam, const D3D11_MAPPED_SUBRESOURCE *mapped, 
 static bool bh_vcam_drain(BhVcam *vcam) {
     D3D11_MAPPED_SUBRESOURCE mapped;
     bh_gfx_lock();
-    if (vcam->retiring) {
-        vcam->retiring = false;
-        atomic_store_explicit(&vcam->ring->sequence, 0u, memory_order_release);
-    }
     int slot = vcam->pending;
     uint64_t pts_ns = vcam->pending_pts_ns;
     if (slot < 0 || bh_gfx_context() == NULL) {
@@ -385,7 +371,6 @@ uint64_t bh_vcam_open(const BhTargetDesc *desc) {
     vcam->buffer_bytes = desc->w * desc->h * 4u;
     vcam->pending = -1;
     vcam->reading = -1;
-    vcam->serving = true;
     if (!bh_vcam_create_staging(vcam) || !bh_vcam_publish_names(vcam) || !bh_worker_start(&vcam->worker)) {
         bh_vcam_destroy(vcam);
         return 0u;

@@ -24,7 +24,8 @@ typedef _Atomic uint64_t BhVcamAtomic64;
 #define BH_VCAM_READER_NAME L"Local\\BloodyOBS_VCam_Reader"
 #define BH_VCAM_READER_VERSION 1u
 #define BH_VCAM_READER_TIMEOUT_MS 2000u
-#define BH_VCAM_OPEN_GRACE_MS 8000u
+#define BH_VCAM_OPEN_GRACE_MS 10000u
+#define BH_VCAM_OPENING_HEARTBEAT(now_ms) ((now_ms) + BH_VCAM_OPEN_GRACE_MS - BH_VCAM_READER_TIMEOUT_MS)
 #define BH_VCAM_READER_ACTIVE(now_ms, heartbeat_ms) \
     ((now_ms) < (heartbeat_ms) || (now_ms) - (heartbeat_ms) < BH_VCAM_READER_TIMEOUT_MS)
 
@@ -72,5 +73,7 @@ static_assert(BH_VCAM_READER_ACTIVE(10000ull, 10000ull), "a reader that just bea
 static_assert(BH_VCAM_READER_ACTIVE(11999ull, 10000ull), "a reader stays active until the timeout");
 static_assert(!BH_VCAM_READER_ACTIVE(12000ull, 10000ull), "a silent reader is idle at the timeout");
 static_assert(BH_VCAM_READER_ACTIVE(9999ull, 10000ull), "a beat ahead of the sampled clock is active");
+static_assert(BH_VCAM_READER_ACTIVE(19999ull, BH_VCAM_OPENING_HEARTBEAT(10000ull)), "a new camera serves for the whole grace period");
+static_assert(!BH_VCAM_READER_ACTIVE(20000ull, BH_VCAM_OPENING_HEARTBEAT(10000ull)), "a new camera without a reader idles after the grace period");
 
 #endif
