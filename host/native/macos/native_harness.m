@@ -35,6 +35,10 @@ static _Atomic uint32_t g_compute_passes;
 static _Atomic uint32_t g_packets_during_stall;
 static IMP g_compute_encoder;
 static id<CAMetalDrawable> g_last_drawable;
+static _Atomic bool g_fails_commands;
+static _Atomic bool g_fails_textures;
+static IMP g_command_status;
+static IMP g_new_texture;
 
 void qsort(void *base, size_t count, size_t width, int (*compare)(const void *, const void *)) {
     atomic_fetch_add(&g_sorts, 1u);
@@ -447,6 +451,60 @@ static void harness_check_preview_order(void) {
     bh_shutdown();
 }
 
+static MTLCommandBufferStatus harness_command_status(id commands, SEL selector) {
+    return atomic_load(&g_fails_commands) ? MTLCommandBufferStatusError
+                                          : ((MTLCommandBufferStatus (*)(id, SEL))g_command_status)(commands, selector);
+}
+
+static void *harness_new_texture(id device, SEL selector, MTLTextureDescriptor *descriptor) {
+    return atomic_load(&g_fails_textures) ? NULL : ((void *(*)(id, SEL, id))g_new_texture)(device, selector, descriptor);
+}
+
+static uint64_t harness_try_submit(const BhTargetPass *pass, const BhDrawItem *item) {
+    BhFramePlanHead head = {.abi = BH_ABI_VERSION, .pass_count = 1u, .item_count = 1u};
+    uint64_t frame = bh_gfx_submit(&head, pass, 1u, item, 1u, NULL, 0u);
+    bh_mac_sleep_until(bh_now_ns() + 50000000u);
+    return frame;
+}
+
+static void harness_check_lost_frames(void) {
+    static const char source[] =
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "fragment float4 effect_fs(float4 at [[position]], texture2d<float> shown [[texture(0)]]) {\n"
+        "    return shown.read(uint2(at.xy));\n"
+        "}\n";
+    harness_start();
+    id<MTLCommandBuffer> sample = [[bh_mac_device() newCommandQueue] commandBuffer];
+    Method status = class_getInstanceMethod(object_getClass(sample), @selector(status));
+    Method create = class_getInstanceMethod(object_getClass(bh_mac_device()), @selector(newTextureWithDescriptor:));
+    EXPECT(status != NULL && create != NULL);
+    g_command_status = method_setImplementation(status, (IMP)harness_command_status);
+    g_new_texture = method_setImplementation(create, (IMP)harness_new_texture);
+    BhEffectDesc desc = {.textures = 1u};
+    uint64_t effect = bh_gfx_effect(&desc, (const uint8_t *)source, sizeof(source) - 1u);
+    EXPECT(effect != 0u && effect <= UINT32_MAX);
+    BhTargetDesc canvas = {.kind = BH_TARGET_CANVAS, .w = HARNESS_EDGE * 2u, .h = HARNESS_EDGE * 2u};
+    BhDrawItem item = harness_quad(harness_image(9u, 9u, 9u), 1.0f);
+    item.effect = (uint32_t)effect;
+    BhTargetPass pass = {.target = bh_gfx_target(&canvas), .item_count = 1u, .load = 1u};
+    BhDrawItem unknown = item;
+    unknown.effect = 0x7fffffffu;
+
+    uint64_t lost = bh_gfx_lost_frames();
+    atomic_store(&g_fails_textures, true);
+    EXPECT(harness_try_submit(&pass, &item) != 0u && bh_gfx_lost_frames() == lost + 1u);
+    EXPECT(harness_try_submit(&pass, &unknown) != 0u && bh_gfx_lost_frames() == lost + 1u);
+    atomic_store(&g_fails_textures, false);
+    EXPECT(harness_try_submit(&pass, &item) != 0u && bh_gfx_lost_frames() == lost + 1u);
+
+    atomic_store(&g_fails_commands, true);
+    EXPECT(harness_try_submit(&pass, &item) != 0u && bh_gfx_lost_frames() == lost + 2u);
+    atomic_store(&g_fails_commands, false);
+    EXPECT(harness_try_submit(&pass, &item) != 0u && bh_gfx_lost_frames() == lost + 2u);
+    bh_shutdown();
+}
+
 static uint64_t harness_open_text(const char *config) {
     BhSourceDesc desc = {.kind = BH_SRC_TEXT};
     uint64_t source = bh_source_open(&desc, (const uint8_t *)config, strlen(config));
@@ -853,6 +911,7 @@ int main(int argc, char **argv) {
         {"shared-conversion", harness_check_shared_conversion},
         {"stalled-drawable", harness_check_stalled_drawable},
         {"preview-order", harness_check_preview_order},
+        {"lost-frames", harness_check_lost_frames},
         {"text-timer", harness_check_text_timer},
         {"png-alpha", harness_check_png_alpha},
         {"paced-speed", harness_check_paced_speed},
