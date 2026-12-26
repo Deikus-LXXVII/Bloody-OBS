@@ -148,11 +148,16 @@ uint32_t bh_preview_place(uint64_t preview_handle, const BhRect *rect_px, uint32
         atomic_store_explicit(&preview->wanted_width, rect_px->w, memory_order_relaxed);
         atomic_store_explicit(&preview->wanted_height, rect_px->h, memory_order_relaxed);
     }
-    atomic_store_explicit(&preview->visible, shown ? 1u : 0u, memory_order_release);
+    bool was_shown = atomic_exchange_explicit(&preview->visible, shown ? 1u : 0u, memory_order_acq_rel) != 0u;
     HWND window = preview->window;
     bh_gfx_unlock();
     UINT flags = SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS | (shown ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
-    return SetWindowPos(window, HWND_BOTTOM, rect_px->x, rect_px->y, (int)rect_px->w, (int)rect_px->h, flags) ? 1u : 0u;
+    uint32_t placed =
+        SetWindowPos(window, HWND_BOTTOM, rect_px->x, rect_px->y, (int)rect_px->w, (int)rect_px->h, flags) ? 1u : 0u;
+    if (was_shown && !shown && !bh_encoders_open()) {
+        bh_gfx_trim();
+    }
+    return placed;
 }
 
 void bh_preview_close(uint64_t preview_handle) {

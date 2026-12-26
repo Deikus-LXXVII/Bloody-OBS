@@ -11,6 +11,8 @@
 #define BH_ANIMATION_DEFAULT_DELAY_NS 100000000ull
 #define BH_GIF_DISPOSE_BACKGROUND 2u
 #define BH_GIF_DISPOSE_PREVIOUS 3u
+#define BH_PNG_EDGE_LIMIT 16384u
+#define BH_PNG_STRIP_ROWS 64u
 
 typedef struct BhAnimationFrame {
     ID3D11Texture2D *texture;
@@ -450,17 +452,128 @@ static void *bh_image_open(const BhSourceDesc *desc, const uint8_t *bytes, size_
 const BhSourceProvider bh_image_provider = {bh_image_open, bh_image_destroy, bh_image_update, bh_image_set_active,
                                             bh_image_poll, NULL};
 
+static HRESULT bh_png_write_rows(IWICBitmapFrameEncode *frame, const uint8_t *rgba, uint32_t width, uint32_t height) {
+    size_t row_bytes = (size_t)width * 4u;
+    uint8_t *bgra = (uint8_t *)malloc(row_bytes * BH_PNG_STRIP_ROWS);
+    if (bgra == NULL) {
+        return E_OUTOFMEMORY;
+    }
+    HRESULT result = S_OK;
+    for (uint32_t row = 0u; row < height && SUCCEEDED(result); row += BH_PNG_STRIP_ROWS) {
+        uint32_t rows = height - row < BH_PNG_STRIP_ROWS ? height - row : BH_PNG_STRIP_ROWS;
+        size_t strip_bytes = row_bytes * rows;
+        const uint8_t *source = rgba + (size_t)row * row_bytes;
+        for (size_t offset = 0u; offset < strip_bytes; offset += 4u) {
+            bgra[offset] = source[offset + 2u];
+            bgra[offset + 1u] = source[offset + 1u];
+            bgra[offset + 2u] = source[offset];
+            bgra[offset + 3u] = source[offset + 3u];
+        }
+        result = IWICBitmapFrameEncode_WritePixels(frame, rows, (UINT)row_bytes, (UINT)strip_bytes, bgra);
+    }
+    free(bgra);
+    return result;
+}
+
+static HRESULT bh_png_encode(IStream *stream, const uint8_t *rgba, uint32_t width, uint32_t height) {
+    IWICImagingFactory *factory = NULL;
+    IWICBitmapEncoder *encoder = NULL;
+    IWICBitmapFrameEncode *frame = NULL;
+    HRESULT result = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory,
+                                      (void **)&factory);
+    if (SUCCEEDED(result)) {
+        result = IWICImagingFactory_CreateEncoder(factory, &GUID_ContainerFormatPng, NULL, &encoder);
+    }
+    if (SUCCEEDED(result)) {
+        result = IWICBitmapEncoder_Initialize(encoder, stream, WICBitmapEncoderNoCache);
+    }
+    if (SUCCEEDED(result)) {
+        result = IWICBitmapEncoder_CreateNewFrame(encoder, &frame, NULL);
+    }
+    if (SUCCEEDED(result)) {
+        result = IWICBitmapFrameEncode_Initialize(frame, NULL);
+    }
+    if (SUCCEEDED(result)) {
+        result = IWICBitmapFrameEncode_SetSize(frame, width, height);
+    }
+    if (SUCCEEDED(result)) {
+        WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+        result = IWICBitmapFrameEncode_SetPixelFormat(frame, &format);
+        if (SUCCEEDED(result) && !IsEqualGUID(&format, &GUID_WICPixelFormat32bppBGRA)) {
+            result = WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+        }
+    }
+    if (SUCCEEDED(result)) {
+        result = bh_png_write_rows(frame, rgba, width, height);
+    }
+    if (SUCCEEDED(result)) {
+        result = IWICBitmapFrameEncode_Commit(frame);
+    }
+    if (SUCCEEDED(result)) {
+        result = IWICBitmapEncoder_Commit(encoder);
+    }
+    BH_RELEASE(frame);
+    BH_RELEASE(encoder);
+    BH_RELEASE(factory);
+    return result;
+}
+
+static HRESULT bh_png_copy_out(IStream *stream, uint8_t *out, size_t cap, uint64_t *written_out, bool *copied_out) {
+    STATSTG stat = {0};
+    HGLOBAL memory = NULL;
+    HRESULT result = IStream_Stat(stream, &stat, STATFLAG_NONAME);
+    if (SUCCEEDED(result)) {
+        result = GetHGlobalFromStream(stream, &memory);
+    }
+    if (FAILED(result)) {
+        return result;
+    }
+    uint64_t size = stat.cbSize.QuadPart;
+    if (size == 0u) {
+        return E_UNEXPECTED;
+    }
+    if (out != NULL && size <= cap) {
+        const void *bytes = GlobalLock(memory);
+        if (bytes == NULL) {
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
+        memcpy(out, bytes, (size_t)size);
+        GlobalUnlock(memory);
+        *copied_out = true;
+    }
+    *written_out = size;
+    return S_OK;
+}
+
 uint32_t bh_img_encode_png(const uint8_t *rgba, size_t rgba_len, uint32_t width, uint32_t height, uint8_t *out, size_t cap,
                            uint64_t *written_out) {
-    (void)rgba;
-    (void)rgba_len;
-    (void)width;
-    (void)height;
-    (void)out;
-    (void)cap;
-    if (written_out != NULL) {
-        *written_out = 0u;
+    if (written_out == NULL) {
+        return bh_win_refuse("PNG encoding needs a size output");
     }
-    bh_common_set_error("PNG encoder not yet wired");
-    return 0u;
+    *written_out = 0u;
+    if (rgba == NULL || width == 0u || height == 0u || width > BH_PNG_EDGE_LIMIT || height > BH_PNG_EDGE_LIMIT ||
+        rgba_len != (size_t)width * height * 4u) {
+        return bh_win_refuse("PNG encoding needs an RGBA buffer that matches its size");
+    }
+    HRESULT apartment = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) {
+        return bh_win_fail("PNG encoder apartment", apartment);
+    }
+    bool copied = false;
+    IStream *stream = NULL;
+    HRESULT result = CreateStreamOnHGlobal(NULL, TRUE, &stream);
+    if (SUCCEEDED(result)) {
+        result = bh_png_encode(stream, rgba, width, height);
+    }
+    if (SUCCEEDED(result)) {
+        result = bh_png_copy_out(stream, out, cap, written_out, &copied);
+    }
+    BH_RELEASE(stream);
+    if (SUCCEEDED(apartment)) {
+        CoUninitialize();
+    }
+    if (FAILED(result)) {
+        return bh_win_fail("PNG encoder", result);
+    }
+    return copied ? 1u : 0u;
 }
