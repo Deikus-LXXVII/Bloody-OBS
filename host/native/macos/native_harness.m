@@ -947,7 +947,7 @@ static void harness_wait_until_released(CVPixelBufferRef picture) {
     }
 }
 
-static bool harness_feed(HarnessScreen *screen, CVPixelBufferRef picture) {
+static bool harness_feed_screen(HarnessScreen *screen, CVPixelBufferRef picture) {
     uint64_t before_pts = 0u;
     uint64_t before = harness_published(screen->source, &before_pts);
     uint64_t pts_ns = ++screen->fed * 1000000u;
@@ -962,7 +962,7 @@ static bool harness_feed(HarnessScreen *screen, CVPixelBufferRef picture) {
 }
 
 static bool harness_feed_picture(HarnessScreen *screen, CVPixelBufferRef CF_CONSUMED picture) {
-    bool published = harness_feed(screen, picture);
+    bool published = harness_feed_screen(screen, picture);
     CVPixelBufferRelease(picture);
     return published;
 }
@@ -979,7 +979,7 @@ static void harness_check_repeated_captures(void) {
     CVPixelBufferRef pictures[3] = {harness_screen_picture(), harness_screen_picture(), harness_screen_picture()};
     uint32_t published = 0u;
     for (uint32_t frame = 0; frame < REPEATS; ++frame) {
-        published += harness_feed(&screen, pictures[frame % 3u]) ? 1u : 0u;
+        published += harness_feed_screen(&screen, pictures[frame % 3u]) ? 1u : 0u;
     }
     EXPECT(published == 1u);
     BhGfxStats stats;
@@ -1005,9 +1005,9 @@ static void harness_check_captured_changes(void) {
         for (uint32_t direction = 0; direction < 2u; ++direction) {
             uint8_t bits = direction == 0u ? changes[index].bits : 0u;
             CVPixelBufferRef picture = harness_changed_picture(changes[index].column, changes[index].row, changes[index].channel, bits);
-            EXPECT(harness_feed(&screen, picture));
-            harness_feed(&screen, picture);
-            EXPECT(!harness_feed(&screen, picture));
+            EXPECT(harness_feed_screen(&screen, picture));
+            harness_feed_screen(&screen, picture);
+            EXPECT(!harness_feed_screen(&screen, picture));
             CVPixelBufferRelease(picture);
         }
     }
@@ -1034,17 +1034,17 @@ static void harness_check_compare_steps(void) {
     harness_count_render_passes();
     CVPixelBufferRef pictures[2] = {harness_screen_picture(), harness_changed_picture(3u, 5u, 0u, 1u)};
     uint32_t fed = 0u;
-    EXPECT(harness_feed(&screen, pictures[fed++ % 2u]) && atomic_load(&g_render_passes) == 0u);
+    EXPECT(harness_feed_screen(&screen, pictures[fed++ % 2u]) && atomic_load(&g_render_passes) == 0u);
     static const uint32_t skipped[] = {1u, 2u, 4u, 8u, 8u, 8u};
     for (uint32_t round = 0; round < 2u; ++round) {
         for (size_t step = 0; step < sizeof(skipped) / sizeof(skipped[0]); ++step) {
             uint32_t before = atomic_load(&g_render_passes);
             for (uint32_t frame = 0; frame <= skipped[step]; ++frame) {
-                EXPECT(harness_feed(&screen, pictures[fed++ % 2u]));
+                EXPECT(harness_feed_screen(&screen, pictures[fed++ % 2u]));
                 EXPECT(atomic_load(&g_render_passes) == before + 1u);
             }
         }
-        EXPECT(!harness_feed(&screen, pictures[(fed - 1u) % 2u]));
+        EXPECT(!harness_feed_screen(&screen, pictures[(fed - 1u) % 2u]));
     }
     CVPixelBufferRelease(pictures[0]);
     CVPixelBufferRelease(pictures[1]);
@@ -1065,8 +1065,8 @@ static void harness_check_captured_padding(void) {
         }
     }
     CVPixelBufferUnlockBaseAddress(padded, 0);
-    EXPECT(harness_feed(&screen, shown));
-    EXPECT(!harness_feed(&screen, padded));
+    EXPECT(harness_feed_screen(&screen, shown));
+    EXPECT(!harness_feed_screen(&screen, padded));
     CVPixelBufferRelease(shown);
     CVPixelBufferRelease(padded);
     harness_close_screen(&screen);
@@ -1077,12 +1077,12 @@ static void harness_check_captured_sizes(void) {
     HarnessScreen screen = harness_open_screen();
     for (size_t index = 0; index < sizeof(sizes) / sizeof(sizes[0]); ++index) {
         CVPixelBufferRef picture = harness_picture(sizes[index][0], sizes[index][1], kCVPixelFormatType_32BGRA);
-        harness_feed(&screen, picture);
+        harness_feed_screen(&screen, picture);
         BhSourceFrame frame = harness_latched(screen.source);
         EXPECT(frame.width == sizes[index][0] && frame.height == sizes[index][1]);
         BhMacTexture *texture = bh_mac_lookup(frame.texture, BhMacTexture.class);
         EXPECT(texture->width == sizes[index][0] && texture->height == sizes[index][1]);
-        EXPECT(!harness_feed(&screen, picture));
+        EXPECT(!harness_feed_screen(&screen, picture));
         CVPixelBufferRelease(picture);
     }
     harness_close_screen(&screen);
@@ -1091,12 +1091,12 @@ static void harness_check_captured_sizes(void) {
 static void harness_check_missing_pipeline(void) {
     HarnessScreen screen = harness_open_screen();
     CVPixelBufferRef picture = harness_screen_picture();
-    EXPECT(harness_feed(&screen, picture));
-    EXPECT(!harness_feed(&screen, picture));
+    EXPECT(harness_feed_screen(&screen, picture));
+    EXPECT(!harness_feed_screen(&screen, picture));
     id<MTLRenderPipelineState> pipeline = g_compare_pipeline;
     g_compare_pipeline = nil;
     for (uint32_t frame = 0; frame < 20u; ++frame) {
-        EXPECT(harness_feed(&screen, picture));
+        EXPECT(harness_feed_screen(&screen, picture));
     }
     g_compare_pipeline = pipeline;
     CVPixelBufferRelease(picture);
@@ -1110,16 +1110,16 @@ static void harness_check_captured_motion(void) {
     CVPixelBufferRef first = harness_screen_picture();
     CVPixelBufferRef second = harness_changed_picture(3u, 5u, 0u, 1u);
     for (uint32_t frame = 0; frame < FRAMES; ++frame) {
-        EXPECT(harness_feed(&screen, frame % 2u == 0u ? first : second));
+        EXPECT(harness_feed_screen(&screen, frame % 2u == 0u ? first : second));
     }
     uint32_t compares = atomic_load(&g_render_passes);
     EXPECT(compares >= FRAMES / (BH_MAC_UNCOMPARED_FRAMES_MAX + 1u) && compares <= FRAMES / BH_MAC_UNCOMPARED_FRAMES_MAX);
     uint32_t extra = 0u;
-    while (harness_feed(&screen, second)) {
+    while (harness_feed_screen(&screen, second)) {
         extra += 1u;
     }
     EXPECT(extra <= BH_MAC_UNCOMPARED_FRAMES_MAX);
-    EXPECT(harness_feed(&screen, first));
+    EXPECT(harness_feed_screen(&screen, first));
     CVPixelBufferRelease(first);
     CVPixelBufferRelease(second);
     harness_close_screen(&screen);
@@ -1136,14 +1136,14 @@ static void harness_check_captured_layouts(void) {
     for (size_t index = 0; index < 2u * sizeof(layouts) / sizeof(layouts[0]); ++index) {
         size_t layout = index % (sizeof(layouts) / sizeof(layouts[0]));
         CVPixelBufferRef picture = harness_picture(layouts[layout].width, layouts[layout].height, kCVPixelFormatType_32BGRA);
-        EXPECT(harness_feed(&screen, picture));
-        EXPECT(!harness_feed(&screen, picture));
+        EXPECT(harness_feed_screen(&screen, picture));
+        EXPECT(!harness_feed_screen(&screen, picture));
         CVPixelBufferRelease(picture);
     }
     CVPixelBufferRef planar = harness_picture(HARNESS_SCREEN_WIDTH + 1u, HARNESS_SCREEN_HEIGHT + 1u,
                                               kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-    EXPECT(harness_feed(&screen, planar));
-    EXPECT(harness_feed(&screen, planar));
+    EXPECT(harness_feed_screen(&screen, planar));
+    EXPECT(harness_feed_screen(&screen, planar));
     CVPixelBufferRelease(planar);
     EXPECT(harness_feed_picture(&screen, harness_screen_picture()));
     harness_close_screen(&screen);
@@ -1218,12 +1218,12 @@ static void harness_check_capture_restart(void) {
     harness_close_screen(&screen);
 }
 
-static void harness_check_capture_close(void) {
+static void harness_check_captured_close(void) {
     __block HarnessScreen screen = harness_open_screen();
     harness_intercept_commands();
     CVPixelBufferRef shown = harness_screen_picture();
     CVPixelBufferRef next = harness_changed_picture(9u, 9u, 0u, 1u);
-    EXPECT(harness_feed(&screen, shown));
+    EXPECT(harness_feed_screen(&screen, shown));
     uint64_t source = screen.source;
     BhMacSource *closing = nil;
     @autoreleasepool {
@@ -1253,13 +1253,13 @@ static void harness_check_unproven_compares(void) {
     HarnessScreen screen = harness_open_screen();
     harness_intercept_commands();
     CVPixelBufferRef picture = harness_screen_picture();
-    EXPECT(harness_feed(&screen, picture));
-    EXPECT(!harness_feed(&screen, picture));
+    EXPECT(harness_feed_screen(&screen, picture));
+    EXPECT(!harness_feed_screen(&screen, picture));
     atomic_store(&g_fail_commands, 1u);
-    EXPECT(harness_feed(&screen, picture));
+    EXPECT(harness_feed_screen(&screen, picture));
     atomic_store(&g_fail_commands, 0u);
-    EXPECT(harness_feed(&screen, picture));
-    EXPECT(!harness_feed(&screen, picture));
+    EXPECT(harness_feed_screen(&screen, picture));
+    EXPECT(!harness_feed_screen(&screen, picture));
     CVPixelBufferRelease(picture);
     harness_close_screen(&screen);
 }
@@ -1280,17 +1280,17 @@ static void harness_check_late_compare(void) {
     EXPECT(create != NULL);
     g_command_buffer = method_setImplementation(create, (IMP)harness_command_buffer);
     CVPixelBufferRef pictures[4] = {harness_screen_picture(), harness_screen_picture(), harness_screen_picture(), harness_screen_picture()};
-    EXPECT(harness_feed(&screen, pictures[0]));
+    EXPECT(harness_feed_screen(&screen, pictures[0]));
     double patience = g_compare_timeout_seconds;
     EXPECT(g_shipped_compare_seconds == 0.016);
     g_compare_timeout_seconds = g_shipped_compare_seconds;
     g_withholds_commits = true;
     uint64_t began = bh_now_ns();
-    EXPECT(harness_feed(&screen, pictures[1]));
+    EXPECT(harness_feed_screen(&screen, pictures[1]));
     EXPECT(bh_now_ns() - began >= 16000000u);
     EXPECT(atomic_load(&g_command_buffers) == 1u);
     for (uint32_t frame = 0; frame < LATE_FRAMES; ++frame) {
-        EXPECT(harness_feed(&screen, pictures[2u + frame % 2u]));
+        EXPECT(harness_feed_screen(&screen, pictures[2u + frame % 2u]));
     }
     EXPECT(atomic_load(&g_command_buffers) == 1u);
     EXPECT(!harness_is_held(pictures[0]) && !harness_is_held(pictures[1]));
@@ -1301,7 +1301,7 @@ static void harness_check_late_compare(void) {
     [withheld commit];
     [withheld waitUntilCompleted];
     uint32_t published = 0u;
-    while (harness_feed(&screen, pictures[0])) {
+    while (harness_feed_screen(&screen, pictures[0])) {
         published += 1u;
         EXPECT(published <= BH_MAC_UNCOMPARED_FRAMES_MAX);
     }
@@ -1341,7 +1341,7 @@ int main(int argc, char **argv) {
         {"captured-motion", harness_check_captured_motion},
         {"captured-layouts", harness_check_captured_layouts},
         {"capture-restart", harness_check_capture_restart},
-        {"capture-close", harness_check_capture_close},
+        {"captured-close", harness_check_captured_close},
         {"unproven-compares", harness_check_unproven_compares},
         {"late-compare", harness_check_late_compare},
         {"compare-steps", harness_check_compare_steps},
