@@ -8,7 +8,7 @@
 #define BH_MAC_OFFSCREEN_ORIGIN (-20000.0)
 #define BH_MAC_WEB_MAX_POINTER_BUTTON 4u
 #define BH_MAC_WEB_MAX_FPS 240u
-#define BH_MAC_WEB_HIDDEN_LOAD_LIMIT_NS (10 * (int64_t)NSEC_PER_SEC)
+#define BH_MAC_WEB_HIDDEN_WORK_LIMIT_NS (10 * (int64_t)NSEC_PER_SEC)
 
 static NSString *const BH_MAC_OBS_SHIM = @""
     "(()=>{if(window.obsstudio)return;"
@@ -93,15 +93,20 @@ typedef void (^BhMacWebDelivery)(BOOL rendered);
     NSString *css;
     uint64_t navigations;
     uint64_t parkings;
+    uint64_t hiddenWorks;
     BOOL active;
     BOOL loading;
     BOOL waking;
+    BOOL hiddenWork;
     BOOL parked;
     BOOL layersStale;
 }
 - (void)installScripts;
 - (void)setActive:(BOOL)wanted;
 - (void)parkOrPresent;
+- (void)showOrHideWeb;
+- (void)limitHiddenWork;
+- (void)abandonWork;
 - (void)beginLoading;
 - (void)finishLoading;
 - (void)settle;
@@ -217,11 +222,15 @@ static NSString *bh_mac_css_script(NSString *css) {
 
 - (void)parkOrPresent {
     BOOL idle = !active && !loading && !waking;
-    if (idle == parked) {
-        return;
+    if (idle != parked) {
+        parked = idle;
+        [self showOrHideWeb];
     }
-    parked = idle;
-    if (idle) {
+    [self limitHiddenWork];
+}
+
+- (void)showOrHideWeb {
+    if (parked) {
         parkings += 1u;
         layersStale = YES;
         web.hidden = YES;
@@ -230,6 +239,32 @@ static NSString *bh_mac_css_script(NSString *css) {
         web.hidden = NO;
         [self attachRendererAfterPaint];
     }
+}
+
+- (void)limitHiddenWork {
+    BOOL working = !active && !parked;
+    if (working == hiddenWork) {
+        return;
+    }
+    hiddenWork = working;
+    if (!working) {
+        return;
+    }
+    hiddenWorks += 1u;
+    __weak BhMacWebView *pending = self;
+    uint64_t work = hiddenWorks;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, BH_MAC_WEB_HIDDEN_WORK_LIMIT_NS), dispatch_get_main_queue(), ^{
+        BhMacWebView *late = pending;
+        if (late != nil && late->hiddenWork && late->hiddenWorks == work) {
+            [late abandonWork];
+        }
+    });
+}
+
+- (void)abandonWork {
+    loading = NO;
+    waking = NO;
+    [self settle];
 }
 
 - (void)afterPaint:(void (^)(BhMacWebView *painted))handler {
@@ -242,8 +277,12 @@ static NSString *bh_mac_css_script(NSString *css) {
            completionHandler:^(id result, NSError *error) {
         (void)result;
         BhMacWebView *painted = pending;
-        if (painted == nil || painted->renderer == nil || painted->parkings != parkingsBefore
-            || (error != nil && painted->layersStale)) {
+        if (painted == nil || painted->renderer == nil || painted->parkings != parkingsBefore) {
+            return;
+        }
+        if (error != nil && painted->layersStale) {
+            painted->waking = NO;
+            [painted settle];
             return;
         }
         handler(painted);
@@ -278,14 +317,6 @@ static NSString *bh_mac_css_script(NSString *css) {
     loading = YES;
     navigations += 1u;
     [self parkOrPresent];
-    __weak BhMacWebView *pending = self;
-    uint64_t navigation = navigations;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, BH_MAC_WEB_HIDDEN_LOAD_LIMIT_NS), dispatch_get_main_queue(), ^{
-        BhMacWebView *late = pending;
-        if (late != nil && late->navigations == navigation) {
-            [late finishLoading];
-        }
-    });
 }
 
 - (void)finishLoading {
@@ -311,7 +342,6 @@ static NSString *bh_mac_css_script(NSString *css) {
 }
 
 - (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
-    [self beginLoading];
     [self attachRendererAfterPaint];
 }
 
@@ -335,6 +365,8 @@ static NSString *bh_mac_css_script(NSString *css) {
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    layersStale = YES;
+    [self abandonWork];
     bh_mac_web_emit(self, BH_WEB_STATE_CRASHED, @"");
 }
 
@@ -1107,6 +1139,26 @@ static uint64_t bh_mac_web_open_view(BhMacWebBinding *binding, const BhWebDesc *
     return view;
 }
 
+static void bh_mac_web_announce_activity(const BhWebEngine *api, uint64_t view, BOOL active) {
+    NSData *script = [[NSString stringWithFormat:BH_MAC_OBS_ACTIVITY, active ? @"true" : @"false"]
+        dataUsingEncoding:NSUTF8StringEncoding];
+    api->command(view, BH_WEB_CMD_EVAL_JS, script.bytes, script.length);
+}
+
+static void bh_mac_after_visibility_update(dispatch_block_t block) {
+    CFRunLoopObserverRef observer = CFRunLoopObserverCreateWithHandler(
+        kCFAllocatorDefault, kCFRunLoopBeforeWaiting | kCFRunLoopExit, false, LONG_MAX,
+        ^(CFRunLoopObserverRef fired, CFRunLoopActivity activity) {
+            (void)fired;
+            (void)activity;
+            block();
+        });
+    if (observer != NULL) {
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
+        CFRelease(observer);
+    }
+}
+
 static uint64_t bh_mac_web_open_on_main(const BhWebDesc *desc, uint32_t engine, const uint8_t *url, size_t url_len) {
     if (g_web_opening) {
         bh_common_set_error("another web source is still opening");
@@ -1139,10 +1191,17 @@ static uint64_t bh_mac_web_open_on_main(const BhWebDesc *desc, uint32_t engine, 
             }
             running = active;
             if (engine == BH_ENGINE_WEBKIT) {
-                NSData *script = [[NSString stringWithFormat:BH_MAC_OBS_ACTIVITY, active ? @"true" : @"false"]
-                    dataUsingEncoding:NSUTF8StringEncoding];
-                api.command(view, BH_WEB_CMD_EVAL_JS, script.bytes, script.length);
-                bh_mac_engine_set_active(view, active);
+                if (active) {
+                    bh_mac_engine_set_active(view, YES);
+                    bh_mac_after_visibility_update(^{
+                        if (running && !binding->closing) {
+                            bh_mac_web_announce_activity(&api, view, YES);
+                        }
+                    });
+                } else {
+                    bh_mac_web_announce_activity(&api, view, NO);
+                    bh_mac_engine_set_active(view, NO);
+                }
             }
             if (active) {
                 bh_mac_web_start_refresh(binding);
