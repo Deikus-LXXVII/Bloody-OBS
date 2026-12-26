@@ -266,6 +266,7 @@ pub const ABI_VERSION: u32 = 1
 pub const FRAME_PREMULTIPLIED: u32 = 1
 pub const FRAME_FLIP_Y: u32 = 2
 pub const FRAME_HDR: u32 = 4
+pub const FRAME_OPAQUE: u32 = 8
 pub const PASS_PRESENT: u32 = 1
 pub const PASS_ENCODE: u32 = 2
 pub const PASS_KEYFRAME: u32 = 4

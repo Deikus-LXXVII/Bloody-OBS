@@ -23,6 +23,7 @@
 #define BH_MAC_TEXT_MAX_SIZE 1024.0
 #define BH_MAC_TEXT_MAX_OUTLINE 64.0
 #define BH_MAC_TEXT_POLL_NS 200000000ull
+#define BH_MAC_OPAQUE_ALPHA_BITS 0xff000000u
 
 static CGContextRef bh_mac_still_context(CVPixelBufferRef buffer) CF_RETURNS_RETAINED {
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -459,14 +460,16 @@ void bh_mac_image_hold_decoding(uint32_t held) {
 @interface BhMacImageFrame : NSObject {
 @public
     CVPixelBufferRef buffer;
+    uint32_t flags;
     uint64_t number;
 }
 @end
 
 @implementation BhMacImageFrame
-- (instancetype)initWithBuffer:(CVPixelBufferRef)decoded number:(uint64_t)position {
+- (instancetype)initWithBuffer:(CVPixelBufferRef)decoded flags:(uint32_t)described number:(uint64_t)position {
     self = [super init];
     buffer = decoded;
+    flags = described;
     number = position;
     atomic_fetch_add_explicit(&g_live_image_frames, 1u, memory_order_relaxed);
     return self;
@@ -527,6 +530,25 @@ static CGImageRef bh_mac_decode_frame(CGImageSourceRef file, size_t index, NSUIn
         (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(longest)
     };
     return CGImageSourceCreateThumbnailAtIndex(file, index, (__bridge CFDictionaryRef)upright);
+}
+
+static bool bh_mac_every_pixel_is_opaque(CVPixelBufferRef bgra) {
+    if (CVPixelBufferLockBaseAddress(bgra, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        return false;
+    }
+    const uint8_t *bytes = CVPixelBufferGetBaseAddress(bgra);
+    size_t stride = CVPixelBufferGetBytesPerRow(bgra);
+    size_t width = CVPixelBufferGetWidth(bgra);
+    size_t height = CVPixelBufferGetHeight(bgra);
+    uint32_t common = UINT32_MAX;
+    for (size_t row = 0; row < height && common >= BH_MAC_OPAQUE_ALPHA_BITS; ++row) {
+        const uint32_t *pixels = (const uint32_t *)(const void *)(bytes + row * stride);
+        for (size_t column = 0; column < width; ++column) {
+            common &= pixels[column];
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(bgra, kCVPixelBufferLock_ReadOnly);
+    return common >= BH_MAC_OPAQUE_ALPHA_BITS;
 }
 
 static CVPixelBufferRef bh_mac_new_image_buffer(CGImageRef image, CVPixelBufferPoolRef pool) CF_RETURNS_RETAINED {
@@ -606,6 +628,7 @@ static CVPixelBufferRef bh_mac_new_unpacked_buffer(NSData *packed, CVPixelBuffer
     BOOL streaming;
     NSMutableData *packingRoom;
     uint64_t delays[BH_MAC_ANIMATION_MAX_FRAMES];
+    uint32_t flags[BH_MAC_ANIMATION_MAX_FRAMES];
     uint64_t decoded;
     uint64_t wanted;
     BOOL cancelled;
@@ -699,6 +722,9 @@ static CVPixelBufferRef bh_mac_new_unpacked_buffer(NSData *packed, CVPixelBuffer
     }
     CVPixelBufferRef buffer = image != NULL ? bh_mac_new_image_buffer(image, pool) : NULL;
     CGImageRelease(image);
+    if (buffer != NULL && flags[index] == 0u) {
+        flags[index] = BH_MAC_FRAME_PREMULTIPLIED | (bh_mac_every_pixel_is_opaque(buffer) ? BH_MAC_FRAME_OPAQUE : 0u);
+    }
     if (cache != nil && index == cache.count) {
         [self keepFrame:buffer];
     }
@@ -751,7 +777,7 @@ static CVPixelBufferRef bh_mac_new_unpacked_buffer(NSData *packed, CVPixelBuffer
         NSUInteger index = (NSUInteger)(number % count);
         CVPixelBufferRef buffer = file == NULL ? [self newCachedFrame:index] : [self newDecodedFrame:index];
         if (buffer != NULL) {
-            frame = [[BhMacImageFrame alloc] initWithBuffer:buffer number:number];
+            frame = [[BhMacImageFrame alloc] initWithBuffer:buffer flags:flags[index] number:number];
         }
     }
     os_unfair_lock_lock(&lock);
@@ -861,7 +887,7 @@ static CVPixelBufferRef bh_mac_new_unpacked_buffer(NSData *packed, CVPixelBuffer
     shown = first;
     startedNs = now;
     pausedAtNs = pausedAtNs != 0u ? now : 0u;
-    [target publishPixelBuffer:first->buffer ptsNs:now flags:BH_MAC_FRAME_PREMULTIPLIED];
+    [target publishPixelBuffer:first->buffer ptsNs:now flags:first->flags];
     os_unfair_lock_unlock(&playback);
     [replaced cancel];
 }
@@ -874,7 +900,7 @@ static CVPixelBufferRef bh_mac_new_unpacked_buffer(NSData *packed, CVPixelBuffer
         BhMacImageFrame *due = [image takeFrame:number];
         if (due != nil && due != shown) {
             shown = due;
-            [source publishPixelBuffer:due->buffer ptsNs:now flags:BH_MAC_FRAME_PREMULTIPLIED];
+            [source publishPixelBuffer:due->buffer ptsNs:now flags:due->flags];
         }
     }
     os_unfair_lock_unlock(&playback);
