@@ -21,15 +21,10 @@ priv fn reference_scene_activates(doc: bobs.doc.Document, scene: bobs.base.Scene
 }
 
 priv fn reference_is_active(doc: bobs.doc.Document, source: bobs.base.SourceId) -> bool {
-    let placed = for item in doc.items {
-        if item.source == source {
-            break true
+    for known in doc.sources {
+        if known.id == source && is_audio_only_kind(known.kind) {
+            return true
         }
-    } else {
-        false
-    }
-    if !placed {
-        return true
     }
     if reference_scene_activates(doc, doc.program_scene, source, bobs.compose.MAX_NEST_DEPTH) {
         return true
@@ -279,6 +274,363 @@ test "turns without an edit do not walk the scenes again" {
         let desk = WebDesk.new(.MacOs, false, bobs.studio.SafeModePolicy.normal())
         idle_turns(mut desk, mut set, doc, 20u64)
         assert desk.watched.len() == 24u64
+        set.close_all()
+    }
+}
+
+priv service ActivityLog {
+    fn resets() -> u64;
+    fn activations() -> u64;
+    fn deactivations() -> u64;
+    fn reset_counts();
+}
+
+priv layer bobs.port.Sources.ActivityTap: bobs.port.Sources, ActivityLog {
+    let next_handle: Atomic<u64> = Atomic.new(100u64)
+    let restarts: Atomic<u64> = Atomic.new(0u64)
+    let ons: Atomic<u64> = Atomic.new(0u64)
+    let offs: Atomic<u64> = Atomic.new(0u64)
+
+    fn open(desc: bobs.hostabi.BhSourceDesc, config: [u8]) -> bobs.port.Handle fails { bobs.port.HostError } {
+        let _ = desc
+        let _ = config
+        bobs.port.Handle { raw: next_handle.fetch_add(1u64, .Relaxed) }
+    }
+
+    fn update(source: bobs.port.Handle, config: [u8]) -> bool {
+        let text = std.text.from_utf8_lossy(config)
+        if text.contains("\"restart\"") {
+            let _ = restarts.fetch_add(1u64, .Relaxed)
+        }
+        source.raw != 0u64
+    }
+
+    fn set_active(source: bobs.port.Handle, active: bool) -> bool {
+        if active {
+            let _ = ons.fetch_add(1u64, .Relaxed)
+        } else {
+            let _ = offs.fetch_add(1u64, .Relaxed)
+        }
+        source.raw != 0u64
+    }
+
+    fn close(source: bobs.port.Handle) {
+        let _ = source
+    }
+
+    fn latch(mut frames: [bobs.hostabi.BhSourceFrame]) -> u64 {
+        let _ = frames
+        0u64
+    }
+
+    fn resets() -> u64 {
+        restarts.load(.Relaxed)
+    }
+
+    fn activations() -> u64 {
+        ons.load(.Relaxed)
+    }
+
+    fn deactivations() -> u64 {
+        offs.load(.Relaxed)
+    }
+
+    fn reset_counts() {
+        restarts.store(0u64, .Relaxed)
+        ons.store(0u64, .Relaxed)
+        offs.store(0u64, .Relaxed)
+    }
+}
+
+priv fn live_entry_active(set: SourceSet, source: bobs.base.SourceId) -> bool {
+    for live in set.open {
+        if live.source == source {
+            return live.active
+        }
+    }
+    false
+}
+
+priv fn add_unplaced_source(mut doc: bobs.doc.Document, name: str, move kind: bobs.doc.SourceKind) -> bobs.base.SourceId fails { bobs.doc.Rejected } {
+    let _ = doc.apply(.AddSource { name: name.clone(), kind })?
+    bobs.base.SourceId { raw: doc.last_created }
+}
+
+priv fn media_kind(path: str, restart_on_activate: bool, close_when_inactive: bool) -> bobs.doc.SourceKind {
+    .Media { path: path.clone(), looping: true, speed_pct: 100u32, restart_on_activate, close_when_inactive }
+}
+
+priv fn source_count_of(doc: bobs.doc.Document, source: bobs.base.SourceId) -> u64 {
+    let count: u64 = 0u64
+    for item in doc.items {
+        if item.source == source {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn has_strip(plan: AudioPlan, source: bobs.base.SourceId) -> bool {
+    for strip in plan.strips {
+        if strip.source == source {
+            return true
+        }
+    }
+    false
+}
+
+priv fn strip_monitor_of(plan: AudioPlan, source: bobs.base.SourceId) -> Option<bobs.mix.MonitorMode> {
+    for strip in plan.strips {
+        if strip.source == source {
+            return .Some(strip.controls.monitor_mode)
+        }
+    }
+    .None
+}
+
+test "deleting a hidden scene keeps its unplaced picture sources inactive and undo restores them" {
+    provide { bobs.port.Devices.Sim, bobs.port.Sources.ActivityTap, bobs.port.Web.Journal } {
+        let doc = bobs.doc.Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+        let main_scene = doc.program_scene
+        let _ = doc.apply(.AddScene { name: "Other" })?
+        let other = bobs.base.SceneId { raw: doc.last_created }
+        let clip = place_source(mut doc, other, "Clip", media_kind("/clip.mp4", true, false))?
+        let close_clip = place_source(mut doc, other, "CloseClip", media_kind("/close.mp4", true, true))?
+        let page = place_source(mut doc, other, "Page", browser_shown_only(false))?
+        let stop_page = place_source(mut doc, other, "StopPage", browser_shown_only(true))?
+        let still = place_source(mut doc, other, "Still", .Image { path: "/still.png" })?
+        let title = place_source(mut doc, other, "Title", .Text { text: "Hi", font: "Inter", size_pt: 24.0f32, rgba: 0xffffffffu32 })?
+        let screen = place_source(mut doc, other, "Screen", display_named("primary"))?
+        let cam = place_source(mut doc, other, "Cam", camera_named("default"))?
+        let paint = place_source(mut doc, other, "Paint", .Color { rgba: 0x9b2c3fffu32 })?
+        let picture_sources = [clip, close_clip, page, stop_page, still, title, screen, cam, paint]
+        let set = SourceSet { open: [] }
+        let bindings: Vec<bobs.compose.SourceBinding> = []
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        for source in picture_sources {
+            assert !set.activity.is_active(doc, source) && !live_entry_active(set, source)
+        }
+        assert handle_in(set, close_clip) == 0u64 && handle_in(set, stop_page) == 0u64
+        ActivityLog.reset_counts()
+        let _ = doc.apply(.RemoveScene { scene: other })?
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        for source in picture_sources {
+            assert doc.source_index(source).is_some()
+            assert source_count_of(doc, source) == 0u64
+            assert !set.activity.is_active(doc, source) && !live_entry_active(set, source)
+        }
+        assert ActivityLog.activations() == 0u64 && ActivityLog.resets() == 0u64
+        assert handle_in(set, close_clip) == 0u64 && handle_in(set, stop_page) == 0u64
+        let _ = doc.apply(.Undo)?
+        assert doc.scene_index(other).is_some()
+        let _ = doc.apply(.SetProgram { scene: other, kind: .Cut, dur_ns: 0u64 })?
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        for source in picture_sources {
+            assert set.activity.is_active(doc, source)
+        }
+        assert live_entry_active(set, clip) && live_entry_active(set, close_clip) && live_entry_active(set, page) && live_entry_active(set, stop_page)
+        assert handle_in(set, close_clip) != 0u64 && handle_in(set, stop_page) != 0u64
+        assert ActivityLog.resets() == 1u64
+        let _ = doc.apply(.RemoveScene { scene: other })?
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert doc.program_scene == main_scene && !set.activity.is_active(doc, clip) && !live_entry_active(set, clip)
+        assert handle_in(set, close_clip) == 0u64 && handle_in(set, stop_page) == 0u64
+        let _ = doc.apply(.Undo)?
+        let _ = doc.apply(.SetProgram { scene: other, kind: .Cut, dur_ns: 0u64 })?
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert set.activity.is_active(doc, clip) && live_entry_active(set, clip)
+        set.close_all()
+    }
+}
+
+test "a source in two scenes stays active only while a shown scene keeps it" {
+    provide { bobs.port.Devices.Sim, bobs.port.Sources.ActivityTap, bobs.port.Web.Sim } {
+        let doc = bobs.doc.Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+        let main_scene = doc.program_scene
+        let _ = doc.apply(.AddScene { name: "Other" })?
+        let other = bobs.base.SceneId { raw: doc.last_created }
+        let _ = doc.apply(.AddScene { name: "Hidden" })?
+        let hidden = bobs.base.SceneId { raw: doc.last_created }
+        let shared_shown = place_source(mut doc, main_scene, "SharedShown", media_kind("/a.mp4", false, false))?
+        let _ = doc.apply(.AddItem { scene: other, source: shared_shown })?
+        let shared_hidden = place_source(mut doc, other, "SharedHidden", media_kind("/b.mp4", false, false))?
+        let _ = doc.apply(.AddItem { scene: hidden, source: shared_hidden })?
+        let set = SourceSet { open: [] }
+        let bindings: Vec<bobs.compose.SourceBinding> = []
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert live_entry_active(set, shared_shown) && !live_entry_active(set, shared_hidden)
+        let _ = doc.apply(.RemoveScene { scene: other })?
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert set.activity.is_active(doc, shared_shown) && live_entry_active(set, shared_shown)
+        assert !set.activity.is_active(doc, shared_hidden) && !live_entry_active(set, shared_hidden)
+        let _ = doc.apply(.RemoveScene { scene: main_scene })?
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert doc.program_scene == hidden
+        assert !set.activity.is_active(doc, shared_shown) && !live_entry_active(set, shared_shown)
+        assert set.activity.is_active(doc, shared_hidden) && live_entry_active(set, shared_hidden)
+        set.close_all()
+    }
+}
+
+test "deleting a nested scene deactivates its inner media and undo brings it back" {
+    provide { bobs.port.Devices.Sim, bobs.port.Sources.ActivityTap, bobs.port.Web.Sim } {
+        let doc = bobs.doc.Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+        let main_scene = doc.program_scene
+        let _ = doc.apply(.AddScene { name: "Inner" })?
+        let inner = bobs.base.SceneId { raw: doc.last_created }
+        let inner_clip = place_source(mut doc, inner, "InnerClip", media_kind("/inner.mp4", true, false))?
+        let also_shown = place_source(mut doc, inner, "AlsoShown", media_kind("/shared.mp4", false, false))?
+        let _ = doc.apply(.AddItem { scene: main_scene, source: also_shown })?
+        let nested = place_source(mut doc, main_scene, "NestedInner", .Nested { scene: inner })?
+        let set = SourceSet { open: [] }
+        let bindings: Vec<bobs.compose.SourceBinding> = []
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert set.activity.is_active(doc, nested) && live_entry_active(set, inner_clip) && live_entry_active(set, also_shown)
+        let _ = doc.apply(.RemoveScene { scene: inner })?
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert doc.source_index(nested).is_none()
+        assert doc.source_index(inner_clip).is_some() && source_count_of(doc, inner_clip) == 0u64
+        assert !set.activity.is_active(doc, inner_clip) && !live_entry_active(set, inner_clip)
+        assert set.activity.is_active(doc, also_shown) && live_entry_active(set, also_shown)
+        let _ = doc.apply(.Undo)?
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert doc.source_index(nested).is_some()
+        assert set.activity.is_active(doc, inner_clip) && live_entry_active(set, inner_clip)
+        set.close_all()
+    }
+}
+
+test "unplaced browser sources follow hidden rules for watchdog and stop when hidden" {
+    provide { bobs.port.Devices.Sim, bobs.port.Sources.ActivityTap, bobs.port.Web.Journal } {
+        let doc = bobs.doc.Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+        let _ = doc.apply(.AddScene { name: "Other" })?
+        let other = bobs.base.SceneId { raw: doc.last_created }
+        let keep_open = place_source(mut doc, other, "KeepOpen", browser_shown_only(false))?
+        let stop_hidden = place_source(mut doc, other, "StopHidden", browser_shown_only(true))?
+        let set = SourceSet { open: [] }
+        let bindings: Vec<bobs.compose.SourceBinding> = []
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        assert WebJournal.opens() == 1u64 && handle_in(set, stop_hidden) == 0u64 && !live_entry_active(set, keep_open)
+        let desk = WebDesk.new(.MacOs, false, bobs.studio.SafeModePolicy.normal())
+        let actions: Vec<bobs.engine.WatchdogAction> = []
+        desk.sync_sources(doc, mut set, 1_000_000_000u64, mut actions)
+        ActivityLog.reset_counts()
+        let _ = doc.apply(.RemoveScene { scene: other })?
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings)
+        desk.sync_sources(doc, mut set, 2_000_000_000u64, mut actions)
+        for second in 3u64..90u64 {
+            desk.tick(second * 1_000_000_000u64, mut actions)
+        }
+        assert ActivityLog.activations() == 0u64
+        assert handle_in(set, stop_hidden) == 0u64 && !live_entry_active(set, keep_open)
+        assert WebJournal.opens() == 1u64
+        let woke_hidden = false
+        for action in actions {
+            if action is .Resume { source } && source == stop_hidden {
+                woke_hidden = true
+            }
+            if action is .Reopen { source, .. } && source == stop_hidden {
+                woke_hidden = true
+            }
+        }
+        assert !woke_hidden
+        set.close_all()
+    }
+}
+
+test "unplaced media audio and monitoring match hidden media and global audio stays active" {
+    provide { bobs.port.Events.Slot, bobs.port.Hotkeys.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ActivityTap, bobs.port.Web.Sim, bobs.port.Gfx.Sim } {
+        let shell = bobs.shell.ShellState.new()
+        let _ = shell.doc.apply(.AddScene { name: "Other" })?
+        let other = bobs.base.SceneId { raw: shell.doc.last_created }
+        let clip = place_source(mut shell.doc, other, "Clip", media_kind("/clip.mp4", false, false))?
+        let close_clip = place_source(mut shell.doc, other, "CloseClip", media_kind("/close.mp4", false, true))?
+        let mic = add_unplaced_source(mut shell.doc, "Mic", .AudioInput { device: "mic" })?
+        let desktop_audio = add_unplaced_source(mut shell.doc, "Desktop", .AudioOutput { device: "speakers" })?
+        let app_audio = add_unplaced_source(mut shell.doc, "App", .AppAudio { app: "1234" })?
+        let _ = shell.doc.apply(.SetAudioMonitor { source: clip, monitor: .MonitorOnly })?
+        let _ = shell.doc.apply(.SetAudioMonitor { source: close_clip, monitor: .MonitorAndOutput })?
+        let desktop = Desktop.new(move shell)
+        let events = HostEvents.new(.MacOs, false, bobs.studio.SafeModePolicy.normal())
+        let stage = Stage.open(desktop.shell.doc)?
+        let _ = stage.sources.reconcile(desktop.shell.doc, .None, .MacOs, false, mut stage.bindings)
+        let _ = events.tick(mut desktop, mut stage, OutputFlags {}, 1u64)
+        EventFeed.send(bobs.hostabi.EV_WEB_AUDIO_PORT, 0u32, live_handle(stage, clip), 501u64)
+        let _ = events.tick(mut desktop, mut stage, OutputFlags {}, 2u64)
+        let hidden_plan = audio_plan(desktop.shell.doc, desktop.shell.profile, 0u64, HeldStrips {}, desktop.passive_audio)
+        assert !stage.sources.activity.is_active(desktop.shell.doc, clip) && !live_entry_active(stage.sources, clip)
+        assert !stage.sources.activity.is_active(desktop.shell.doc, close_clip) && live_handle(stage, close_clip) == 0u64
+        assert stage.sources.activity.is_active(desktop.shell.doc, mic) && has_strip(hidden_plan, mic)
+        assert stage.sources.activity.is_active(desktop.shell.doc, desktop_audio) && has_strip(hidden_plan, desktop_audio)
+        assert stage.sources.activity.is_active(desktop.shell.doc, app_audio) && has_strip(hidden_plan, app_audio)
+        assert strip_monitor_of(hidden_plan, clip) == .Some(bobs.mix.MonitorMode.MonitorOnly)
+        assert !has_strip(hidden_plan, close_clip)
+        ActivityLog.reset_counts()
+        let _ = desktop.shell.doc.apply(.RemoveScene { scene: other })?
+        let _ = stage.sources.reconcile(desktop.shell.doc, .None, .MacOs, false, mut stage.bindings)
+        let _ = events.tick(mut desktop, mut stage, OutputFlags {}, 3u64)
+        let unplaced_plan = audio_plan(desktop.shell.doc, desktop.shell.profile, 0u64, HeldStrips {}, desktop.passive_audio)
+        assert ActivityLog.activations() == 0u64
+        assert !stage.sources.activity.is_active(desktop.shell.doc, clip) && !live_entry_active(stage.sources, clip)
+        assert !stage.sources.activity.is_active(desktop.shell.doc, close_clip) && live_handle(stage, close_clip) == 0u64
+        assert stage.sources.activity.is_active(desktop.shell.doc, mic) && has_strip(unplaced_plan, mic)
+        assert stage.sources.activity.is_active(desktop.shell.doc, desktop_audio) && has_strip(unplaced_plan, desktop_audio)
+        assert stage.sources.activity.is_active(desktop.shell.doc, app_audio) && has_strip(unplaced_plan, app_audio)
+        assert strip_monitor_of(unplaced_plan, clip) == strip_monitor_of(hidden_plan, clip)
+        assert has_strip(unplaced_plan, close_clip) == has_strip(hidden_plan, close_clip)
+        events.close()
+        stage.release_all()
+    }
+}
+
+test "an unplaced source added first stays inactive until placed and source views still show it" {
+    provide { bobs.port.Devices.Workspace, bobs.port.Sources.ActivityTap, bobs.port.Web.Journal } {
+        Workspace.launch()
+        let doc = bobs.doc.Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+        let main_scene = doc.program_scene
+        let clip = add_unplaced_source(mut doc, "Clip", media_kind("/clip.mp4", true, false))?
+        let page = add_unplaced_source(mut doc, "Page", browser_shown_only(true))?
+        let window = add_unplaced_source(mut doc, "Window", window_named("Discovery:TankWindowClass:Discovery.exe"))?
+        let set = SourceSet { open: [] }
+        let bindings: Vec<bobs.compose.SourceBinding> = []
+        let _ = set.reconcile(doc, .None, .Windows, false, mut bindings)
+        assert !set.activity.is_active(doc, clip) && !live_entry_active(set, clip)
+        assert !set.activity.is_active(doc, page) && handle_in(set, page) == 0u64
+        assert !set.activity.is_active(doc, window) && handle_in(set, window) == 0u64
+        let _ = set.reconcile(doc, .Some(.Source { source: clip }), .Windows, false, mut bindings)
+        assert live_entry_active(set, clip) && handle_in(set, page) == 0u64
+        let _ = set.reconcile(doc, .Some(.Source { source: page }), .Windows, false, mut bindings)
+        assert !live_entry_active(set, clip) && handle_in(set, page) != 0u64
+        let _ = set.reconcile(doc, .None, .Windows, false, mut bindings)
+        assert !live_entry_active(set, clip) && handle_in(set, page) == 0u64 && handle_in(set, window) == 0u64
+        ActivityLog.reset_counts()
+        let _ = doc.apply(.AddItem { scene: main_scene, source: clip })?
+        let _ = doc.apply(.AddItem { scene: main_scene, source: page })?
+        let _ = doc.apply(.AddItem { scene: main_scene, source: window })?
+        let _ = set.reconcile(doc, .None, .Windows, false, mut bindings)
+        assert live_entry_active(set, clip) && handle_in(set, page) != 0u64 && handle_in(set, window) != 0u64
+        assert ActivityLog.resets() == 1u64
+        set.close_all()
+    }
+}
+
+test "removing the last scene item over obs-websocket deactivates the source" {
+    provide { std.sys.Host, bobs.port.Devices.Sim, bobs.port.Sources.ActivityTap, bobs.port.Web.Sim } {
+        let bench = HostBench.open("", bobs.shell.ShellState.new())
+        let _ = bench.done("CreateInput", "{\"sceneName\":\"Scene\",\"inputName\":\"Clip\",\"inputKind\":\"ffmpeg_source\",\"inputSettings\":{\"is_local_file\":true,\"local_file\":\"/clip.mp4\",\"looping\":true},\"sceneItemEnabled\":true}")
+        let clip = source_called(bench.desktop.shell.doc, "Clip").id
+        let item_id = bench.desktop.shell.doc.items[0u64].id
+        let set = SourceSet { open: [] }
+        let bindings: Vec<bobs.compose.SourceBinding> = []
+        let _ = set.reconcile(bench.desktop.shell.doc, .None, .MacOs, false, mut bindings)
+        assert set.activity.is_active(bench.desktop.shell.doc, clip) && live_entry_active(set, clip)
+        ActivityLog.reset_counts()
+        let _ = bench.done("RemoveSceneItem", "{\"sceneName\":\"Scene\",\"sceneItemId\":${item_id.raw}}")
+        let _ = set.reconcile(bench.desktop.shell.doc, .None, .MacOs, false, mut bindings)
+        assert bench.desktop.shell.doc.source_index(clip).is_some()
+        assert bench.desktop.shell.doc.items.is_empty()
+        assert !set.activity.is_active(bench.desktop.shell.doc, clip) && !live_entry_active(set, clip)
+        assert ActivityLog.deactivations() == 1u64 && ActivityLog.activations() == 0u64
         set.close_all()
     }
 }
