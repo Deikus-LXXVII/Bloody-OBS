@@ -644,3 +644,256 @@ test "remux pre-reserves exact output buffer capacity and preserves byte-identic
         assert_same_media(first.bytes.view_of(), 60u64, first.report.audio_packets)
     }
 }
+
+@overflow(wrap)
+priv fn fold_bytes(seed: u64, bytes: [u8]) -> u64 {
+    let state = seed
+    for byte in bytes {
+        state = (state ^ byte.to_u64()) * 1_099_511_628_211u64
+    }
+    state
+}
+
+priv fn fold_remux(seed: u64, data: [u8], format: RemuxSourceFormat) -> u64 {
+    match move remux_to_mp4(data, format) {
+        .Ok(done) => {
+            let report = done.report
+            let summary = std.bytes.of_str("${report.format} ${report.video_packets} ${report.audio_packets} ${report.duration_ns} ${report.output_bytes}")
+            fold_bytes(fold_bytes(seed, summary.view_of()), done.bytes.view_of())
+        }
+        .Err(refused) => fold_bytes(seed, std.bytes.of_str("${refused.kind}").view_of())
+    }
+}
+
+priv const FOLD_SEED: u64 = 14_695_981_039_346_656_037u64
+
+priv fn remux_fold(data: [u8]) -> u64 {
+    fold_remux(FOLD_SEED, data, RemuxSourceFormat.Auto)
+}
+
+priv fn two_audio_track_matroska() -> std.bytes.Bytes fails { MuxError } {
+    let file = handmade_matroska(0u8, 5_000_000u64)?
+    let segment = segment_of(file.view_of())
+    let entry = std.bytes.Bytes.new()
+    push_uint_element(mut entry, MKV_TRACK_NUMBER, 3u64)
+    push_uint_element(mut entry, MKV_TRACK_TYPE, 2u64)
+    append_element(mut entry, MKV_CODEC_ID, "A_AAC")
+    append_element(mut entry, MKV_CODEC_PRIVATE, [0x11u8, 0x90u8])
+    let audio = std.bytes.Bytes.new()
+    append_element(mut audio, MKV_SAMPLING_FREQUENCY, [0x47u8, 0x3bu8, 0x80u8, 0u8])
+    push_uint_element(mut audio, MKV_CHANNELS, 2u64)
+    append_element(mut entry, MKV_AUDIO, audio.view_of())
+    let body = std.bytes.Bytes.new()
+    let at = segment.body
+    while at < segment.end {
+        let found = element_at(file.view_of(), at)
+        if found.id == MKV_TRACKS.to_u64() {
+            let tracks = std.bytes.Bytes.new()
+            tracks.push_bytes(file.view_of()[found.body..found.end])
+            append_element(mut tracks, MKV_TRACK_ENTRY, entry.view_of())
+            append_element(mut body, MKV_TRACKS, tracks.view_of())
+        } else {
+            body.push_bytes(file.view_of()[at..found.end])
+        }
+        at = found.end
+    }
+    let cluster = std.bytes.Bytes.new()
+    push_uint_element(mut cluster, MKV_CLUSTER_TIMESTAMP, 10u64)
+    for index in 0u64..40u64 {
+        let block = std.bytes.Bytes.new()
+        block.push_byte(0x83u8)
+        block.push_u16_be((index * 21u64).to_u16())
+        block.push_byte(0x80u8)
+        block.push_bytes(tagged_frame(index).view_of())
+        append_element(mut cluster, MKV_SIMPLE_BLOCK, block.view_of())
+    }
+    append_element(mut body, MKV_CLUSTER, cluster.view_of())
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(file.view_of()[0u64..segment.start])
+    append_element(mut out, MKV_SEGMENT, body.view_of())
+    out
+}
+
+priv fn fixture_folds() -> Vec<u64> fails { MuxError } {
+    let folds: Vec<u64> = []
+    let files = record_everything(30u64)?
+    for source in [files.mkv.view_of(), files.fragmented.view_of(), files.hybrid.view_of(), files.unfinished.view_of(), files.flv.view_of()] {
+        folds.push(remux_fold(source))
+        let cuts = FOLD_SEED
+        for step in 1u64..48u64 {
+            cuts = fold_remux(cuts, source[0u64..source.len() * step / 48u64], RemuxSourceFormat.Auto)
+        }
+        folds.push(cuts)
+        let damage = FOLD_SEED
+        let state = 2_654_435_761u64
+        for round in 0u64..160u64 {
+            let damaged = std.bytes.Bytes.new()
+            damaged.push_bytes(source)
+            for _ in 0u64..1u64 + round % 4u64 {
+                state = state ^ (state << 13u64)
+                state = state ^ (state >> 7u64)
+                state = state ^ (state << 17u64)
+                let at = state % damaged.len()
+                let target = damaged.slice_mut(at, at + 1u64)
+                target[0u64] = (state >> 32u64 & 0xffu64).to_u8()
+            }
+            damage = fold_remux(damage, damaged.view_of(), RemuxSourceFormat.Auto)
+        }
+        folds.push(damage)
+    }
+    for codec in [AudioCodec.Aac, AudioCodec.Opus] {
+        let primed = primed_recording(312u32, codec)?
+        for source in [primed.mkv.view_of(), primed.fragmented.view_of(), primed.hybrid.view_of()] {
+            folds.push(remux_fold(source))
+        }
+    }
+    let hevc = hevc_key_unit()
+    let with_flac = record_codec(hevc_config(), hevc.view_of(), AudioCodec.Flac, FLAC_24_BIT_FRAME)?
+    let av1 = av1_temporal_unit(true)
+    let with_pcm = record_codec(av1_config(), av1.view_of(), AudioCodec.Pcm16, hevc.view_of()[0u64..hevc.len() / 4u64 * 4u64])?
+    for source in [with_flac.mkv.view_of(), with_flac.fragmented.view_of(), with_pcm.mkv.view_of(), with_pcm.fragmented.view_of()] {
+        folds.push(remux_fold(source))
+    }
+    let flash = std.bytes.Bytes.new()
+    let modern = FlvMuxer.new(av1_config(), Option<AudioConfig>.None)
+    modern.push_video(av1.view_of(), 0i64, 0i64, mut flash)?
+    folds.push(remux_fold(flash.view_of()))
+    folds.push(remux_fold(handmade_matroska(0u8, 5_000_000u64)?.view_of()))
+    folds.push(remux_fold(two_audio_track_matroska()?.view_of()))
+    folds
+}
+
+test "remuxed files match the recorded output of the whole file remuxer" {
+    let multi = remuxed(two_audio_track_matroska()?.view_of(), RemuxSourceFormat.Auto)?
+    assert multi.report.audio_packets == 42u64
+    assert fixture_folds()? == [
+        18333428438232418757u64,
+        4036562471747772720u64,
+        8955916636734341720u64,
+        5091278318097039458u64,
+        10361623173361699181u64,
+        13316773772693305699u64,
+        12724073829807475219u64,
+        3041366040546200231u64,
+        12099455694490873779u64,
+        16294295943402234204u64,
+        36535961927854103u64,
+        1540943758150292956u64,
+        3359327049915779662u64,
+        18226135966972428769u64,
+        17930397207945572058u64,
+        12492199779838639190u64,
+        17817493102784929586u64,
+        17817493102784929586u64,
+        14167661632594557860u64,
+        895553343556324524u64,
+        895553343556324524u64,
+        2381163513307286663u64,
+        9235511344534768398u64,
+        9982276865052400749u64,
+        2979351766488538042u64,
+        16825806279165182929u64,
+        9817100159973628595u64,
+        14252010994858971869u64
+    ]
+}
+
+priv const CLUSTER_TIME_AT: u64 = 7u64
+
+layer RemuxSource.RepeatedCluster(head: [u8], cluster_head: [u8], cluster_bytes: u64): RemuxSource {
+    let requested: Atomic<u64> = Atomic.new(0u64)
+
+    fn read_at(at: u64, length: u64, mut into: std.bytes.Bytes) -> u64 fails { MuxError } {
+        if requested.fetch_add(length, .Relaxed) > 16_777_216u64 {
+            fail refusal(MuxErrorKind.OversizedMessage)
+        }
+        for position in at..at + length {
+            if position < head.len() {
+                into.push_byte(head[position])
+                continue
+            }
+            let inside = (position - head.len()) % cluster_bytes
+            into.push_byte(if inside == CLUSTER_TIME_AT { ((position - head.len()) / cluster_bytes).to_u8() } else if inside < cluster_head.len() { cluster_head[inside] } else { 0u8 })
+        }
+        length
+    }
+}
+
+priv fn endless_matroska_head() -> std.bytes.Bytes fails { MuxError } {
+    let muxer = MkvMuxer.new(test_video(), Option<AudioConfig>.None)
+    let file = std.bytes.Bytes.new()
+    let _ = muxer.push_video(access_unit(0u64, GROUP).view_of(), 0i64, 0i64, mut file)?
+    apply_patches(mut file, muxer.finalize(mut file)?)
+    let segment = segment_of(file.view_of())
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(file.view_of()[0u64..segment.start])
+    push_element_id(mut out, MKV_SEGMENT)
+    out.push_byte(0xffu8)
+    let tracks = children(file.view_of(), segment.body, segment.end, MKV_TRACKS.to_u64())
+    out.push_bytes(file.view_of()[tracks[0u64].start..tracks[0u64].end])
+    out
+}
+
+test "a five gigabyte recording is planned from its packet index alone" {
+    let head = endless_matroska_head()?
+    let payload: u64 = 50_000_000u64
+    let cluster = std.bytes.Bytes.new()
+    push_element_id(mut cluster, MKV_CLUSTER)
+    cluster.push_byte(0xffu8)
+    append_element(mut cluster, MKV_CLUSTER_TIMESTAMP, [0u8, 0u8])
+    push_element_id(mut cluster, MKV_SIMPLE_BLOCK)
+    cluster.push_u32_be(0x1000_0000u32 | (payload + 4u64).to_u32())
+    cluster.push_bytes([0x81u8, 0u8, 0u8, 0x80u8])
+    let clusters: u64 = 100u64
+    let cluster_bytes = cluster.len() + payload
+    let before = std.perf.heap_bytes()
+    let planned = provide { RemuxSource.RepeatedCluster(head.view_of(), cluster.view_of(), cluster_bytes) } {
+        plan_remux(head.len() + clusters * cluster_bytes, RemuxSourceFormat.Auto)
+    }
+    assert std.perf.heap_bytes() - before < 1_048_576u64
+    match move planned {
+        .Ok(plan) => {
+            assert plan.report.video_packets == clusters && plan.media.len() == clusters
+            let out = plan.head.view_of()
+            assert plan.report.output_bytes == out.len() + clusters * payload + plan.tail.len()
+            let mdat = out.len() - 16u64
+            assert read_u32(out, mdat) == 1u64 && has_prefix_at(out, mdat + 4u64, "mdat")
+            assert (read_u32(out, mdat + 8u64) << 32u64) + read_u32(out, mdat + 12u64) == clusters * payload + 16u64
+            let offsets = box_body(track_of(out[0u64..mdat], 0u64), "co64")
+            let chunks = read_u32(offsets, 4u64)
+            assert chunks == 50u64
+            for chunk in 0u64..chunks {
+                let offset = (read_u32(offsets, 8u64 + chunk * 8u64) << 32u64) + read_u32(offsets, 12u64 + chunk * 8u64)
+                assert offset == out.len() + chunk * 2u64 * payload
+            }
+            for index in 0u64..clusters {
+                assert plan.media[index].size == payload
+                assert plan.media[index].offset == head.len() + index * cluster_bytes + cluster.len()
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+layer RemuxSource.Failing(data: [u8], limit: u64): RemuxSource {
+    fn read_at(at: u64, length: u64, mut into: std.bytes.Bytes) -> u64 {
+        if at >= limit {
+            return 0u64
+        }
+        let count = std.num.min(length, limit - at)
+        into.push_bytes(data[at..at + count])
+        count
+    }
+}
+
+test "a source that ends before its stated length is refused as unreadable" {
+    let files = record_everything(30u64)?
+    for source in [files.mkv.view_of(), files.fragmented.view_of(), files.hybrid.view_of(), files.flv.view_of()] {
+        for limit in [0u64, 7u64, source.len() / 3u64] {
+            let planned = provide { RemuxSource.Failing(source, limit) } {
+                plan_remux(source.len(), RemuxSourceFormat.Auto)
+            }
+            assert (move planned) is .Err(refused) && refused.kind == MuxErrorKind.SourceUnreadable
+        }
+    }
+}
