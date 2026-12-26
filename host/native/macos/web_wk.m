@@ -878,7 +878,7 @@ static void bh_mac_web_frame(void *context, uint64_t view, const BhSurface *surf
         }
         CVPixelBufferRef buffer = NULL;
         if (CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, shared, NULL, &buffer) == kCVReturnSuccess) {
-            [source publishPixelBuffer:buffer ptsNs:pts_ns flags:surface->flags];
+            [source publishPixelBuffer:buffer ptsNs:pts_ns flags:surface->flags & ~BH_MAC_FRAME_OPAQUE];
             CVPixelBufferRelease(buffer);
         }
         CFRelease(shared);

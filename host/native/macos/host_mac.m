@@ -255,7 +255,7 @@ BhMacFrame *bh_mac_frame_create(CVPixelBufferRef buffer) {
         return;
     }
     frame->ptsNs = ptsNs;
-    frame->flags = flags;
+    frame->flags = CVPixelBufferGetPlaneCount(buffer) == 2u ? flags | BH_MAC_FRAME_OPAQUE : flags;
     frame->sequence = atomic_fetch_add_explicit(&_sequence, 1u, memory_order_relaxed) + 1u;
     void *replaced = atomic_exchange_explicit(&_pending, (__bridge_retained void *)frame, memory_order_acq_rel);
     if (replaced != NULL) {
@@ -432,7 +432,7 @@ uint64_t bh_sources_latch(BhSourceFrame *frames, size_t cap) {
                 .height = (uint32_t)CVPixelBufferGetHeight(frame->pixelBuffer),
                 .format = CVPixelBufferGetPixelFormatType(frame->pixelBuffer),
                 .color = 0u,
-                .flags = frame->flags & BH_MAC_FRAME_PREMULTIPLIED,
+                .flags = frame->flags & (BH_MAC_FRAME_PREMULTIPLIED | BH_MAC_FRAME_OPAQUE),
                 .rotation = 0u
             };
             bh_common_mailbox_publish(slot, &published);

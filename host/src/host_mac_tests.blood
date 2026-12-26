@@ -2488,6 +2488,136 @@ test "mac image source decodes png alpha and jpeg through imageio and reloads on
     }
 }
 
+fn write_png(path: str, width: u32, height: u32, odd_pixel: Option<u64>, odd_alpha: u8) needs { bobs.port.Snapshots, std.sys.Fs } {
+    let rgba: Vec<u8> = []
+    for pixel in 0u64..width.to_u64() * height.to_u64() {
+        push_rgba(mut rgba, 0x2060A0FFu32)
+        if odd_pixel == Option<u64>.Some(pixel) {
+            rgba[pixel * 4u64 + 3u64] = odd_alpha
+        }
+    }
+    let png: Result<Vec<u8>, bobs.port.HostError> = try bobs.port.Snapshots.encode_png(rgba, width, height)
+    assert png.is_ok()
+    if png is .Ok(bytes) {
+        write_bytes(path, bytes)
+    }
+}
+
+fn clear_then_full_gif() -> Vec<u8> {
+    let bytes: Vec<u8> = [71u8, 73u8, 70u8, 56u8, 57u8, 97u8, 8u8, 0u8, 8u8, 0u8, 128u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 255u8]
+    for byte in [33u8, 255u8, 11u8, 78u8, 69u8, 84u8, 83u8, 67u8, 65u8, 80u8, 69u8, 50u8, 46u8, 48u8, 3u8, 1u8, 0u8, 0u8, 0u8] {
+        bytes.push(byte)
+    }
+    for control in [5u8, 4u8] {
+        for byte in [33u8, 249u8, 4u8, control, 10u8, 0u8, 0u8, 0u8] {
+            bytes.push(byte)
+        }
+        for byte in [44u8, 0u8, 0u8, 0u8, 0u8, 8u8, 0u8, 8u8, 0u8, 0u8, 2u8, 2u8, 132u8, 81u8, 0u8] {
+            bytes.push(byte)
+        }
+    }
+    bytes.push(59u8)
+    bytes
+}
+
+fn next_flags(clock: u64, source: u64, mut last_seq: u64) -> u32 needs { Sys } {
+    let frame = empty_frame()
+    wait_for_newer(clock, source, last_seq, mut frame)
+    last_seq = frame.seq
+    frame.flags
+}
+
+test "mac frames are marked opaque only when every pixel is proven opaque" {
+    provide { Sys, Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
+            let clock = Sys.clock_open(60u32, 1u32)
+            let picture = "$directory/picture.png"
+            let proven = bobs.hostabi.FRAME_PREMULTIPLIED | bobs.hostabi.FRAME_OPAQUE
+            write_png(picture, 67u32, 35u32, .None, 255u8)
+            let image = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$picture")
+            assert image != 0u64
+            let seq = 0u64
+            assert next_flags(clock, image, mut seq) == proven
+            for odd in [0u64, 66u64, 1000u64, 67u64 * 35u64 - 1u64] {
+                write_png(picture, 67u32, 35u32, .Some(odd), 254u8)
+                assert source_update_with(image, "") == 1u32
+                assert next_flags(clock, image, mut seq) == bobs.hostabi.FRAME_PREMULTIPLIED
+            }
+            let photo = "$directory/photo.jpg"
+            make_image(photo, 96u32, 48u32, 0xD0A020FFu32, 0xD0A020FFu32)
+            assert source_update_with(image, "path=$photo") == 1u32
+            assert next_flags(clock, image, mut seq) == proven
+            let clear = "$directory/clear.gif"
+            write_bytes(clear, clear_then_full_gif())
+            assert source_update_with(image, "path=$clear") == 1u32
+            let saw_clear = false
+            let saw_full = false
+            for _ in 0u64..6u64 {
+                let shown = empty_frame()
+                wait_for_newer(clock, image, seq, mut shown)
+                seq = shown.seq
+                let is_full = alpha_of(texel_at(shown.texture, 7u32, 7u32)) == 255u32
+                assert shown.flags == if is_full { proven } else { bobs.hostabi.FRAME_PREMULTIPLIED }
+                saw_full = saw_full || is_full
+                saw_clear = saw_clear || !is_full
+            }
+            assert saw_clear && saw_full
+            Sys.source_close(image)
+
+            let clip = "$directory/clip.mp4"
+            make_media(clip, 0u32, 30u32, 0u32)
+            let media = open_content(bobs.hostabi.SRC_MEDIA, 0u32, 0u32, "path=$clip\nloop=1")
+            assert media != 0u64
+            seq = 0u64
+            assert next_flags(clock, media, mut seq) == proven
+            Sys.source_close(media)
+
+            let url = std.bytes.of_str("data:text/html,<body style='background:red'>")
+            let page = Sys.web_open(bobs.hostabi.BhWebDesc { engine: bobs.hostabi.ENGINE_WEBKIT, w: 64u32, h: 64u32, fps: 60u32, flags: 0u32, reserved: 0u32 }, url)
+            assert page != 0u64
+            seq = 0u64
+            assert next_flags(clock, page, mut seq) == bobs.hostabi.FRAME_PREMULTIPLIED
+            Sys.source_close(page)
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+test "mac display frames are marked opaque at their own size and never when they are scaled" {
+    provide { Sys, MacHost } {
+        if start_mac_host() {
+            if MacHost.permission(PERMISSION_SCREEN, 0u32) == 1u32 {
+                let clock = Sys.clock_open(60u32, 1u32)
+                let nothing: Vec<u8> = []
+                let whole = Sys.source_open(bobs.hostabi.BhSourceDesc { w: 0u32, h: 0u32, ..source_desc(bobs.hostabi.SRC_DISPLAY, 0u64) }, nothing)
+                assert whole != 0u64
+                let frame = empty_frame()
+                wait_for_newer(clock, whole, 0u64, mut frame)
+                assert frame.flags == bobs.hostabi.FRAME_PREMULTIPLIED | bobs.hostabi.FRAME_OPAQUE
+                for corner in [(0u32, 0u32), (frame.width - 1u32, 0u32), (0u32, frame.height - 1u32), (frame.width - 1u32, frame.height - 1u32), (frame.width / 2u32, frame.height - 1u32)] {
+                    assert alpha_of(texel_at(frame.texture, corner.0, corner.1)) == 255u32
+                }
+                Sys.source_close(whole)
+                let half = bobs.hostabi.BhSourceDesc { w: frame.width / 2u32, h: frame.height / 2u32, ..source_desc(bobs.hostabi.SRC_DISPLAY, 0u64) }
+                let scaled = Sys.source_open(half, nothing)
+                assert scaled != 0u64
+                let smaller = empty_frame()
+                wait_for_newer(clock, scaled, 0u64, mut smaller)
+                assert smaller.flags == bobs.hostabi.FRAME_PREMULTIPLIED
+                Sys.source_close(scaled)
+                Sys.clock_close(clock)
+            } else {
+                let _ = dbg("display opacity skipped: screen recording permission not granted")
+            }
+            Sys.shutdown()
+        }
+    }
+}
+
 fn color_seq(clock: u64, source: u64, red: u8, blue: u8, after_seq: u64) -> bobs.hostabi.BhSourceFrame needs { Sys } {
     let frame = empty_frame()
     let deadline = Sys.now_ns() + 5u64 * NS_PER_SECOND
