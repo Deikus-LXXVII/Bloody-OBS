@@ -782,6 +782,7 @@ pub struct LiveSource {
     refusal_shown: bool = false
     min_scan_generation: u64 = 0u64
     frame_wait: FrameWait = FrameWait {}
+    awaits_start: bool = true
 }
 
 priv enum CaptureRequest {
@@ -993,7 +994,7 @@ priv struct RetiredSource {
     kind_tag: u8
     signature: str
     retired_at_rev: u64
-    published_ns: u64 = 0u64
+    published_ns: u64 = std.u64.MAX
 }
 
 @derive(Copy)
@@ -1149,53 +1150,54 @@ pub fn SourceSet.update_image_path(mut set: SourceSet, source: bobs.base.SourceI
     false
 }
 
-priv fn retire_source(mut retired: Vec<RetiredSource>, live: LiveSource) {
-    if live.handle.raw != 0u64 {
+priv fn silence_page(kind_tag: u8, signature: str, handle: bobs.port.Handle, silent: bool) needs { bobs.port.Web } {
+    if kind_tag == bobs.hostabi.SRC_WEB.to_u8() && signature.split(":")[2u64] != "${bobs.hostabi.ENGINE_SERVO}" {
+        let _ = bobs.port.Web.command(handle, bobs.hostabi.WEB_CMD_SET_MUTED, [if silent { 1u8 } else { 0u8 }])
+    }
+}
+
+priv fn retire_source(mut retired: Vec<RetiredSource>, live: LiveSource, os: bobs.base.Os) needs { bobs.port.Sources, bobs.port.Web } {
+    if live.handle.raw == 0u64 {
+        return
+    }
+    if os == bobs.base.Os.Windows {
+        bobs.port.Sources.close(live.handle)
+    } else {
+        silence_page(live.kind_tag, live.signature, live.handle, true)
         retired.push(RetiredSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, signature: live.signature.clone(), retired_at_rev: std.u64.MAX })
     }
 }
 
-priv fn SourceSet.revive(mut set: SourceSet, index: u64) {
+priv fn SourceSet.revive(mut set: SourceSet, index: u64) needs { bobs.port.Web } {
     for at in 0u64..set.retired.len() {
         let unpublished = set.retired[at].retired_at_rev == std.u64.MAX
         if unpublished && set.retired[at].source == set.open[index].source && set.retired[at].kind_tag == set.open[index].kind_tag && set.retired[at].signature == set.open[index].signature {
             let handle = set.retired[at].handle
             set.open[index].handle = handle
+            silence_page(set.open[index].kind_tag, set.open[index].signature, handle, false)
             set.retired.retain { retired => retired.handle != handle }
             return
         }
     }
 }
 
-priv fn opens_once(kind_tag: u8, os: bobs.base.Os) -> bool {
-    kind_tag == bobs.hostabi.SRC_CAMERA.to_u8() || (os == bobs.base.Os.Windows && kind_tag == bobs.hostabi.SRC_DISPLAY.to_u8())
-}
-
-priv fn device_name_in(signature: str) -> str {
+priv fn camera_in(signature: str) -> u64 needs { bobs.port.Devices } {
     let parts = signature.split(":")
     let prefix = parts[0u64].len() + parts[1u64].len() + 2u64
-    signature[prefix..signature.len()].clone()
-}
-
-priv fn device_in(kind_tag: u8, signature: str) -> u64 needs { bobs.port.Devices } {
-    let name = device_name_in(signature)
-    if kind_tag != bobs.hostabi.SRC_CAMERA.to_u8() {
-        return display_device(name) ?? 0u64
-    }
-    if camera_target(name) is .Some(target) { target.device } else { 0u64 }
+    if camera_target(signature[prefix..signature.len()].clone()) is .Some(target) { target.device } else { 0u64 }
 }
 
 priv fn can_be_same_device(left: u64, right: u64) -> bool {
     left == 0u64 || right == 0u64 || left == right
 }
 
-priv fn SourceSet.free_device(mut set: SourceSet, opening: LiveSource, os: bobs.base.Os) needs { bobs.port.Devices, bobs.port.Sources } {
-    if !opens_once(opening.kind_tag, os) {
+priv fn SourceSet.free_camera(mut set: SourceSet, opening: LiveSource) needs { bobs.port.Devices, bobs.port.Sources } {
+    if opening.kind_tag != bobs.hostabi.SRC_CAMERA.to_u8() {
         return
     }
     let closed: Vec<bobs.port.Handle> = []
     for retired in set.retired {
-        if retired.kind_tag == opening.kind_tag && can_be_same_device(device_in(retired.kind_tag, retired.signature), device_in(opening.kind_tag, opening.signature)) {
+        if retired.kind_tag == opening.kind_tag && can_be_same_device(camera_in(retired.signature), camera_in(opening.signature)) {
             bobs.port.Sources.close(retired.handle)
             closed.push(retired.handle)
         }
@@ -1221,8 +1223,16 @@ priv fn SourceSet.close_retired(mut set: SourceSet, seen_rev: u64) needs { bobs.
     set.retired.retain { retired => seen_rev < retired.retired_at_rev }
 }
 
+priv fn SourceSet.mark_refused(mut set: SourceSet, now_ns: u64) {
+    for retired in mut set.retired {
+        if retired.published_ns == std.u64.MAX {
+            retired.published_ns = now_ns
+        }
+    }
+}
+
 priv fn RetiredSource.is_overdue(retired: RetiredSource, now_ns: u64) -> bool {
-    retired.retired_at_rev != std.u64.MAX && now_ns >= retired.published_ns + CAPTURE_WAIT_NS
+    retired.published_ns != std.u64.MAX && now_ns >= retired.published_ns + CAPTURE_START_WAIT_NS
 }
 
 priv fn SourceSet.close_overdue(mut set: SourceSet, now_ns: u64) needs { bobs.port.Sources } {
@@ -1234,6 +1244,27 @@ priv fn SourceSet.close_overdue(mut set: SourceSet, now_ns: u64) needs { bobs.po
     set.retired.retain { retired => !retired.is_overdue(now_ns) }
 }
 
+fn SourceSet.overdue_ns(set: SourceSet) -> Option<u64> {
+    let due_ns = Option<u64>.None
+    for retired in set.retired {
+        if retired.published_ns != std.u64.MAX {
+            due_ns = earliest(due_ns, .Some(retired.published_ns + CAPTURE_START_WAIT_NS))
+        }
+    }
+    due_ns
+}
+
+fn SourceSet.reports_failed_start(mut set: SourceSet, handle: u64) -> bool {
+    for live in mut set.open {
+        let is_capture = live.kind_tag >= bobs.hostabi.SRC_DISPLAY.to_u8() && live.kind_tag <= bobs.hostabi.SRC_CAMERA.to_u8()
+        if handle != 0u64 && live.handle.raw == handle && is_capture && !live.refusal_shown {
+            live.refusal_shown = true
+            return true
+        }
+    }
+    false
+}
+
 fn SourceSet.keeps_retired(set: SourceSet, handle: u64) -> bool {
     for retired in set.retired {
         if retired.handle.raw == handle {
@@ -1243,9 +1274,9 @@ fn SourceSet.keeps_retired(set: SourceSet, handle: u64) -> bool {
     false
 }
 
-priv fn SourceSet.awaits_render(set: SourceSet) -> bool {
+priv fn SourceSet.awaits_render(set: SourceSet, now_ns: u64) -> bool {
     for retired in set.retired {
-        if retired.retired_at_rev != std.u64.MAX {
+        if retired.retired_at_rev != std.u64.MAX && now_ns < retired.published_ns + CAPTURE_WAIT_NS {
             return true
         }
     }
@@ -1266,17 +1297,17 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
                 let signature = signature_of(request)
                 let tag = kind_tag_of(request)
                 if signature == live.signature && tag == live.kind_tag {
-                    kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature: live.signature.clone(), refusal_shown: live.refusal_shown, min_scan_generation: live.min_scan_generation, frame_wait: live.frame_wait })
+                    kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature: live.signature.clone(), refusal_shown: live.refusal_shown, min_scan_generation: live.min_scan_generation, frame_wait: live.frame_wait, awaits_start: live.awaits_start })
                 } else if tag == live.kind_tag && is_updatable_kind(tag) && live.handle.raw != 0u64 && bobs.port.Sources.update(live.handle, config_of(request)) {
-                    kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature, frame_wait: live.frame_wait })
+                    kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature, frame_wait: live.frame_wait, awaits_start: live.awaits_start })
                     change.changed = true
                 } else {
-                    retire_source(mut set.retired, live)
+                    retire_source(mut set.retired, live, os)
                     change.changed = true
                 }
             }
             .None => {
-                retire_source(mut set.retired, live)
+                retire_source(mut set.retired, live, os)
                 change.changed = true
             }
         }
@@ -1291,7 +1322,7 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
         }
         let live = LiveSource { source: source.id, handle: bobs.port.Handle { raw: 0u64 }, kind_tag: kind_tag_of(request), active: false, signature: signature_of(request) }
         if !source_lifecycle(doc, source.id).opens_on_activate || viewed.contains(source.id.raw) || set.activity.is_active(doc, source.id) {
-            set.free_device(live, os)
+            set.free_camera(live)
             open_live_with(mut live, request, os, mut change, mut targets)
         }
         set.open.push(live)
@@ -1307,7 +1338,7 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
         let is_open = set.open[index].handle.raw != 0u64
         if !wanted_active && (lifecycle.closes_on_deactivate || (lifecycle.opens_on_activate && !is_open)) {
             if is_open {
-                retire_source(mut set.retired, set.open[index])
+                retire_source(mut set.retired, set.open[index], os)
                 set.open[index].handle = bobs.port.Handle { raw: 0u64 }
                 change.changed = true
             }
@@ -1325,6 +1356,8 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
             if set.open[index].active != wanted_active {
                 let _ = bobs.port.Sources.set_active(handle, wanted_active)
                 set.open[index].active = wanted_active
+                set.open[index].awaits_start = true
+                set.open[index].refusal_shown = false
                 if lifecycle.restart_on_activate && set.activity.is_active(doc, source) {
                     let _ = bobs.port.Sources.update(handle, media_restart_config())
                 }
@@ -1337,11 +1370,19 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
 
 priv fn SourceSet.program_is_starting(mut set: SourceSet, doc: bobs.doc.Document) -> bool needs { bobs.port.Sources } {
     for live in set.open {
-        if live.active && live.handle.raw != 0u64 && bobs.port.Sources.is_starting(live.handle) && set.activity.program_shows(doc, live.source) {
+        if live.active && live.awaits_start && live.handle.raw != 0u64 && bobs.port.Sources.is_starting(live.handle) && set.activity.program_shows(doc, live.source) {
             return true
         }
     }
     false
+}
+
+priv fn SourceSet.stop_awaiting(mut set: SourceSet, doc: bobs.doc.Document) {
+    for index in 0u64..set.open.len() {
+        if set.activity.program_shows(doc, set.open[index].source) {
+            set.open[index].awaits_start = false
+        }
+    }
 }
 
 pub fn SourceSet.close_all(mut set: SourceSet) needs { bobs.port.Sources } {
@@ -2149,11 +2190,13 @@ struct TransitionWake {
 }
 
 fn finish_transition_wake(mut stage: Stage, doc: bobs.doc.Document, control_loop: bobs.engine.LoopControl, web_settled_rev: u64, os: bobs.base.Os, activity: WindowActivity, desk: Shared<CaptureDesk>, mut watch: TransitionWatch, socket_wait_ms: u64, now_ns: u64) -> TransitionWake needs { bobs.port.Clock, bobs.port.Sources } {
+    let clock_ns = bobs.port.Clock.now_ns()
+    stage.sources.close_overdue(clock_ns)
     let live_settled_rev = control_loop.settled_rev.load(.Acquire)
     stage.sync_transition_settled(doc, live_settled_rev)
     let wake_now = needs_transition_wake(doc, stage.sources.activity, web_settled_rev, live_settled_rev)
-    let base_wait_ms = stage.handover_wait_ms(bobs.port.Clock.now_ns()) ?? idle_wait_budget_ms(os, activity, mut stage.sources, desk, doc, mut watch, control_loop.exited.load(.Acquire), now_ns)
-    TransitionWake { wake_now, wait_ms: std.num.min(base_wait_ms, socket_wait_ms) }
+    let base_wait_ms = stage.handover_wait_ms(clock_ns) ?? idle_wait_budget_ms(os, activity, mut stage.sources, desk, doc, mut watch, control_loop.exited.load(.Acquire), now_ns)
+    TransitionWake { wake_now, wait_ms: wait_until_ms(std.num.min(base_wait_ms, socket_wait_ms), stage.sources.overdue_ns(), clock_ns) }
 }
 
 fn idle_wait_budget_ms(os: bobs.base.Os, activity: WindowActivity, mut set: SourceSet, desk: Shared<CaptureDesk>, doc: bobs.doc.Document, mut watch: TransitionWatch, renderer_exited: bool, now_ns: u64) -> u64 {
@@ -2335,22 +2378,24 @@ fn Stage.release_all(mut stage: Stage) needs { bobs.port.Gfx, bobs.port.Sources 
 }
 
 priv fn Stage.holds_publish(mut stage: Stage, doc: bobs.doc.Document) -> bool needs { bobs.port.Clock, bobs.port.Sources } {
-    let rev = doc.rev
     if !stage.sources.program_is_starting(doc) {
         stage.held = .None
         return false
     }
     let now_ns = bobs.port.Clock.now_ns()
-    let held = stage.held ?? HeldPublish { rev, since_ns: now_ns }
-    let holds = held.rev == rev || now_ns < held.since_ns + EDITED_HOLD_NS
+    let held = stage.held ?? HeldPublish { rev: doc.rev, since_ns: now_ns }
+    let limit_ns = if held.rev == doc.rev { CAPTURE_START_WAIT_NS } else { EDITED_HOLD_NS }
+    let holds = now_ns < held.since_ns + limit_ns
     stage.held = if holds { .Some(held) } else { .None }
+    if !holds {
+        stage.sources.stop_awaiting(doc)
+    }
     holds
 }
 
-fn Stage.handover_wait_ms(mut stage: Stage, now_ns: u64) -> Option<u64> needs { bobs.port.Sources } {
-    stage.sources.close_overdue(now_ns)
+fn Stage.handover_wait_ms(stage: Stage, now_ns: u64) -> Option<u64> {
     let holds = if stage.held is .Some(held) { now_ns < held.since_ns + CAPTURE_START_WAIT_NS } else { false }
-    if holds || stage.sources.awaits_render() { .Some(STAGE_HANDOVER_WAIT_MS) } else { .None }
+    if holds || stage.sources.awaits_render(now_ns) { .Some(STAGE_HANDOVER_WAIT_MS) } else { .None }
 }
 
 priv fn Stage.sync_transition_settled(mut stage: Stage, doc: bobs.doc.Document, settled_rev: u64) {
@@ -2400,6 +2445,8 @@ fn Stage.refresh_with(mut stage: Stage, mut state: bobs.shell.ShellState, link: 
                 stage.targets_published = true
                 stage.mark_retired(snapshot_rev)
                 stage.stale = !fitted
+            } else {
+                stage.sources.mark_refused(bobs.port.Clock.now_ns())
             }
         }
     }
