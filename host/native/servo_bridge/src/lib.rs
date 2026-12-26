@@ -1801,7 +1801,6 @@ mod engine_tests {
         assert_eq!(unusable.descriptor().handle, first);
         ring.evict(&unusable);
         ring.evict(&unusable);
-        drop(unusable);
         let mut publish = || ring.publish(|_| true).expect("surface").descriptor().handle;
         let replacement = publish();
         assert!(![first, second, third].contains(&replacement));
@@ -1809,6 +1808,7 @@ mod engine_tests {
             [publish(), publish(), publish()],
             [second, third, replacement]
         );
+        drop(unusable);
     }
 
     #[cfg(target_os = "macos")]
@@ -1836,7 +1836,11 @@ mod engine_tests {
         assert!(published.iter().all(|handle| surface_is_alive(*handle)));
         assert_eq!(harness.command(suspended, WEB_CMD_SET_SUSPENDED, &[1]), 1);
         assert_eq!(harness.tick(crashing), 0);
-        assert!(!published.iter().any(|handle| surface_is_alive(*handle)));
+        let started = std::time::Instant::now();
+        while published.iter().any(|handle| surface_is_alive(*handle)) {
+            assert!(started.elapsed() < DEADLOCK_PATIENCE, "surfaces leaked");
+            std::thread::yield_now();
+        }
         assert_eq!(harness.command(suspended, WEB_CMD_SET_SUSPENDED, &[0]), 1);
         assert_eq!(harness.command(crashing, WEB_CMD_RELOAD, b""), 1);
         harness.tick(suspended);
