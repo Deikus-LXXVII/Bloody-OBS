@@ -452,6 +452,266 @@ static void harness_check_preview_order(void) {
     bh_shutdown();
 }
 
+@interface HarnessWindow : NSWindow {
+@public
+    NSWindowOcclusionState shown;
+}
+@end
+
+@implementation HarnessWindow
+- (NSWindowOcclusionState)occlusionState {
+    return shown;
+}
+@end
+
+static NSMutableArray<HarnessWindow *> *g_windows;
+static HarnessWindow *g_window_flipped_by_acquire;
+static bool g_seen_after_acquire;
+static IMP g_counted_drawable;
+
+void *blood_mac_nswindow(uint64_t host) {
+    return host >= 1u && host <= g_windows.count ? (__bridge void *)g_windows[host - 1u] : NULL;
+}
+
+static void harness_show(HarnessWindow *window, bool seen) {
+    window->shown = seen ? NSWindowOcclusionStateVisible : 0;
+    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidChangeOcclusionStateNotification object:window];
+}
+
+static HarnessWindow *harness_window(void) {
+    HarnessWindow *window = [[HarnessWindow alloc] initWithContentRect:NSMakeRect(0, 0, 320, 180)
+                                                             styleMask:NSWindowStyleMaskTitled
+                                                               backing:NSBackingStoreBuffered
+                                                                 defer:YES];
+    window.releasedWhenClosed = NO;
+    window->shown = NSWindowOcclusionStateVisible;
+    [g_windows addObject:window];
+    return window;
+}
+
+static id harness_flipping_drawable(id layer, SEL selector) {
+    if (g_window_flipped_by_acquire != nil) {
+        harness_show(g_window_flipped_by_acquire, g_seen_after_acquire);
+        g_window_flipped_by_acquire = nil;
+    }
+    return ((id (*)(id, SEL))g_counted_drawable)(layer, selector);
+}
+
+typedef struct HarnessDrawn {
+    uint32_t acquired;
+    uint32_t presented;
+} HarnessDrawn;
+
+static HarnessDrawn harness_drawn(const BhTargetPass *passes, uint32_t n_passes, const BhDrawItem *items, uint32_t n_items) {
+    uint32_t acquired = atomic_load(&g_acquired_drawables);
+    uint32_t presented = atomic_load(&g_presented_drawables);
+    BhGfxStats before;
+    BhGfxStats after;
+    EXPECT(bh_gfx_stats(&before) == 1u);
+    harness_submit(passes, n_passes, items, n_items);
+    EXPECT(bh_gfx_stats(&after) == 1u && after.skipped == before.skipped);
+    return (HarnessDrawn){atomic_load(&g_acquired_drawables) - acquired, atomic_load(&g_presented_drawables) - presented};
+}
+
+static bool harness_draws(const BhTargetPass *passes, uint32_t n_passes, const BhDrawItem *items, uint32_t n_items, uint32_t previews) {
+    HarnessDrawn drawn = harness_drawn(passes, n_passes, items, n_items);
+    return drawn.acquired == previews && drawn.presented == previews;
+}
+
+static uint64_t harness_wait_on_clock_ns(uint64_t clock) {
+    uint64_t began = bh_now_ns();
+    BhTick tick;
+    bh_clock_wait(clock, &tick);
+    return bh_now_ns() - began;
+}
+
+static _Atomic uint32_t g_withheld_drawables;
+
+static id harness_withholding_drawable(id layer, SEL selector) {
+    if (atomic_load(&g_withheld_drawables) > 0u) {
+        atomic_fetch_sub(&g_withheld_drawables, 1u);
+        return nil;
+    }
+    return harness_keep_drawable(layer, selector);
+}
+
+static void harness_check_missed_drawable(void) {
+    harness_start();
+    Method acquire = class_getInstanceMethod(CAMetalLayer.class, @selector(nextDrawable));
+    EXPECT(acquire != NULL);
+    g_next_drawable = method_setImplementation(acquire, (IMP)harness_withholding_drawable);
+    BhRect rect = {.w = HARNESS_EDGE, .h = HARNESS_EDGE};
+    uint64_t preview = bh_preview_open(0u, &rect);
+    BhMacPreview *shown = bh_mac_lookup(preview, BhMacPreview.class);
+    shown->layer.framebufferOnly = NO;
+    BhDrawItem red = harness_quad(harness_image(255u, 0u, 0u), 1.0f);
+    BhTargetPass pass = {.target = preview, .item_count = 1u, .load = 1u, .flags = BH_PASS_PRESENT};
+
+    uint64_t lost = bh_gfx_lost_frames();
+    atomic_store(&g_withheld_drawables, 1u);
+    harness_submit(&pass, 1u, &red, 1u);
+    EXPECT(g_last_drawable == nil && bh_gfx_lost_frames() == lost + 1u);
+    harness_submit(&pass, 1u, &red, 1u);
+    bh_mac_sleep_until(bh_now_ns() + 100000000u);
+    EXPECT(g_last_drawable != nil && bh_gfx_lost_frames() == lost + 1u);
+    EXPECT(harness_drawable_bgra(HARNESS_EDGE / 2u, HARNESS_EDGE / 2u) == 0xffff0000u);
+
+    atomic_store(&g_withheld_drawables, 3u);
+    for (uint32_t miss = 2u; miss <= 4u; ++miss) {
+        harness_submit(&pass, 1u, &red, 1u);
+        EXPECT(bh_gfx_lost_frames() == lost + miss);
+    }
+
+    EXPECT(bh_preview_place(preview, &rect, 0u) == 1u);
+    atomic_store(&g_withheld_drawables, 1u);
+    harness_submit(&pass, 1u, &red, 1u);
+    EXPECT(atomic_load(&g_withheld_drawables) == 1u && bh_gfx_lost_frames() == lost + 4u);
+
+    g_last_drawable = nil;
+    shown = nil;
+    bh_preview_close(preview);
+    bh_shutdown();
+}
+
+static void harness_check_preview_return_shutdown(void) {
+    harness_start();
+    bh_mac_announce_preview_return();
+    bh_shutdown();
+    harness_start();
+    uint64_t clock = bh_clock_open(60u, 1u);
+    harness_wait_on_clock_ns(clock);
+    bh_clock_demand(clock, 0u);
+    EXPECT(harness_wait_on_clock_ns(clock) >= BH_MAC_NS_PER_SECOND / 2u);
+    EXPECT(bh_gfx_take_preview_return() == 0u);
+    bh_clock_close(clock);
+    bh_shutdown();
+}
+
+static void harness_check_unseen_preview(void) {
+    harness_start();
+    uint64_t lost = bh_gfx_lost_frames();
+    [NSApplication sharedApplication];
+    g_windows = [NSMutableArray array];
+    HarnessWindow *main_window = harness_window();
+    HarnessWindow *projector_window = harness_window();
+    harness_count_drawables();
+    Method acquire = class_getInstanceMethod(CAMetalLayer.class, @selector(nextDrawable));
+    g_counted_drawable = method_setImplementation(acquire, (IMP)harness_flipping_drawable);
+
+    BhRect rect = {.w = 320u, .h = 180u};
+    uint64_t preview = bh_preview_open(1u, &rect);
+    uint64_t projector = bh_preview_open(2u, &rect);
+    uint64_t standalone = bh_preview_open(0u, &rect);
+    EXPECT(preview != 0u && projector != 0u && standalone != 0u);
+    EXPECT(bh_preview_seen(preview) == 1u && bh_preview_seen(projector) == 1u);
+    EXPECT(bh_preview_seen(standalone) == 1u && bh_preview_seen(standalone + 1000u) == 1u);
+
+    BhTargetDesc desc = {.kind = BH_TARGET_CANVAS, .w = 640u, .h = 640u};
+    uint64_t canvas = bh_gfx_target(&desc);
+    uint64_t encoder = harness_encoder(0u, 0u);
+    BhDrawItem items[2] = {harness_quad(harness_image(20u, 200u, 40u), 10.0f), harness_quad(canvas, 1.0f)};
+    BhTargetPass both[2] = {
+        {.target = preview, .first_item = 1u, .item_count = 1u, .load = 1u, .flags = BH_PASS_PRESENT},
+        {.target = projector, .first_item = 1u, .item_count = 1u, .load = 1u, .flags = BH_PASS_PRESENT}
+    };
+    BhTargetPass recording[3] = {
+        {.target = canvas, .item_count = 1u, .load = 1u},
+        {.target = preview, .first_item = 1u, .item_count = 1u, .load = 1u, .flags = BH_PASS_PRESENT},
+        {.target = encoder, .pts_ns = 1000000u, .first_item = 1u, .item_count = 1u, .load = 1u, .flags = BH_PASS_ENCODE}
+    };
+
+    EXPECT(harness_draws(both, 2u, items, 2u, 2u));
+    harness_show(main_window, true);
+    EXPECT(bh_gfx_take_preview_return() == 0u);
+
+    harness_show(main_window, false);
+    EXPECT(bh_preview_seen(preview) == 0u && bh_preview_seen(projector) == 1u);
+    for (uint32_t frame = 0; frame < 5u; ++frame) {
+        EXPECT(harness_draws(both, 2u, items, 2u, 1u));
+    }
+    EXPECT(harness_draws(recording, 1u, items, 2u, 0u));
+    EXPECT(harness_draws(recording, 3u, items, 2u, 0u));
+    harness_show(projector_window, false);
+    EXPECT(harness_draws(both, 2u, items, 2u, 0u));
+    EXPECT(bh_gfx_take_preview_return() == 0u);
+
+    harness_show(main_window, true);
+    EXPECT(bh_preview_seen(preview) == 1u && bh_preview_seen(projector) == 0u);
+    EXPECT(bh_gfx_take_preview_return() == 1u);
+    EXPECT(bh_gfx_take_preview_return() == 0u);
+    EXPECT(harness_draws(both, 2u, items, 2u, 1u));
+    harness_show(projector_window, true);
+    EXPECT(bh_gfx_take_preview_return() == 1u);
+
+    g_window_flipped_by_acquire = main_window;
+    g_seen_after_acquire = false;
+    EXPECT(harness_draws(both, 2u, items, 2u, 2u));
+    EXPECT(harness_draws(both, 2u, items, 2u, 1u));
+    g_window_flipped_by_acquire = main_window;
+    g_seen_after_acquire = true;
+    EXPECT(harness_draws(both, 2u, items, 2u, 1u));
+    EXPECT(bh_gfx_take_preview_return() == 1u);
+    EXPECT(harness_draws(both, 2u, items, 2u, 2u));
+
+    for (uint32_t change = 0; change < 20u; ++change) {
+        harness_show(main_window, false);
+        harness_show(main_window, true);
+    }
+    EXPECT(bh_preview_seen(preview) == 1u && bh_gfx_take_preview_return() == 1u);
+    EXPECT(harness_draws(both, 2u, items, 2u, 2u));
+
+    uint64_t clock = bh_clock_open(60u, 1u);
+    harness_wait_on_clock_ns(clock);
+    bh_clock_demand(clock, 0u);
+    harness_show(main_window, false);
+    harness_show(main_window, true);
+    EXPECT(harness_wait_on_clock_ns(clock) < BH_MAC_NS_PER_SECOND / 2u);
+    EXPECT(bh_gfx_take_preview_return() == 1u);
+
+    harness_show(main_window, false);
+    dispatch_semaphore_t woke = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        harness_wait_on_clock_ns(clock);
+        dispatch_semaphore_signal(woke);
+    });
+    usleep(100000);
+    EXPECT(dispatch_semaphore_wait(woke, DISPATCH_TIME_NOW) != 0);
+    harness_show(main_window, true);
+    EXPECT(dispatch_semaphore_wait(woke, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC)) == 0);
+    EXPECT(bh_gfx_take_preview_return() == 1u);
+
+    harness_show(main_window, false);
+    EXPECT(bh_preview_seen(preview) == 0u && bh_gfx_take_preview_return() == 0u);
+    main_window->shown = NSWindowOcclusionStateVisible;
+    EXPECT(harness_draws(both, 2u, items, 2u, 1u));
+    EXPECT(bh_preview_seen(preview) == 1u && bh_gfx_take_preview_return() == 1u);
+    EXPECT(harness_draws(both, 2u, items, 2u, 2u));
+
+    bh_preview_close(preview);
+    harness_show(main_window, false);
+    harness_show(main_window, true);
+    EXPECT(bh_gfx_take_preview_return() == 0u);
+    main_window->shown = 0;
+    preview = bh_preview_open(1u, &rect);
+    both[0].target = preview;
+    EXPECT(bh_preview_seen(preview) == 0u && bh_gfx_take_preview_return() == 0u);
+    EXPECT(harness_draws(both, 2u, items, 2u, 1u));
+    harness_show(main_window, true);
+    EXPECT(bh_preview_seen(preview) == 1u && bh_gfx_take_preview_return() == 1u);
+    EXPECT(harness_draws(both, 2u, items, 2u, 2u));
+
+    bh_preview_close(preview);
+    bh_preview_close(projector);
+    bh_preview_close(standalone);
+    bh_clock_close(clock);
+    bh_enc_close(encoder);
+    BhPacket heads[8];
+    static uint8_t bytes[4000000];
+    EXPECT(bh_packets_read(0u, heads, 8u, bytes, sizeof(bytes)) == 1u);
+    EXPECT(bh_gfx_lost_frames() == lost);
+    bh_shutdown();
+}
+
 static MTLCommandBufferStatus harness_command_status(id commands, SEL selector) {
     return atomic_load(&g_fails_commands) ? MTLCommandBufferStatusError
                                           : ((MTLCommandBufferStatus (*)(id, SEL))g_command_status)(commands, selector);
@@ -1089,6 +1349,7 @@ static void *harness_preview_place_thread(void *context) {
             previews[index] = bh_mac_lookup(preview, BhMacPreview.class);
         }
         EXPECT(bh_preview_place(preview, &rect, 1u) == 1u);
+        EXPECT(bh_preview_seen(preview) == 1u);
         bh_preview_close(preview);
     }
     arg->live = harness_count_live(previews, HARNESS_RELEASE_CYCLES);
@@ -1654,6 +1915,9 @@ int main(int argc, char **argv) {
         {"shared-conversion", harness_check_shared_conversion},
         {"stalled-drawable", harness_check_stalled_drawable},
         {"preview-order", harness_check_preview_order},
+        {"unseen-preview", harness_check_unseen_preview},
+        {"missed-drawable", harness_check_missed_drawable},
+        {"preview-return-shutdown", harness_check_preview_return_shutdown},
         {"lost-frames", harness_check_lost_frames},
         {"text-timer", harness_check_text_timer},
         {"png-alpha", harness_check_png_alpha},
