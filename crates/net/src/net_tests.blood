@@ -2399,6 +2399,55 @@ priv fn wedge_peer(mut server: WsServer, peer_index: u64) needs { std.sys.Net, s
     }
 }
 
+priv fn prime_peer_socket_full(peer: WsPeer) needs { std.sys.Net, std.sys.Poll, std.test.Asserts } {
+    let chunk = repeated_letters(65_536u64)
+    let filler = Outbox.new()
+    let pushes: u64 = 0u64
+    while pushes < 512u64 {
+        if filler.is_empty() {
+            filler.push_str(chunk)
+            pushes += 1u64
+        }
+        let written = try write_available(peer.fd, mut filler)
+        if !(written is .Ok(_)) {
+            std.test.fail_msg("prime_peer_socket_full: the write to the client failed, so the socket cannot fill")
+            break
+        }
+        if !filler.is_empty() && !(ready_within(peer.fd, std.sys.Interest.of(.Writable), SOCKET_QUIET_NS) ?? false) {
+            break
+        }
+    }
+}
+
+@derive(Copy)
+priv struct SendCap {
+    started: bool
+    left: u64
+}
+
+priv layer std.sys.Net.CappedSend(limit_bytes: u64): std.sys.Net needs { std.sys.Net } {
+    let budget: std.sync.Shared<std.sync.Mutex<SendCap>> = std.sync.Shared.new_mutex<SendCap>(SendCap { started: false, left: 0u64 })
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, r#from: u64) -> u64 fails { std.sys.IoError } {
+        let wanted = tx.len() - from
+        let granted = std.sync.Shared.with_mutex<SendCap, u64>(budget, |mut cap: SendCap| -> u64 {
+            if !cap.started {
+                cap.started = true
+                cap.left = limit_bytes
+            }
+            let take = std.num.min(cap.left, wanted)
+            cap.left -= take
+            take
+        })
+        if granted == 0u64 {
+            fail std.sys.io_of(std.os.EAGAIN, "")
+        }
+        let allowed = std.bytes.Bytes.new()
+        allowed.push_bytes(tx.view_range(from, from + granted))
+        std.sys.Net.send_from(fd, allowed, 0u64)?
+    }
+    ..
+}
+
 priv fn fill_peer_outbox_until_blocked(mut server: WsServer, peer_index: u64, now: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.test.Asserts } {
     let chunk = repeated_letters(65_536u64)
     let queued: u64 = 0u64
@@ -2667,13 +2716,15 @@ test "the total backlog limit keeps a reading peer and a newly queued peer" {
         let screenshot_bytes: u64 = 8_388_608u64
         let started = std.sys.Clock.now()
         server.broadcast(custom_event(screenshot_bytes))
-        flush_and_reap(mut server.peers, server.options, started)
-        assert server.peers[0u64].outbox.len() < screenshot_bytes
-        assert !server.peers[0u64].outbox.is_empty()
-        server.broadcast(bobs.ctl.Event { kind: "SceneListChanged", intent: bobs.ctl.SUBSCRIPTION_SCENES, data: "{\"blob\":\"${repeated_letters(screenshot_bytes)}\"}" })
-        assert server.peers[1u64].stage == .Open
-        assert total_outbox_bytes(server.peers) > server.options.max_total_backlog_bytes
-        flush_and_reap(mut server.peers, server.options, started + SECOND_NS)
+        provide { std.sys.Net.CappedSend(1_048_576u64) } {
+            flush_and_reap(mut server.peers, server.options, started)
+            assert server.peers[0u64].outbox.len() < screenshot_bytes
+            assert !server.peers[0u64].outbox.is_empty()
+            server.broadcast(bobs.ctl.Event { kind: "SceneListChanged", intent: bobs.ctl.SUBSCRIPTION_SCENES, data: "{\"blob\":\"${repeated_letters(screenshot_bytes)}\"}" })
+            assert server.peers[1u64].stage == .Open
+            assert total_outbox_bytes(server.peers) > server.options.max_total_backlog_bytes
+            flush_and_reap(mut server.peers, server.options, started + SECOND_NS)
+        }
         assert server.client_count() == 2u64
         let first_bytes: u64 = 0u64
         let second_bytes: u64 = 0u64
@@ -2706,6 +2757,8 @@ test "the total backlog limit closes the largest stalled peer, not the peer that
         let small = identified_client(mut server, mut state)
         server.peers[0u64].session.subscriptions = 0u64
         server.peers[1u64].session.subscriptions = bobs.ctl.SUBSCRIPTION_GENERAL
+        prime_peer_socket_full(server.peers[0u64])
+        prime_peer_socket_full(server.peers[1u64])
         queue_text(mut server.peers[0u64], repeated_letters(10_485_760u64))
         queue_text(mut server.peers[1u64], repeated_letters(4_194_304u64))
         wedge_peer(mut server, 0u64)
@@ -2736,6 +2789,8 @@ test "the total backlog limit keeps a stalled peer that reads again before its r
         let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 16_777_216u64, max_total_backlog_bytes: 4_194_304u64 })?
         let resumed = identified_client(mut server, mut state)
         let silent = identified_client(mut server, mut state)
+        prime_peer_socket_full(server.peers[0u64])
+        prime_peer_socket_full(server.peers[1u64])
         queue_text(mut server.peers[0u64], repeated_letters(10_485_760u64))
         queue_text(mut server.peers[1u64], repeated_letters(4_194_304u64))
         wedge_peer(mut server, 0u64)
@@ -2764,10 +2819,14 @@ test "a backed off peer that starts closing still receives its replies and close
         let normal: [u8; 2] = [0x03u8, 0xe8u8]
         let halves: Vec<bool> = [false, true]
         for half_close in halves {
-            let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions {})?
+            let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 67_108_864u64 })?
             let client = identified_client(mut server, mut state)
-            server.broadcast(custom_event(4_194_304u64))
-            wedge_peer(mut server, 0u64)
+            let sent: u64 = 0u64
+            while sent < 16u64 && server.peers[0u64].outbox.is_empty() {
+                server.broadcast(custom_event(4_194_304u64))
+                sent += 1u64
+                wedge_peer(mut server, 0u64)
+            }
             assert !server.peers[0u64].outbox.is_empty()
             back_off_to_cap(mut server, 0u64)
             if half_close {
@@ -2781,11 +2840,13 @@ test "a backed off peer that starts closing still receives its replies and close
             let started = std.sys.Clock.now()
             while !pump_server(mut server, mut state, mut client) && still_waiting(started) {}
             let frames = take_frames(mut client)
-            let expected_frames: u64 = if half_close { 1u64 } else { 2u64 }
+            let expected_frames: u64 = if half_close { sent } else { sent + 1u64 }
             assert frames.len() == expected_frames
-            assert frames[0u64].text.len() > 4_194_304u64
+            for index in 0u64..sent {
+                assert frames[index].text.len() > 4_194_304u64
+            }
             if !half_close {
-                assert frames[1u64].code == 1000u64
+                assert frames[sent].code == 1000u64
             }
             hang_up(move client)
             server.close()
@@ -2820,6 +2881,7 @@ test "a peer that drains one byte per poll is still shed after the stall window"
         let state = studio_state()
         let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 16_777_216u64, max_total_backlog_bytes: 4_194_304u64 })?
         let trickling = identified_client(mut server, mut state)
+        prime_peer_socket_full(server.peers[0u64])
         queue_text(mut server.peers[0u64], repeated_letters(10_485_760u64))
         wedge_peer(mut server, 0u64)
         assert server.peers[0u64].outbox.len() > server.options.max_total_backlog_bytes
@@ -2848,6 +2910,8 @@ test "the total backlog limit leaves retry times alone until a peer has stalled 
         let server = WsServer.listen(0u16, Option<str>.None, WsServerOptions { max_backlog_bytes: 16_777_216u64, max_total_backlog_bytes: 4_194_304u64 })?
         let first = identified_client(mut server, mut state)
         let second = identified_client(mut server, mut state)
+        prime_peer_socket_full(server.peers[0u64])
+        prime_peer_socket_full(server.peers[1u64])
         queue_text(mut server.peers[0u64], repeated_letters(10_485_760u64))
         queue_text(mut server.peers[1u64], repeated_letters(4_194_304u64))
         wedge_peer(mut server, 0u64)
@@ -2926,6 +2990,9 @@ test "stuck peers are kept one nanosecond under the stall limit and the largest 
         let largest = identified_client(mut server, mut state)
         let larger = identified_client(mut server, mut state)
         let smallest = identified_client(mut server, mut state)
+        for index in 0u64..3u64 {
+            prime_peer_socket_full(server.peers[index])
+        }
         queue_text(mut server.peers[0u64], repeated_letters(16_777_216u64))
         queue_text(mut server.peers[1u64], repeated_letters(12_582_912u64))
         queue_text(mut server.peers[2u64], repeated_letters(5_242_880u64))

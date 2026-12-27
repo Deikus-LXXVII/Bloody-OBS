@@ -111,18 +111,33 @@ priv fn publish_accepted_script() -> std.bytes.Bytes fails { bobs.mux.MuxError }
     wire
 }
 
-priv fn queue_keyframes(mut manager: OutputManager, count: u64) -> bool needs { std.sys.Clock } {
+priv fn queue_keyframes_from(mut manager: OutputManager, start_index: u64, count: u64) -> bool needs { std.sys.Clock } {
     let frame = access_unit(true)
     for _ in 0u64..1_000_000u64 {
         frame.push(0x55u8)
     }
     let queued = true
-    for index in 0u64..count {
-        let stamp_ns = index.to_i64() * 33_000_000i64
+    for offset in 0u64..count {
+        let stamp_ns = (start_index + offset).to_i64() * 33_000_000i64
         let sent: Option<bool> = try manager.streams[0u64].publisher[0u64].publish_video(frame.view_of(), stamp_ns, stamp_ns)
         queued = queued && sent.is_some()
     }
     queued
+}
+
+priv fn fill_publisher_until_pending(mut manager: OutputManager) -> bool needs { bobs.port.Encoders, bobs.port.Packets, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let sent: u64 = 0u64
+    for _ in 0u64..32u64 {
+        if !queue_keyframes_from(mut manager, sent, 4u64) {
+            return false
+        }
+        sent += 4u64
+        manager.pump(LIVE_AT_NS)
+        if manager.streams[0u64].publisher[0u64].stats().pending_bytes > 0u64 {
+            return true
+        }
+    }
+    false
 }
 
 priv fn mark_live(mut manager: OutputManager, now_ns: u64) {
@@ -281,8 +296,7 @@ test "a live publisher whose peer stops reading stalls out and keeps the full re
                 manager.pump(LIVE_AT_NS)
             }
             assert manager.streams[0u64].state == bobs.engine.OutputState.Live { since_ns: LIVE_AT_NS }
-            assert queue_keyframes(mut manager, 6u64)
-            manager.pump(LIVE_AT_NS)
+            assert fill_publisher_until_pending(mut manager)
             assert manager.streams[0u64].publisher[0u64].stats().pending_bytes > 0u64
             for _ in 0u64..200u64 {
                 if !(manager.streams[0u64].state is .Live { .. }) {
@@ -318,6 +332,21 @@ test "an SRT peer that goes silent keeps the full retry delay" {
     }
 }
 
+priv layer std.sys.Net.ImmediateRefusal: std.sys.Net needs { std.sys.Net } {
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = fd
+        fail std.sys.io_of(std.os.ECONNREFUSED, "")
+    }
+    ..
+}
+
+priv layer std.sys.Poll.ImmediateReady: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        1u64
+    }
+    ..
+}
+
 priv struct RefusalTrace {
     steps: Vec<str>
     dialed_at_once: bool
@@ -337,26 +366,29 @@ priv fn refused_reconnects(early_retry: bool) -> RefusalTrace needs { bobs.port.
     mark_live(mut manager, LIVE_AT_NS)
     hang_up_all(move held)
     std.sys.Net.close_quiet(move listener)
-    pump_until_lost(mut manager, HEALTHY_DROP_NS)
-    let dialed_at_once = manager.streams[0u64].state is .Reconnecting { connecting: true, .. }
+    let dialed_at_once = false
     let steps: Vec<str> = []
-    let seen: Option<bobs.engine.OutputState> = .None
-    let now_ns = HEALTHY_DROP_NS
-    while started && arrived && manager.is_streaming() && now_ns < HEALTHY_DROP_NS + 100u64 * SECOND_NS {
-        manager.pump(now_ns)
-        pump_until_dial_settles(mut manager, now_ns)
-        if manager.is_streaming() {
-            let state = manager.streams[0u64].state
-            if seen != .Some(state) {
-                seen = .Some(state)
-                if state is .Reconnecting { attempt, retry_at_ns, .. } {
-                    steps.push("at $now_ns: attempt $attempt due $retry_at_ns")
+    provide { std.sys.Net.ImmediateRefusal, std.sys.Poll.ImmediateReady } {
+        pump_until_lost(mut manager, HEALTHY_DROP_NS)
+        dialed_at_once = manager.streams[0u64].state is .Reconnecting { connecting: true, .. }
+        let seen: Option<bobs.engine.OutputState> = .None
+        let now_ns = HEALTHY_DROP_NS
+        while started && arrived && manager.is_streaming() && now_ns < HEALTHY_DROP_NS + 100u64 * SECOND_NS {
+            manager.pump(now_ns)
+            pump_until_dial_settles(mut manager, now_ns)
+            if manager.is_streaming() {
+                let state = manager.streams[0u64].state
+                if seen != .Some(state) {
+                    seen = .Some(state)
+                    if state is .Reconnecting { attempt, retry_at_ns, .. } {
+                        steps.push("at $now_ns: attempt $attempt due $retry_at_ns")
+                    }
                 }
+            } else {
+                steps.push("at $now_ns: gave up")
             }
-        } else {
-            steps.push("at $now_ns: gave up")
+            now_ns += SECOND_NS / 2u64
         }
-        now_ns += SECOND_NS / 2u64
     }
     RefusalTrace { steps, dialed_at_once, notices: manager.close() }
 }
