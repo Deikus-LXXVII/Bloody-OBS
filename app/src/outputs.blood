@@ -70,6 +70,10 @@ fn host_codec(codec: bobs.mux.VideoCodec) -> u32 {
 }
 
 pub fn video_desc(shape: VideoShape) -> bobs.hostabi.BhVideoEncDesc {
+    video_desc_for(shape, true)
+}
+
+pub fn video_desc_for(shape: VideoShape, low_latency: bool) -> bobs.hostabi.BhVideoEncDesc {
     bobs.hostabi.BhVideoEncDesc {
         codec: host_codec(shape.codec)
         backend: bobs.hostabi.BACKEND_AUTO
@@ -85,7 +89,7 @@ pub fn video_desc(shape: VideoShape) -> bobs.hostabi.BhVideoEncDesc {
         profile: 0u32
         format: 0u32
         color: 0u32
-        flags: 0u32
+        flags: if low_latency { 0u32 } else { bobs.hostabi.VENC_NO_LOW_LATENCY }
         queue: VIDEO_QUEUE
     }
 }
@@ -517,6 +521,7 @@ priv struct VideoSession {
     target: bobs.port.Handle
     users: u64
     live_kbps: u32
+    low_latency: bool
 }
 
 @derive(Copy)
@@ -846,13 +851,29 @@ priv fn OutputManager.shared(manager: OutputManager, handle: u64) -> bool {
     }
 }
 
+priv fn OutputManager.stream_uses(manager: OutputManager, handle: u64) -> bool {
+    for index in 0u64..manager.streams.len() {
+        if manager.streams[index].video_handle == handle {
+            return true
+        }
+    }
+    false
+}
+
 priv fn OutputManager.force_keyframe(manager: OutputManager, handle: u64) needs { bobs.port.Encoders } {
     let _ = bobs.port.Encoders.control_video(bobs.port.Handle { raw: handle }, ENCODER_FORCE_KEYFRAME, 0u64)
 }
 
-priv fn open_video_session(shape: VideoShape) -> VideoSession needs { bobs.port.Encoders } fails { OutputError } {
+priv fn stream_may_join(profile: bobs.doc.Profile, shape: VideoShape) -> bool {
+    match try stream_shape(profile) {
+        .Ok(stream) => stream == shape
+        .Err(_) => false
+    }
+}
+
+priv fn open_video_session(shape: VideoShape, low_latency: bool) -> VideoSession needs { bobs.port.Encoders } fails { OutputError } {
     let handle = try {
-        bobs.port.Encoders.open_video(video_desc(shape))?
+        bobs.port.Encoders.open_video(video_desc_for(shape, low_latency))?
     } catch {
         bobs.port.HostError { code } => fail output_error("Video encoder could not open (code $code)")
     }
@@ -864,7 +885,7 @@ priv fn open_video_session(shape: VideoShape) -> VideoSession needs { bobs.port.
             fail output_error("Video encoder has no render target (code $code)")
         }
     }
-    VideoSession { shape, handle, target, users: 1u64, live_kbps: shape.kbps }
+    VideoSession { shape, handle, target, users: 1u64, live_kbps: shape.kbps, low_latency }
 }
 
 priv fn open_audio_session() -> AudioSession needs { bobs.port.Encoders } fails { OutputError } {
@@ -876,11 +897,18 @@ priv fn open_audio_session() -> AudioSession needs { bobs.port.Encoders } fails 
     AudioSession { handle, users: 1u64 }
 }
 
-priv fn OutputManager.acquire(mut manager: OutputManager, shape: VideoShape) -> Lease needs { bobs.port.Encoders } fails { OutputError } {
+priv fn OutputManager.acquire(mut manager: OutputManager, shape: VideoShape, low_latency: bool) -> Lease needs { bobs.port.Encoders } fails { OutputError } {
     let found = Option<u64>.None
     for index in 0u64..manager.videos.len() {
-        if manager.videos[index].shape == shape && manager.videos[index].live_kbps == shape.kbps {
-            found = .Some(index)
+        let session = manager.videos[index]
+        if session.shape == shape && session.live_kbps == shape.kbps {
+            if session.low_latency == low_latency {
+                found = .Some(index)
+                break
+            }
+            if !low_latency && session.low_latency && found.is_none() {
+                found = .Some(index)
+            }
         }
     }
     let video: u64 = 0u64
@@ -891,7 +919,7 @@ priv fn OutputManager.acquire(mut manager: OutputManager, shape: VideoShape) -> 
             manager.force_keyframe(video)
         }
         .None => {
-            let session = open_video_session(shape)?
+            let session = open_video_session(shape, low_latency)?
             video = session.handle.raw
             manager.videos.push(session)
         }
@@ -927,7 +955,7 @@ priv fn OutputManager.release_video(mut manager: OutputManager, handle: u64) {
         let kept: Vec<VideoSession> = []
         for session in manager.videos {
             if session.handle.raw != retired.raw {
-                kept.push(VideoSession { shape: session.shape, handle: session.handle, target: session.target, users: session.users, live_kbps: session.live_kbps })
+                kept.push(VideoSession { shape: session.shape, handle: session.handle, target: session.target, users: session.users, live_kbps: session.live_kbps, low_latency: session.low_latency })
             }
         }
         manager.videos = move kept
@@ -1056,7 +1084,7 @@ pub fn OutputManager.start_recording(mut manager: OutputManager, profile: bobs.d
         fail output_error("This recording container is not supported")
     }
     let shape = record_shape(profile)?
-    let lease = manager.acquire(shape)?
+    let lease = manager.acquire(shape, stream_may_join(profile, shape))?
     let file = Vec.new_linear<std.os.Fd>()
     let hls: Vec<HlsTake> = []
     let target = path.clone()
@@ -1449,7 +1477,7 @@ pub fn OutputManager.stop_recording(mut manager: OutputManager) needs { bobs.por
         return
     }
     let handle = manager.records[0u64].video_handle
-    if !manager.shared(handle) {
+    if !manager.stream_uses(handle) {
         let _ = bobs.port.Encoders.control_video(bobs.port.Handle { raw: handle }, ENCODER_FLUSH, 0u64)
     }
     manager.drain()
@@ -1773,7 +1801,7 @@ pub fn OutputManager.start_streaming(mut manager: OutputManager, profile: bobs.d
         fail output_error("Streaming is already running")
     }
     let shape = stream_shape(profile)?
-    let lease = manager.acquire(shape)?
+    let lease = manager.acquire(shape, true)?
     let video = video_config(shape)
     let audio = audio_config(lease.priming)
     let publishers = Vec.new_linear<bobs.net.RtmpPublisher>()
@@ -2272,7 +2300,7 @@ pub fn OutputManager.start_replay(mut manager: OutputManager, profile: bobs.doc.
         fail output_error("Set a replay duration in Settings first")
     }
     let shape = record_shape(profile)?
-    let lease = manager.acquire(shape)?
+    let lease = manager.acquire(shape, stream_may_join(profile, shape))?
     let file = Vec.new_linear<std.os.Fd>()
     match try open_ring(ring_path) {
         .Ok(fd) => file.push_linear(move fd)

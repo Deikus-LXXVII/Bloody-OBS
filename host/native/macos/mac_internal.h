@@ -66,6 +66,7 @@ enum {
     BOOL premultiplied;
     BOOL flippedVertically;
     uint64_t ownedBytes;
+    _Atomic uint64_t contentVersion;
     BhMacFrame *backingFrame;
 }
 @end
@@ -102,21 +103,58 @@ enum {
 }
 @end
 
+enum {
+    BH_MAC_CONVERT_PENDING = 0,
+    BH_MAC_CONVERT_READY = 1,
+    BH_MAC_CONVERT_FAILED = 2
+};
+
+@interface BhMacConvertedFrame : NSObject {
+@public
+    CVPixelBufferRef pixelBuffer;
+    __weak BhMacTexture *source;
+    uint64_t sourceHandle;
+    uint64_t sourceVersion;
+    uint64_t backingSequence;
+    uint32_t width;
+    uint32_t height;
+    uint32_t convert;
+    uint32_t pixelFormat;
+    uint32_t sampler;
+    uint32_t itemFlags;
+    float scaleX;
+    float scaleY;
+    BOOL fullRange;
+    BOOL premultiplied;
+    BOOL flipped;
+    _Atomic uint32_t state;
+    dispatch_group_t ready;
+}
+@end
+
 @interface BhMacVideoEncoder : NSObject {
 @public
     uint64_t handle;
     uint32_t width;
     uint32_t height;
     BOOL fullRange;
+    BOOL lowLatency;
     BhMacTexture *composite;
+    BhMacConvertedFrame *lastConverted;
     NSMutableDictionary<NSNumber *, BhMacPlanes *> *planesBySurface;
     uint64_t planesSweptNs;
+    uint32_t spareFlushSweeps;
     dispatch_group_t gpuWork;
     dispatch_queue_t encodeQueue;
 }
+- (uint64_t)mostBuffers;
 - (CVPixelBufferRef)beginGpuEncode CF_RETURNS_RETAINED;
+- (CVPixelBufferRef)beginSharedEncodeFromPool:(CVPixelBufferPoolRef)pool limit:(uint64_t)limit CF_RETURNS_RETAINED;
 - (void)releaseSpareBuffers;
 - (CVPixelBufferRef)joinGpuEncode:(CVPixelBufferRef)converted CF_RETURNS_RETAINED;
+- (void)leaveGpuEncode;
+- (BhMacConvertedFrame *)copyLastConverted;
+- (void)setLastConverted:(BhMacConvertedFrame *)converted;
 - (void)encodePixelBuffer:(CVPixelBufferRef)buffer ptsNs:(uint64_t)ptsNs keyframe:(BOOL)keyframe;
 - (void)close;
 @end
@@ -155,6 +193,7 @@ void bh_mac_push_event(uint32_t kind, uint32_t code, uint64_t subject, uint64_t 
 BhMacFrame *bh_mac_frame_create(CVPixelBufferRef buffer);
 void bh_mac_texture_set_frame(BhMacTexture *texture, BhMacFrame *frame);
 BhMacFrame *bh_mac_texture_retain_frame(BhMacTexture *texture);
+uint64_t bh_mac_texture_frame_sequence(BhMacTexture *texture);
 bool bh_mac_wait_semaphore(dispatch_semaphore_t semaphore, double seconds);
 void bh_mac_sleep_until(uint64_t deadline_ns);
 void bh_mac_on_main(dispatch_block_t block);
@@ -181,6 +220,7 @@ id<MTLDevice> bh_mac_device(void);
 BhMacTexture *bh_mac_texture_from_surface(IOSurfaceRef surface);
 void bh_mac_count_readback(uint64_t bytes);
 void bh_mac_gfx_release_scratch(void);
+void bh_mac_shared_pools_prune(void);
 
 typedef void (^BhMacPcmSink)(const float *pcm, size_t frames, uint64_t pts_ns);
 typedef void (^BhMacStop)(void);
