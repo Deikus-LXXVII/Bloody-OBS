@@ -129,6 +129,14 @@ static BhMacMediaFile *bh_mac_media_load(NSDictionary<NSString *, NSString *> *s
     return file;
 }
 
+static uint64_t bh_mac_media_time_ns(CMTime time) {
+    if (!CMTIME_IS_NUMERIC(time)) {
+        return 0u;
+    }
+    int64_t value = CMTimeConvertScale(time, (int32_t)BH_MAC_NS_PER_SECOND, kCMTimeRoundingMethod_RoundHalfAwayFromZero).value;
+    return value > 0 ? (uint64_t)value : 0u;
+}
+
 @protocol BhMacSampleOutput <NSObject>
 - (CMSampleBufferRef)copyNextSampleBuffer CF_RETURNS_RETAINED;
 @end
@@ -146,6 +154,8 @@ static BhMacMediaFile *bh_mac_media_load(NSDictionary<NSString *, NSString *> *s
     VTDecompressionSessionRef session;
     CMTimeMapping shown;
     CMTime from;
+    CMTime decodeStart;
+    uint64_t sessionNumber;
     os_unfair_lock lock;
     NSError *error;
     NSError *missingReference;
@@ -174,9 +184,13 @@ static AVSampleCursor *bh_mac_media_refresh_cursor(AVSampleCursor *shownCursor) 
 }
 
 @implementation BhMacDirectPictures
-- (BOOL)acceptFormat:(CMFormatDescriptionRef)format {
+- (BOOL)acceptFormat:(CMFormatDescriptionRef)format atSync:(BOOL)isSync {
     if (session != NULL && VTDecompressionSessionCanAcceptFormatDescription(session, format)) {
         return YES;
+    }
+    if (session != NULL && !isSync) {
+        [self failWithError:bh_mac_media_status_error(kVTInvalidSessionErr)];
+        return NO;
     }
     [self closeSession];
     OSStatus result = VTDecompressionSessionCreate(NULL, format, NULL, (__bridge CFDictionaryRef)pixelSettings, NULL, &session);
@@ -196,13 +210,8 @@ static AVSampleCursor *bh_mac_media_refresh_cursor(AVSampleCursor *shownCursor) 
     VTDecompressionSessionInvalidate(session);
     CFRelease(session);
     session = NULL;
-}
-
-- (void)keepPicture:(CVImageBufferRef)picture at:(NSValue *)time {
     os_unfair_lock_lock(&lock);
-    if (picture != NULL) {
-        decoded[time] = (__bridge id)picture;
-    }
+    sessionNumber += 1u;
     os_unfair_lock_unlock(&lock);
 }
 
@@ -212,13 +221,20 @@ static AVSampleCursor *bh_mac_media_refresh_cursor(AVSampleCursor *shownCursor) 
     os_unfair_lock_unlock(&lock);
 }
 
-- (void)refuseSampleWithStatus:(OSStatus)status {
-    if (status != kVTVideoDecoderReferenceMissingErr) {
-        [self failWithError:bh_mac_media_status_error(status)];
+- (void)takePicture:(CVImageBufferRef)picture at:(CMTime)time status:(OSStatus)status fromSession:(uint64_t)number {
+    BOOL mayMissReference = CMTimeCompare(time, decodeStart) < 0;
+    os_unfair_lock_lock(&lock);
+    if (number != sessionNumber) {
+        os_unfair_lock_unlock(&lock);
         return;
     }
-    os_unfair_lock_lock(&lock);
-    missingReference = missingReference ?: bh_mac_media_status_error(status);
+    if (picture != NULL) {
+        decoded[[NSValue valueWithCMTime:time]] = (__bridge id)picture;
+    } else if (status == kVTVideoDecoderReferenceMissingErr && mayMissReference) {
+        missingReference = missingReference ?: bh_mac_media_status_error(status);
+    } else if (status != noErr) {
+        error = error ?: bh_mac_media_status_error(status);
+    }
     os_unfair_lock_unlock(&lock);
 }
 
@@ -235,14 +251,17 @@ static AVSampleCursor *bh_mac_media_refresh_cursor(AVSampleCursor *shownCursor) 
     CMSampleBufferRef sample = [generator createSampleBufferForRequest:request error:&refusal];
     CMTime time = decodeCursor.presentationTimeStamp;
     BOOL isSeen = CMTimeCompare(time, shownCursor.presentationTimeStamp) >= 0;
+    BOOL isNeeded = isSeen || CMTimeCompare(time, decodeStart) >= 0;
+    BOOL isSync = decodeCursor.currentSampleSyncInfo.sampleIsFullSync;
     decodedAll = [decodeCursor stepInDecodeOrderByCount:1] != 1;
     if (sample == NULL) {
         [self failWithError:refusal ?: bh_mac_media_status_error(kCMSampleBufferError_DataFailed)];
         return;
     }
     CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
-    if (CMSampleBufferGetNumSamples(sample) > 0 && format != NULL && !atomic_load(&stopped) && [self acceptFormat:format]) {
-        NSValue *key = [NSValue valueWithCMTime:time];
+    if (CMSampleBufferGetNumSamples(sample) > 0 && format != NULL && isNeeded && !atomic_load(&stopped)
+        && [self acceptFormat:format atSync:isSync]) {
+        uint64_t number = sessionNumber;
         VTDecodeFrameFlags flags = kVTDecodeFrame_EnableAsynchronousDecompression
             | (isSeen ? 0u : (VTDecodeFrameFlags)kVTDecodeFrame_DoNotOutputFrame);
         OSStatus submitted = VTDecompressionSessionDecodeFrameWithOutputHandler(session, sample, flags, NULL,
@@ -250,14 +269,10 @@ static AVSampleCursor *bh_mac_media_refresh_cursor(AVSampleCursor *shownCursor) 
                 (void)info;
                 (void)pts;
                 (void)duration;
-                if (picture == NULL && result != noErr) {
-                    [self refuseSampleWithStatus:result];
-                } else if (isSeen) {
-                    [self keepPicture:picture at:key];
-                }
+                [self takePicture:isSeen ? picture : NULL at:time status:result fromSession:number];
             });
         if (submitted != noErr) {
-            [self refuseSampleWithStatus:submitted];
+            [self takePicture:NULL at:time status:submitted fromSession:number];
         }
     }
     CFRelease(sample);
@@ -293,34 +308,44 @@ static AVSampleCursor *bh_mac_media_refresh_cursor(AVSampleCursor *shownCursor) 
     }
 }
 
+- (void)startDecodeCursor {
+    decodeCursor = bh_mac_media_refresh_cursor(shownCursor);
+    decodeStart = decodeCursor.presentationTimeStamp;
+    decodedAll = NO;
+}
+
 - (void)restartDecoder {
     [self closeSession];
     os_unfair_lock_lock(&lock);
     [decoded removeAllObjects];
     error = nil;
     os_unfair_lock_unlock(&lock);
-    decodeCursor = bh_mac_media_refresh_cursor(shownCursor);
-    decodedAll = NO;
+    [self startDecodeCursor];
 }
 
 - (CMSampleBufferRef)copyShownPicture CF_RETURNS_RETAINED {
     CMTime shownEnd = CMTimeRangeGetEnd(shown.source);
     CMTime start = shownCursor.presentationTimeStamp;
-    CMTime length = shownCursor.currentSampleDuration;
-    shownAll = [shownCursor stepInPresentationOrderByCount:1] != 1;
-    CMTime end = shownAll ? CMTimeAdd(start, length) : shownCursor.presentationTimeStamp;
+    AVSampleCursor *following = [shownCursor copy];
+    BOOL isLast = [following stepInPresentationOrderByCount:1] != 1;
+    CMTime end = isLast ? CMTimeAdd(start, shownCursor.currentSampleDuration) : following.presentationTimeStamp;
     end = CMTIME_IS_NUMERIC(end) ? CMTimeMinimum(end, shownEnd) : shownEnd;
-    shownAll = shownAll || CMTimeCompare(end, shownEnd) >= 0;
     NSValue *key = [NSValue valueWithCMTime:start];
     os_unfair_lock_lock(&lock);
     id picture = decoded[key];
     [decoded removeObjectForKey:key];
     os_unfair_lock_unlock(&lock);
     start = CMTimeMaximum(start, from);
-    if (picture == nil || CMTimeCompare(start, end) >= 0) {
-        return NULL;
+    CMSampleBufferRef sample = NULL;
+    if (picture != nil && bh_mac_media_time_ns(CMTimeSubtract(end, start)) > 0u) {
+        sample = [self copySampleOf:(__bridge CVPixelBufferRef)picture from:start to:end];
+        if (sample == NULL) {
+            return NULL;
+        }
     }
-    return [self copySampleOf:(__bridge CVPixelBufferRef)picture from:start to:end];
+    shownCursor = following;
+    shownAll = isLast || CMTimeCompare(end, shownEnd) >= 0;
+    return sample;
 }
 
 - (CMSampleBufferRef)copyNextSampleBuffer {
@@ -362,6 +387,11 @@ static AVSampleCursor *bh_mac_media_refresh_cursor(AVSampleCursor *shownCursor) 
 
 - (void)stop {
     atomic_store(&stopped, true);
+    os_unfair_lock_lock(&lock);
+    NSMutableDictionary *waiting = decoded;
+    decoded = nil;
+    os_unfair_lock_unlock(&lock);
+    [waiting removeAllObjects];
 }
 
 - (void)dealloc {
@@ -390,12 +420,12 @@ static BhMacDirectPictures *bh_mac_media_direct_pictures(BhMacMediaFile *file, N
     pictures->decoded = [NSMutableDictionary dictionary];
     pictures->generator = [[AVSampleBufferGenerator alloc] initWithAsset:file->asset timebase:NULL];
     pictures->shownCursor = [file->video makeSampleCursorWithPresentationTimeStamp:from];
-    pictures->decodeCursor = bh_mac_media_refresh_cursor(pictures->shownCursor);
+    [pictures startDecodeCursor];
     if (pictures->decodeCursor == nil) {
         return nil;
     }
     CMFormatDescriptionRef format = [pictures->decodeCursor copyCurrentSampleFormatDescription];
-    BOOL decodable = format != NULL && [pictures acceptFormat:format];
+    BOOL decodable = format != NULL && [pictures acceptFormat:format atSync:YES];
     if (format != NULL) {
         CFRelease(format);
     }
@@ -553,9 +583,12 @@ static BOOL bh_mac_media_open_system_pictures(BhMacTrackReader *track, uint64_t 
 - (void)stop {
     os_unfair_lock_lock(&lock);
     stopped = YES;
-    [pictures stop];
-    [samples removeAllObjects];
+    BhMacDirectPictures *reading = pictures;
+    NSMutableArray *queued = samples;
+    samples = nil;
     os_unfair_lock_unlock(&lock);
+    [reading stop];
+    [queued removeAllObjects];
 }
 
 - (NSError *)failure {
@@ -603,14 +636,6 @@ static BhMacTrackReader *bh_mac_media_audio_reader(BhMacMediaFile *file, uint64_
         [AVAssetReaderAudioMixOutput assetReaderAudioMixOutputWithAudioTracks:file->audio audioSettings:settings];
     BhMacTrackReader *track = bh_mac_media_track_reader(1u);
     return bh_mac_media_open_system_reader(track, file->soundAsset, output, from_ns) ? track : nil;
-}
-
-static uint64_t bh_mac_media_time_ns(CMTime time) {
-    if (!CMTIME_IS_NUMERIC(time)) {
-        return 0u;
-    }
-    int64_t value = CMTimeConvertScale(time, (int32_t)BH_MAC_NS_PER_SECOND, kCMTimeRoundingMethod_RoundHalfAwayFromZero).value;
-    return value > 0 ? (uint64_t)value : 0u;
 }
 
 @interface BhMacPlayer : NSObject {

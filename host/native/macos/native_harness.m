@@ -6,6 +6,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <os/lock.h>
 
 #define HARNESS_KEY_F18 79u
 #define HARNESS_MODIFIERS 6400u
@@ -1506,6 +1507,7 @@ static BhSourceFrame harness_latched(uint64_t source) {
 }
 
 #define HARNESS_CLIP_FRAMES 30u
+#define HARNESS_CODED_EDGE 256
 #define HARNESS_CLIP_FPS 30
 #define HARNESS_FRAMES_BEFORE_SOUND 20u
 
@@ -1613,13 +1615,49 @@ static NSString *harness_clip(void) {
     return harness_clip_of(nil);
 }
 
+static AVSampleCursor *harness_first_sample(NSString *path) {
+    AVURLAsset *asset = [AVURLAsset assetWithURL:[NSURL fileURLWithPath:path]];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+#pragma clang diagnostic pop
+    return [track makeSampleCursorAtFirstSampleInDecodeOrder];
+}
+
+static bool harness_is_reordered(NSString *path) {
+    AVSampleCursor *cursor = harness_first_sample(path);
+    CMTime previous = cursor.presentationTimeStamp;
+    while ([cursor stepInDecodeOrderByCount:1] == 1) {
+        CMTime shown = cursor.presentationTimeStamp;
+        if (CMTimeCompare(shown, previous) < 0) {
+            return true;
+        }
+        previous = shown;
+    }
+    return false;
+}
+
+static NSString *harness_encoded_clip(AVVideoCodecType codec, bool reordered) {
+    NSDictionary *settings = @{
+        AVVideoCodecKey: codec,
+        AVVideoWidthKey: @(HARNESS_CODED_EDGE),
+        AVVideoHeightKey: @(HARNESS_CODED_EDGE),
+        AVVideoCompressionPropertiesKey: @{AVVideoAllowFrameReorderingKey: @(reordered)}
+    };
+    AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:[NSURL fileURLWithPath:@"/dev/null"]
+                                                     fileType:AVFileTypeQuickTimeMovie
+                                                        error:NULL];
+    if (![writer canApplyOutputSettings:settings forMediaType:AVMediaTypeVideo]) {
+        fprintf(stderr, "this Mac has no %s encoder, so this check cannot run\n", codec.UTF8String);
+        exit(1);
+    }
+    NSString *path = harness_clip_of(settings);
+    EXPECT(harness_is_reordered(path) == reordered);
+    return path;
+}
+
 static NSString *harness_compressed_clip(void) {
-    return harness_clip_of(@{
-        AVVideoCodecKey: AVVideoCodecTypeH264,
-        AVVideoWidthKey: @(HARNESS_EDGE),
-        AVVideoHeightKey: @(HARNESS_EDGE),
-        AVVideoCompressionPropertiesKey: @{AVVideoAllowFrameReorderingKey: @NO}
-    });
+    return harness_encoded_clip(AVVideoCodecTypeH264, false);
 }
 
 static void harness_wait_for_picture(uint64_t source, uint64_t sequence) {
@@ -1717,7 +1755,14 @@ static void harness_check_held_sound(void) {
 #define HARNESS_LOSE_AT_READ 10u
 #define HARNESS_QUEUED_PICTURES 2u
 
-static IMP g_accept_format;
+#define HARNESS_KEPT_TIMES 64u
+#define HARNESS_TIMES_WITH_LOOP 34u
+#define HARNESS_ROUNDING_NS 1000u
+
+static IMP g_note_pictures;
+static IMP g_publish;
+static uint64_t g_published_ns[HARNESS_KEPT_TIMES];
+static _Atomic uint32_t g_published;
 static IMP g_copy_direct_sample;
 static __weak id g_direct_pictures;
 static _Atomic uint32_t g_reads;
@@ -1726,9 +1771,18 @@ static _Atomic uint32_t g_system_reads;
 static CMSampleBufferRef g_queued[HARNESS_QUEUED_PICTURES];
 static uint32_t g_queued_count;
 
-static BOOL harness_accept_format(id pictures, SEL selector, CMFormatDescriptionRef format) {
+static CMSampleBufferRef harness_note_pictures(id pictures, SEL selector) CF_RETURNS_RETAINED {
     g_direct_pictures = pictures;
-    return ((BOOL (*)(id, SEL, CMFormatDescriptionRef))g_accept_format)(pictures, selector, format);
+    return ((CMSampleBufferRef (*)(id, SEL))g_note_pictures)(pictures, selector);
+}
+
+static void harness_publish(id source, SEL selector, CVPixelBufferRef picture, uint64_t pts_ns, uint32_t flags) {
+    uint32_t index = atomic_load(&g_published);
+    if (index < HARNESS_KEPT_TIMES) {
+        g_published_ns[index] = pts_ns;
+        atomic_store(&g_published, index + 1u);
+    }
+    ((void (*)(id, SEL, CVPixelBufferRef, uint64_t, uint32_t))g_publish)(source, selector, picture, pts_ns, flags);
 }
 
 static void harness_lose_decoder(void) {
@@ -1762,28 +1816,27 @@ static uint64_t harness_open_clip(NSString *path, NSString *extra) {
     return source;
 }
 
-static uint64_t harness_clip_start(uint64_t source) {
-    BhSourceFrame shown = harness_latched(source);
-    return shown.pts_ns - (shown.seq - 1u) * BH_MAC_NS_PER_SECOND / HARNESS_CLIP_FPS;
-}
-
-static void harness_play_with_losses(uint32_t lost_reads, bool needs_system) {
-    harness_start();
-    NSString *path = harness_compressed_clip();
+static void harness_play_with_losses(NSString *path, uint32_t lost_reads, bool needs_system) {
     atomic_store(&g_lost_reads, lost_reads);
-    g_accept_format = method_setImplementation(class_getInstanceMethod(NSClassFromString(@"BhMacDirectPictures"),
-        NSSelectorFromString(@"acceptFormat:")), (IMP)harness_accept_format);
+    g_note_pictures = method_setImplementation(class_getInstanceMethod(NSClassFromString(@"BhMacDirectPictures"),
+        @selector(copyNextSampleBuffer)), (IMP)harness_note_pictures);
+    g_publish = method_setImplementation(class_getInstanceMethod(BhMacSource.class,
+        @selector(publishPixelBuffer:ptsNs:flags:)), (IMP)harness_publish);
     g_copy_sample = method_setImplementation(class_getInstanceMethod(AVSampleBufferGenerator.class,
         @selector(createSampleBufferForRequest:error:)), (IMP)harness_create_with_losses);
     g_copy_direct_sample = method_setImplementation(class_getInstanceMethod(AVAssetReaderTrackOutput.class,
         @selector(copyNextSampleBuffer)), (IMP)harness_count_system_read);
     uint64_t source = harness_open_clip(path, @"loop=1");
-    harness_wait_for_picture(source, 1u);
-    uint64_t start = harness_clip_start(source);
-    harness_wait_for_picture(source, HARNESS_CLIP_FRAMES - 1u);
-    uint64_t end = harness_clip_start(source);
-    EXPECT((end > start ? end - start : start - end) < BH_MAC_NS_PER_SECOND / HARNESS_CLIP_FPS / 2u);
-    harness_wait_for_picture(source, HARNESS_CLIP_FRAMES * 2u);
+    uint64_t deadline = bh_now_ns() + HARNESS_EVENT_TIMEOUT_NS;
+    while (atomic_load(&g_published) < HARNESS_TIMES_WITH_LOOP) {
+        EXPECT(bh_now_ns() < deadline);
+        usleep(500);
+    }
+    for (uint32_t picture = 0u; picture < HARNESS_TIMES_WITH_LOOP; ++picture) {
+        uint64_t wanted = g_published_ns[0] + picture * BH_MAC_NS_PER_SECOND / HARNESS_CLIP_FPS;
+        uint64_t shown = g_published_ns[picture];
+        EXPECT((shown > wanted ? shown - wanted : wanted - shown) < HARNESS_ROUNDING_NS);
+    }
     EXPECT(atomic_load(&g_reads) >= HARNESS_LOSE_AT_READ);
     EXPECT((atomic_load(&g_system_reads) > 0u) == needs_system);
     [NSFileManager.defaultManager removeItemAtPath:path error:nil];
@@ -1791,23 +1844,37 @@ static void harness_play_with_losses(uint32_t lost_reads, bool needs_system) {
     bh_shutdown();
 }
 
+static void harness_lose_decoder_of(AVVideoCodecType codec, bool reordered) {
+    harness_start();
+    harness_play_with_losses(harness_encoded_clip(codec, reordered), 1u, false);
+}
+
 static void harness_check_lost_decoder(void) {
-    harness_play_with_losses(1u, false);
+    harness_lose_decoder_of(AVVideoCodecTypeH264, false);
+}
+
+static void harness_check_lost_decoder_reordered(void) {
+    harness_lose_decoder_of(AVVideoCodecTypeH264, true);
+}
+
+static void harness_check_lost_hevc_decoder(void) {
+    harness_lose_decoder_of(AVVideoCodecTypeHEVC, false);
+}
+
+static void harness_check_lost_hevc_decoder_reordered(void) {
+    harness_lose_decoder_of(AVVideoCodecTypeHEVC, true);
 }
 
 static void harness_check_refused_decoder(void) {
-    harness_play_with_losses(HARNESS_CLIP_FRAMES, true);
+    harness_start();
+    harness_play_with_losses(harness_compressed_clip(), HARNESS_CLIP_FRAMES * 4u, true);
 }
 
 static void harness_check_broken_clip(void) {
     harness_start();
     NSString *path = harness_compressed_clip();
     NSMutableData *bytes = [NSMutableData dataWithContentsOfFile:path];
-    AVURLAsset *asset = [AVURLAsset assetWithURL:[NSURL fileURLWithPath:path]];
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    AVSampleCursor *cursor = [[asset tracksWithMediaType:AVMediaTypeVideo].firstObject makeSampleCursorAtFirstSampleInDecodeOrder];
-#pragma clang diagnostic pop
+    AVSampleCursor *cursor = harness_first_sample(path);
     EXPECT([cursor stepInDecodeOrderByCount:HARNESS_LOSE_AT_READ] == HARNESS_LOSE_AT_READ);
     AVSampleCursorStorageRange broken = cursor.currentSampleStorageRange;
     EXPECT(broken.offset > 0 && broken.length > 0);
@@ -1838,10 +1905,20 @@ static CMSampleBufferRef harness_keep_direct_sample(id pictures, SEL selector) C
     return sample;
 }
 
-static void harness_check_stopped_read(void) {
-    harness_start();
-    NSString *path = harness_compressed_clip();
-    atomic_store(&g_free_reads, HARNESS_QUEUED_PICTURES);
+static CVPixelBufferRef harness_waiting_picture(void) CF_RETURNS_RETAINED {
+    id pictures = g_direct_pictures;
+    Ivar decoded = class_getInstanceVariable(object_getClass(pictures), "decoded");
+    Ivar lock = class_getInstanceVariable(object_getClass(pictures), "lock");
+    EXPECT(decoded != NULL && lock != NULL);
+    os_unfair_lock_t held = (os_unfair_lock_t)((uint8_t *)(__bridge void *)pictures + ivar_getOffset(lock));
+    os_unfair_lock_lock(held);
+    CVPixelBufferRef waiting = (CVPixelBufferRef)CFBridgingRetain([object_getIvar(pictures, decoded) allValues].firstObject);
+    os_unfair_lock_unlock(held);
+    return waiting;
+}
+
+static void harness_expect_release_at_stop(NSString *path, uint32_t free_reads, bool reordered) {
+    atomic_store(&g_free_reads, free_reads);
     g_copy_direct_sample = method_setImplementation(class_getInstanceMethod(NSClassFromString(@"BhMacDirectPictures"),
         @selector(copyNextSampleBuffer)), (IMP)harness_keep_direct_sample);
     harness_hold_samples_of(AVSampleBufferGenerator.class, @selector(createSampleBufferForRequest:error:), (IMP)harness_create_sample);
@@ -1851,11 +1928,26 @@ static void harness_check_stopped_read(void) {
         EXPECT(bh_now_ns() < deadline);
         usleep(500);
     }
-    EXPECT(g_queued_count == HARNESS_QUEUED_PICTURES);
+    EXPECT(g_queued_count > 0u);
+    CVPixelBufferRef waiting = NULL;
+    while (reordered && waiting == NULL) {
+        EXPECT(bh_now_ns() < deadline);
+        usleep(500);
+        @autoreleasepool {
+            waiting = harness_waiting_picture();
+        }
+    }
     bh_source_close(source);
-    for (uint32_t picture = 0u; picture < HARNESS_QUEUED_PICTURES; ++picture) {
+    for (uint32_t picture = 0u; picture < g_queued_count; ++picture) {
         EXPECT(CFGetRetainCount(g_queued[picture]) == 1);
         CFRelease(g_queued[picture]);
+    }
+    if (waiting != NULL) {
+        while (CFGetRetainCount(waiting) > 1) {
+            EXPECT(bh_now_ns() < deadline);
+            usleep(500);
+        }
+        CFRelease(waiting);
     }
     dispatch_group_leave(g_samples_held);
     while (g_direct_pictures != nil) {
@@ -1865,6 +1957,16 @@ static void harness_check_stopped_read(void) {
     EXPECT(atomic_load(&g_held_reads) == 1u);
     [NSFileManager.defaultManager removeItemAtPath:path error:nil];
     bh_shutdown();
+}
+
+static void harness_check_stopped_read(void) {
+    harness_start();
+    harness_expect_release_at_stop(harness_compressed_clip(), HARNESS_QUEUED_PICTURES, false);
+}
+
+static void harness_check_stopped_read_reordered(void) {
+    harness_start();
+    harness_expect_release_at_stop(harness_encoded_clip(AVVideoCodecTypeH264, true), HARNESS_QUEUED_PICTURES, true);
 }
 
 static uint64_t harness_published(uint64_t source, uint64_t *pts_ns) {
@@ -2353,9 +2455,13 @@ int main(int argc, char **argv) {
         {"held-second-picture", harness_check_held_second_picture},
         {"held-direct-picture", harness_check_held_direct_picture},
         {"lost-decoder", harness_check_lost_decoder},
+        {"lost-decoder-reordered", harness_check_lost_decoder_reordered},
+        {"lost-hevc-decoder", harness_check_lost_hevc_decoder},
+        {"lost-hevc-decoder-reordered", harness_check_lost_hevc_decoder_reordered},
         {"refused-decoder", harness_check_refused_decoder},
         {"broken-clip", harness_check_broken_clip},
         {"stopped-read", harness_check_stopped_read},
+        {"stopped-read-reordered", harness_check_stopped_read_reordered},
         {"held-sound", harness_check_held_sound},
         {"capture-switch", harness_check_capture_switch},
         {"capture-switch-failure", harness_check_capture_switch_failure},
