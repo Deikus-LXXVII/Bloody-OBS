@@ -12,13 +12,16 @@ pub const UPDATE_DOWNLOAD_TIMEOUT_MS: u64 = 300_000u64
 priv const MAX_UPDATE_HEAD_BYTES: u64 = 65_536u64
 priv const MAX_RELEASE_NOTES_BYTES: u64 = 600u64
 priv const UPDATE_IDLE_SLEEP_MS: i64 = 2i64
-priv const ALLOWED_GITHUB_HOSTS: [str; 5] = [
+priv const ALLOWED_GITHUB_HOSTS: [str; 4] = [
     "api.github.com",
     "github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
-    "codeload.github.com",
 ]
+priv const GITHUB_REPO_API_PREFIX: str = "/repos/Deikus-LXXVII/Bloody-OBS/"
+priv const GITHUB_REPO_WEB_PREFIX: str = "/Deikus-LXXVII/Bloody-OBS/"
+priv const HASH_READ_CHUNK_BYTES: u64 = 65_536u64
+priv const PART_NONCE_BYTES: u64 = 8u64
 priv const LOOPBACK_HOSTS: [str; 2] = ["127.0.0.1", "localhost"]
 
 @derive(Copy, Eq, Show)
@@ -28,6 +31,7 @@ pub enum UpdateError {
     DisallowedHost,
     InsecureRedirect,
     TooManyRedirects,
+    Cancelled,
     NetworkFailed,
     TlsFailed,
     ProtocolViolation,
@@ -172,6 +176,39 @@ priv fn parse_update_url(raw: str) -> http.Url fails { UpdateError } {
     fail .InvalidUrl
 }
 
+priv fn target_path_only(target: str) -> str {
+    let query = try target.find("?")
+    let hash = try target.find("#")
+    let end = target.len()
+    if query is .Ok(at) && at < end {
+        end = at
+    }
+    if hash is .Ok(at) && at < end {
+        end = at
+    }
+    target[0u64..end].clone()
+}
+
+priv fn validate_github_scope(url: http.Url) fails { UpdateError } {
+    let path = target_path_only(url.target)
+    if path.is_empty() || path.contains("..") || path.contains("\\") {
+        fail .DisallowedHost
+    }
+    let lower_path = std.text.ascii_lower_str(path)
+    if lower_path.contains("%2e") || lower_path.contains("%2f") || lower_path.contains("%5c") {
+        fail .DisallowedHost
+    }
+    if std.text.eq_ignore_ascii_case(url.host, "api.github.com") {
+        if !path.starts_with(GITHUB_REPO_API_PREFIX) {
+            fail .DisallowedHost
+        }
+    } else if std.text.eq_ignore_ascii_case(url.host, "github.com") {
+        if !path.starts_with(GITHUB_REPO_WEB_PREFIX) {
+            fail .DisallowedHost
+        }
+    }
+}
+
 pub fn update_policy_for(initial_url: str) -> UpdateUrlPolicy fails { UpdateError } {
     let url = parse_update_url(initial_url)?
     let secure = is_secure(url)
@@ -184,6 +221,7 @@ pub fn update_policy_for(initial_url: str) -> UpdateUrlPolicy fails { UpdateErro
     if !is_allowed_github_host(url.host) {
         fail .DisallowedHost
     }
+    validate_github_scope(url)?
     UpdateUrlPolicy { loopback_host: .None, require_https: true }
 }
 
@@ -205,6 +243,7 @@ pub fn validate_update_url(policy: UpdateUrlPolicy, candidate: str) -> http.Url 
     if !is_allowed_github_host(url.host) {
         fail .DisallowedHost
     }
+    validate_github_scope(url)?
     url
 }
 
@@ -651,10 +690,17 @@ priv fn fetch_single_hop(
     policy: UpdateUrlPolicy,
     accept: str,
     max_bytes: u64,
-    timeout_ms: u64,
+    deadline_ns: u64,
     mut trust: TrustCache,
+    is_cancelled: () -> bool,
     sink: ([u8], u64, u64) -> Result<(), UpdateError>
 ) -> HopOutcome needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { UpdateError } {
+    if is_cancelled() {
+        fail .Cancelled
+    }
+    if std.sys.Clock.now() >= deadline_ns {
+        fail .NetworkFailed
+    }
     let request = http_get_request(url, accept)
     let dialed = try link_dial(mut trust, dial_host(url), url.port, is_secure(url))
     let link = match move dialed {
@@ -663,11 +709,15 @@ priv fn fetch_single_hop(
     }
     link.outbox.push_bytes(request.view_of())
     let inbound = std.bytes.Bytes.new()
-    let started_ns = std.sys.Clock.now()
-    let deadline_ns = deadline_after(started_ns, timeout_ms)
     let decoder = Option<StreamBodyDecoder>.None
     let outcome = try {
         loop {
+            if is_cancelled() {
+                fail .Cancelled
+            }
+            if std.sys.Clock.now() >= deadline_ns {
+                fail .NetworkFailed
+            }
             let before = inbound.len()
             pump_update_link(mut link, mut inbound)?
             let progressed = inbound.len() != before
@@ -715,6 +765,9 @@ priv fn fetch_single_hop(
                         break
                     }
                     if move finished is .Some(done) {
+                        if is_cancelled() {
+                            fail .Cancelled
+                        }
                         break done
                     }
                 }
@@ -722,10 +775,16 @@ priv fn fetch_single_hop(
                     feed_decoder(mut active, inbound.view_of(), link.peer_closed, sink)?
                     inbound.clear()
                     if active.mode is .Done {
+                        if is_cancelled() {
+                            fail .Cancelled
+                        }
                         break HopOutcome { redirect_url: .None, bytes_written: active.written }
                     }
                     decoder = .Some(move active)
                 }
+            }
+            if is_cancelled() {
+                fail .Cancelled
             }
             if std.sys.Clock.now() >= deadline_ns {
                 fail .NetworkFailed
@@ -749,13 +808,21 @@ pub fn stream_http_get(
     max_bytes: u64,
     timeout_ms: u64,
     mut trust: TrustCache,
+    is_cancelled: () -> bool,
     sink: ([u8], u64, u64) -> Result<(), UpdateError>
 ) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { UpdateError } {
+    let deadline_ns = deadline_after(std.sys.Clock.now(), timeout_ms)
     let current = initial_url.clone()
     let redirects: u64 = 0u64
     loop {
+        if is_cancelled() {
+            fail .Cancelled
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            fail .NetworkFailed
+        }
         let parsed = validate_update_url(policy, current)?
-        let hop = fetch_single_hop(parsed, policy, accept, max_bytes, timeout_ms, mut trust, sink)?
+        let hop = fetch_single_hop(parsed, policy, accept, max_bytes, deadline_ns, mut trust, is_cancelled, sink)?
         if hop.redirect_url is .Some(next_url) {
             if redirects >= MAX_UPDATE_REDIRECTS {
                 fail .TooManyRedirects
@@ -763,6 +830,9 @@ pub fn stream_http_get(
             redirects += 1u64
             current = next_url
             continue
+        }
+        if is_cancelled() {
+            fail .Cancelled
         }
         return hop.bytes_written
     }
@@ -774,10 +844,11 @@ pub fn fetch_bounded_bytes(
     accept: str,
     max_bytes: u64,
     timeout_ms: u64,
-    mut trust: TrustCache
+    mut trust: TrustCache,
+    is_cancelled: () -> bool
 ) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { UpdateError } {
     let buffer = std.bytes.Bytes.new()
-    let _ = stream_http_get(url, policy, accept, max_bytes, timeout_ms, mut trust, |chunk, _, _| {
+    let _ = stream_http_get(url, policy, accept, max_bytes, timeout_ms, mut trust, is_cancelled, |chunk, _, _| {
         buffer.push_bytes(chunk)
         Result<(), UpdateError>.Ok(())
     })?
@@ -788,10 +859,14 @@ pub fn check_for_update(
     api_url: str,
     current_version: SemVer,
     os: bobs.base.Os,
-    mut trust: TrustCache
+    mut trust: TrustCache,
+    is_cancelled: () -> bool
 ) -> Option<ReleaseInfo> needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { UpdateError } {
+    if is_cancelled() {
+        fail .Cancelled
+    }
     let policy = update_policy_for(api_url)?
-    let body = fetch_bounded_bytes(api_url, policy, "application/vnd.github+json", MAX_UPDATE_JSON_BYTES, UPDATE_CHECK_TIMEOUT_MS, mut trust)?
+    let body = fetch_bounded_bytes(api_url, policy, "application/vnd.github+json", MAX_UPDATE_JSON_BYTES, UPDATE_CHECK_TIMEOUT_MS, mut trust, is_cancelled)?
     let release = parse_release_json(body.view_of(), os)?
     if !release.version.is_newer_than(current_version) {
         return .None
@@ -799,6 +874,44 @@ pub fn check_for_update(
     let _ = validate_update_url(policy, release.asset_url)?
     let _ = validate_update_url(policy, release.checksum_url)?
     .Some(release)
+}
+
+pub fn hash_file_sha256(path: str) -> str needs { std.sys.Fs } fails { UpdateError } {
+    let opened = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    let .Ok(fd) = move opened else { fail .FileError }
+    let stat_result = try std.sys.Fs.stat_fd(fd)
+    let .Ok(info) = stat_result else {
+        std.sys.Fs.close_quiet(move fd)
+        fail .FileError
+    }
+    if info.kind != std.sys.FileKind.File || info.len == 0u64 || info.len > MAX_UPDATE_ARTIFACT_BYTES {
+        std.sys.Fs.close_quiet(move fd)
+        fail .FileError
+    }
+    let hasher = std.crypto.Sha256.new()
+    let buffer = std.bytes.Bytes.with_capacity(HASH_READ_CHUNK_BYTES)
+    let offset: u64 = 0u64
+    let failed_io = false
+    loop {
+        buffer.clear()
+        let read_result = try std.sys.Fs.read_at(fd, offset, HASH_READ_CHUNK_BYTES, mut buffer)
+        match read_result {
+            .Ok(0u64) => break
+            .Ok(count) => {
+                hasher.update(buffer.view_of())
+                offset += count
+            }
+            .Err(_) => {
+                failed_io = true
+                break
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if failed_io || offset == 0u64 {
+        fail .FileError
+    }
+    std.enc.hex_32(hasher.finish())
 }
 
 priv fn remove_update_file(path: str) needs { std.sys.Fs } {
@@ -830,25 +943,34 @@ pub fn download_and_verify_update_with_limits(
     max_artifact_bytes: u64,
     timeout_ms: u64,
     mut trust: TrustCache,
+    is_cancelled: () -> bool,
     on_progress: (u64, u64) -> ()
 ) -> VerifiedUpdate needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { UpdateError } {
+    if is_cancelled() {
+        fail .Cancelled
+    }
     if !has_safe_asset_name(release.asset_name) || !has_safe_asset_name(release.checksum_name) {
         fail .MissingAsset
     }
     let policy = update_policy_for(api_url)?
     let _ = validate_update_url(policy, release.checksum_url)?
     let _ = validate_update_url(policy, release.asset_url)?
-    let checksum_body = fetch_bounded_bytes(release.checksum_url, policy, "text/plain", MAX_UPDATE_CHECKSUM_BYTES, UPDATE_CHECK_TIMEOUT_MS, mut trust)?
+    let checksum_body = fetch_bounded_bytes(release.checksum_url, policy, "text/plain", MAX_UPDATE_CHECKSUM_BYTES, UPDATE_CHECK_TIMEOUT_MS, mut trust, is_cancelled)?
     let expected_hex = parse_sha256_file(checksum_body.view_of(), release.asset_name)?
+    if is_cancelled() {
+        fail .Cancelled
+    }
     ensure_update_dir(dest_dir)?
     let final_path = join_update_path(dest_dir, release.asset_name)
-    let part_path = "$final_path.part"
-    remove_update_file(part_path)
+    let drawn = try std.sys.Random.bytes(PART_NONCE_BYTES)
+    let .Ok(nonce_bytes) = drawn else { fail .FileError }
+    let nonce_hex = std.enc.hex_str(nonce_bytes.view_of())
+    let part_path = "$final_path.$nonce_hex.part"
     let opened = try std.sys.Fs.open(part_path, .ReadWriteCreateNew)
     let .Ok(file) = move opened else { fail .FileError }
     let hasher = std.crypto.Sha256.new()
     let total_hint = release.asset_size
-    let downloaded_result = try stream_http_get(release.asset_url, policy, "application/octet-stream", max_artifact_bytes, timeout_ms, mut trust, |chunk, done, header_total| {
+    let downloaded_result = try stream_http_get(release.asset_url, policy, "application/octet-stream", max_artifact_bytes, timeout_ms, mut trust, is_cancelled, |chunk, done, header_total| {
         if (try std.sys.Fs.write_all(file, chunk)) is .Err(_) {
             return .Err(.FileError)
         }
@@ -874,11 +996,23 @@ pub fn download_and_verify_update_with_limits(
         remove_update_file(part_path)
         fail .ChecksumMismatch
     }
+    remove_update_file(final_path)
     if (try std.sys.Fs.rename(part_path, final_path)) is .Err(_) {
         remove_update_file(part_path)
         fail .FileError
     }
-    VerifiedUpdate { path: final_path, sha256_hex: actual_hex, bytes: downloaded, version: release.version }
+    let verified_hex = match try hash_file_sha256(final_path) {
+        .Ok(digest) => digest
+        .Err(error) => {
+            remove_update_file(final_path)
+            fail error
+        }
+    }
+    if !digests_equal(verified_hex, expected_hex) {
+        remove_update_file(final_path)
+        fail .ChecksumMismatch
+    }
+    VerifiedUpdate { path: final_path, sha256_hex: verified_hex, bytes: downloaded, version: release.version }
 }
 
 pub fn download_and_verify_update(
@@ -886,9 +1020,10 @@ pub fn download_and_verify_update(
     api_url: str,
     dest_dir: str,
     mut trust: TrustCache,
+    is_cancelled: () -> bool,
     on_progress: (u64, u64) -> ()
 ) -> VerifiedUpdate needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { UpdateError } {
-    download_and_verify_update_with_limits(release, api_url, dest_dir, MAX_UPDATE_ARTIFACT_BYTES, UPDATE_DOWNLOAD_TIMEOUT_MS, mut trust, on_progress)?
+    download_and_verify_update_with_limits(release, api_url, dest_dir, MAX_UPDATE_ARTIFACT_BYTES, UPDATE_DOWNLOAD_TIMEOUT_MS, mut trust, is_cancelled, on_progress)?
 }
 
 pub fn update_error_message(error: UpdateError) -> str {
@@ -898,6 +1033,7 @@ pub fn update_error_message(error: UpdateError) -> str {
         .DisallowedHost => "Update host is not allowed"
         .InsecureRedirect => "Update refused an insecure redirect"
         .TooManyRedirects => "Too many update redirects"
+        .Cancelled => "Update cancelled"
         .NetworkFailed => "Could not reach the update server"
         .TlsFailed => "Secure connection to the update server failed"
         .ProtocolViolation => "Update server sent an invalid response"

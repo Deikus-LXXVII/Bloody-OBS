@@ -222,7 +222,7 @@ test "update asset names match platform conventions strictly" {
     assert update_checksum_asset_name(.MacOs, ver) == "Bloody-OBS-0.3.1-macos-arm64.zip.sha256"
 }
 
-test "update url policy allows github https and exact loopback host only" {
+test "update url policy allows scoped github repo https and exact loopback host only" {
     let gh = update_policy_for(DEFAULT_UPDATE_API_URL)?
     assert gh.require_https && gh.loopback_host is .None
     for allowed in [
@@ -230,15 +230,27 @@ test "update url policy allows github https and exact loopback host only" {
         "https://github.com/Deikus-LXXVII/Bloody-OBS/releases/download/v0.2.0/a.zip",
         "https://objects.githubusercontent.com/bucket/a.zip",
         "https://release-assets.githubusercontent.com/bucket/a.zip",
-        "https://codeload.github.com/Deikus-LXXVII/Bloody-OBS/zip/v0.2.0",
     ] {
         assert (try validate_update_url(gh, allowed)).is_ok()
     }
+    for disallowed in [
+        "https://evil.example.com/a",
+        "https://127.0.0.1:8080/a",
+        "https://codeload.github.com/Deikus-LXXVII/Bloody-OBS/zip/v0.2.0",
+        "https://github.com/other/repo/releases/download/v0.2.0/a.zip",
+        "https://api.github.com/repos/other/repo/releases/latest",
+        "https://github.com/Deikus-LXXVII/Bloody-OBS-fork/releases/download/v0.2.0/a.zip",
+        "https://api.github.com/repos/Deikus-LXXVII/Bloody-OBS-fork/releases/latest",
+        "https://github.com/Deikus-LXXVII/Bloody-OBS/../other/repo/releases/download/v0.2.0/a.zip",
+        "https://api.github.com/repos/Deikus-LXXVII/Bloody-OBS/%2e%2e/other/repo/releases/latest",
+    ] {
+        assert (try validate_update_url(gh, disallowed)) is .Err(.DisallowedHost)
+    }
     assert (try validate_update_url(gh, "http://github.com/a")) is .Err(.InsecureRedirect)
-    assert (try validate_update_url(gh, "https://evil.example.com/a")) is .Err(.DisallowedHost)
-    assert (try validate_update_url(gh, "https://127.0.0.1:8080/a")) is .Err(.DisallowedHost)
     assert (try update_policy_for("http://api.github.com/repos/Deikus-LXXVII/Bloody-OBS/releases/latest")) is .Err(.InsecureRedirect)
     assert (try update_policy_for("https://evil.example.com/latest")) is .Err(.DisallowedHost)
+    assert (try update_policy_for("https://api.github.com/repos/other/repo/releases/latest")) is .Err(.DisallowedHost)
+    assert (try update_policy_for("https://codeload.github.com/Deikus-LXXVII/Bloody-OBS/zip/v0.2.0")) is .Err(.DisallowedHost)
 
     let local_https = update_policy_for("https://localhost:8443/latest")?
     assert local_https.require_https
@@ -324,11 +336,11 @@ test "https loopback checks redirects downloads chunked checksum and verifies sh
             let s1 = fork { ota_serve_tls(api_listener, 2u64, api_replies) }
             let s2 = fork { ota_serve_tls(cdn_listener, 3u64, cdn_replies) }
             let result = try {
-                let found = check_for_update(api_url, SemVer { major: 0u32, minor: 1u32, patch: 0u32 }, .MacOs, mut trust)?
+                let found = check_for_update(api_url, SemVer { major: 0u32, minor: 1u32, patch: 0u32 }, .MacOs, mut trust, || { false })?
                 let .Some(release) = found else {
                     fail UpdateError.MissingAsset
                 }
-                download_and_verify_update(release, api_url, temp.path(), mut trust, |_, _| { progress_calls += 1u64 })?
+                download_and_verify_update(release, api_url, temp.path(), mut trust, || { false }, |_, _| { progress_calls += 1u64 })?
             }
             s1.join_ok()
             s2.join_ok()
@@ -372,10 +384,10 @@ test "https loopback rejects downgrade redirect, disallowed host, and redirect l
         scope {
             let server = fork { ota_serve_tls(listener, 9u64, replies) }
             let current = SemVer { major: 0u32, minor: 1u32, patch: 0u32 }
-            assert (try check_for_update("https://localhost:$port/downgrade", current, .MacOs, mut trust)) is .Err(.InsecureRedirect)
-            assert (try check_for_update("https://localhost:$port/evil", current, .MacOs, mut trust)) is .Err(.DisallowedHost)
-            assert (try check_for_update("https://localhost:$port/cross-loopback", current, .MacOs, mut trust)) is .Err(.DisallowedHost)
-            assert (try check_for_update("https://localhost:$port/loop", current, .MacOs, mut trust)) is .Err(.TooManyRedirects)
+            assert (try check_for_update("https://localhost:$port/downgrade", current, .MacOs, mut trust, || { false })) is .Err(.InsecureRedirect)
+            assert (try check_for_update("https://localhost:$port/evil", current, .MacOs, mut trust, || { false })) is .Err(.DisallowedHost)
+            assert (try check_for_update("https://localhost:$port/cross-loopback", current, .MacOs, mut trust, || { false })) is .Err(.DisallowedHost)
+            assert (try check_for_update("https://localhost:$port/loop", current, .MacOs, mut trust, || { false })) is .Err(.TooManyRedirects)
             server.join_ok()
         }
     }
@@ -445,17 +457,128 @@ test "checksum mismatch and oversized payloads fail and delete partial files" {
         }
         scope {
             let server = fork { ota_serve_plain(listener, 5u64, replies) }
-            assert (try download_and_verify_update(release_bad, api_url, temp.path(), mut trust, |_, _| {})) is .Err(.ChecksumMismatch)
-            assert (try download_and_verify_update(release_big_sha, api_url, temp.path(), mut trust, |_, _| {})) is .Err(.TooLarge)
-            assert (try download_and_verify_update_with_limits(release_big_zip, api_url, temp.path(), 8u64, UPDATE_CHECK_TIMEOUT_MS, mut trust, |_, _| {})) is .Err(.TooLarge)
+            assert (try download_and_verify_update(release_bad, api_url, temp.path(), mut trust, || { false }, |_, _| {})) is .Err(.ChecksumMismatch)
+            assert (try download_and_verify_update(release_big_sha, api_url, temp.path(), mut trust, || { false }, |_, _| {})) is .Err(.TooLarge)
+            assert (try download_and_verify_update_with_limits(release_big_zip, api_url, temp.path(), 8u64, UPDATE_CHECK_TIMEOUT_MS, mut trust, || { false }, |_, _| {})) is .Err(.TooLarge)
             server.join_ok()
         }
         let final_path = "${temp.path()}/$asset_name"
         let checked = try {
             assert !std.sys.Fs.exists(final_path)?
-            assert !std.sys.Fs.exists("$final_path.part")?
+            let entries = std.sys.Fs.list(temp.path())?
+            assert entries.is_empty()
         }
         temp.close()?
         assert checked.is_ok()
+    }
+}
+
+test "replacing random part file mid-download fails checksum mismatch and leaves no tampered artifact" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let asset_name = "Bloody-OBS-0.2.0-macos-arm64.zip"
+        let payload = std.bytes.of_str("authentic-verified-update-archive-payload")
+        let good_hex = std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+        let replies: Vec<MockReply> = [
+            MockReply { path: "/good.sha256", raw: ota_http_reply("200 OK", "Content-Length: ${good_hex.len()}\r\n", std.bytes.of_str(good_hex).view_of()) },
+            MockReply { path: "/good.zip", raw: ota_http_reply("200 OK", "Content-Length: ${payload.len()}\r\n", payload.view_of()) },
+        ]
+        let base = if std.sys.Fs.exists("/tmp")? { "/tmp" } else { "." }
+        let temp = std.r#test.TempDir.new_in(base, "bobs-ota-toctou")?
+        let api_url = "http://127.0.0.1:$port/latest"
+        let trust = TrustCache.new()
+        let release = ReleaseInfo {
+            version: SemVer { major: 0u32, minor: 2u32, patch: 0u32 },
+            tag_name: "v0.2.0",
+            name: "0.2.0",
+            notes_summary: "",
+            html_url: "",
+            asset_name: asset_name.clone(),
+            asset_url: "http://127.0.0.1:$port/good.zip",
+            asset_size: payload.len(),
+            checksum_name: "$asset_name.sha256",
+            checksum_url: "http://127.0.0.1:$port/good.sha256",
+            checksum_size: good_hex.len(),
+        }
+        let swapped = false
+        let saw_random_part = false
+        let dir = temp.path()
+        let final_path = "$dir/$asset_name"
+        let result = scope {
+            let server = fork { ota_serve_plain(listener, 2u64, replies) }
+            let outcome = try download_and_verify_update(release, api_url, dir, mut trust, || { false }, |_, _| {
+                if swapped {
+                    return
+                }
+                let listed = try std.sys.Fs.list(dir)
+                if listed is .Ok(entries) {
+                    for entry in entries {
+                        if entry.name.ends_with(".part") {
+                            assert entry.name != "$asset_name.part"
+                            saw_random_part = true
+                            let part_path = "$dir/${entry.name}"
+                            let evil_path = "$dir/evil.tmp"
+                            let _ = try std.sys.Fs.write_atomic(evil_path, std.bytes.of_str("tampered-during-download").view_of())
+                            let _ = try std.sys.Fs.rename(evil_path, part_path)
+                            swapped = true
+                            break
+                        }
+                    }
+                }
+            })
+            server.join_ok()
+            outcome
+        }
+        let checked = try {
+            assert saw_random_part && swapped
+            assert result is .Err(.ChecksumMismatch)
+            assert !std.sys.Fs.exists(final_path)?
+        }
+        temp.close()?
+        assert checked.is_ok()
+    }
+}
+
+priv fn serve_delayed_redirect_then_silent(listener: std.os.Fd, redirect_reply: Vec<u8>, done: std.sync.Channel<bool>) needs { std.sys.Net, std.sys.Clock } {
+    let first = try accept_within(listener)
+    if move first is .Ok(fd1) {
+        let req1 = std.bytes.Bytes.new()
+        let _ = try std.sys.Net.recv_upto(fd1, mut req1, 4_096u64)
+        std.sys.Clock.sleep(std.time.millis(100i64))
+        let _ = try std.sys.Net.send(fd1, redirect_reply.view_of())
+        std.sys.Net.close_quiet(move fd1)
+    }
+    let second = try accept_within(listener)
+    if move second is .Ok(fd2) {
+        let _ = done.recv_timeout(5_000_000_000u64)
+        std.sys.Net.close_quiet(move fd2)
+    }
+}
+
+test "stream_http_get enforces a single overall deadline across redirect hops" {
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let redirect_reply = ota_http_reply("302 Found", "Location: http://127.0.0.1:$port/hop2\r\nContent-Length: 0\r\n", [])
+        let url = "http://127.0.0.1:$port/hop1"
+        let policy = update_policy_for(url)?
+        let trust = TrustCache.new()
+        let done = std.sync.Channel.new(1u64)
+        let elapsed_ns: u64 = 0u64
+        let outcome = scope {
+            let server = fork { serve_delayed_redirect_then_silent(listener, redirect_reply, done) }
+            let started = std.sys.Clock.now()
+            let got = try stream_http_get(url, policy, "text/plain", 1024u64, 150u64, mut trust, || { false }, |_, _, _| { .Ok(()) })
+            elapsed_ns = std.sys.Clock.now() - started
+            let _ = done.try_send(true)
+            server.join_ok()
+            got
+        }
+        done.release()
+        assert outcome is .Err(.NetworkFailed)
+        assert elapsed_ns < 230_000_000u64
     }
 }

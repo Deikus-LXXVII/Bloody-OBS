@@ -8,13 +8,23 @@ priv const MACOS_BUNDLE_SUFFIX: str = ".app"
 priv const MACOS_APP_EXECUTABLE: str = "Bloody-OBS.app/Contents/MacOS/bloody-obs"
 priv const WINDOWS_APP_EXECUTABLE: str = "bloody-obs.exe"
 priv const MACOS_STAGING_MARKER: str = "/.Bloody-OBS-update-"
+priv const LAST_AUTO_ATTEMPT_FILE: str = "last_auto_attempt.txt"
+priv const MAX_AUTO_ATTEMPT_BYTES: u64 = 64u64
+priv const WINDOWS_SILENT_FLAG: str = "/S"
+priv const WINDOWS_NO_SILENT_FLAG: str = "none"
+priv const OUTPUTS_GUARD_MESSAGE: str = "Stop streaming, recording, replay buffer, virtual camera, and remuxing before restarting."
 
 pub struct UpdateLaunchError {
     pub why: str
+    pub artifact_invalid: bool = false
 }
 
 priv fn launch_error(why: str) -> UpdateLaunchError {
-    UpdateLaunchError { why: why.clone() }
+    UpdateLaunchError { why: why.clone(), artifact_invalid: false }
+}
+
+priv fn artifact_launch_error(why: str) -> UpdateLaunchError {
+    UpdateLaunchError { why: why.clone(), artifact_invalid: true }
 }
 
 pub enum UpdaterJob {
@@ -36,6 +46,7 @@ pub struct UpdaterLink {
     progress_bytes: Atomic<u64>
     progress_total: Atomic<u64>
     in_flight: Atomic<u64>
+    cancel: Atomic<bool>
 }
 
 pub fn UpdaterLink.new() -> UpdaterLink {
@@ -45,6 +56,7 @@ pub fn UpdaterLink.new() -> UpdaterLink {
         progress_bytes: Atomic.new(0u64),
         progress_total: Atomic.new(0u64),
         in_flight: Atomic.new(0u64),
+        cancel: Atomic.new(false),
     }
 }
 
@@ -53,7 +65,7 @@ pub fn UpdaterLink.is_busy(link: UpdaterLink) -> bool {
 }
 
 pub fn UpdaterLink.submit_check(link: UpdaterLink, api_url: str, current: bobs.net.SemVer, os: bobs.base.Os) -> bool {
-    if link.in_flight.load(.Acquire) > 0u64 {
+    if link.cancel.load(.Acquire) || link.in_flight.load(.Acquire) > 0u64 {
         return false
     }
     let _ = link.in_flight.fetch_add(1u64, .AcqRel)
@@ -66,7 +78,7 @@ pub fn UpdaterLink.submit_check(link: UpdaterLink, api_url: str, current: bobs.n
 }
 
 pub fn UpdaterLink.submit_download(link: UpdaterLink, release: bobs.net.ReleaseInfo, api_url: str, dest_dir: str, auto_install: bool) -> bool {
-    if link.in_flight.load(.Acquire) > 0u64 {
+    if link.cancel.load(.Acquire) || link.in_flight.load(.Acquire) > 0u64 {
         return false
     }
     link.progress_bytes.store(0u64, .Release)
@@ -91,6 +103,7 @@ pub fn UpdaterLink.take_event(link: UpdaterLink) -> Option<UpdaterEvent> {
 }
 
 pub fn UpdaterLink.stop_accepting(link: UpdaterLink) {
+    link.cancel.store(true, .Release)
     std.sync.Channel.close(link.jobs)
 }
 
@@ -103,12 +116,18 @@ pub fn UpdaterLink.close(move link: UpdaterLink) {
 pub fn updater_worker(link: UpdaterLink) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     let trust = bobs.net.TrustCache.new()
     loop {
+        if link.cancel.load(.Acquire) {
+            return
+        }
         let job = link.jobs.recv() catch {
             std.sync.ChannelClosed { .. } => return
         }
+        if link.cancel.load(.Acquire) {
+            return
+        }
         match move job {
             .Check { api_url, current, os } => {
-                let checked = try bobs.net.check_for_update(api_url, current, os, mut trust)
+                let checked = try bobs.net.check_for_update(api_url, current, os, mut trust, || { link.cancel.load(.Acquire) })
                 let event = match move checked {
                     .Ok(.None) => UpdaterEvent.CheckUpToDate
                     .Ok(.Some(release)) => UpdaterEvent.CheckAvailable { release }
@@ -117,7 +136,7 @@ pub fn updater_worker(link: UpdaterLink) needs { std.sys.Fs, std.sys.Net, std.sy
                 let _ = link.events.try_send(move event)
             }
             .Download { release, api_url, dest_dir, auto_install } => {
-                let downloaded = try bobs.net.download_and_verify_update(release.clone(), api_url, dest_dir, mut trust, |done, total| {
+                let downloaded = try bobs.net.download_and_verify_update(release.clone(), api_url, dest_dir, mut trust, || { link.cancel.load(.Acquire) }, |done, total| {
                     link.progress_bytes.store(done, .Release)
                     link.progress_total.store(total, .Release)
                 })
@@ -141,27 +160,44 @@ pub fn updater_worker(link: UpdaterLink) needs { std.sys.Fs, std.sys.Net, std.sy
 }
 
 pub fn update_outputs_blocked(shell: bobs.shell.ShellState) -> bool {
-    shell.streaming || shell.recording || shell.replay_active
+    shell.streaming || shell.recording || shell.replay_active || shell.virtual_cam_active || shell.remux_active
 }
 
-pub fn current_executable_path() -> str needs { std.sys.Env } {
+priv fn is_ascii_alpha(byte: u8) -> bool {
+    (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z')
+}
+
+priv fn is_windows_absolute_path(path: str) -> bool {
+    if path.len() >= 3u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == ':' && (path.byte(2u64) == '\\' || path.byte(2u64) == '/') {
+        return true
+    }
+    path.len() >= 5u64 && path.starts_with("\\\\") && path.byte(2u64) != '\\' && path.byte(2u64) != '/'
+}
+
+pub fn normalize_executable_path(raw: str, os: bobs.base.Os) -> str {
+    if raw.is_empty() || contains_control_char(raw) {
+        return ""
+    }
+    match os {
+        .MacOs => if raw.starts_with("/") {
+            std.path.normalize_in(.Posix, raw)
+        } else {
+            ""
+        }
+        .Windows => if is_windows_absolute_path(raw) {
+            std.path.normalize_in(.Windows, raw)
+        } else {
+            ""
+        }
+    }
+}
+
+pub fn current_executable_path(os: bobs.base.Os) -> str needs { std.sys.Env } {
     let raw = match std.os.argv0_bytes() {
         .Some(bytes) => std.text.from_utf8_lossy(bytes.view_of())
         .None => ""
     }
-    if raw.is_empty() {
-        return ""
-    }
-    if raw.starts_with("/") || raw.starts_with("\\") || (raw.len() >= 3u64 && raw.byte(1u64) == ':') {
-        return std.path.normalize(raw)
-    }
-    if raw.contains("/") || raw.contains("\\") {
-        let cwd = environment("PWD", "")
-        if !cwd.is_empty() {
-            return std.path.normalize(std.path.join(cwd, raw))
-        }
-    }
-    raw
+    normalize_executable_path(raw, os)
 }
 
 priv fn contains_control_char(text: str) -> bool {
@@ -242,19 +278,29 @@ pub fn windows_install_mode_flag(exe_path: str, program_files: str, program_file
     }
 }
 
-priv fn escape_powershell_literal(text: str) -> str {
-    text.replace("'", "''")
+pub fn windows_install_script() -> str {
+    "param([int]$$TargetPid, [string]$$Installer, [string]$$InstallDir, [string]$$Relaunch, [string]$$ModeFlag, [string]$$SilentFlag)\n$$selfPath = $$MyInvocation.MyCommand.Path\ntry {\n    for ($$i = 0; $$i -lt 300; $$i++) {\n        if (-not (Get-Process -Id $$TargetPid -ErrorAction SilentlyContinue)) { break }\n        Start-Sleep -Milliseconds 100\n    }\n    if (Get-Process -Id $$TargetPid -ErrorAction SilentlyContinue) { exit 1 }\n    $$argsText = if ($$SilentFlag -eq '/S') { \"$$ModeFlag /S /D=$$InstallDir\" } else { \"$$ModeFlag /D=$$InstallDir\" }\n    $$exitCode = -1\n    try {\n        $$proc = Start-Process -FilePath $$Installer -ArgumentList $$argsText -Wait -PassThru\n        if ($$null -ne $$proc) { $$exitCode = $$proc.ExitCode }\n    } catch {\n        $$exitCode = -1\n    }\n    if ($$exitCode -eq 0 -or $$exitCode -eq 5) {\n        if ($$Installer -and (Test-Path -LiteralPath $$Installer)) {\n            Remove-Item -LiteralPath $$Installer -Force -ErrorAction SilentlyContinue\n        }\n    }\n    if ($$Relaunch -and (Test-Path -LiteralPath $$Relaunch)) {\n        try {\n            Start-Process -FilePath $$Relaunch | Out-Null\n        } catch {\n        }\n    }\n    if ($$exitCode -ne 0) { exit $$exitCode }\n} finally {\n    if ($$selfPath -and (Test-Path -LiteralPath $$selfPath)) {\n        Remove-Item -LiteralPath $$selfPath -Force -ErrorAction SilentlyContinue\n    }\n}\n"
 }
 
-pub fn build_windows_install_script(installer_path: str, exe_path: str, pid: u32, silent: bool, program_files: str, program_files_x86: str) -> str fails { UpdateLaunchError } {
-    if installer_path.is_empty() || exe_path.is_empty() || contains_control_char(installer_path) || contains_control_char(exe_path) {
+pub fn windows_install_script_bytes() -> Vec<u8> {
+    let script = windows_install_script()
+    let out = std.bytes.Bytes.with_capacity(3u64 + script.len())
+    out.push_byte(0xefu8)
+    out.push_byte(0xbbu8)
+    out.push_byte(0xbfu8)
+    out.push_str(script)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_windows_install_args(script_path: str, installer_path: str, exe_path: str, pid: u32, silent: bool, program_files: str, program_files_x86: str) -> Vec<str> fails { UpdateLaunchError } {
+    if script_path.is_empty() || installer_path.is_empty() || exe_path.is_empty() || contains_control_char(script_path) || contains_control_char(installer_path) || contains_control_char(exe_path) {
         fail launch_error("Could not save the update file")
     }
     let .Some(raw_dir) = parent_of(exe_path) else {
         fail launch_error("Could not save the update file")
     }
     let install_dir = trim_trailing_separators(raw_dir)
-    if install_dir.is_empty() {
+    if install_dir.is_empty() || contains_control_char(install_dir) {
         fail launch_error("Could not save the update file")
     }
     let relaunch_exe = if install_dir.ends_with("\\") || install_dir.ends_with("/") {
@@ -263,22 +309,48 @@ pub fn build_windows_install_script(installer_path: str, exe_path: str, pid: u32
         "$install_dir\\$WINDOWS_APP_EXECUTABLE"
     }
     let mode_flag = windows_install_mode_flag(exe_path, program_files, program_files_x86)
-    let silent_flag = if silent { "/S " } else { "" }
-    let esc_installer = escape_powershell_literal(installer_path)
-    let esc_dir = escape_powershell_literal(install_dir)
-    let esc_relaunch = escape_powershell_literal(relaunch_exe)
-    "param()\n$$targetPid = $pid\n$$installer = '$esc_installer'\n$$installDir = '$esc_dir'\n$$relaunch = '$esc_relaunch'\n$$modeFlag = '$mode_flag'\n$$silentFlag = '$silent_flag'\n$$selfPath = $$MyInvocation.MyCommand.Path\ntry {\n    for ($$i = 0; $$i -lt 300; $$i++) {\n        if (-not (Get-Process -Id $$targetPid -ErrorAction SilentlyContinue)) { break }\n        Start-Sleep -Milliseconds 100\n    }\n    if (Get-Process -Id $$targetPid -ErrorAction SilentlyContinue) { exit 1 }\n    $$argsText = \"$$modeFlag $$silentFlag/D=$$installDir\"\n    $$proc = Start-Process -FilePath $$installer -ArgumentList $$argsText -Wait -PassThru\n    if ($$proc.ExitCode -eq 0 -and (Test-Path -LiteralPath $$relaunch)) {\n        Start-Process -FilePath $$relaunch | Out-Null\n    }\n} finally {\n    if ($$selfPath -and (Test-Path -LiteralPath $$selfPath)) {\n        Remove-Item -LiteralPath $$selfPath -Force -ErrorAction SilentlyContinue\n    }\n}\n"
+    let silent_flag = if silent { WINDOWS_SILENT_FLAG } else { WINDOWS_NO_SILENT_FLAG }
+    [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        script_path.clone(),
+        "-TargetPid",
+        "$pid",
+        "-Installer",
+        installer_path.clone(),
+        "-InstallDir",
+        install_dir,
+        "-Relaunch",
+        relaunch_exe,
+        "-ModeFlag",
+        mode_flag,
+        "-SilentFlag",
+        silent_flag,
+    ]
 }
 
 pub fn macos_swap_script() -> str {
-    "#!/bin/sh\nset -eu\npid=\"$$1\"\ntarget=\"$$2\"\nstaged=\"$$3\"\nbackup=\"$$4\"\nstaging_dir=\"$$5\"\nzip_path=\"$$6\"\nscript_path=\"$$7\"\nrelaunch_flag=\"$$8\"\ntries=0\nwhile kill -0 \"$$pid\" 2>/dev/null; do\n    tries=$$((tries + 1))\n    if [ \"$$tries\" -ge 300 ]; then\n        rm -rf \"$$staging_dir\" \"$$script_path\"\n        exit 1\n    fi\n    sleep 0.1\ndone\nrm -rf \"$$backup\"\nif [ -d \"$$target\" ]; then\n    mv \"$$target\" \"$$backup\"\nfi\nif mv \"$$staged\" \"$$target\"; then\n    rm -rf \"$$backup\" \"$$staging_dir\" \"$$zip_path\" \"$$script_path\"\n    if [ \"$$relaunch_flag\" = \"1\" ]; then\n        open -n \"$$target\" >/dev/null 2>&1 || true\n    fi\n    exit 0\nfi\nif [ -d \"$$backup\" ] && [ ! -e \"$$target\" ]; then\n    mv \"$$backup\" \"$$target\" || true\nfi\nrm -rf \"$$staging_dir\" \"$$script_path\"\nif [ \"$$relaunch_flag\" = \"1\" ]; then\n    open -n \"$$target\" >/dev/null 2>&1 || true\nfi\nexit 1\n"
+    "#!/bin/sh\nset -u\npid=\"$$1\"\ntarget=\"$$2\"\nstaged=\"$$3\"\nbackup=\"$$4\"\nstaging_dir=\"$$5\"\nzip_path=\"$$6\"\nscript_path=\"$$7\"\nrelaunch_flag=\"$$8\"\ncleanup_and_relaunch() {\n    rm -rf \"$$staging_dir\" \"$$script_path\"\n    if [ \"$$relaunch_flag\" = \"1\" ] && [ -d \"$$target\" ]; then\n        open -n \"$$target\" >/dev/null 2>&1 || true\n    fi\n}\ntries=0\nwhile kill -0 \"$$pid\" 2>/dev/null; do\n    tries=$$((tries + 1))\n    if [ \"$$tries\" -ge 300 ]; then\n        rm -rf \"$$staging_dir\" \"$$script_path\"\n        exit 1\n    fi\n    sleep 0.1\ndone\nif [ -e \"$$backup\" ] || [ -L \"$$backup\" ]; then\n    if ! rm -rf \"$$backup\"; then\n        cleanup_and_relaunch\n        exit 1\n    fi\nfi\nif [ -d \"$$target\" ]; then\n    if ! mv \"$$target\" \"$$backup\"; then\n        cleanup_and_relaunch\n        exit 1\n    fi\nfi\nif mv \"$$staged\" \"$$target\"; then\n    rm -rf \"$$backup\" \"$$staging_dir\" \"$$zip_path\" \"$$script_path\"\n    if [ \"$$relaunch_flag\" = \"1\" ]; then\n        open -n \"$$target\" >/dev/null 2>&1 || true\n    fi\n    exit 0\nfi\nif [ -d \"$$backup\" ] && [ ! -e \"$$target\" ]; then\n    mv \"$$backup\" \"$$target\" || true\nfi\ncleanup_and_relaunch\nexit 1\n"
 }
 
-priv fn require_regular_non_empty_file(path: str) needs { std.sys.Fs } fails { UpdateLaunchError } {
-    let stat_result = try std.sys.Fs.stat(path)
-    let .Ok(info) = stat_result else { fail launch_error("No downloaded update is ready yet") }
-    if info.kind != std.sys.FileKind.File || info.len == 0u64 {
-        fail launch_error("No downloaded update is ready yet")
+priv fn require_verified_artifact(artifact_path: str, expected_sha256: str) needs { std.sys.Fs } fails { UpdateLaunchError } {
+    if expected_sha256.len() != 64u64 {
+        remove_if_present(artifact_path)
+        fail artifact_launch_error("Update checksum verification failed")
+    }
+    let hashed = try bobs.net.hash_file_sha256(artifact_path)
+    let .Ok(actual_hex) = hashed else {
+        remove_if_present(artifact_path)
+        fail artifact_launch_error("Update checksum verification failed")
+    }
+    if !bobs.net.digests_equal(actual_hex, std.text.ascii_lower_str(expected_sha256)) {
+        remove_if_present(artifact_path)
+        fail artifact_launch_error("Update checksum verification failed")
     }
 }
 
@@ -325,13 +397,14 @@ priv fn cleanup_macos_staging(staging_dir: str) needs { std.sys.Process } {
 priv fn launch_windows_installer(artifact_path: str, current_exe: str, current_pid: u32, silent: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { UpdateLaunchError } {
     let program_files = environment("ProgramFiles", "C:\\Program Files")
     let program_files_x86 = environment("ProgramFiles(x86)", "C:\\Program Files (x86)")
-    let script = build_windows_install_script(artifact_path, current_exe, current_pid, silent, program_files, program_files_x86)?
     let script_path = "$artifact_path.install.ps1"
-    if (try std.sys.Fs.write_atomic(script_path, std.bytes.of_str(script).view_of())) is .Err(_) {
+    let args = build_windows_install_args(script_path, artifact_path, current_exe, current_pid, silent, program_files, program_files_x86)?
+    let script_bytes = windows_install_script_bytes()
+    if (try std.sys.Fs.write_atomic(script_path, script_bytes.view_of())) is .Err(_) {
         fail launch_error("Could not save the update file")
     }
     let cmd = std.sys.command("powershell.exe")
-    cmd.args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", script_path.clone()]
+    cmd.args = args
     let spawned = try spawn_detached_command(cmd)
     if spawned is .Err(error) {
         remove_if_present(script_path)
@@ -401,8 +474,8 @@ priv fn launch_macos_installer(artifact_path: str, current_exe: str, current_pid
     }
 }
 
-pub fn launch_verified_installer(os: bobs.base.Os, artifact_path: str, current_exe: str, current_pid: u32, silent: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { UpdateLaunchError } {
-    require_regular_non_empty_file(artifact_path)?
+pub fn launch_verified_installer(os: bobs.base.Os, artifact_path: str, expected_sha256: str, current_exe: str, current_pid: u32, silent: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { UpdateLaunchError } {
+    require_verified_artifact(artifact_path, expected_sha256)?
     match os {
         .Windows => launch_windows_installer(artifact_path, current_exe, current_pid, silent)?
         .MacOs => launch_macos_installer(artifact_path, current_exe, current_pid)?
@@ -419,10 +492,38 @@ pub struct UpdaterController {
     pub verified_path: Option<str> = .None
     pub verified_sha256: str = ""
     pub auto_install_when_idle: bool = false
+    pub auto_install_is_automatic: bool = false
+    pub manual_download_active: bool = false
     pub last_check_manual: bool = false
     pub last_progress_bytes: u64 = 0u64
     pub last_progress_total: u64 = 0u64
     pub restart_requested: bool = false
+}
+
+priv fn last_auto_attempt_path(download_dir: str) -> str {
+    if download_dir.ends_with("/") || download_dir.ends_with("\\") {
+        "$download_dir$LAST_AUTO_ATTEMPT_FILE"
+    } else {
+        "$download_dir/$LAST_AUTO_ATTEMPT_FILE"
+    }
+}
+
+priv fn read_last_auto_attempt(download_dir: str) -> str needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read_regular_bounded(last_auto_attempt_path(download_dir), MAX_AUTO_ATTEMPT_BYTES)
+    let .Ok(bytes) = read else { return "" }
+    let decoded = try std.text.from_utf8_slice(bytes.view_of())
+    let .Ok(text) = decoded else { return "" }
+    text.trim().clone()
+}
+
+priv fn write_last_auto_attempt(download_dir: str, version_text: str) -> bool needs { std.sys.Fs } {
+    if version_text.is_empty() || contains_control_char(version_text) {
+        return false
+    }
+    if (try std.sys.Fs.make_dir_all(download_dir)) is .Err(_) {
+        return false
+    }
+    (try std.sys.Fs.write_atomic(last_auto_attempt_path(download_dir), std.bytes.of_str(version_text).view_of())).is_ok()
 }
 
 @derive(Copy, Eq)
@@ -460,6 +561,8 @@ priv fn UpdaterController.clear_verified(mut controller: UpdaterController) need
     controller.verified_path = .None
     controller.verified_sha256 = ""
     controller.auto_install_when_idle = false
+    controller.auto_install_is_automatic = false
+    controller.manual_download_active = false
 }
 
 priv fn UpdaterController.begin_check(mut controller: UpdaterController, link: UpdaterLink, mut shell: bobs.shell.ShellState, manual: bool) -> bool {
@@ -481,7 +584,7 @@ priv fn UpdaterController.begin_check(mut controller: UpdaterController, link: U
     true
 }
 
-priv fn UpdaterController.begin_download(mut controller: UpdaterController, link: UpdaterLink, mut shell: bobs.shell.ShellState, auto_install: bool) -> bool needs { std.sys.Fs } {
+priv fn UpdaterController.begin_download(mut controller: UpdaterController, link: UpdaterLink, mut shell: bobs.shell.ShellState, auto_install: bool, automatic: bool) -> bool needs { std.sys.Fs } {
     let .Some(release) = controller.pending_release.clone() else {
         shell.updates.phase = .Failed
         shell.updates.message = "No verified installer found for this platform"
@@ -491,7 +594,9 @@ priv fn UpdaterController.begin_download(mut controller: UpdaterController, link
         return false
     }
     controller.clear_verified()
+    controller.manual_download_active = !automatic
     if !link.submit_download(release, controller.api_url, controller.download_dir, auto_install) {
+        controller.manual_download_active = false
         shell.updates.phase = .Failed
         shell.updates.message = "Could not save the update file"
         return true
@@ -505,9 +610,9 @@ priv fn UpdaterController.begin_download(mut controller: UpdaterController, link
     true
 }
 
-priv fn UpdaterController.attempt_install(mut controller: UpdaterController, mut shell: bobs.shell.ShellState, silent: bool, launch: (bobs.base.Os, str, str, u32, bool) -> Result<(), UpdateLaunchError>) -> bool needs { std.sys.Env } {
+priv fn UpdaterController.attempt_install(mut controller: UpdaterController, mut shell: bobs.shell.ShellState, silent: bool, is_automatic: bool, launch: (bobs.base.Os, str, str, str, u32, bool) -> Result<(), UpdateLaunchError>) -> bool needs { std.sys.Fs, std.sys.Env } {
     if update_outputs_blocked(shell) {
-        shell.updates.message = "Stop streaming, recording, and replay buffer before restarting."
+        shell.updates.message = OUTPUTS_GUARD_MESSAGE
         shell.status_notice = "Stop active outputs before installing"
         return true
     }
@@ -516,8 +621,31 @@ priv fn UpdaterController.attempt_install(mut controller: UpdaterController, mut
         shell.updates.message = "No downloaded update is ready yet"
         return true
     }
+    if is_automatic {
+        let version_text = match controller.pending_release {
+            .Some(release) => release.version.to_str()
+            .None => shell.updates.available_version.clone()
+        }
+        if !version_text.is_empty() && read_last_auto_attempt(controller.download_dir) == version_text {
+            controller.auto_install_when_idle = false
+            controller.auto_install_is_automatic = false
+            shell.updates.phase = .ReadyToInstall
+            shell.updates.message = "Update verified and ready to install"
+            return true
+        }
+        if !version_text.is_empty() && !write_last_auto_attempt(controller.download_dir, version_text) {
+            controller.auto_install_when_idle = false
+            controller.auto_install_is_automatic = false
+            shell.updates.phase = .ReadyToInstall
+            shell.updates.message = "Could not save the update file"
+            shell.status_notice = "Could not save the update file"
+            return true
+        }
+    }
     controller.auto_install_when_idle = false
-    let launched = launch(controller.os, path, current_executable_path(), std.os.current_pid(), silent)
+    controller.auto_install_is_automatic = false
+    controller.manual_download_active = false
+    let launched = launch(controller.os, path, controller.verified_sha256.clone(), current_executable_path(controller.os), std.os.current_pid(), silent)
     match launched {
         .Ok(_) => {
             controller.restart_requested = true
@@ -525,7 +653,12 @@ priv fn UpdaterController.attempt_install(mut controller: UpdaterController, mut
             true
         }
         .Err(error) => {
-            shell.updates.phase = .ReadyToInstall
+            if error.artifact_invalid {
+                controller.clear_verified()
+                shell.updates.phase = .Failed
+            } else {
+                shell.updates.phase = .ReadyToInstall
+            }
             shell.updates.message = error.why.clone()
             shell.status_notice = error.why
             true
@@ -533,7 +666,7 @@ priv fn UpdaterController.attempt_install(mut controller: UpdaterController, mut
     }
 }
 
-pub fn UpdaterController.handle_intents_with(mut controller: UpdaterController, link: UpdaterLink, mut shell: bobs.shell.ShellState, launch: (bobs.base.Os, str, str, u32, bool) -> Result<(), UpdateLaunchError>) -> bool needs { std.sys.Fs, std.sys.Env } {
+pub fn UpdaterController.handle_intents_with(mut controller: UpdaterController, link: UpdaterLink, mut shell: bobs.shell.ShellState, launch: (bobs.base.Os, str, str, str, u32, bool) -> Result<(), UpdateLaunchError>) -> bool needs { std.sys.Fs, std.sys.Env } {
     if shell.updates.phase == .Idle && controller.verified_path.is_some() {
         controller.clear_verified()
         controller.pending_release = .None
@@ -549,12 +682,12 @@ pub fn UpdaterController.handle_intents_with(mut controller: UpdaterController, 
                 }
             }
             .DownloadUpdate => {
-                if controller.begin_download(link, mut shell, true) {
+                if controller.begin_download(link, mut shell, true, false) {
                     changed = true
                 }
             }
             .InstallUpdate => {
-                if controller.attempt_install(mut shell, false, launch) {
+                if controller.attempt_install(mut shell, false, false, launch) {
                     changed = true
                 }
             }
@@ -565,7 +698,7 @@ pub fn UpdaterController.handle_intents_with(mut controller: UpdaterController, 
     changed
 }
 
-pub fn UpdaterController.poll_with(mut controller: UpdaterController, link: UpdaterLink, mut shell: bobs.shell.ShellState, now_ns: u64, launch: (bobs.base.Os, str, str, u32, bool) -> Result<(), UpdateLaunchError>) -> bool needs { std.sys.Fs, std.sys.Env } {
+pub fn UpdaterController.poll_with(mut controller: UpdaterController, link: UpdaterLink, mut shell: bobs.shell.ShellState, now_ns: u64, launch: (bobs.base.Os, str, str, str, u32, bool) -> Result<(), UpdateLaunchError>) -> bool needs { std.sys.Fs, std.sys.Env } {
     let changed = false
     if controller.auto_check_due_ns is .Some(due_ns) && now_ns >= due_ns {
         controller.auto_check_due_ns = .None
@@ -592,7 +725,7 @@ pub fn UpdaterController.poll_with(mut controller: UpdaterController, link: Upda
         }
     }
     if shell.updates.phase == .ReadyToInstall && controller.auto_install_when_idle && !update_outputs_blocked(shell) {
-        if controller.attempt_install(mut shell, true, launch) {
+        if controller.attempt_install(mut shell, true, controller.auto_install_is_automatic, launch) {
             changed = true
         }
     }
@@ -600,12 +733,12 @@ pub fn UpdaterController.poll_with(mut controller: UpdaterController, link: Upda
 }
 
 pub fn UpdaterController.poll(mut controller: UpdaterController, link: UpdaterLink, mut shell: bobs.shell.ShellState, now_ns: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    controller.poll_with(link, mut shell, now_ns, |os, path, exe, pid, silent| {
-        try launch_verified_installer(os, path, exe, pid, silent)
+    controller.poll_with(link, mut shell, now_ns, |os, path, expected_sha, exe, pid, silent| {
+        try launch_verified_installer(os, path, expected_sha, exe, pid, silent)
     })
 }
 
-fn UpdaterController.apply_event_with(mut controller: UpdaterController, link: UpdaterLink, mut shell: bobs.shell.ShellState, move event: UpdaterEvent, launch: (bobs.base.Os, str, str, u32, bool) -> Result<(), UpdateLaunchError>) needs { std.sys.Fs, std.sys.Env } {
+fn UpdaterController.apply_event_with(mut controller: UpdaterController, link: UpdaterLink, mut shell: bobs.shell.ShellState, move event: UpdaterEvent, launch: (bobs.base.Os, str, str, str, u32, bool) -> Result<(), UpdateLaunchError>) needs { std.sys.Fs, std.sys.Env } {
     match move event {
         .CheckUpToDate => {
             controller.pending_release = .None
@@ -626,13 +759,14 @@ fn UpdaterController.apply_event_with(mut controller: UpdaterController, link: U
             } else {
                 controller.pending_release = .Some(release.clone())
                 shell.updates.phase = .Available
-                shell.updates.available_version = version_text
+                shell.updates.available_version = version_text.clone()
                 shell.updates.release_notes = release.notes_summary.clone()
                 shell.updates.total_bytes = release.asset_size
                 shell.updates.downloaded_bytes = 0u64
                 shell.updates.message = ""
-                if shell.profile.auto_install_updates && !is_skipped {
-                    let _ = controller.begin_download(link, mut shell, true)
+                let already_attempted = read_last_auto_attempt(controller.download_dir) == version_text
+                if shell.profile.auto_install_updates && !is_skipped && !already_attempted {
+                    let _ = controller.begin_download(link, mut shell, true, true)
                 }
             }
         }
@@ -641,25 +775,38 @@ fn UpdaterController.apply_event_with(mut controller: UpdaterController, link: U
             shell.updates.message = message
         }
         .DownloadReady { release, verified_path, sha256_hex, auto_install } => {
+            let version_text = release.version.to_str()
+            let is_automatic = auto_install && !controller.manual_download_active
+            controller.manual_download_active = false
             controller.verified_path = .Some(verified_path)
             controller.verified_sha256 = sha256_hex
-            controller.auto_install_when_idle = auto_install
             shell.updates.phase = .ReadyToInstall
-            shell.updates.available_version = release.version.to_str()
+            shell.updates.available_version = version_text.clone()
             shell.updates.downloaded_bytes = release.asset_size
             shell.updates.total_bytes = release.asset_size
-            if update_outputs_blocked(shell) {
-                shell.updates.message = "Stop streaming, recording, and replay buffer before restarting."
-                shell.status_notice = "Update verified and ready; stop active outputs to install"
-            } else if auto_install {
-                let _ = controller.attempt_install(mut shell, true, launch)
-            } else {
+            if is_automatic && read_last_auto_attempt(controller.download_dir) == version_text {
+                controller.auto_install_when_idle = false
+                controller.auto_install_is_automatic = false
                 shell.updates.message = "Update verified and ready to install"
                 shell.status_notice = "Update verified and ready to install"
+            } else {
+                controller.auto_install_when_idle = auto_install
+                controller.auto_install_is_automatic = is_automatic
+                if update_outputs_blocked(shell) {
+                    shell.updates.message = OUTPUTS_GUARD_MESSAGE
+                    shell.status_notice = "Update verified and ready; stop active outputs to install"
+                } else if auto_install {
+                    let _ = controller.attempt_install(mut shell, true, is_automatic, launch)
+                } else {
+                    shell.updates.message = "Update verified and ready to install"
+                    shell.status_notice = "Update verified and ready to install"
+                }
             }
         }
         .DownloadFailed { message } => {
             controller.auto_install_when_idle = false
+            controller.auto_install_is_automatic = false
+            controller.manual_download_active = false
             shell.updates.phase = .Failed
             shell.updates.message = message
         }
@@ -667,7 +814,7 @@ fn UpdaterController.apply_event_with(mut controller: UpdaterController, link: U
 }
 
 pub fn UpdaterController.handle_intents(mut controller: UpdaterController, link: UpdaterLink, mut shell: bobs.shell.ShellState) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    controller.handle_intents_with(link, mut shell, |os, path, exe, pid, silent| {
-        try launch_verified_installer(os, path, exe, pid, silent)
+    controller.handle_intents_with(link, mut shell, |os, path, expected_sha, exe, pid, silent| {
+        try launch_verified_installer(os, path, expected_sha, exe, pid, silent)
     })
 }
