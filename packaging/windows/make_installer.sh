@@ -7,12 +7,33 @@ if [[ $# -lt 2 || $# -gt 3 ]]; then
 fi
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd "$script_dir/../.." && pwd)"
+base_blood="$repo_root/crates/base/src/base.blood"
 assets_dir="$script_dir/assets"
 nsi_script="$script_dir/installer.nsi"
 manifest_src="$script_dir/bloody-obs.manifest"
 out_dir="$1"
 bundle_dir="$2"
-version="${3:-${BOBS_VERSION:-0.1.0}}"
+if [[ ! -f "$base_blood" ]]; then
+    echo "error: missing APP_VERSION source file: $base_blood" >&2
+    exit 1
+fi
+app_version="$(tr -d '\r' <"$base_blood" | sed -n 's/^pub const APP_VERSION: str = "\([^"]*\)"$/\1/p' | head -n 1)"
+if [[ -z "$app_version" || ! "$app_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "error: could not read valid APP_VERSION from $base_blood" >&2
+    exit 1
+fi
+requested_env="${BOBS_VERSION:-}"
+requested_arg="${3:-}"
+if [[ -n "$requested_env" && "$requested_env" != "$app_version" ]]; then
+    echo "error: version mismatch: BOBS_VERSION=$requested_env, but APP_VERSION in $base_blood is $app_version" >&2
+    exit 1
+fi
+if [[ -n "$requested_arg" && "$requested_arg" != "$app_version" ]]; then
+    echo "error: version mismatch: requested $requested_arg, but APP_VERSION in $base_blood is $app_version" >&2
+    exit 1
+fi
+version="${requested_arg:-${requested_env:-$app_version}}"
 
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     echo "error: version must match MAJOR.MINOR.PATCH, got: $version" >&2

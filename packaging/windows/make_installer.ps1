@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$OutDir,
-    [string]$Version = '0.1.0',
+    [string]$Version,
     [string]$BundleDir,
     [string]$AppExe,
     [string]$ServoDll,
@@ -14,8 +14,24 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+$scriptDir = $PSScriptRoot
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path $scriptDir '..\..')).Path
+$baseBlood = Join-Path $repoRoot 'crates\base\src\base.blood'
+if (-not (Test-Path -LiteralPath $baseBlood -PathType Leaf)) {
+    throw "missing APP_VERSION source file: $baseBlood"
+}
+$baseContent = Get-Content -LiteralPath $baseBlood -Raw -Encoding UTF8
+$versionMatch = [regex]::Match($baseContent, '(?m)^pub const APP_VERSION: str = "([0-9]+\.[0-9]+\.[0-9]+)"\r?$')
+if (-not $versionMatch.Success) {
+    throw "could not read valid APP_VERSION from $baseBlood"
+}
+$appVersion = $versionMatch.Groups[1].Value
+if ([string]::IsNullOrEmpty($Version)) {
+    $Version = $appVersion
+} elseif ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
     throw "version must match MAJOR.MINOR.PATCH, got: $Version"
+} elseif ($Version -ne $appVersion) {
+    throw "version mismatch: requested $Version, but APP_VERSION in $baseBlood is $appVersion"
 }
 
 function Resolve-MakensisPath([string]$ExplicitPath) {
@@ -59,8 +75,6 @@ function Resolve-BloodExePath([string]$ExplicitPath) {
     throw 'blood.exe not found on PATH or in standard Blood v0.0.22 toolchain path'
 }
 
-$scriptDir = $PSScriptRoot
-$repoRoot = (Resolve-Path -LiteralPath (Join-Path $scriptDir '..\..')).Path
 $assetsDir = Join-Path $scriptDir 'assets'
 $nsiScript = Join-Path $scriptDir 'installer.nsi'
 $manifestPath = Join-Path $scriptDir 'bloody-obs.manifest'

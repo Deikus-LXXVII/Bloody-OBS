@@ -13,11 +13,26 @@ out_dir="$1"
 app_bin="${2:-}"
 servo_dylib="${3:-}"
 servo_name="libbloody_servo_bridge.dylib"
-version="${BOBS_VERSION:-0.1.0}"
+base_blood="$repo_root/crates/base/src/base.blood"
+if [[ ! -f "$base_blood" ]]; then
+    echo "error: missing APP_VERSION source file: $base_blood" >&2
+    exit 1
+fi
+app_version="$(tr -d '\r' <"$base_blood" | sed -n 's/^pub const APP_VERSION: str = "\([^"]*\)"$/\1/p' | head -n 1)"
+if [[ -z "$app_version" || ! "$app_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "error: could not read valid APP_VERSION from $base_blood" >&2
+    exit 1
+fi
+version="${BOBS_VERSION:-$app_version}"
 
-if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
-    echo "error: BOBS_VERSION must look like 1.2.3, got: $version" >&2
+if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "error: BOBS_VERSION must match MAJOR.MINOR.PATCH, got: $version" >&2
     exit 2
+fi
+
+if [[ "$version" != "$app_version" ]]; then
+    echo "error: version mismatch: requested $version, but APP_VERSION in $base_blood is $app_version" >&2
+    exit 1
 fi
 
 for input in "$app_bin" "$servo_dylib"; do
@@ -60,6 +75,17 @@ fi
 codesign --force --deep -s - "$bundle"
 codesign --verify --deep --strict "$bundle"
 
+out_abs="$(cd "$out_dir" && pwd)"
+zip_name="Bloody-OBS-${version}-macos-arm64.zip"
+zip_path="$out_abs/$zip_name"
+sha_path="${zip_path}.sha256"
+rm -f "$zip_path" "$sha_path"
+ditto -c -k --sequesterRsrc --keepParent "$bundle" "$zip_path"
+zip_sha="$(shasum -a 256 "$zip_path" | awk '{ print $1 }')"
+printf '%s  %s\n' "$zip_sha" "$zip_name" >"$sha_path"
+
 size_bytes="$(find "$bundle" -type f -exec stat -f %z {} + | awk '{ total += $1 } END { print total }')"
 echo "bundle=$bundle"
+echo "zip=$zip_path"
+echo "sha256=$sha_path"
 echo "size_bytes=$size_bytes"
