@@ -122,7 +122,7 @@ test "image decode hint accounts for nested scenes, projectors, screenshots, mul
     targets.projectors.clear()
     targets.projectors.push(bobs.compose.EncodeTarget { target: 902u64, w: 1_920u32, h: 1_080u32, view: bobs.compose.ProjectorView.Source { source } })
     let proj_source = image_decode_hint(doc, targets, no_shot, source)
-    assert proj_source.has_scale && within_tolerance(proj_source.scale, 1_080.0f32 / LARGE_H, 0.001f32)
+    assert proj_source.has_scale && within_tolerance(proj_source.scale, 1_920.0f32 / LARGE_W, 0.001f32)
 
     targets.projectors.clear()
     targets.projectors.push(bobs.compose.EncodeTarget { target: 905u64, w: 8_064u32, h: 6_048u32, view: bobs.compose.ProjectorView.Source { source } })
@@ -191,6 +191,9 @@ priv const SPY_UPDATE_SMALL: u64 = 32u64
 priv const SPY_UPDATE_060: u64 = 64u64
 priv const SPY_OPEN_0125: u64 = 128u64
 priv const SPY_OPEN_FIT4_320: u64 = 256u64
+priv const SPY_OPEN_HAS_SCALE: u64 = 512u64
+priv const SPY_UPDATE_FIT2: u64 = 1024u64
+priv const SPY_UPDATE_050: u64 = 2048u64
 
 priv shareable service ImageConfigTape {
     fn reset();
@@ -233,6 +236,9 @@ priv layer bobs.port.Sources.ImageConfigSpy: bobs.port.Sources, ImageConfigTape 
             if text.contains("\"fit_mode\":4,\"fit_bw\":320") {
                 let _ = seen_flags.fetch_or(SPY_OPEN_FIT4_320, .Relaxed)
             }
+            if text.contains("\"decode_scale\"") {
+                let _ = seen_flags.fetch_or(SPY_OPEN_HAS_SCALE, .Relaxed)
+            }
         }
         let raw = next_id.fetch_add(1u64, .Relaxed)
         last_opened.store(raw, .Relaxed)
@@ -256,6 +262,12 @@ priv layer bobs.port.Sources.ImageConfigSpy: bobs.port.Sources, ImageConfigTape 
         }
         if text.contains("\"decode_scale\":0.6") {
             bits = bits | SPY_UPDATE_060
+        }
+        if text.contains("\"decode_scale\":0.5") {
+            bits = bits | SPY_UPDATE_050
+        }
+        if text.contains("\"fit_mode\":2") {
+            bits = bits | SPY_UPDATE_FIT2
         }
         if text == "{\"path\":\"/slide2.jpg\"}" {
             bits = bits | SPY_UPDATE_SLIDE2
@@ -547,28 +559,157 @@ test "image decode failure clears decode_sent without looping and only grow fail
         assert ImageConfigTape.updates() == 1u64
         assert stage.sources.open[0u64].decode_sent
 
+        let desk = CaptureDesk.open()
+        defer Shared.release(move desk)
         desktop.shell.status_notice = ""
         EventFeed.send(bobs.hostabi.EV_SOURCE_STATE, 12u32, handle, 1u64)
         let grow_redraw = events.tick(mut desktop, mut stage, OutputFlags {}, 1u64)
         assert grow_redraw
         assert desktop.shell.status_notice == "An image could not be resized"
         assert !stage.sources.open[0u64].decode_sent
-        assert ImageConfigTape.updates() == 1u64
+        assert stage.sources.open[0u64].decode_retry_pending
+        assert stage.sources.finish_path_waits(desk)
 
         stage.sources.sync_image_sizes(desktop.shell.doc, targets, ImageShotClamp {}, .MacOs, .Normal)
         assert ImageConfigTape.updates() == 2u64
         assert (ImageConfigTape.last_flags() & SPY_UPDATE_025) != 0u64
 
+        EventFeed.send(bobs.hostabi.EV_SOURCE_STATE, 12u32, handle, 1u64)
+        assert events.tick(mut desktop, mut stage, OutputFlags {}, 2u64)
+        assert stage.sources.open[0u64].decode_retry_pending
+        assert stage.sources.finish_path_waits(desk)
+        stage.sources.sync_image_sizes(desktop.shell.doc, targets, ImageShotClamp {}, .MacOs, .Normal)
+        assert ImageConfigTape.updates() == 3u64
+        assert (ImageConfigTape.last_flags() & SPY_UPDATE_025) != 0u64
+
+        EventFeed.send(bobs.hostabi.EV_SOURCE_STATE, 12u32, handle, 1u64)
+        assert events.tick(mut desktop, mut stage, OutputFlags {}, 3u64)
+        assert !stage.sources.open[0u64].decode_retry_pending
+        assert !stage.sources.finish_path_waits(desk)
+
+        let _ = desktop.shell.doc.apply(bobs.doc.Cmd.SetItemTransform { item, transform: bobs.doc.Transform { scale_x: 0.5f32, scale_y: 0.5f32 }, source_w: LARGE_W, source_h: LARGE_H })?
+        stage.sources.sync_image_sizes(desktop.shell.doc, targets, ImageShotClamp {}, .MacOs, .Normal)
+        assert ImageConfigTape.updates() == 4u64
+        assert (ImageConfigTape.last_flags() & SPY_UPDATE_050) != 0u64
+        assert stage.sources.open[0u64].decode_retries == 0u32
+        EventFeed.send(bobs.hostabi.EV_SOURCE_STATE, 12u32, handle, 1u64)
+        assert events.tick(mut desktop, mut stage, OutputFlags {}, 4u64)
+        assert stage.sources.open[0u64].decode_retry_pending
+        assert stage.sources.finish_path_waits(desk)
+
         desktop.shell.status_notice = ""
         EventFeed.send(bobs.hostabi.EV_SOURCE_STATE, 12u32, handle, 0u64)
-        let shrink_redraw = events.tick(mut desktop, mut stage, OutputFlags {}, 2u64)
+        let shrink_redraw = events.tick(mut desktop, mut stage, OutputFlags {}, 5u64)
         assert !shrink_redraw
         assert desktop.shell.status_notice == ""
         assert !stage.sources.open[0u64].decode_sent
-        assert ImageConfigTape.updates() == 2u64
+        assert !stage.sources.open[0u64].decode_retry_pending
+        assert !stage.sources.finish_path_waits(desk)
+        assert ImageConfigTape.updates() == 4u64
 
         stage.release_all()
         assert scene.raw != 0u32 && source.raw != 0u32
+    }
+}
+
+test "source screenshot aspect ratio, shear group items, drag-held slide and fit shrinks, and headless scene shots" {
+    let square_doc = bobs.doc.Document.new(1_920u32, 1_080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+    let _ = square_doc.apply(bobs.doc.Cmd.AddSource { name: "Square", kind: bobs.doc.SourceKind.Image { path: "/square.jpg" } })?
+    let square_src = bobs.base.SourceId { raw: square_doc.last_created }
+    let _ = square_doc.apply(bobs.doc.Cmd.AddItem { scene: square_doc.program_scene, source: square_src })?
+    let square_item = bobs.base.ItemId { raw: square_doc.last_created }
+    let _ = square_doc.apply(bobs.doc.Cmd.SetItemTransform { item: square_item, transform: bobs.doc.Transform { scale_x: 0.05f32, scale_y: 0.05f32 }, source_w: 4_000.0f32, source_h: 4_000.0f32 })?
+    let targets = bobs.compose.RenderTargets.none()
+    targets.projectors.push(bobs.compose.EncodeTarget { target: 910u64, w: 1_920u32, h: 200u32, view: bobs.compose.ProjectorView.Source { source: square_src } })
+    let wide_shot = image_decode_hint(square_doc, targets, ImageShotClamp { target: 910u64, width: 1_920u32, height: 200u32, source_id: square_src.raw }, square_src)
+    assert wide_shot.has_scale && within_tolerance(wide_shot.scale, 1_920.0f32 / 4_000.0f32, 0.0005f32)
+
+    let width_only = image_decode_hint(square_doc, targets, ImageShotClamp { target: 910u64, width: 320u32, height: 0u32, source_id: square_src.raw }, square_src)
+    assert width_only.has_scale && within_tolerance(width_only.scale, 320.0f32 / 4_000.0f32, 0.0005f32)
+
+    let height_only = image_decode_hint(square_doc, targets, ImageShotClamp { target: 910u64, width: 0u32, height: 240u32, source_id: square_src.raw }, square_src)
+    assert height_only.has_scale && within_tolerance(height_only.scale, 240.0f32 / 4_000.0f32, 0.0005f32)
+
+    let unmeasured_shot_doc = bobs.doc.Document.new(1_920u32, 1_080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+    let _ = unmeasured_shot_doc.apply(bobs.doc.Cmd.AddSource { name: "Loose", kind: bobs.doc.SourceKind.Image { path: "/loose.jpg" } })?
+    let loose_src = bobs.base.SourceId { raw: unmeasured_shot_doc.last_created }
+    let outer_shot = image_decode_hint(unmeasured_shot_doc, bobs.compose.RenderTargets.none(), ImageShotClamp { target: 0u64, width: 1_920u32, height: 200u32, source_id: loose_src.raw }, loose_src)
+    assert !outer_shot.has_scale && outer_shot.fit.mode == 3u32 && outer_shot.fit.bounds_w == 1_920.0f32 && outer_shot.fit.bounds_h == 200.0f32
+
+    let (shear_doc, _, shear_src, _) = make_doc_with_photo()?
+    shear_doc.items[0u64].source_w = LARGE_W
+    shear_doc.items[0u64].source_h = LARGE_H
+    shear_doc.items[0u64].has_raw_xform = true
+    shear_doc.items[0u64].xform = bobs.base.Affine { a: 0.2f32, b: 0.0f32, c: 0.2f32, d: 0.2f32, tx: 0.0f32, ty: 0.0f32 }
+    let shear_hint = image_decode_hint(shear_doc, bobs.compose.RenderTargets.none(), ImageShotClamp {}, shear_src)
+    assert shear_hint.has_scale && shear_hint.scale > 0.30f32 && within_tolerance(shear_hint.scale, 0.3236f32, 0.001f32)
+
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ImageConfigSpy, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
+        ImageConfigTape.reset()
+        let (doc, _, source, item) = make_doc_with_photo()?
+        let _ = doc.apply(bobs.doc.Cmd.SetItemTransform { item, transform: bobs.doc.Transform { scale_x: 0.05f32, scale_y: 0.05f32 }, source_w: LARGE_W, source_h: LARGE_H })?
+        let set = SourceSet { open: [] }
+        let bindings: Vec<bobs.compose.SourceBinding> = []
+        let no_targets = bobs.compose.RenderTargets.none()
+        let no_shot = ImageShotClamp {}
+        let _ = set.reconcile(doc, .None, .MacOs, false, mut bindings, mut TargetList.fresh())
+        let desk = CaptureDesk.open()
+        defer Shared.release(move desk)
+        let handle = set.open[0u64].handle.raw
+        note_frame_sizes(desk, [image_frame(handle, 8_064u32, 6_048u32, 5u64)])
+        set.note_image_seq(source, live_seq(desk, handle))
+        assert set.update_image_path(source, "/slide2.jpg")
+        note_frame_sizes(desk, [image_frame(handle, 8_064u32, 6_048u32, 6u64)])
+        assert set.finish_path_waits(desk)
+
+        set.sync_image_sizes(doc, no_targets, no_shot, .MacOs, .HoldShrink)
+        assert ImageConfigTape.updates() == 2u64
+        assert (ImageConfigTape.last_flags() & (SPY_UPDATE_005 | SPY_UPDATE_HOLD)) == (SPY_UPDATE_005 | SPY_UPDATE_HOLD)
+        assert set.open[0u64].held_pending
+        set.sync_image_sizes(doc, no_targets, no_shot, .MacOs, .HoldShrink)
+        assert ImageConfigTape.updates() == 2u64
+        set.sync_image_sizes(doc, no_targets, no_shot, .MacOs, .Normal)
+        assert ImageConfigTape.updates() == 3u64
+        assert (ImageConfigTape.last_flags() & SPY_UPDATE_005) != 0u64
+        assert (ImageConfigTape.last_flags() & SPY_UPDATE_HOLD) == 0u64
+        assert !set.open[0u64].held_pending
+
+        doc.items[0u64].source_w = 0.0f32
+        doc.items[0u64].source_h = 0.0f32
+        doc.items[0u64].transform.bounds_type = bobs.doc.BoundsType.ScaleInner
+        doc.items[0u64].transform.bounds_w = 400.0f32
+        doc.items[0u64].transform.bounds_h = 300.0f32
+        set.sync_image_sizes(doc, no_targets, no_shot, .MacOs, .HoldShrink)
+        assert ImageConfigTape.updates() == 4u64
+        assert (ImageConfigTape.last_flags() & (SPY_UPDATE_FIT2 | SPY_UPDATE_HOLD)) == (SPY_UPDATE_FIT2 | SPY_UPDATE_HOLD)
+        assert set.open[0u64].held_pending
+        set.sync_image_sizes(doc, no_targets, no_shot, .MacOs, .HoldShrink)
+        assert ImageConfigTape.updates() == 4u64
+        set.sync_image_sizes(doc, no_targets, no_shot, .MacOs, .Normal)
+        assert ImageConfigTape.updates() == 5u64
+        assert (ImageConfigTape.last_flags() & SPY_UPDATE_FIT2) != 0u64
+        assert (ImageConfigTape.last_flags() & SPY_UPDATE_HOLD) == 0u64
+        assert !set.open[0u64].held_pending
+        set.close_all()
+    }
+
+    provide { bobs.host.Sys, std.sys.Host, std.tasks.PoolTasks } {
+        provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ImageConfigSpy, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim, bobs.port.Snapshots.CheckStarting } {
+            ImageConfigTape.reset()
+            ImageConfigTape.configure_frame(0u64, 8_064u32, 6_048u32)
+            let shot_doc = bobs.doc.Document.new(64u32, 36u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+            let _ = shot_doc.apply(bobs.doc.Cmd.AddSource { name: "Photo", kind: bobs.doc.SourceKind.Image { path: "/photo.jpg" } })?
+            let shot_src = bobs.base.SourceId { raw: shot_doc.last_created }
+            let _ = shot_doc.apply(bobs.doc.Cmd.AddItem { scene: shot_doc.program_scene, source: shot_src })?
+            let shot_item = bobs.base.ItemId { raw: shot_doc.last_created }
+            let _ = shot_doc.apply(bobs.doc.Cmd.SetItemTransform { item: shot_item, transform: bobs.doc.Transform { scale_x: 0.05f32, scale_y: 0.05f32 }, source_w: LARGE_W, source_h: LARGE_H })?
+            let shot_state = bobs.shell.ShellState.with_document(shot_doc)
+            let taken = try render_scene_shot(mut shot_state, .Program, .MacOs, false, 0u32, 0u32)
+            assert taken is .Ok(_)
+            assert ImageConfigTape.opens() == 1u64
+            assert (ImageConfigTape.flags() & SPY_OPEN_HAS_SCALE) == 0u64
+            assert ImageConfigTape.updates() == 0u64
+        }
     }
 }
 

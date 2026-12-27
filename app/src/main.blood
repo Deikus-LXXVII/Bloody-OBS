@@ -785,10 +785,15 @@ pub struct LiveSource {
     awaits_start: bool = true
     decode_hint: ImageDecodeHint = ImageDecodeHint {}
     decode_sent: bool = false
+    decode_retries: u32 = 0u32
+    decode_retry_pending: bool = false
+    held_pending: bool = false
     awaiting_new_path: bool = false
     last_frame_seq: u64 = 0u64
     path_min_seq: u64 = 0u64
 }
+
+priv const MAX_IMAGE_GROW_RETRIES: u32 = 3u32
 
 priv enum CaptureRequest {
     Display { cursor: bool, display: str }
@@ -1000,6 +1005,7 @@ pub struct SourceSet {
     activity: SourceActivity = SourceActivity {}
     retired: Vec<RetiredSource> = []
     image_view: ImageViewTargets = ImageViewTargets {}
+    full_images: bool = false
 }
 
 priv struct RetiredSource {
@@ -1181,6 +1187,9 @@ pub fn SourceSet.update_image_path(mut set: SourceSet, source: bobs.base.SourceI
                 set.open[index].signature = "image:$path"
                 set.open[index].decode_hint = ImageDecodeHint.full()
                 set.open[index].decode_sent = true
+                set.open[index].decode_retries = 0u32
+                set.open[index].decode_retry_pending = false
+                set.open[index].held_pending = false
                 set.open[index].awaiting_new_path = true
                 set.open[index].path_min_seq = set.open[index].last_frame_seq + 1u64
                 return true
@@ -1194,7 +1203,14 @@ pub fn SourceSet.update_image_path(mut set: SourceSet, source: bobs.base.SourceI
 fn SourceSet.finish_path_waits(mut set: SourceSet, desk: Shared<CaptureDesk>) -> bool {
     let ready = false
     for index in 0u64..set.open.len() {
-        if !set.open[index].awaiting_new_path || set.open[index].kind_tag != bobs.hostabi.SRC_IMAGE.to_u8() || set.open[index].handle.raw == 0u64 {
+        if set.open[index].kind_tag != bobs.hostabi.SRC_IMAGE.to_u8() || set.open[index].handle.raw == 0u64 {
+            continue
+        }
+        if set.open[index].decode_retry_pending {
+            set.open[index].decode_retry_pending = false
+            ready = true
+        }
+        if !set.open[index].awaiting_new_path {
             continue
         }
         let seq = live_seq(desk, set.open[index].handle.raw)
@@ -1315,11 +1331,16 @@ fn SourceSet.overdue_ns(set: SourceSet) -> Option<u64> {
     due_ns
 }
 
-fn SourceSet.note_image_decode_failed(mut set: SourceSet, handle: u64) -> bool {
+fn SourceSet.note_image_decode_failed(mut set: SourceSet, handle: u64, is_grow: bool) -> bool {
     for live in mut set.open {
         if handle != 0u64 && live.handle.raw == handle && live.kind_tag == bobs.hostabi.SRC_IMAGE.to_u8() {
-            live.decode_hint = ImageDecodeHint {}
             live.decode_sent = false
+            if is_grow && live.decode_retries + 1u32 < MAX_IMAGE_GROW_RETRIES {
+                live.decode_retries += 1u32
+                live.decode_retry_pending = true
+            } else {
+                live.decode_retry_pending = false
+            }
             return true
         }
     }
@@ -1356,25 +1377,35 @@ priv fn SourceSet.awaits_render(set: SourceSet, now_ns: u64) -> bool {
 }
 
 priv fn SourceSet.sync_image_source(mut set: SourceSet, index: u64, table: ImageHintTable, os: bobs.base.Os, resize_mode: ResizeMode) needs { bobs.port.Sources } {
-    if os != bobs.base.Os.MacOs || set.open[index].handle.raw == 0u64 || set.open[index].kind_tag != bobs.hostabi.SRC_IMAGE.to_u8() || set.open[index].awaiting_new_path {
+    if os != bobs.base.Os.MacOs || set.full_images || set.open[index].handle.raw == 0u64 || set.open[index].kind_tag != bobs.hostabi.SRC_IMAGE.to_u8() || set.open[index].awaiting_new_path {
         return
     }
     let next = table.hint_for(set.open[index].source)
-    if set.open[index].decode_sent && ImageDecodeHint.same_target(next, set.open[index].decode_hint) {
+    let prev = set.open[index].decode_hint
+    let was_sent = set.open[index].decode_sent
+    let same = ImageDecodeHint.same_target(next, prev)
+    let resend_held = resize_mode == ResizeMode.Normal && set.open[index].held_pending
+    if was_sent && same && !resend_held {
         return
     }
-    let shrinks = set.open[index].decode_sent && ImageDecodeHint.shrinks_from(next, set.open[index].decode_hint)
+    let shrinks = was_sent && ImageDecodeHint.shrinks_from(next, prev)
     if resize_mode == ResizeMode.HoldShrink && shrinks {
         return
     }
     if bobs.port.Sources.update(set.open[index].handle, image_resize_config(next, resize_mode)) {
+        if !same {
+            set.open[index].decode_retries = 0u32
+            set.open[index].decode_retry_pending = false
+        }
+        let may_hold = resize_mode == ResizeMode.HoldShrink && !next.is_full() && (!was_sent || next.fit.mode != 0u32 || prev.fit.mode != 0u32)
         set.open[index].decode_hint = next
         set.open[index].decode_sent = true
+        set.open[index].held_pending = may_hold
     }
 }
 
 pub fn SourceSet.sync_image_sizes(mut set: SourceSet, doc: bobs.doc.Document, render_targets: bobs.compose.RenderTargets, shot: ImageShotClamp, os: bobs.base.Os, resize_mode: ResizeMode) needs { bobs.port.Sources } {
-    if os != bobs.base.Os.MacOs {
+    if os != bobs.base.Os.MacOs || set.full_images {
         return
     }
     let has_image = for live in set.open {
@@ -1401,7 +1432,7 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
     let resize_mode = set.image_view.resize_mode
     let change = SourceChange { changed: false, refused: false }
     let viewed: Set<u32> = if view is .Some(shown) { sources_in_view(doc, shown) } else { [] }
-    let has_image_sources = os == bobs.base.Os.MacOs && for source in doc.sources {
+    let has_image_sources = os == bobs.base.Os.MacOs && !set.full_images && for source in doc.sources {
         if source.kind is .Image { .. } {
             break true
         }
@@ -1420,7 +1451,7 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
                 let signature = signature_of(request)
                 let tag = kind_tag_of(request)
                 if signature == live.signature && tag == live.kind_tag {
-                    kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature: live.signature.clone(), refusal_shown: live.refusal_shown, min_scan_generation: live.min_scan_generation, frame_wait: live.frame_wait, awaits_start: live.awaits_start, decode_hint: live.decode_hint, decode_sent: live.decode_sent, awaiting_new_path: live.awaiting_new_path, last_frame_seq: live.last_frame_seq, path_min_seq: live.path_min_seq })
+                    kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature: live.signature.clone(), refusal_shown: live.refusal_shown, min_scan_generation: live.min_scan_generation, frame_wait: live.frame_wait, awaits_start: live.awaits_start, decode_hint: live.decode_hint, decode_sent: live.decode_sent, decode_retries: live.decode_retries, decode_retry_pending: live.decode_retry_pending, held_pending: live.held_pending, awaiting_new_path: live.awaiting_new_path, last_frame_seq: live.last_frame_seq, path_min_seq: live.path_min_seq })
                 } else if tag == live.kind_tag && is_updatable_kind(tag) && live.handle.raw != 0u64 {
                     let is_image = os == bobs.base.Os.MacOs && tag == bobs.hostabi.SRC_IMAGE.to_u8()
                     let update_bytes = config_of(request)
@@ -1450,7 +1481,7 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
         let .Some(request) = capture_request(doc, source.kind, os, servo_installed) else {
             continue
         }
-        let image_hint = if os == bobs.base.Os.MacOs && request is .Image { .. } { table.hint_for(source.id) } else { ImageDecodeHint {} }
+        let image_hint = if has_image_sources && request is .Image { .. } { table.hint_for(source.id) } else { ImageDecodeHint {} }
         let live = LiveSource { source: source.id, handle: bobs.port.Handle { raw: 0u64 }, kind_tag: kind_tag_of(request), active: false, signature: signature_of(request) }
         if !source_lifecycle(doc, source.id).opens_on_activate || viewed.contains(source.id.raw) || set.activity.is_active(doc, source.id) {
             set.free_camera(live)
@@ -1479,7 +1510,7 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
         }
         if !is_open && !set.open[index].active && wanted_active {
             if doc.source_index(source) is .Some(at) && capture_request(doc, doc.sources[at].kind, os, servo_installed) is .Some(request) {
-                let image_hint = if os == bobs.base.Os.MacOs && request is .Image { .. } { table.hint_for(source) } else { ImageDecodeHint {} }
+                let image_hint = if has_image_sources && request is .Image { .. } { table.hint_for(source) } else { ImageDecodeHint {} }
                 open_live_with(mut set.open[index], request, os, mut change, mut targets, image_hint)
             }
         }
