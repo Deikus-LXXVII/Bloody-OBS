@@ -85,13 +85,23 @@ priv fn follow_outputs(mut stage: Stage, bench: OutputBench) {
     stage.stale = true
 }
 
-priv fn pause_for_ticks(control_loop: bobs.engine.LoopControl, more: u64) needs { bobs.port.Clock, std.sys.Clock } {
+priv fn pause_for_ticks(control_loop: bobs.engine.LoopControl, more: u64) -> bool needs { bobs.port.Clock, std.sys.Clock } {
     let target = control_loop.ticks.load(.Acquire) + more
     let deadline = std.sys.Clock.now() + SOCKET_WAIT_NS
     while control_loop.ticks.load(.Acquire) < target && std.sys.Clock.now() < deadline {
         control_loop.wake_clock()
         std.sys.Clock.sleep(std.time.millis(1i64))
     }
+    control_loop.ticks.load(.Acquire) >= target
+}
+
+priv fn pause_until_unwatched(control_loop: bobs.engine.LoopControl) -> bool needs { bobs.port.Clock, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + SOCKET_WAIT_NS
+    while control_loop.unwatched.load(.Acquire) == 0u64 && std.sys.Clock.now() < deadline {
+        control_loop.wake_clock()
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    control_loop.unwatched.load(.Acquire) > 0u64
 }
 
 test "the virtual camera and a recording each wake a canvas that rests behind a hidden window" {
@@ -178,17 +188,17 @@ test "a screenshot wakes a canvas that rests behind a hidden window and lets it 
                 let render = fork { render_thread(link, control_loop, desk) }
                 let edited = try state.doc.apply(bobs.doc.Cmd.AddScene { name: "Spare" })
                 turn(mut stage, mut state, link, control_loop, control_loop.seen_rev.load(.Acquire))
-                pause_for_ticks(control_loop, 40u64)
-                rested = edited is .Ok(_) && control_loop.seen_rev.load(.Acquire) >= state.doc.rev && CanvasTape.submits() == 0u64
+                let waited = pause_for_ticks(control_loop, 40u64)
+                rested = waited && edited is .Ok(_) && control_loop.seen_rev.load(.Acquire) >= state.doc.rev && CanvasTape.submits() == 0u64
                 let shot = try stage.capture(mut state, ShotRequest { view: .Program, width: 0u32, height: 0u32 }, link, control_loop, desk, .MacOs, false)
                 shot_drew_canvas = shot is .Ok(_) && CanvasTape.canvas_draws() >= 1u64 && CanvasTape.canvas_draws() == CanvasTape.submits()
                 turn(mut stage, mut state, link, control_loop, control_loop.seen_rev.load(.Acquire))
-                pause_for_ticks(control_loop, 40u64)
+                let shot_settled = pause_for_ticks(control_loop, 40u64)
                 let after_shot = CanvasTape.submits()
                 let edited_again = try state.doc.apply(bobs.doc.Cmd.AddScene { name: "Later" })
                 turn(mut stage, mut state, link, control_loop, control_loop.seen_rev.load(.Acquire))
-                pause_for_ticks(control_loop, 40u64)
-                rested_again = edited_again is .Ok(_) && control_loop.seen_rev.load(.Acquire) >= state.doc.rev && CanvasTape.submits() == after_shot
+                let waited_again = pause_for_ticks(control_loop, 40u64)
+                rested_again = shot_settled && waited_again && edited_again is .Ok(_) && control_loop.seen_rev.load(.Acquire) >= state.doc.rev && CanvasTape.submits() == after_shot
                 control_loop.request_stop()
                 let _ = render.join_ok()
             }
@@ -200,13 +210,14 @@ test "a screenshot wakes a canvas that rests behind a hidden window and lets it 
     }
 }
 
-priv fn frame_rate_over_ticks(mut marks: LoopMarks, mut state: bobs.shell.ShellState, control_loop: bobs.engine.LoopControl, second: u64) -> f32 {
+priv fn frame_rate_over_ticks(mut marks: LoopMarks, mut state: bobs.shell.ShellState, control_loop: bobs.engine.LoopControl, second: u64) -> Option<f32> needs { bobs.port.Clock, std.sys.Clock } {
     let stats = OutputStats { record_kbps: 0u32, record_seconds: 0u32, stream_kbps: 0u32, stream_seconds: 0u32 }
     let _ = update_stats(mut marks, mut state, stats, control_loop, second * TEST_SECOND_NS)
-    let target = control_loop.ticks.load(.Acquire) + 30u64
-    while control_loop.ticks.load(.Acquire) < target {}
+    if !pause_for_ticks(control_loop, 30u64) {
+        return .None
+    }
     let _ = update_stats(mut marks, mut state, stats, control_loop, (second + 1u64) * TEST_SECOND_NS)
-    state.stats.fps
+    .Some(state.stats.fps)
 }
 
 priv fn rendered_to_end(link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl) -> bool needs { bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx } {
@@ -219,7 +230,7 @@ priv fn rendered_to_end(link: bobs.engine.SnapshotLink, control_loop: bobs.engin
 }
 
 test "the reported frame rate is zero while the canvas rests and returns with the window" {
-    provide { std.tasks.PoolTasks, bobs.port.Clock.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim, HiddenWindow.Switch, bobs.port.Gfx.BehindWindow } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bobs.port.Clock.Sim, bobs.port.Sources.Sim, bobs.port.Gfx.Sim, HiddenWindow.Switch, bobs.port.Gfx.BehindWindow } {
         let state = bobs.shell.ShellState.new()
         let _ = state.doc.apply(bobs.doc.Cmd.AddSource { name: "Clip", kind: bobs.doc.SourceKind.Display { display: "main", cursor: true } })?
         let clip = bobs.base.SourceId { raw: state.doc.last_created }
@@ -236,25 +247,27 @@ test "the reported frame rate is zero while the canvas rests and returns with th
         let control_loop = bobs.engine.LoopControl.new()
         assert link.publish(state.doc, bindings, targets)
         let marks = LoopMarks { last_ns: 0u64, fps_since_ns: 0u64 }
-        let shown: f32 = 0.0f32
-        let resting: f32 = 1.0f32
-        let returned: f32 = 0.0f32
+        let shown: Option<f32> = .None
+        let resting: Option<f32> = .None
+        let returned: Option<f32> = .None
         let unwatched_ticks: u64 = 0u64
         scope {
             let render = fork { rendered_to_end(link, control_loop) }
             shown = frame_rate_over_ticks(mut marks, mut state, control_loop, 1u64)
-            HiddenWindow.cover()
-            let covered_at = control_loop.ticks.load(.Acquire) + 2u64
-            while control_loop.ticks.load(.Acquire) < covered_at {}
-            resting = frame_rate_over_ticks(mut marks, mut state, control_loop, 3u64)
-            unwatched_ticks = control_loop.unwatched.load(.Acquire)
-            HiddenWindow.uncover()
-            returned = frame_rate_over_ticks(mut marks, mut state, control_loop, 5u64)
+            if shown is .Some(_) {
+                HiddenWindow.cover()
+                if pause_until_unwatched(control_loop) && pause_for_ticks(control_loop, 1u64) {
+                    resting = frame_rate_over_ticks(mut marks, mut state, control_loop, 3u64)
+                    unwatched_ticks = control_loop.unwatched.load(.Acquire)
+                    HiddenWindow.uncover()
+                    returned = frame_rate_over_ticks(mut marks, mut state, control_loop, 5u64)
+                }
+            }
             control_loop.request_stop()
             let _ = render.join_ok()
         }
-        assert shown > 0.0f32
-        assert resting == 0.0f32 && unwatched_ticks >= 30u64
-        assert returned > 0.0f32
+        assert shown is .Some(rate) && rate > 0.0f32
+        assert resting is .Some(rate) && rate == 0.0f32 && unwatched_ticks >= 30u64
+        assert returned is .Some(rate) && rate > 0.0f32
     }
 }
