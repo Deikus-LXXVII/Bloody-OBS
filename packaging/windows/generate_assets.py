@@ -4,13 +4,13 @@ import struct
 import io
 from PIL import Image, ImageDraw
 
-CUT = (0x06, 0x06, 0x05)
-BASALT = (0x0B, 0x0A, 0x09)
-STONE = (0x14, 0x13, 0x11)
-RAISED = (0x1C, 0x1A, 0x17)
-MARBLE = (0xEB, 0xE5, 0xDA)
-PORPHYRY = (0x9B, 0x2C, 0x3F)
-PORPHYRY_HI = (0xC8, 0x43, 0x5A)
+BG_PREVIEW = (0x13, 0x14, 0x1A)
+BG_WINDOW = (0x1D, 0x1F, 0x26)
+BG_BASE = (0x27, 0x2A, 0x33)
+BG_CONTROL = (0x3C, 0x40, 0x4D)
+TEXT = (0xFF, 0xFF, 0xFF)
+PRIMARY = (0x28, 0x4C, 0xB8)
+PRIMARY_HOVER = (0x47, 0x6B, 0xD7)
 
 
 def blend(foreground, background, alpha):
@@ -41,15 +41,15 @@ def render_mark(size):
     outer_box = (margin, margin, canvas_size - margin - 1, canvas_size - margin - 1)
     outer_radius = max(scale, int(round(canvas_size * 0.025))) if size >= 24 else 0
     rim_width = max(scale, int(round(canvas_size * 0.014)))
-    rim_color = rgba(blend(MARBLE, BASALT, 0.28))
+    rim_color = rgba(blend(TEXT, BG_WINDOW, 0.28))
 
-    draw_cut_rect(draw, outer_box, outer_radius, rgba(BASALT), rim_color, rim_width)
+    draw_cut_rect(draw, outer_box, outer_radius, rgba(BG_WINDOW), rim_color, rim_width)
 
     slab_inset = int(round(canvas_size * 0.10))
     slab_box = (slab_inset, slab_inset, canvas_size - slab_inset - 1, canvas_size - slab_inset - 1)
     slab_radius = max(scale // 2, int(round(canvas_size * 0.015))) if size >= 32 else 0
-    slab_border = rgba(blend(MARBLE, STONE, 0.16))
-    draw_cut_rect(draw, slab_box, slab_radius, rgba(STONE), slab_border, max(1, scale))
+    slab_border = rgba(blend(TEXT, BG_BASE, 0.16))
+    draw_cut_rect(draw, slab_box, slab_radius, rgba(BG_BASE), slab_border, max(1, scale))
 
     frame_inset = int(round(canvas_size * 0.21))
     frame_end = canvas_size - frame_inset - 1
@@ -67,12 +67,12 @@ def render_mark(size):
         (frame_end - stroke, frame_end - arm, frame_end, frame_end),
     ]
     for rect in brackets:
-        draw.rectangle(rect, fill=rgba(MARBLE))
+        draw.rectangle(rect, fill=rgba(TEXT))
 
     well_inset = int(round(canvas_size * 0.34))
     well_box = (well_inset, well_inset, canvas_size - well_inset - 1, canvas_size - well_inset - 1)
     well_radius = max(scale // 2, int(round(canvas_size * 0.012))) if size >= 32 else 0
-    draw_cut_rect(draw, well_box, well_radius, rgba(CUT), rgba(blend(MARBLE, CUT, 0.20)), max(1, scale // 2))
+    draw_cut_rect(draw, well_box, well_radius, rgba(BG_PREVIEW), rgba(blend(TEXT, BG_PREVIEW, 0.20)), max(1, scale // 2))
 
     dot_radius = int(round(canvas_size * 0.115))
     center = canvas_size / 2.0
@@ -82,7 +82,7 @@ def render_mark(size):
         int(round(center + dot_radius)),
         int(round(center + dot_radius)),
     )
-    draw.ellipse(dot_box, fill=rgba(PORPHYRY))
+    draw.ellipse(dot_box, fill=rgba(PRIMARY))
 
     core_radius = int(round(canvas_size * 0.072))
     core_box = (
@@ -91,7 +91,7 @@ def render_mark(size):
         int(round(center + core_radius)),
         int(round(center + core_radius)),
     )
-    draw.ellipse(core_box, fill=rgba(PORPHYRY_HI))
+    draw.ellipse(core_box, fill=rgba(PRIMARY_HOVER))
 
     return image.resize((size, size), Image.Resampling.LANCZOS)
 
@@ -173,15 +173,15 @@ def write_ico(path, sizes):
 
 
 def render_welcome_bitmap(width, height):
-    image = Image.new("RGB", (width, height), BASALT)
+    image = Image.new("RGB", (width, height), BG_WINDOW)
     draw = ImageDraw.Draw(image)
 
-    line_subtle = blend(MARBLE, BASALT, 0.10)
-    line_hi = blend(MARBLE, STONE, 0.22)
-    line_slab = blend(MARBLE, STONE, 0.10)
+    line_subtle = blend(TEXT, BG_WINDOW, 0.10)
+    line_hi = blend(TEXT, BG_BASE, 0.22)
+    line_slab = blend(TEXT, BG_BASE, 0.10)
 
     slab_box = (12, 12, width - 13, height - 13)
-    draw_cut_rect(draw, slab_box, 2, STONE, line_hi, 1)
+    draw_cut_rect(draw, slab_box, 4, BG_BASE, line_hi, 1)
 
     mark = render_mark(84)
     mark_x = (width - mark.width) // 2
@@ -193,13 +193,13 @@ def render_welcome_bitmap(width, height):
 
     accent_w = 28
     accent_x0 = (width - accent_w) // 2
-    draw.line([(accent_x0, rule_y), (accent_x0 + accent_w, rule_y)], fill=PORPHYRY_HI, width=1)
+    draw.line([(accent_x0, rule_y), (accent_x0 + accent_w, rule_y)], fill=PRIMARY_HOVER, width=1)
 
     grid_top = 176
     grid_bottom = grid_top + 108
     col_left = 28
     col_right = col_left + 108
-    draw.rectangle((col_left, grid_top, col_right, grid_bottom), fill=BASALT, outline=line_slab, width=1)
+    draw.rectangle((col_left, grid_top, col_right, grid_bottom), fill=BG_PREVIEW, outline=line_slab, width=1)
 
     step = 18
     for y in range(grid_top + step, grid_bottom, step):
@@ -208,19 +208,19 @@ def render_welcome_bitmap(width, height):
         draw.line([(x, grid_top + 1), (x, grid_bottom - 1)], fill=line_subtle, width=1)
 
     inner_plate = (col_left + 18, grid_top + 27, col_right - 18, grid_bottom - 27)
-    draw_cut_rect(draw, inner_plate, 2, RAISED, line_hi, 1)
+    draw_cut_rect(draw, inner_plate, 4, BG_CONTROL, line_hi, 1)
     mid_y = (inner_plate[1] + inner_plate[3]) // 2
-    draw.line([(inner_plate[0] + 12, mid_y), (inner_plate[2] - 12, mid_y)], fill=PORPHYRY_HI, width=2)
+    draw.line([(inner_plate[0] + 12, mid_y), (inner_plate[2] - 12, mid_y)], fill=PRIMARY_HOVER, width=2)
 
     return image
 
 
 def render_header_bitmap(width, height):
-    image = Image.new("RGB", (width, height), BASALT)
+    image = Image.new("RGB", (width, height), BG_WINDOW)
     draw = ImageDraw.Draw(image)
 
-    line_hi = blend(MARBLE, STONE, 0.22)
-    draw_cut_rect(draw, (4, 4, width - 5, height - 5), 2, STONE, line_hi, 1)
+    line_hi = blend(TEXT, BG_BASE, 0.22)
+    draw_cut_rect(draw, (4, 4, width - 5, height - 5), 4, BG_BASE, line_hi, 1)
 
     mark = render_mark(37)
     mark_x = width - mark.width - 14
@@ -231,7 +231,7 @@ def render_header_bitmap(width, height):
     rule_x1 = mark_x - 14
     mid_y = height // 2
     draw.line([(rule_x0, mid_y), (rule_x1, mid_y)], fill=line_hi, width=1)
-    draw.line([(rule_x1 - 18, mid_y), (rule_x1, mid_y)], fill=PORPHYRY_HI, width=1)
+    draw.line([(rule_x1 - 18, mid_y), (rule_x1, mid_y)], fill=PRIMARY_HOVER, width=1)
 
     return image
 
