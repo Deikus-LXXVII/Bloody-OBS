@@ -229,6 +229,11 @@ uint32_t bh_source_starting(uint64_t source_handle) {
     return 0u;
 }
 
+uint64_t bh_source_memory_bytes(uint64_t source_handle) {
+    (void)source_handle;
+    return 0u;
+}
+
 void bh_source_close(uint64_t source_handle) {
     BhSource *source = (BhSource *)bh_handle_take(source_handle, BH_HANDLE_SOURCE);
     if (source != NULL && bh_source_claim(source)) {

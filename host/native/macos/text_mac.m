@@ -4,6 +4,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <os/lock.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -447,6 +449,11 @@ static _Atomic uint64_t g_kept_image_bytes;
 static _Atomic uint64_t g_refused_image_frame = UINT64_MAX;
 static _Atomic bool g_image_decoding_held;
 static _Atomic uint32_t g_fail_next_still_resize;
+static _Atomic uint64_t g_promoted_image_opens;
+static _Atomic bool g_preload_blocked;
+static dispatch_semaphore_t g_preload_gate;
+static os_unfair_lock g_preload_gate_lock = OS_UNFAIR_LOCK_INIT;
+static dispatch_queue_t bh_mac_image_preload_queue(void);
 
 uint64_t bh_mac_image_live_frames(void) {
     return atomic_load_explicit(&g_live_image_frames, memory_order_relaxed);
@@ -470,6 +477,39 @@ void bh_mac_image_hold_decoding(uint32_t held) {
 
 void bh_mac_image_fail_next_resize(uint32_t armed) {
     atomic_store_explicit(&g_fail_next_still_resize, armed != 0u ? 1u : 0u, memory_order_relaxed);
+}
+
+uint64_t bh_mac_image_promoted_opens(void) {
+    return atomic_load_explicit(&g_promoted_image_opens, memory_order_relaxed);
+}
+
+void bh_mac_image_block_preload(uint32_t blocked) {
+    if (blocked != 0u) {
+        if (atomic_exchange_explicit(&g_preload_blocked, true, memory_order_acq_rel)) {
+            return;
+        }
+        dispatch_semaphore_t gate = dispatch_semaphore_create(0);
+        dispatch_semaphore_t entered = dispatch_semaphore_create(0);
+        os_unfair_lock_lock(&g_preload_gate_lock);
+        g_preload_gate = gate;
+        os_unfair_lock_unlock(&g_preload_gate_lock);
+        dispatch_async(bh_mac_image_preload_queue(), ^{
+            dispatch_semaphore_signal(entered);
+            dispatch_semaphore_wait(gate, DISPATCH_TIME_FOREVER);
+        });
+        dispatch_semaphore_wait(entered, DISPATCH_TIME_FOREVER);
+        return;
+    }
+    if (!atomic_exchange_explicit(&g_preload_blocked, false, memory_order_acq_rel)) {
+        return;
+    }
+    os_unfair_lock_lock(&g_preload_gate_lock);
+    dispatch_semaphore_t gate = g_preload_gate;
+    g_preload_gate = nil;
+    os_unfair_lock_unlock(&g_preload_gate_lock);
+    if (gate != nil) {
+        dispatch_semaphore_signal(gate);
+    }
 }
 
 @interface BhMacImageFrame : NSObject {
@@ -921,6 +961,11 @@ static NSData *bh_mac_read_file_bytes(NSString *path, const struct stat *expecte
     uint64_t decoded;
     uint64_t wanted;
     BOOL cancelled;
+    uint64_t heldFileBytes;
+    uint64_t cacheBytes;
+    uint64_t readyBytes;
+    uint64_t packingRoomBytes;
+    uint64_t stillBufferBytes;
 @public
     NSUInteger count;
     uint64_t cycleNs;
@@ -1019,7 +1064,9 @@ static NSData *bh_mac_read_file_bytes(NSString *path, const struct stat *expecte
                         compressedBytes = bytes;
                         atomic_fetch_add_explicit(&g_kept_image_bytes, (uint64_t)bytes.length, memory_order_relaxed);
                     }
-                    [ready addObject:[[BhMacImageFrame alloc] initWithBuffer:buffer flags:described number:0u]];
+                    BhMacImageFrame *firstFrame = [[BhMacImageFrame alloc] initWithBuffer:buffer flags:described number:0u];
+                    readyBytes = bh_mac_pixel_bytes(buffer);
+                    [ready addObject:firstFrame];
                     return self;
                 }
                 CVPixelBufferRelease(buffer);
@@ -1056,6 +1103,7 @@ static NSData *bh_mac_read_file_bytes(NSString *path, const struct stat *expecte
     }
     CFRelease(file);
     file = held;
+    heldFileBytes = (uint64_t)contents.length;
     return YES;
 }
 
@@ -1107,14 +1155,22 @@ static NSData *bh_mac_read_file_bytes(NSString *path, const struct stat *expecte
         if (streaming && pool != NULL) {
             if (packingRoom == nil) {
                 packingRoom = [NSMutableData dataWithLength:bh_mac_pixel_bytes(buffer) / 2u];
+                packingRoomBytes = (uint64_t)packingRoom.length;
             }
             pixels = bh_mac_pack_pixels(buffer, packingRoom);
         }
-        entry = pixels != nil ? pixels : (__bridge id)buffer;
+        if (pixels != nil) {
+            cacheBytes += (uint64_t)pixels.length;
+            entry = pixels;
+        } else {
+            cacheBytes += bh_mac_pixel_bytes(buffer);
+            entry = (__bridge id)buffer;
+        }
     }
     [cache addObject:entry];
     if (cache.count == count) {
         packingRoom = nil;
+        packingRoomBytes = 0u;
         [self releaseDecoder];
     }
 }
@@ -1151,6 +1207,7 @@ static NSData *bh_mac_read_file_bytes(NSString *path, const struct stat *expecte
     }
     os_unfair_lock_lock(&lock);
     if (frame != nil) {
+        readyBytes += bh_mac_pixel_bytes(frame->buffer);
         [ready addObject:frame];
     }
     decoded = number + 1u;
@@ -1193,7 +1250,12 @@ static NSData *bh_mac_read_file_bytes(NSString *path, const struct stat *expecte
     wanted = number;
     while (ready.count > 0u && ready[0]->number <= number) {
         frame = ready[0];
+        uint64_t frameBytes = frame->buffer != NULL ? bh_mac_pixel_bytes(frame->buffer) : 0u;
+        readyBytes = readyBytes >= frameBytes ? readyBytes - frameBytes : 0u;
         [ready removeObjectAtIndex:0u];
+    }
+    if (count == 1u && frame != nil && frame->buffer != NULL) {
+        stillBufferBytes = bh_mac_pixel_bytes(frame->buffer);
     }
     BOOL starved = ready.count < MIN(count, (NSUInteger)BH_MAC_ANIMATION_WINDOW_FRAMES);
     os_unfair_lock_unlock(&lock);
@@ -1201,6 +1263,25 @@ static NSData *bh_mac_read_file_bytes(NSString *path, const struct stat *expecte
         dispatch_source_merge_data(refill, 1u);
     }
     return frame;
+}
+
+- (void)setStillBufferBytes:(uint64_t)bytes {
+    os_unfair_lock_lock(&lock);
+    stillBufferBytes = bytes;
+    os_unfair_lock_unlock(&lock);
+}
+
+- (uint64_t)memoryBytesWithShown:(BhMacImageFrame *)current {
+    os_unfair_lock_lock(&lock);
+    uint64_t total = heldFileBytes + cacheBytes + packingRoomBytes
+        + (uint64_t)(compressedBytes != nil ? compressedBytes.length : 0u);
+    if (count == 1u) {
+        total += readyBytes + stillBufferBytes;
+    } else if (streaming) {
+        total += readyBytes + (current != nil && current->buffer != NULL ? bh_mac_pixel_bytes(current->buffer) : 0u);
+    }
+    os_unfair_lock_unlock(&lock);
+    return total;
 }
 
 - (void)cancel {
@@ -1234,7 +1315,11 @@ static NSData *bh_mac_read_file_bytes(NSString *path, const struct stat *expecte
     NSUInteger pendingDivisor;
     uint64_t generation;
     BOOL opening;
+    BOOL preloading;
+    BOOL decodingStarted;
     BOOL decodingResize;
+    pthread_t decodingThread;
+    pthread_override_t qosOverride;
     uint64_t startedNs;
     uint64_t pausedAtNs;
 }
@@ -1312,17 +1397,151 @@ static BhMacResizeDecoded bh_mac_decode_resized_bytes(
     return busy;
 }
 
+- (uint64_t)memoryBytes {
+    os_unfair_lock_lock(&playback);
+    BhMacImage *currentImage = image;
+    BhMacImageFrame *currentShown = shown;
+    os_unfair_lock_unlock(&playback);
+    return currentImage != nil ? [currentImage memoryBytesWithShown:currentShown] : 0u;
+}
+
+- (void)startAsyncOpen:(NSString *)requested sizing:(BhMacImageSizing)activeSizing generation:(uint64_t)wantGen onQueue:(dispatch_queue_t)queue {
+    __weak BhMacImageSource *weakSelf = self;
+    dispatch_async(queue, ^{
+        @autoreleasepool {
+            BhMacImageSource *holder = weakSelf;
+            if (holder == nil) {
+                return;
+            }
+            os_unfair_lock_lock(&holder->playback);
+            if (holder->closed || wantGen != holder->generation) {
+                os_unfair_lock_unlock(&holder->playback);
+                return;
+            }
+            holder->decodingStarted = YES;
+            holder->decodingThread = pthread_self();
+            os_unfair_lock_unlock(&holder->playback);
+            BhMacImage *opened = [[BhMacImage alloc] initWithPath:requested sizing:&activeSizing];
+            holder = weakSelf;
+            if (holder == nil) {
+                [opened cancel];
+                return;
+            }
+            os_unfair_lock_lock(&holder->playback);
+            holder->decodingThread = NULL;
+            pthread_override_t activeOverride = holder->qosOverride;
+            holder->qosOverride = NULL;
+            if (activeOverride != NULL) {
+                pthread_override_qos_class_end_np(activeOverride);
+            }
+            if (holder->closed || wantGen != holder->generation) {
+                if (wantGen == holder->generation) {
+                    holder->opening = NO;
+                    holder->preloading = NO;
+                    holder->decodingStarted = NO;
+                }
+                os_unfair_lock_unlock(&holder->playback);
+                [opened cancel];
+                return;
+            }
+            holder->opening = NO;
+            holder->preloading = NO;
+            holder->decodingStarted = NO;
+            BhMacSource *activeTarget = holder->source;
+            if (opened == nil || activeTarget == nil) {
+                os_unfair_lock_unlock(&holder->playback);
+                [opened cancel];
+                bh_common_set_error("image source needs path= naming a readable PNG, JPEG, BMP, WebP or GIF file");
+                if (activeTarget != nil) {
+                    bh_mac_push_event(BH_EV_SOURCE_STATE, EIO, activeTarget->handle, 2u, 0u);
+                }
+                return;
+            }
+            BhMacImageFrame *first = [opened takeFrame:0u];
+            uint64_t now = bh_now_ns();
+            BhMacImage *replaced = holder->image;
+            holder->image = opened;
+            holder->shown = first;
+            holder->shownDivisor = opened->decodedDivisor;
+            holder->pendingDivisor = opened->decodedDivisor;
+            holder->startedNs = now;
+            holder->pausedAtNs = holder->pausedAtNs != 0u ? now : 0u;
+            [activeTarget publishPixelBuffer:first->buffer
+                                       ptsNs:now
+                                       flags:first->flags
+                                logicalWidth:opened->count == 1u ? opened->originalWidth : 0u
+                               logicalHeight:opened->count == 1u ? opened->originalHeight : 0u];
+            bool startResize = false;
+            if (opened->count == 1u && opened->compressedBytes != nil
+                && memcmp(&holder->sizing, &activeSizing, sizeof(activeSizing)) != 0) {
+                double rate = bh_mac_effective_rate(opened->originalWidth, opened->originalHeight, &holder->sizing);
+                NSUInteger needed = bh_mac_decode_divisor(opened->maxEdge, rate);
+                NSUInteger targetDivisor = bh_mac_hysteresis_divisor(
+                    holder->shownDivisor, needed, opened->maxEdge, rate, holder->sizing.holdShrink);
+                if (targetDivisor != holder->shownDivisor) {
+                    holder->pendingDivisor = targetDivisor;
+                    if (!holder->decodingResize) {
+                        holder->decodingResize = YES;
+                        startResize = true;
+                    }
+                }
+            }
+            os_unfair_lock_unlock(&holder->playback);
+            [replaced cancel];
+            if (startResize) {
+                dispatch_async(bh_mac_still_decode_queue(), ^{
+                    [BhMacImageSource runResizeLoop:weakSelf];
+                });
+            }
+        }
+    });
+}
+
+- (void)promote {
+    NSString *requested = nil;
+    BhMacImageSizing activeSizing = {0};
+    uint64_t wantGen = 0u;
+    os_unfair_lock_lock(&playback);
+    if (closed || !opening || !preloading || path == nil) {
+        os_unfair_lock_unlock(&playback);
+        return;
+    }
+    preloading = NO;
+    if (!decodingStarted) {
+        generation += 1u;
+        wantGen = generation;
+        requested = [path copy];
+        activeSizing = sizing;
+        atomic_fetch_add_explicit(&g_promoted_image_opens, 1u, memory_order_relaxed);
+    } else if (decodingThread != NULL && qosOverride == NULL) {
+        qosOverride = pthread_override_qos_class_start_np(decodingThread, QOS_CLASS_USER_INITIATED, 0);
+        atomic_fetch_add_explicit(&g_promoted_image_opens, 1u, memory_order_relaxed);
+    }
+    os_unfair_lock_unlock(&playback);
+    if (requested != nil) {
+        [self startAsyncOpen:requested sizing:activeSizing generation:wantGen onQueue:bh_mac_still_decode_queue()];
+    }
+}
+
 - (BOOL)apply:(NSDictionary<NSString *, NSString *> *)update {
     @synchronized(self) {
         bool hasPath = update[@"path"] != nil;
         bool hasSizing = bh_mac_has_sizing_keys(update);
         bool asyncOpen = bh_mac_setting_flag(update, @"async_open", false);
         bool preload = bh_mac_setting_flag(update, @"preload", false);
+        bool promote = bh_mac_setting_flag(update, @"promote", false);
+        if (!hasPath && !hasSizing && promote) {
+            [self promote];
+            return YES;
+        }
         BhMacImageSizing parsed = {0};
         if (hasSizing && !bh_mac_parse_image_sizing(update, &parsed)) {
             return NO;
         }
         if (!hasPath && hasSizing) {
+            if (promote) {
+                [self promote];
+            }
             return [self updateSizing:&parsed];
         }
         os_unfair_lock_lock(&playback);
@@ -1343,74 +1562,14 @@ static BhMacResizeDecoded bh_mac_decode_resized_bytes(
             generation += 1u;
             uint64_t wantGen = generation;
             opening = YES;
+            preloading = preload ? YES : NO;
+            decodingStarted = NO;
+            if (preload && pausedAtNs == 0u) {
+                pausedAtNs = bh_now_ns();
+            }
             os_unfair_lock_unlock(&playback);
-            __weak BhMacImageSource *weakSelf = self;
             dispatch_queue_t queue = preload ? bh_mac_image_preload_queue() : bh_mac_still_decode_queue();
-            dispatch_async(queue, ^{
-                @autoreleasepool {
-                    BhMacImage *opened = [[BhMacImage alloc] initWithPath:requested sizing:&activeSizing];
-                    BhMacImageSource *holder = weakSelf;
-                    if (holder == nil) {
-                        return;
-                    }
-                    os_unfair_lock_lock(&holder->playback);
-                    if (holder->closed || wantGen != holder->generation) {
-                        if (wantGen == holder->generation) {
-                            holder->opening = NO;
-                        }
-                        os_unfair_lock_unlock(&holder->playback);
-                        [opened cancel];
-                        return;
-                    }
-                    holder->opening = NO;
-                    BhMacSource *activeTarget = holder->source;
-                    if (opened == nil || activeTarget == nil) {
-                        os_unfair_lock_unlock(&holder->playback);
-                        [opened cancel];
-                        bh_common_set_error("image source needs path= naming a readable PNG, JPEG, BMP, WebP or GIF file");
-                        if (activeTarget != nil) {
-                            bh_mac_push_event(BH_EV_SOURCE_STATE, EIO, activeTarget->handle, 2u, 0u);
-                        }
-                        return;
-                    }
-                    BhMacImageFrame *first = [opened takeFrame:0u];
-                    uint64_t now = bh_now_ns();
-                    BhMacImage *replaced = holder->image;
-                    holder->image = opened;
-                    holder->shown = first;
-                    holder->shownDivisor = opened->decodedDivisor;
-                    holder->pendingDivisor = opened->decodedDivisor;
-                    holder->startedNs = now;
-                    holder->pausedAtNs = holder->pausedAtNs != 0u ? now : 0u;
-                    [activeTarget publishPixelBuffer:first->buffer
-                                               ptsNs:now
-                                               flags:first->flags
-                                        logicalWidth:opened->count == 1u ? opened->originalWidth : 0u
-                                       logicalHeight:opened->count == 1u ? opened->originalHeight : 0u];
-                    bool startResize = false;
-                    if (opened->count == 1u && opened->compressedBytes != nil
-                        && memcmp(&holder->sizing, &activeSizing, sizeof(activeSizing)) != 0) {
-                        double rate = bh_mac_effective_rate(opened->originalWidth, opened->originalHeight, &holder->sizing);
-                        NSUInteger needed = bh_mac_decode_divisor(opened->maxEdge, rate);
-                        NSUInteger targetDivisor = bh_mac_hysteresis_divisor(
-                            holder->shownDivisor, needed, opened->maxEdge, rate, holder->sizing.holdShrink);
-                        if (targetDivisor != holder->shownDivisor) {
-                            holder->pendingDivisor = targetDivisor;
-                            if (!holder->decodingResize) {
-                                holder->decodingResize = YES;
-                                startResize = true;
-                            }
-                        }
-                    }
-                    os_unfair_lock_unlock(&holder->playback);
-                    [replaced cancel];
-                    if (startResize) {
-                        dispatch_async(bh_mac_still_decode_queue(), ^{
-                            [BhMacImageSource runResizeLoop:weakSelf];
-                        });
-                    }
-                }
-            });
+            [self startAsyncOpen:requested sizing:activeSizing generation:wantGen onQueue:queue];
             return YES;
         }
         BhMacImage *opened = !isClosed && requested != nil ? [[BhMacImage alloc] initWithPath:requested sizing:&activeSizing] : nil;
@@ -1546,6 +1705,7 @@ static BhMacResizeDecoded bh_mac_decode_resized_bytes(
             holder->image->decodedDivisor = decoded.usedDivisor;
             holder->shown = next;
             holder->shownDivisor = decoded.usedDivisor;
+            [holder->image setStillBufferBytes:bh_mac_pixel_bytes(next->buffer)];
             if (holder->pendingDivisor == wantDivisor) {
                 holder->pendingDivisor = decoded.usedDivisor;
             }
@@ -1576,6 +1736,8 @@ static BhMacResizeDecoded bh_mac_decode_resized_bytes(
     }
     generation += 1u;
     opening = NO;
+    preloading = NO;
+    decodingStarted = NO;
     BhMacImage *replaced = image;
     image = opened;
     shown = first;
@@ -1616,6 +1778,9 @@ static BhMacResizeDecoded bh_mac_decode_resized_bytes(
         pausedAtNs = 0u;
     }
     os_unfair_lock_unlock(&playback);
+    if (active) {
+        [self promote];
+    }
 }
 
 - (void)close {
@@ -1635,6 +1800,9 @@ bool bh_mac_image_attach(BhMacSource *source, NSDictionary<NSString *, NSString 
     image->playback = OS_UNFAIR_LOCK_INIT;
     bh_mac_source_on_starting(source, ^BOOL {
         return [image isStarting];
+    });
+    bh_mac_source_on_memory_bytes(source, ^uint64_t {
+        return [image memoryBytes];
     });
     bh_mac_source_on_tick(source, ^(uint64_t nowNs) {
         [image advanceTo:nowNs];

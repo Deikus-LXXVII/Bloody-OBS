@@ -81,6 +81,7 @@ enum {
     void (^closeHandler)(void);
     void (^activeHandler)(BOOL active);
     BOOL (^startingHandler)(void);
+    uint64_t (^memoryBytesHandler)(void);
     BOOL (^updateHandler)(NSDictionary<NSString *, NSString *> *settings);
     void (^tickHandler)(uint64_t nowNs);
     BOOL closed;
@@ -172,6 +173,7 @@ bool bh_mac_source_install(
 );
 void bh_mac_source_on_tick(BhMacSource *source, void (^tick)(uint64_t nowNs));
 void bh_mac_source_on_starting(BhMacSource *source, BOOL (^starting)(void));
+void bh_mac_source_on_memory_bytes(BhMacSource *source, uint64_t (^memoryBytes)(void));
 void bh_mac_source_close_all(void);
 
 bool bh_mac_gfx_start(void);

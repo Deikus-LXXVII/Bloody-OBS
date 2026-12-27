@@ -347,6 +347,14 @@ void bh_mac_source_on_starting(BhMacSource *source, BOOL (^starting)(void)) {
     os_unfair_lock_unlock(&g_source_lock);
 }
 
+void bh_mac_source_on_memory_bytes(BhMacSource *source, uint64_t (^memoryBytes)(void)) {
+    os_unfair_lock_lock(&g_source_lock);
+    if (!source->closed) {
+        source->memoryBytesHandler = memoryBytes;
+    }
+    os_unfair_lock_unlock(&g_source_lock);
+}
+
 BhMacSource *bh_mac_source_find(uint64_t handle) {
     return bh_mac_lookup(handle, BhMacSource.class);
 }
@@ -604,6 +612,19 @@ uint32_t bh_source_starting(uint64_t source) {
         BOOL (^starting)(void) = found->startingHandler;
         os_unfair_lock_unlock(&g_source_lock);
         return starting != nil && starting() ? 1u : 0u;
+    }
+}
+
+uint64_t bh_source_memory_bytes(uint64_t source) {
+    @autoreleasepool {
+        BhMacSource *found = bh_mac_source_find(source);
+        if (found == nil) {
+            return 0u;
+        }
+        os_unfair_lock_lock(&g_source_lock);
+        uint64_t (^memoryBytes)(void) = found->memoryBytesHandler;
+        os_unfair_lock_unlock(&g_source_lock);
+        return memoryBytes != nil ? memoryBytes() : 0u;
     }
 }
 

@@ -1838,6 +1838,8 @@ extern service MacImage {
     fn refuse_frame(index: u64) = "bh_mac_image_refuse_frame";
     fn hold_decoding(held: u32) = "bh_mac_image_hold_decoding";
     fn fail_next_resize(armed: u32) = "bh_mac_image_fail_next_resize";
+    fn promoted_opens() -> u64 = "bh_mac_image_promoted_opens";
+    fn block_preload(blocked: u32) = "bh_mac_image_block_preload";
     fn decoded_size(source: u64, mut width: u32, mut height: u32) -> u32 = "bh_mac_source_decoded_size";
 }
 
@@ -5945,6 +5947,90 @@ test "mac async still images open off-thread, handle preload failures, apply con
 
             wait_for_preload_marker(clock, marker)
             wait_for_queue_marker(clock, marker)
+            assert mac_image_kept_bytes() == baseline_kept
+            assert mac_image_live_frames() == baseline_live
+
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+test "mac preloaded gifs start paused, memory_bytes reports real held bytes, promoted loads bypass blocked preload queue, and closed queued opens skip decode" {
+    provide { Sys, MacImage, Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
+            let photo = "$directory/mem_photo.jpg"
+            let bmp_path = "$directory/mem_uncompressed.bmp"
+            let marker = "$directory/mem_marker.jpg"
+            let anim = "$directory/paused_anim.gif"
+            make_image(photo, 1920u32, 1080u32, 0xD04020FFu32, 0x2080D0FFu32)
+            make_image(marker, 1024u32, 768u32, 0x4080C0FFu32, 0x4080C0FFu32)
+            write_bmp(bmp_path, 1024u32, 768u32)
+            write_bytes(anim, layered_gif(16u64, 8u64, 21u64).bytes)
+            let clock = Sys.clock_open(60u32, 1u32)
+            let baseline_live = mac_image_live_frames()
+            let baseline_kept = mac_image_kept_bytes()
+
+            let still_src = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$photo\nasync_open=1\npreload=1")
+            assert still_src != 0u64
+            let sframe = empty_frame()
+            wait_for_newer(clock, still_src, 0u64, mut sframe)
+            let still_mem = Sys.source_memory_bytes(still_src)
+            assert still_mem > 1920u64 * 1080u64 * 4u64
+            Sys.source_close(still_src)
+
+            let bmp_src = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$bmp_path\ndecode_scale=0.125")
+            assert bmp_src != 0u64
+            let bframe = empty_frame()
+            wait_for_newer(clock, bmp_src, 0u64, mut bframe)
+            assert Sys.source_memory_bytes(bmp_src) >= 1024u64 * 768u64 * 4u64
+            Sys.source_close(bmp_src)
+
+            let gif_src = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$anim\nasync_open=1\npreload=1")
+            assert gif_src != 0u64
+            let gfirst = empty_frame()
+            wait_for_newer(clock, gif_src, 0u64, mut gfirst)
+            let gif_mem = Sys.source_memory_bytes(gif_src)
+            let one_frame_bytes = gfirst.width.to_u64() * gfirst.height.to_u64() * 4u64
+            assert gif_mem >= one_frame_bytes * 16u64
+            let paused_seq = gfirst.seq
+            pause(clock, 18u64)
+            let frames = source_frames(4u64)
+            let latched = Sys.sources_latch(mut frames)
+            for index in 0u64..latched {
+                if frames[index].source == gif_src {
+                    assert frames[index].seq == paused_seq
+                }
+            }
+            assert Sys.source_active(gif_src, 1u32) == 1u32
+            let gnext = empty_frame()
+            assert wait_for_frame(clock, gif_src, paused_seq, mut gnext)
+            Sys.source_close(gif_src)
+
+            let promoted_before = MacImage.promoted_opens()
+            MacImage.block_preload(1u32)
+            let queued_closed = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$photo\nasync_open=1\npreload=1")
+            assert queued_closed != 0u64
+            let decoded_before_skip = mac_image_decoded_frames()
+            Sys.source_close(queued_closed)
+
+            let promoted_src = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$photo\nasync_open=1\npreload=1")
+            assert promoted_src != 0u64
+            assert Sys.source_active(promoted_src, 1u32) == 1u32
+            let pframe = empty_frame()
+            assert wait_for_frame(clock, promoted_src, 0u64, mut pframe)
+            assert MacImage.promoted_opens() >= promoted_before + 1u64
+            Sys.source_close(promoted_src)
+
+            let decoded_after_promote = mac_image_decoded_frames()
+            MacImage.block_preload(0u32)
+            wait_for_preload_marker(clock, marker)
+            assert mac_image_decoded_frames() - decoded_before_skip == 2u64
+            wait_for_queue_marker(clock, marker)
+            assert decoded_after_promote - decoded_before_skip == 1u64
             assert mac_image_kept_bytes() == baseline_kept
             assert mac_image_live_frames() == baseline_live
 
