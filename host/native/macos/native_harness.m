@@ -1512,12 +1512,27 @@ static IMP g_copy_sample;
 static dispatch_group_t g_samples_held;
 static Class g_held_output;
 static _Atomic uint32_t g_held_reads;
+static _Atomic uint32_t g_free_reads;
+
+static void harness_hold_read(id reader) {
+    if (![reader isKindOfClass:g_held_output]) {
+        return;
+    }
+    if (atomic_load(&g_free_reads) > 0u) {
+        atomic_fetch_sub(&g_free_reads, 1u);
+        return;
+    }
+    atomic_fetch_add(&g_held_reads, 1u);
+    dispatch_group_wait(g_samples_held, DISPATCH_TIME_FOREVER);
+}
+
+static CMSampleBufferRef harness_create_sample(id generator, SEL selector, id request, NSError **error) CF_RETURNS_RETAINED {
+    harness_hold_read(generator);
+    return ((CMSampleBufferRef (*)(id, SEL, id, NSError **))g_copy_sample)(generator, selector, request, error);
+}
 
 static CMSampleBufferRef harness_copy_sample(id output, SEL selector) CF_RETURNS_RETAINED {
-    if ([output isKindOfClass:g_held_output]) {
-        atomic_fetch_add(&g_held_reads, 1u);
-        dispatch_group_wait(g_samples_held, DISPATCH_TIME_FOREVER);
-    }
+    harness_hold_read(output);
     return ((CMSampleBufferRef (*)(id, SEL))g_copy_sample)(output, selector);
 }
 
@@ -1561,13 +1576,13 @@ static CMSampleBufferRef harness_clip_picture(uint32_t frame) CF_RETURNS_RETAINE
     return sample;
 }
 
-static NSString *harness_clip(void) {
+static NSString *harness_clip_of(NSDictionary *video_settings) {
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
     path = [path stringByAppendingPathExtension:@"mov"];
     AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:[NSURL fileURLWithPath:path] fileType:AVFileTypeQuickTimeMovie error:NULL];
     CMSampleBufferRef first = harness_clip_picture(0u);
     AVAssetWriterInput *video = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
-                                                                 outputSettings:nil
+                                                                 outputSettings:video_settings
                                                                sourceFormatHint:CMSampleBufferGetFormatDescription(first)];
     CFRelease(first);
     CMSampleBufferRef silence = harness_silence(HARNESS_RATE * HARNESS_CLIP_FRAMES / HARNESS_CLIP_FPS);
@@ -1593,6 +1608,19 @@ static NSString *harness_clip(void) {
     return path;
 }
 
+static NSString *harness_clip(void) {
+    return harness_clip_of(nil);
+}
+
+static NSString *harness_compressed_clip(void) {
+    return harness_clip_of(@{
+        AVVideoCodecKey: AVVideoCodecTypeH264,
+        AVVideoWidthKey: @(HARNESS_EDGE),
+        AVVideoHeightKey: @(HARNESS_EDGE),
+        AVVideoCompressionPropertiesKey: @{AVVideoAllowFrameReorderingKey: @NO}
+    });
+}
+
 static void harness_wait_for_picture(uint64_t source, uint64_t sequence) {
     uint64_t deadline = bh_now_ns() + HARNESS_EVENT_TIMEOUT_NS;
     while (harness_latched(source).seq < sequence) {
@@ -1601,18 +1629,18 @@ static void harness_wait_for_picture(uint64_t source, uint64_t sequence) {
     }
 }
 
-static void harness_hold_samples(Class output) {
+static void harness_hold_samples_of(Class output, SEL read, IMP held_read) {
     g_held_output = output;
     g_samples_held = dispatch_group_create();
     dispatch_group_enter(g_samples_held);
-    Method copy = class_getInstanceMethod(output, @selector(copyNextSampleBuffer));
-    g_copy_sample = method_setImplementation(copy, (IMP)harness_copy_sample);
+    g_copy_sample = method_setImplementation(class_getInstanceMethod(output, read), held_read);
 }
 
-static void harness_check_held_picture(void) {
-    harness_start();
-    NSString *path = harness_clip();
-    harness_hold_samples(AVAssetReaderTrackOutput.class);
+static void harness_hold_samples(Class output) {
+    harness_hold_samples_of(output, @selector(copyNextSampleBuffer), (IMP)harness_copy_sample);
+}
+
+static void harness_expect_clock_after_pictures(NSString *path) {
     NSData *config = [[NSString stringWithFormat:@"path=%@\nloop=1", path] dataUsingEncoding:NSUTF8StringEncoding];
     BhSourceDesc desc = {.kind = BH_SRC_MEDIA};
     uint64_t source = bh_source_open(&desc, config.bytes, config.length);
@@ -1641,6 +1669,29 @@ static void harness_check_held_picture(void) {
     [NSFileManager.defaultManager removeItemAtPath:path error:nil];
     bh_source_close(source);
     bh_shutdown();
+}
+
+static void harness_check_held_picture(void) {
+    harness_start();
+    NSString *path = harness_clip();
+    harness_hold_samples(AVAssetReaderTrackOutput.class);
+    harness_expect_clock_after_pictures(path);
+}
+
+static void harness_check_held_second_picture(void) {
+    harness_start();
+    NSString *path = harness_clip();
+    atomic_store(&g_free_reads, 1u);
+    harness_hold_samples(AVAssetReaderTrackOutput.class);
+    harness_expect_clock_after_pictures(path);
+}
+
+static void harness_check_held_direct_picture(void) {
+    harness_start();
+    NSString *path = harness_compressed_clip();
+    atomic_store(&g_free_reads, 1u);
+    harness_hold_samples_of(AVSampleBufferGenerator.class, @selector(createSampleBufferForRequest:error:), (IMP)harness_create_sample);
+    harness_expect_clock_after_pictures(path);
 }
 
 static void harness_check_held_sound(void) {
@@ -2145,6 +2196,8 @@ int main(int argc, char **argv) {
         {"paced-seek", harness_check_paced_seek},
         {"loop-tail", harness_check_loop_tail},
         {"held-picture", harness_check_held_picture},
+        {"held-second-picture", harness_check_held_second_picture},
+        {"held-direct-picture", harness_check_held_direct_picture},
         {"held-sound", harness_check_held_sound},
         {"capture-switch", harness_check_capture_switch},
         {"capture-switch-failure", harness_check_capture_switch_failure},
