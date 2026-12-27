@@ -1,0 +1,593 @@
+namespace bobs.net;
+
+priv const OTA_ROOT_HEX: str = "308201493081fca00302010202141634a21b3b3fd12e671431785dab6ac9fa607b44300506032b657030233121301f06035504030c18426c6f6f6479204f4253204f5441205465737420526f6f74301e170d3236313232373031353131365a170d3336313232343031353131365a30233121301f06035504030c18426c6f6f6479204f4253204f5441205465737420526f6f74302a300506032b65700321001eaccca7d732a077e4bb4f0193c3e442b2269d617f6d62133b4cc7586e04b116a3423040300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106301d0603551d0e04160414bcb3569c3eb7d7e5bc43333286551088a9bb7b33300506032b6570034100194f99a130dff997376e2a660354ffc5f8673d0fd430c5d8568d60b7e207bc8fa5db6f6605b5e6704d9edd5b813113c585acaaf1b8da7faad2901efdbc6feb0a"
+priv const OTA_LEAF_HEX: str = "308201493081fca00302010202142f6d192ad4972efc50a7af4ccb597f50db4b2e06300506032b657030233121301f06035504030c18426c6f6f6479204f4253204f5441205465737420526f6f74301e170d3236313232373031353131365a170d3336313232343031353131365a30143112301006035504030c096c6f63616c686f7374302a300506032b65700321003948c0ce3d926d6eccfa1601de4ab55ab1a6db37c2f2434b2770a54dfb199c9aa351304f301a0603551d110413301182096c6f63616c686f737487047f000001300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100615479fb2ec9e251b1a2abb7619bb2a9b291646c4a1be125fc09d44f08690af7093c51941fd155447232bdef0fd1e37d3ee63825a5cb38e33184178bd5c19505"
+priv const OTA_KEY_HEX: str = "23e7b52fe21b2b90bd2dc24640b52ea45b75357641bc6258f8ee50770f7c3df5"
+
+priv struct MockReply {
+    path: str
+    raw: Vec<u8>
+}
+
+priv fn ota_identity() -> tls.TlsServer fails { tls.ServerConfigError } {
+    let raw_key = std.text.from_hex(OTA_KEY_HEX) ?? []
+    let key = tls.ServerKey.ed25519(tls.array32(raw_key.view_of()))
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [std.text.from_hex(OTA_LEAF_HEX) ?? []], key, names: ["localhost"] }],
+        fallback: .Some(0),
+    })?
+}
+
+priv fn ota_http_reply(status_line: str, headers: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status_line\r\n")
+    out.push_str(headers)
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ota_chunked_reply(status_line: str, content_type: str, parts: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status_line\r\nContent-Type: $content_type\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+    for part in parts {
+        let size = part.len()
+        let digits = std.bytes.Bytes.new()
+        let value = size
+        let stack: Vec<u8> = []
+        while value > 0u64 {
+            let rem = value & 0xfu64
+            stack.push(if rem < 10u64 { '0' + rem.to_u8() } else { 'a' + (rem - 10u64).to_u8() })
+            value = value >> 4u64
+        }
+        if stack.is_empty() {
+            digits.push_byte('0')
+        } else {
+            let idx = stack.len()
+            while idx > 0u64 {
+                idx -= 1u64
+                digits.push_byte(stack[idx])
+            }
+        }
+        out.push_bytes(digits.view_of())
+        out.push_str("\r\n")
+        out.push_str(part)
+        out.push_str("\r\n")
+    }
+    out.push_str("0\r\n\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ota_request_path(raw: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(raw)
+    let first_line = text.split("\r\n")[0u64]
+    let parts = first_line.split(" ")
+    if parts.len() >= 2u64 { parts[1u64].clone() } else { "" }
+}
+
+priv fn ota_find_reply(replies: Vec<MockReply>, path: str) -> Vec<u8> {
+    for reply in replies {
+        if reply.path == path {
+            return reply.raw.clone()
+        }
+    }
+    ota_http_reply("404 Not Found", "Content-Length: 0\r\n", [])
+}
+
+priv fn ota_serve_plain_once(fd: std.os.Fd, replies: Vec<MockReply>) needs { std.sys.Net, std.sys.Clock } {
+    let request = std.bytes.Bytes.new()
+    let started = std.sys.Clock.now()
+    let head_end: u64 = 0u64
+    loop {
+        let received = try std.sys.Net.recv_upto(fd, mut request, 16_384u64)
+        if received is .Ok(0u64) {
+            break
+        }
+        let end = std.bytes.find(request.view_of(), 0u64, request.len(), std.bytes.of_str("\r\n\r\n").view_of())
+        if end < request.len() {
+            head_end = end
+            break
+        }
+        if std.sys.Clock.now() - started > 5_000_000_000u64 {
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    if head_end == 0u64 {
+        return
+    }
+    let response = ota_find_reply(replies, ota_request_path(request.view_of()))
+    let sent = false
+    while !sent && std.sys.Clock.now() - started <= 5_000_000_000u64 {
+        let wrote = try std.sys.Net.send(fd, response.view_of())
+        match wrote {
+            .Ok(_) => sent = true
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                } else {
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn ota_serve_plain(listener: std.os.Fd, count: u64, replies: Vec<MockReply>) needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0u64..count {
+        let accepted = try accept_within(listener)
+        match move accepted {
+            .Ok(fd) => {
+                ota_serve_plain_once(fd, replies)
+                std.sys.Net.close_quiet(move fd)
+            }
+            .Err(_) => return
+        }
+    }
+}
+
+priv fn ota_serve_tls_once(move fd: std.os.Fd, identity: tls.TlsServer, replies: Vec<MockReply>) needs { std.sys.Net, std.sys.Clock } {
+    let hs = tls.io.Handshake.server_manual(identity, move fd, [9u8; 32])
+    let started = std.sys.Clock.now()
+    let open_stream: Option<tls.io.Stream> = loop (current: tls.io.Handshake = move hs) {
+        if std.sys.Clock.now() - started > 5_000_000_000u64 {
+            current.close()
+            break Option<tls.io.Stream>.None
+        }
+        match move try current.advance() {
+            .Ok(.Waiting { hs: next }) => {
+                std.sys.Clock.sleep(std.time.millis(1i64))
+                continue(move next)
+            }
+            .Ok(.Open { stream }) => break Option<tls.io.Stream>.Some(move stream)
+            .Err(_) => break Option<tls.io.Stream>.None
+        }
+    }
+    let .Some(stream) = move open_stream else { return }
+    let request = std.bytes.Bytes.new()
+    let response: Vec<u8> = []
+    let writing = false
+    let sent: u64 = 0u64
+    let current = move stream
+    loop {
+        if std.sys.Clock.now() - started > 5_000_000_000u64 {
+            break
+        }
+        if !writing {
+            let (next, _) = current.read(mut request)
+            current = move next
+            let end = std.bytes.find(request.view_of(), 0u64, request.len(), std.bytes.of_str("\r\n\r\n").view_of())
+            if end < request.len() {
+                response = ota_find_reply(replies, ota_request_path(request.view_of()))
+                writing = true
+            }
+        }
+        if writing {
+            while sent < response.len() && !current.wants_write() {
+                let (next, flow) = current.write(response[sent..response.len()])
+                current = move next
+                match flow {
+                    .Moved { n } => sent += n
+                    _ => break
+                }
+            }
+            let _ = current.flush()
+            if sent >= response.len() && current.pending_write() == 0u64 {
+                current.shutdown_write().close()
+                return
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+    current.close()
+}
+
+priv fn ota_serve_tls(listener: std.os.Fd, count: u64, replies: Vec<MockReply>) needs { std.sys.Net, std.sys.Clock } {
+    let loaded = try ota_identity()
+    let .Ok(identity) = loaded else { return }
+    for _ in 0u64..count {
+        let accepted = try accept_within(listener)
+        match move accepted {
+            .Ok(fd) => ota_serve_tls_once(move fd, identity, replies)
+            .Err(_) => break
+        }
+    }
+    identity.close()
+}
+
+priv fn release_json_for(tag: str, draft: bool, prerelease: bool, asset_name: str, asset_url: str, asset_size: u64, sha_url: str, sha_size: u64, body: str) -> str {
+    let draft_text = if draft { "true" } else { "false" }
+    let pre_text = if prerelease { "true" } else { "false" }
+    "{\"tag_name\":${std.json.encode(tag)},\"name\":\"Release $tag\",\"draft\":$draft_text,\"prerelease\":$pre_text,\"body\":${std.json.encode(body)},\"html_url\":\"https://github.com/Deikus-LXXVII/Bloody-OBS/releases/tag/$tag\",\"assets\":[{\"name\":${std.json.encode(asset_name)},\"browser_download_url\":${std.json.encode(asset_url)},\"size\":$asset_size},{\"name\":${std.json.encode("$asset_name.sha256")},\"browser_download_url\":${std.json.encode(sha_url)},\"size\":$sha_size}]}"
+}
+
+test "semver parsing accepts plain triples and rejects drafts and prereleases" {
+    assert SemVer.parse("0.1.0")? == SemVer { major: 0u32, minor: 1u32, patch: 0u32 }
+    assert SemVer.parse("v1.23.4")? == SemVer { major: 1u32, minor: 23u32, patch: 4u32 }
+    assert SemVer.is_newer_than(SemVer.parse("0.2.0")?, SemVer.parse("0.1.9")?)
+    assert SemVer.is_newer_than(SemVer.parse("1.0.0")?, SemVer.parse("0.99.99")?)
+    assert !SemVer.is_newer_than(SemVer.parse("0.1.0")?, SemVer.parse("0.1.0")?)
+    assert !SemVer.is_newer_than(SemVer.parse("0.0.9")?, SemVer.parse("0.1.0")?)
+    assert SemVer.to_str(SemVer { major: 2u32, minor: 5u32, patch: 11u32 }) == "2.5.11"
+    for bad in ["", "v", "1.2", "1.2.3.4", "01.2.3", "1.02.3", "1.2.03", "1.2.3-beta.1", "1.2.3+build", "V1.2.3", "1.a.3"] {
+        assert (try SemVer.parse(bad)) is .Err(.InvalidVersion)
+    }
+}
+
+test "update asset names match platform conventions strictly" {
+    let ver = SemVer { major: 0u32, minor: 3u32, patch: 1u32 }
+    assert update_asset_name(.Windows, ver) == "Bloody-OBS-Setup-0.3.1-x64.exe"
+    assert update_checksum_asset_name(.Windows, ver) == "Bloody-OBS-Setup-0.3.1-x64.exe.sha256"
+    assert update_asset_name(.MacOs, ver) == "Bloody-OBS-0.3.1-macos-arm64.zip"
+    assert update_checksum_asset_name(.MacOs, ver) == "Bloody-OBS-0.3.1-macos-arm64.zip.sha256"
+}
+
+test "update url policy allows scoped github repo https and exact loopback host only" {
+    let gh = update_policy_for(DEFAULT_UPDATE_API_URL)?
+    assert gh.require_https && gh.loopback_host is .None
+    for allowed in [
+        "https://api.github.com/repos/Deikus-LXXVII/Bloody-OBS/releases/latest",
+        "https://github.com/Deikus-LXXVII/Bloody-OBS/releases/download/v0.2.0/a.zip",
+        "https://objects.githubusercontent.com/bucket/a.zip",
+        "https://release-assets.githubusercontent.com/bucket/a.zip",
+    ] {
+        assert (try validate_update_url(gh, allowed)).is_ok()
+    }
+    for disallowed in [
+        "https://evil.example.com/a",
+        "https://127.0.0.1:8080/a",
+        "https://codeload.github.com/Deikus-LXXVII/Bloody-OBS/zip/v0.2.0",
+        "https://github.com/other/repo/releases/download/v0.2.0/a.zip",
+        "https://api.github.com/repos/other/repo/releases/latest",
+        "https://github.com/Deikus-LXXVII/Bloody-OBS-fork/releases/download/v0.2.0/a.zip",
+        "https://api.github.com/repos/Deikus-LXXVII/Bloody-OBS-fork/releases/latest",
+        "https://github.com/Deikus-LXXVII/Bloody-OBS/../other/repo/releases/download/v0.2.0/a.zip",
+        "https://api.github.com/repos/Deikus-LXXVII/Bloody-OBS/%2e%2e/other/repo/releases/latest",
+    ] {
+        assert (try validate_update_url(gh, disallowed)) is .Err(.DisallowedHost)
+    }
+    assert (try validate_update_url(gh, "http://github.com/a")) is .Err(.InsecureRedirect)
+    assert (try update_policy_for("http://api.github.com/repos/Deikus-LXXVII/Bloody-OBS/releases/latest")) is .Err(.InsecureRedirect)
+    assert (try update_policy_for("https://evil.example.com/latest")) is .Err(.DisallowedHost)
+    assert (try update_policy_for("https://api.github.com/repos/other/repo/releases/latest")) is .Err(.DisallowedHost)
+    assert (try update_policy_for("https://codeload.github.com/Deikus-LXXVII/Bloody-OBS/zip/v0.2.0")) is .Err(.DisallowedHost)
+
+    let local_https = update_policy_for("https://localhost:8443/latest")?
+    assert local_https.require_https
+    assert (try validate_update_url(local_https, "https://localhost:9443/asset")).is_ok()
+    assert (try validate_update_url(local_https, "http://localhost:9443/asset")) is .Err(.InsecureRedirect)
+    assert (try validate_update_url(local_https, "https://127.0.0.1:9443/asset")) is .Err(.DisallowedHost)
+    assert (try validate_update_url(local_https, "https://github.com/a")) is .Err(.DisallowedHost)
+}
+
+test "release json parsing rejects drafts, prereleases, missing assets and oversize sizes" {
+    let valid = release_json_for("v0.2.0", false, false, "Bloody-OBS-0.2.0-macos-arm64.zip", "https://github.com/x/y.zip", 1024u64, "https://github.com/x/y.zip.sha256", 100u64, "Line one\r\nLine two")
+    let parsed = parse_release_json(std.bytes.of_str(valid).view_of(), .MacOs)?
+    assert parsed.version == SemVer { major: 0u32, minor: 2u32, patch: 0u32 }
+    assert parsed.asset_name == "Bloody-OBS-0.2.0-macos-arm64.zip"
+    assert parsed.notes_summary == "Line one\nLine two"
+    assert (try parse_release_json(std.bytes.of_str(valid).view_of(), .Windows)) is .Err(.MissingAsset)
+
+    let draft = release_json_for("v0.2.0", true, false, "Bloody-OBS-0.2.0-macos-arm64.zip", "https://github.com/x/y.zip", 10u64, "https://github.com/x/y.zip.sha256", 10u64, "")
+    assert (try parse_release_json(std.bytes.of_str(draft).view_of(), .MacOs)) is .Err(.DraftOrPrerelease)
+    let pre = release_json_for("v0.2.0", false, true, "Bloody-OBS-0.2.0-macos-arm64.zip", "https://github.com/x/y.zip", 10u64, "https://github.com/x/y.zip.sha256", 10u64, "")
+    assert (try parse_release_json(std.bytes.of_str(pre).view_of(), .MacOs)) is .Err(.DraftOrPrerelease)
+    let pre_tag = release_json_for("v0.2.0-rc.1", false, false, "Bloody-OBS-0.2.0-macos-arm64.zip", "https://github.com/x/y.zip", 10u64, "https://github.com/x/y.zip.sha256", 10u64, "")
+    assert (try parse_release_json(std.bytes.of_str(pre_tag).view_of(), .MacOs)) is .Err(.InvalidVersion)
+    let huge = release_json_for("v0.2.0", false, false, "Bloody-OBS-0.2.0-macos-arm64.zip", "https://github.com/x/y.zip", MAX_UPDATE_ARTIFACT_BYTES + 1u64, "https://github.com/x/y.zip.sha256", 10u64, "")
+    assert (try parse_release_json(std.bytes.of_str(huge).view_of(), .MacOs)) is .Err(.TooLarge)
+    let no_sha = "{\"tag_name\":\"v0.2.0\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"Bloody-OBS-0.2.0-macos-arm64.zip\",\"browser_download_url\":\"https://github.com/x/y.zip\",\"size\":10}]}"
+    assert (try parse_release_json(std.bytes.of_str(no_sha).view_of(), .MacOs)) is .Err(.MissingAsset)
+}
+
+test "sha256 parser accepts bare and named sums and rejects mismatches" {
+    let payload = std.bytes.of_str("bloody-obs-binary")
+    let hex = std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+    let upper = std.text.ascii_upper_str(hex)
+    assert digests_equal(parse_sha256_file(std.bytes.of_str("$hex\n").view_of(), "a.zip")?, hex)
+    assert digests_equal(parse_sha256_file(std.bytes.of_str("$upper  a.zip\r\n").view_of(), "a.zip")?, hex)
+    assert digests_equal(parse_sha256_file(std.bytes.of_str("$hex *./a.zip\n").view_of(), "a.zip")?, hex)
+    let multi = "0000000000000000000000000000000000000000000000000000000000000000  other.zip\n$hex  a.zip\n"
+    assert digests_equal(parse_sha256_file(std.bytes.of_str(multi).view_of(), "a.zip")?, hex)
+    assert (try parse_sha256_file(std.bytes.of_str("$hex  wrong.zip\n").view_of(), "a.zip")) is .Err(.InvalidChecksum)
+    assert (try parse_sha256_file(std.bytes.of_str("not-a-hash").view_of(), "a.zip")) is .Err(.InvalidChecksum)
+    assert !digests_equal(hex, "0000000000000000000000000000000000000000000000000000000000000000")
+}
+
+test "https loopback checks redirects downloads chunked checksum and verifies sha256" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Test, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        std.sys.TlsRoots.TestControl.set_der([std.text.from_hex(OTA_ROOT_HEX) ?? []])
+        let api_listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move api_listener)
+        let cdn_listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move cdn_listener)
+        let api_port = port_of(api_listener)
+        let cdn_port = port_of(cdn_listener)
+        let payload = std.bytes.of_str("verified-macos-bundle-payload-bytes")
+        let digest = std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+        let asset_name = "Bloody-OBS-0.2.0-macos-arm64.zip"
+        let json = release_json_for(
+            "v0.2.0",
+            false,
+            false,
+            asset_name,
+            "https://localhost:$api_port/download/$asset_name",
+            payload.len(),
+            "https://localhost:$cdn_port/sums/$asset_name.sha256",
+            0u64,
+            "Faster startup\nLower RAM"
+        )
+        let api_replies: Vec<MockReply> = [
+            MockReply { path: "/latest", raw: ota_http_reply("307 Temporary Redirect", "Location: https://localhost:$cdn_port/release.json\r\nContent-Length: 0\r\n", []) },
+            MockReply { path: "/download/$asset_name", raw: ota_http_reply("302 Found", "Location: https://localhost:$cdn_port/files/$asset_name\r\nContent-Length: 0\r\n", []) },
+        ]
+        let cdn_replies: Vec<MockReply> = [
+            MockReply { path: "/release.json", raw: ota_http_reply("200 OK", "Content-Type: application/json\r\nContent-Length: ${json.len()}\r\n", std.bytes.of_str(json).view_of()) },
+            MockReply { path: "/sums/$asset_name.sha256", raw: ota_chunked_reply("200 OK", "text/plain", ["${digest[0u64..16u64]}", "${digest[16u64..64u64]}  $asset_name\n"]) },
+            MockReply { path: "/files/$asset_name", raw: ota_http_reply("200 OK", "Content-Type: application/octet-stream\r\nContent-Length: ${payload.len()}\r\n", payload.view_of()) },
+        ]
+        let temp = std.r#test.TempDir.with_prefix("bobs-ota-ok-")?
+        let trust = TrustCache.new()
+        let api_url = "https://localhost:$api_port/latest"
+        let progress_calls: u64 = 0u64
+        let outcome = scope {
+            let s1 = fork { ota_serve_tls(api_listener, 2u64, api_replies) }
+            let s2 = fork { ota_serve_tls(cdn_listener, 3u64, cdn_replies) }
+            let result = try {
+                let found = check_for_update(api_url, SemVer { major: 0u32, minor: 1u32, patch: 0u32 }, .MacOs, mut trust, || { false })?
+                let .Some(release) = found else {
+                    fail UpdateError.MissingAsset
+                }
+                download_and_verify_update(release, api_url, temp.path(), mut trust, || { false }, |_, _| { progress_calls += 1u64 })?
+            }
+            s1.join_ok()
+            s2.join_ok()
+            result
+        }
+        let checked = try {
+            let verified = match outcome {
+                .Ok(done) => done
+                .Err(err) => {
+                    assert false
+                    fail err
+                }
+            }
+            assert verified.bytes == payload.len()
+            assert verified.sha256_hex == digest
+            assert progress_calls > 0u64
+            let saved = try std.sys.Fs.read(verified.path)
+            assert saved is .Ok(bytes) && bytes == payload
+            let part_exists = try std.sys.Fs.exists("${verified.path}.part")
+            assert part_exists is .Ok(false)
+        }
+        temp.close()?
+        assert checked.is_ok()
+    }
+}
+
+test "https loopback rejects downgrade redirect, disallowed host, and redirect loop" {
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Test, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        std.sys.TlsRoots.TestControl.set_der([std.text.from_hex(OTA_ROOT_HEX) ?? []])
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let replies: Vec<MockReply> = [
+            MockReply { path: "/downgrade", raw: ota_http_reply("302 Found", "Location: http://localhost:$port/final\r\nContent-Length: 0\r\n", []) },
+            MockReply { path: "/evil", raw: ota_http_reply("301 Moved Permanently", "Location: https://evil.example.com/final\r\nContent-Length: 0\r\n", []) },
+            MockReply { path: "/cross-loopback", raw: ota_http_reply("308 Permanent Redirect", "Location: https://127.0.0.1:$port/final\r\nContent-Length: 0\r\n", []) },
+            MockReply { path: "/loop", raw: ota_http_reply("302 Found", "Location: https://localhost:$port/loop\r\nContent-Length: 0\r\n", []) },
+        ]
+        let trust = TrustCache.new()
+        scope {
+            let server = fork { ota_serve_tls(listener, 9u64, replies) }
+            let current = SemVer { major: 0u32, minor: 1u32, patch: 0u32 }
+            assert (try check_for_update("https://localhost:$port/downgrade", current, .MacOs, mut trust, || { false })) is .Err(.InsecureRedirect)
+            assert (try check_for_update("https://localhost:$port/evil", current, .MacOs, mut trust, || { false })) is .Err(.DisallowedHost)
+            assert (try check_for_update("https://localhost:$port/cross-loopback", current, .MacOs, mut trust, || { false })) is .Err(.DisallowedHost)
+            assert (try check_for_update("https://localhost:$port/loop", current, .MacOs, mut trust, || { false })) is .Err(.TooManyRedirects)
+            server.join_ok()
+        }
+    }
+}
+
+test "checksum mismatch and oversized payloads fail and delete partial files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let asset_name = "Bloody-OBS-0.2.0-macos-arm64.zip"
+        let good = std.bytes.of_str("expected-clean-bytes")
+        let bad = std.bytes.of_str("tampered-evil-bytes!")
+        let good_hex = std.enc.hex_32(std.crypto.sha256(good.view_of()))
+        let big_sha: Vec<u8> = Vec.with_capacity(MAX_UPDATE_CHECKSUM_BYTES + 8u64)
+        for _ in 0u64..(MAX_UPDATE_CHECKSUM_BYTES + 8u64) {
+            big_sha.push('a')
+        }
+        let replies: Vec<MockReply> = [
+            MockReply { path: "/good.sha256", raw: ota_http_reply("200 OK", "Content-Length: ${good_hex.len()}\r\n", std.bytes.of_str(good_hex).view_of()) },
+            MockReply { path: "/tampered.zip", raw: ota_http_reply("200 OK", "Content-Length: ${bad.len()}\r\n", bad.view_of()) },
+            MockReply { path: "/big.sha256", raw: ota_http_reply("200 OK", "Content-Length: ${big_sha.len()}\r\n", big_sha.view_of()) },
+            MockReply { path: "/small.zip", raw: ota_http_reply("200 OK", "Content-Length: ${good.len()}\r\n", good.view_of()) },
+        ]
+        let temp = std.r#test.TempDir.with_prefix("bobs-ota-fail-")?
+        let api_url = "http://127.0.0.1:$port/latest"
+        let trust = TrustCache.new()
+        let release_bad = ReleaseInfo {
+            version: SemVer { major: 0u32, minor: 2u32, patch: 0u32 },
+            tag_name: "v0.2.0",
+            name: "0.2.0",
+            notes_summary: "",
+            html_url: "",
+            asset_name: asset_name.clone(),
+            asset_url: "http://127.0.0.1:$port/tampered.zip",
+            asset_size: bad.len(),
+            checksum_name: "$asset_name.sha256",
+            checksum_url: "http://127.0.0.1:$port/good.sha256",
+            checksum_size: good_hex.len(),
+        }
+        let release_big_sha = ReleaseInfo {
+            version: SemVer { major: 0u32, minor: 2u32, patch: 0u32 },
+            tag_name: "v0.2.0",
+            name: "0.2.0",
+            notes_summary: "",
+            html_url: "",
+            asset_name: asset_name.clone(),
+            asset_url: "http://127.0.0.1:$port/small.zip",
+            asset_size: good.len(),
+            checksum_name: "$asset_name.sha256",
+            checksum_url: "http://127.0.0.1:$port/big.sha256",
+            checksum_size: big_sha.len(),
+        }
+        let release_big_zip = ReleaseInfo {
+            version: SemVer { major: 0u32, minor: 2u32, patch: 0u32 },
+            tag_name: "v0.2.0",
+            name: "0.2.0",
+            notes_summary: "",
+            html_url: "",
+            asset_name: asset_name.clone(),
+            asset_url: "http://127.0.0.1:$port/small.zip",
+            asset_size: good.len(),
+            checksum_name: "$asset_name.sha256",
+            checksum_url: "http://127.0.0.1:$port/good.sha256",
+            checksum_size: good_hex.len(),
+        }
+        scope {
+            let server = fork { ota_serve_plain(listener, 5u64, replies) }
+            assert (try download_and_verify_update(release_bad, api_url, temp.path(), mut trust, || { false }, |_, _| {})) is .Err(.ChecksumMismatch)
+            assert (try download_and_verify_update(release_big_sha, api_url, temp.path(), mut trust, || { false }, |_, _| {})) is .Err(.TooLarge)
+            assert (try download_and_verify_update_with_limits(release_big_zip, api_url, temp.path(), 8u64, UPDATE_CHECK_TIMEOUT_MS, mut trust, || { false }, |_, _| {})) is .Err(.TooLarge)
+            server.join_ok()
+        }
+        let final_path = "${temp.path()}/$asset_name"
+        let checked = try {
+            assert !std.sys.Fs.exists(final_path)?
+            let entries = std.sys.Fs.list(temp.path())?
+            assert entries.is_empty()
+        }
+        temp.close()?
+        assert checked.is_ok()
+    }
+}
+
+test "replacing random part file mid-download fails checksum mismatch and leaves no tampered artifact" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let asset_name = "Bloody-OBS-0.2.0-macos-arm64.zip"
+        let payload = std.bytes.of_str("authentic-verified-update-archive-payload")
+        let good_hex = std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+        let replies: Vec<MockReply> = [
+            MockReply { path: "/good.sha256", raw: ota_http_reply("200 OK", "Content-Length: ${good_hex.len()}\r\n", std.bytes.of_str(good_hex).view_of()) },
+            MockReply { path: "/good.zip", raw: ota_http_reply("200 OK", "Content-Length: ${payload.len()}\r\n", payload.view_of()) },
+        ]
+        let temp = std.r#test.TempDir.with_prefix("bobs-ota-toctou-")?
+        let api_url = "http://127.0.0.1:$port/latest"
+        let trust = TrustCache.new()
+        let release = ReleaseInfo {
+            version: SemVer { major: 0u32, minor: 2u32, patch: 0u32 },
+            tag_name: "v0.2.0",
+            name: "0.2.0",
+            notes_summary: "",
+            html_url: "",
+            asset_name: asset_name.clone(),
+            asset_url: "http://127.0.0.1:$port/good.zip",
+            asset_size: payload.len(),
+            checksum_name: "$asset_name.sha256",
+            checksum_url: "http://127.0.0.1:$port/good.sha256",
+            checksum_size: good_hex.len(),
+        }
+        let swapped = false
+        let saw_random_part = false
+        let tried_swap = false
+        let dir = temp.path()
+        let final_path = "$dir/$asset_name"
+        let result = scope {
+            let server = fork { ota_serve_plain(listener, 2u64, replies) }
+            let outcome = try download_and_verify_update(release, api_url, dir, mut trust, || { false }, |_, _| {
+                if tried_swap {
+                    return
+                }
+                let listed = try std.sys.Fs.list(dir)
+                if listed is .Ok(entries) {
+                    for entry in entries {
+                        if entry.name.ends_with(".part") {
+                            assert entry.name != "$asset_name.part"
+                            saw_random_part = true
+                            tried_swap = true
+                            let part_path = "$dir/${entry.name}"
+                            let evil_path = "$dir/evil.tmp"
+                            let _ = try std.sys.Fs.write_atomic(evil_path, std.bytes.of_str("tampered-during-download").view_of())
+                            if (try std.sys.Fs.rename(evil_path, part_path)) is .Ok(_) {
+                                swapped = true
+                            } else {
+                                remove_update_file(evil_path)
+                            }
+                            break
+                        }
+                    }
+                }
+            })
+            server.join_ok()
+            outcome
+        }
+        let checked = try {
+            assert saw_random_part && tried_swap
+            if swapped || !std.os.windows() {
+                assert swapped
+                assert result is .Err(.ChecksumMismatch)
+                assert !std.sys.Fs.exists(final_path)?
+            } else {
+                assert result is .Ok(_)
+                let saved = std.sys.Fs.read(final_path)?
+                assert saved == payload
+            }
+        }
+        temp.close()?
+        assert checked.is_ok()
+    }
+}
+
+priv fn serve_delayed_redirect_then_silent(listener: std.os.Fd, redirect_reply: Vec<u8>, done: std.sync.Channel<bool>) needs { std.sys.Net, std.sys.Clock } {
+    let first = try accept_within(listener)
+    if move first is .Ok(fd1) {
+        let req1 = std.bytes.Bytes.new()
+        let _ = try std.sys.Net.recv_upto(fd1, mut req1, 4_096u64)
+        std.sys.Clock.sleep(std.time.millis(100i64))
+        let _ = try std.sys.Net.send(fd1, redirect_reply.view_of())
+        std.sys.Net.close_quiet(move fd1)
+    }
+    let second = try accept_within(listener)
+    if move second is .Ok(fd2) {
+        let _ = done.recv_timeout(5_000_000_000u64)
+        std.sys.Net.close_quiet(move fd2)
+    }
+}
+
+test "stream_http_get enforces a single overall deadline across redirect hops" {
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener = loopback_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = port_of(listener)
+        let redirect_reply = ota_http_reply("302 Found", "Location: http://127.0.0.1:$port/hop2\r\nContent-Length: 0\r\n", [])
+        let url = "http://127.0.0.1:$port/hop1"
+        let policy = update_policy_for(url)?
+        let trust = TrustCache.new()
+        let done = std.sync.Channel.new(1u64)
+        let elapsed_ns: u64 = 0u64
+        let outcome = scope {
+            let server = fork { serve_delayed_redirect_then_silent(listener, redirect_reply, done) }
+            let started = std.sys.Clock.now()
+            let got = try stream_http_get(url, policy, "text/plain", 1024u64, 150u64, mut trust, || { false }, |_, _, _| { .Ok(()) })
+            elapsed_ns = std.sys.Clock.now() - started
+            let _ = done.try_send(true)
+            server.join_ok()
+            got
+        }
+        done.release()
+        assert outcome is .Err(.NetworkFailed)
+        assert elapsed_ns < 230_000_000u64
+    }
+}
