@@ -3,6 +3,7 @@
 #include "hotkey_mac.m"
 #import <AVFoundation/AVFoundation.h>
 #import <ImageIO/ImageIO.h>
+#import <VideoToolbox/VideoToolbox.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
 
@@ -1713,6 +1714,159 @@ static void harness_check_held_sound(void) {
     bh_shutdown();
 }
 
+#define HARNESS_LOSE_AT_READ 10u
+#define HARNESS_QUEUED_PICTURES 2u
+
+static IMP g_accept_format;
+static IMP g_copy_direct_sample;
+static __weak id g_direct_pictures;
+static _Atomic uint32_t g_reads;
+static _Atomic uint32_t g_lost_reads;
+static _Atomic uint32_t g_system_reads;
+static CMSampleBufferRef g_queued[HARNESS_QUEUED_PICTURES];
+static uint32_t g_queued_count;
+
+static BOOL harness_accept_format(id pictures, SEL selector, CMFormatDescriptionRef format) {
+    g_direct_pictures = pictures;
+    return ((BOOL (*)(id, SEL, CMFormatDescriptionRef))g_accept_format)(pictures, selector, format);
+}
+
+static void harness_lose_decoder(void) {
+    id pictures = g_direct_pictures;
+    Ivar session = class_getInstanceVariable(object_getClass(pictures), "session");
+    EXPECT(session != NULL);
+    VTDecompressionSessionRef lost = *(VTDecompressionSessionRef *)((uint8_t *)(__bridge void *)pictures + ivar_getOffset(session));
+    VTDecompressionSessionInvalidate(lost);
+}
+
+static CMSampleBufferRef harness_create_with_losses(id generator, SEL selector, id request, NSError **error) CF_RETURNS_RETAINED {
+    uint32_t read = atomic_fetch_add(&g_reads, 1u) + 1u;
+    if (read >= HARNESS_LOSE_AT_READ && read < HARNESS_LOSE_AT_READ + atomic_load(&g_lost_reads)) {
+        harness_lose_decoder();
+    }
+    return ((CMSampleBufferRef (*)(id, SEL, id, NSError **))g_copy_sample)(generator, selector, request, error);
+}
+
+static CMSampleBufferRef harness_count_system_read(id output, SEL selector) CF_RETURNS_RETAINED {
+    if ([output isKindOfClass:AVAssetReaderTrackOutput.class]) {
+        atomic_fetch_add(&g_system_reads, 1u);
+    }
+    return ((CMSampleBufferRef (*)(id, SEL))g_copy_direct_sample)(output, selector);
+}
+
+static uint64_t harness_open_clip(NSString *path, NSString *extra) {
+    NSData *config = [[NSString stringWithFormat:@"path=%@\n%@", path, extra] dataUsingEncoding:NSUTF8StringEncoding];
+    BhSourceDesc desc = {.kind = BH_SRC_MEDIA};
+    uint64_t source = bh_source_open(&desc, config.bytes, config.length);
+    EXPECT(source != 0u);
+    return source;
+}
+
+static uint64_t harness_clip_start(uint64_t source) {
+    BhSourceFrame shown = harness_latched(source);
+    return shown.pts_ns - (shown.seq - 1u) * BH_MAC_NS_PER_SECOND / HARNESS_CLIP_FPS;
+}
+
+static void harness_play_with_losses(uint32_t lost_reads, bool needs_system) {
+    harness_start();
+    NSString *path = harness_compressed_clip();
+    atomic_store(&g_lost_reads, lost_reads);
+    g_accept_format = method_setImplementation(class_getInstanceMethod(NSClassFromString(@"BhMacDirectPictures"),
+        NSSelectorFromString(@"acceptFormat:")), (IMP)harness_accept_format);
+    g_copy_sample = method_setImplementation(class_getInstanceMethod(AVSampleBufferGenerator.class,
+        @selector(createSampleBufferForRequest:error:)), (IMP)harness_create_with_losses);
+    g_copy_direct_sample = method_setImplementation(class_getInstanceMethod(AVAssetReaderTrackOutput.class,
+        @selector(copyNextSampleBuffer)), (IMP)harness_count_system_read);
+    uint64_t source = harness_open_clip(path, @"loop=1");
+    harness_wait_for_picture(source, 1u);
+    uint64_t start = harness_clip_start(source);
+    harness_wait_for_picture(source, HARNESS_CLIP_FRAMES - 1u);
+    uint64_t end = harness_clip_start(source);
+    EXPECT((end > start ? end - start : start - end) < BH_MAC_NS_PER_SECOND / HARNESS_CLIP_FPS / 2u);
+    harness_wait_for_picture(source, HARNESS_CLIP_FRAMES * 2u);
+    EXPECT(atomic_load(&g_reads) >= HARNESS_LOSE_AT_READ);
+    EXPECT((atomic_load(&g_system_reads) > 0u) == needs_system);
+    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+    bh_source_close(source);
+    bh_shutdown();
+}
+
+static void harness_check_lost_decoder(void) {
+    harness_play_with_losses(1u, false);
+}
+
+static void harness_check_refused_decoder(void) {
+    harness_play_with_losses(HARNESS_CLIP_FRAMES, true);
+}
+
+static void harness_check_broken_clip(void) {
+    harness_start();
+    NSString *path = harness_compressed_clip();
+    NSMutableData *bytes = [NSMutableData dataWithContentsOfFile:path];
+    AVURLAsset *asset = [AVURLAsset assetWithURL:[NSURL fileURLWithPath:path]];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    AVSampleCursor *cursor = [[asset tracksWithMediaType:AVMediaTypeVideo].firstObject makeSampleCursorAtFirstSampleInDecodeOrder];
+#pragma clang diagnostic pop
+    EXPECT([cursor stepInDecodeOrderByCount:HARNESS_LOSE_AT_READ] == HARNESS_LOSE_AT_READ);
+    AVSampleCursorStorageRange broken = cursor.currentSampleStorageRange;
+    EXPECT(broken.offset > 0 && broken.length > 0);
+    memset((uint8_t *)bytes.mutableBytes + broken.offset, 0xff, (size_t)broken.length);
+    EXPECT([bytes writeToFile:path atomically:YES]);
+    uint64_t source = harness_open_clip(path, @"loop=1");
+    BhEvent event = {0};
+    uint64_t deadline = bh_now_ns() + HARNESS_EVENT_TIMEOUT_NS;
+    while (event.kind != BH_EV_SOURCE_STATE || event.subject != source) {
+        EXPECT(bh_now_ns() < deadline);
+        if (bh_events_poll(&event, 1u) == 0u) {
+            usleep(500);
+        }
+    }
+    EXPECT(event.code != 0u);
+    EXPECT(harness_latched(source).seq == HARNESS_LOSE_AT_READ);
+    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+    bh_source_close(source);
+    bh_shutdown();
+}
+
+static CMSampleBufferRef harness_keep_direct_sample(id pictures, SEL selector) CF_RETURNS_RETAINED {
+    g_direct_pictures = pictures;
+    CMSampleBufferRef sample = ((CMSampleBufferRef (*)(id, SEL))g_copy_direct_sample)(pictures, selector);
+    if (sample != NULL && g_queued_count < HARNESS_QUEUED_PICTURES) {
+        g_queued[g_queued_count++] = (CMSampleBufferRef)CFRetain(sample);
+    }
+    return sample;
+}
+
+static void harness_check_stopped_read(void) {
+    harness_start();
+    NSString *path = harness_compressed_clip();
+    atomic_store(&g_free_reads, HARNESS_QUEUED_PICTURES);
+    g_copy_direct_sample = method_setImplementation(class_getInstanceMethod(NSClassFromString(@"BhMacDirectPictures"),
+        @selector(copyNextSampleBuffer)), (IMP)harness_keep_direct_sample);
+    harness_hold_samples_of(AVSampleBufferGenerator.class, @selector(createSampleBufferForRequest:error:), (IMP)harness_create_sample);
+    uint64_t source = harness_open_clip(path, @"loop=1");
+    uint64_t deadline = bh_now_ns() + HARNESS_EVENT_TIMEOUT_NS;
+    while (atomic_load(&g_held_reads) == 0u) {
+        EXPECT(bh_now_ns() < deadline);
+        usleep(500);
+    }
+    EXPECT(g_queued_count == HARNESS_QUEUED_PICTURES);
+    bh_source_close(source);
+    for (uint32_t picture = 0u; picture < HARNESS_QUEUED_PICTURES; ++picture) {
+        EXPECT(CFGetRetainCount(g_queued[picture]) == 1);
+        CFRelease(g_queued[picture]);
+    }
+    dispatch_group_leave(g_samples_held);
+    while (g_direct_pictures != nil) {
+        EXPECT(bh_now_ns() < deadline);
+        usleep(500);
+    }
+    EXPECT(atomic_load(&g_held_reads) == 1u);
+    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+    bh_shutdown();
+}
+
 static uint64_t harness_published(uint64_t source, uint64_t *pts_ns) {
     BhSourceFrame frame = harness_latched(source);
     *pts_ns = frame.pts_ns;
@@ -2198,6 +2352,10 @@ int main(int argc, char **argv) {
         {"held-picture", harness_check_held_picture},
         {"held-second-picture", harness_check_held_second_picture},
         {"held-direct-picture", harness_check_held_direct_picture},
+        {"lost-decoder", harness_check_lost_decoder},
+        {"refused-decoder", harness_check_refused_decoder},
+        {"broken-clip", harness_check_broken_clip},
+        {"stopped-read", harness_check_stopped_read},
         {"held-sound", harness_check_held_sound},
         {"capture-switch", harness_check_capture_switch},
         {"capture-switch-failure", harness_check_capture_switch_failure},

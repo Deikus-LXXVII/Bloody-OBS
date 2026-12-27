@@ -1,6 +1,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <os/lock.h>
 #include <string.h>
 #import "mac_internal.h"
@@ -146,11 +147,31 @@ static BhMacMediaFile *bh_mac_media_load(NSDictionary<NSString *, NSString *> *s
     CMTimeMapping shown;
     CMTime from;
     os_unfair_lock lock;
-    OSStatus status;
+    NSError *error;
+    NSError *missingReference;
+    _Atomic bool stopped;
     BOOL decodedAll;
     BOOL shownAll;
+    BOOL shownAny;
+    BOOL retried;
 }
 @end
+
+static NSError *bh_mac_media_status_error(OSStatus status) {
+    return [NSError errorWithDomain:NSOSStatusErrorDomain code:status userInfo:nil];
+}
+
+static AVSampleCursor *bh_mac_media_refresh_cursor(AVSampleCursor *shownCursor) {
+    AVSampleCursor *cursor = [shownCursor copy];
+    CMTime firstShown = shownCursor.presentationTimeStamp;
+    while (cursor != nil && (!cursor.currentSampleSyncInfo.sampleIsFullSync
+        || CMTimeCompare(cursor.presentationTimeStamp, firstShown) > 0)) {
+        if ([cursor stepInDecodeOrderByCount:-1] != -1) {
+            break;
+        }
+    }
+    return cursor;
+}
 
 @implementation BhMacDirectPictures
 - (BOOL)acceptFormat:(CMFormatDescriptionRef)format {
@@ -160,7 +181,7 @@ static BhMacMediaFile *bh_mac_media_load(NSDictionary<NSString *, NSString *> *s
     [self closeSession];
     OSStatus result = VTDecompressionSessionCreate(NULL, format, NULL, (__bridge CFDictionaryRef)pixelSettings, NULL, &session);
     if (result != noErr) {
-        [self failWithStatus:result];
+        [self failWithError:bh_mac_media_status_error(result)];
         return NO;
     }
     VTSessionSetProperty(session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
@@ -177,42 +198,50 @@ static BhMacMediaFile *bh_mac_media_load(NSDictionary<NSString *, NSString *> *s
     session = NULL;
 }
 
-- (void)keepPicture:(CVImageBufferRef)picture at:(NSValue *)time status:(OSStatus)result {
+- (void)keepPicture:(CVImageBufferRef)picture at:(NSValue *)time {
     os_unfair_lock_lock(&lock);
     if (picture != NULL) {
         decoded[time] = (__bridge id)picture;
-    } else if (result != noErr && result != kVTVideoDecoderReferenceMissingErr && status == noErr) {
-        status = result;
     }
     os_unfair_lock_unlock(&lock);
 }
 
-- (OSStatus)currentStatus {
+- (void)failWithError:(NSError *)failure {
     os_unfair_lock_lock(&lock);
-    OSStatus current = status;
+    error = error ?: failure;
+    os_unfair_lock_unlock(&lock);
+}
+
+- (void)refuseSampleWithStatus:(OSStatus)status {
+    if (status != kVTVideoDecoderReferenceMissingErr) {
+        [self failWithError:bh_mac_media_status_error(status)];
+        return;
+    }
+    os_unfair_lock_lock(&lock);
+    missingReference = missingReference ?: bh_mac_media_status_error(status);
+    os_unfair_lock_unlock(&lock);
+}
+
+- (NSError *)failure {
+    os_unfair_lock_lock(&lock);
+    NSError *current = error;
     os_unfair_lock_unlock(&lock);
     return current;
 }
 
-- (void)failWithStatus:(OSStatus)result {
-    os_unfair_lock_lock(&lock);
-    status = status == noErr ? result : status;
-    os_unfair_lock_unlock(&lock);
-}
-
 - (void)decodeSample {
-    NSError *error = nil;
+    NSError *refusal = nil;
     AVSampleBufferRequest *request = [[AVSampleBufferRequest alloc] initWithStartCursor:decodeCursor];
-    CMSampleBufferRef sample = [generator createSampleBufferForRequest:request error:&error];
+    CMSampleBufferRef sample = [generator createSampleBufferForRequest:request error:&refusal];
     CMTime time = decodeCursor.presentationTimeStamp;
     BOOL isSeen = CMTimeCompare(time, shownCursor.presentationTimeStamp) >= 0;
     decodedAll = [decodeCursor stepInDecodeOrderByCount:1] != 1;
     if (sample == NULL) {
-        [self failWithStatus:error != nil ? (OSStatus)error.code : kCMSampleBufferError_DataFailed];
+        [self failWithError:refusal ?: bh_mac_media_status_error(kCMSampleBufferError_DataFailed)];
         return;
     }
     CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
-    if (CMSampleBufferGetNumSamples(sample) > 0 && format != NULL && [self acceptFormat:format]) {
+    if (CMSampleBufferGetNumSamples(sample) > 0 && format != NULL && !atomic_load(&stopped) && [self acceptFormat:format]) {
         NSValue *key = [NSValue valueWithCMTime:time];
         VTDecodeFrameFlags flags = kVTDecodeFrame_EnableAsynchronousDecompression
             | (isSeen ? 0u : (VTDecodeFrameFlags)kVTDecodeFrame_DoNotOutputFrame);
@@ -221,10 +250,14 @@ static BhMacMediaFile *bh_mac_media_load(NSDictionary<NSString *, NSString *> *s
                 (void)info;
                 (void)pts;
                 (void)duration;
-                [self keepPicture:isSeen ? picture : NULL at:key status:result];
+                if (picture == NULL && result != noErr) {
+                    [self refuseSampleWithStatus:result];
+                } else if (isSeen) {
+                    [self keepPicture:picture at:key];
+                }
             });
         if (submitted != noErr) {
-            [self keepPicture:NULL at:key status:submitted];
+            [self refuseSampleWithStatus:submitted];
         }
     }
     CFRelease(sample);
@@ -245,43 +278,90 @@ static BhMacMediaFile *bh_mac_media_load(NSDictionary<NSString *, NSString *> *s
         CFRelease(format);
     }
     if (result != noErr) {
-        [self failWithStatus:result];
+        [self failWithError:bh_mac_media_status_error(result)];
     }
     return sample;
 }
 
-- (CMSampleBufferRef)copyNextSampleBuffer {
+- (void)decodeShownPicture {
+    while (!decodedAll && !atomic_load(&stopped) && [self failure] == nil
+        && [decodeCursor comparePositionInDecodeOrderWithPositionOfCursor:shownCursor] != NSOrderedDescending) {
+        [self decodeSample];
+    }
+    if (session != NULL) {
+        VTDecompressionSessionWaitForAsynchronousFrames(session);
+    }
+}
+
+- (void)restartDecoder {
+    [self closeSession];
+    os_unfair_lock_lock(&lock);
+    [decoded removeAllObjects];
+    error = nil;
+    os_unfair_lock_unlock(&lock);
+    decodeCursor = bh_mac_media_refresh_cursor(shownCursor);
+    decodedAll = NO;
+}
+
+- (CMSampleBufferRef)copyShownPicture CF_RETURNS_RETAINED {
     CMTime shownEnd = CMTimeRangeGetEnd(shown.source);
-    while (!shownAll && [self currentStatus] == noErr) {
-        while (!decodedAll && [decodeCursor comparePositionInDecodeOrderWithPositionOfCursor:shownCursor] != NSOrderedDescending
-            && [self currentStatus] == noErr) {
-            [self decodeSample];
+    CMTime start = shownCursor.presentationTimeStamp;
+    CMTime length = shownCursor.currentSampleDuration;
+    shownAll = [shownCursor stepInPresentationOrderByCount:1] != 1;
+    CMTime end = shownAll ? CMTimeAdd(start, length) : shownCursor.presentationTimeStamp;
+    end = CMTIME_IS_NUMERIC(end) ? CMTimeMinimum(end, shownEnd) : shownEnd;
+    shownAll = shownAll || CMTimeCompare(end, shownEnd) >= 0;
+    NSValue *key = [NSValue valueWithCMTime:start];
+    os_unfair_lock_lock(&lock);
+    id picture = decoded[key];
+    [decoded removeObjectForKey:key];
+    os_unfair_lock_unlock(&lock);
+    start = CMTimeMaximum(start, from);
+    if (picture == nil || CMTimeCompare(start, end) >= 0) {
+        return NULL;
+    }
+    return [self copySampleOf:(__bridge CVPixelBufferRef)picture from:start to:end];
+}
+
+- (CMSampleBufferRef)copyNextSampleBuffer {
+    while (!shownAll && !atomic_load(&stopped)) {
+        [self decodeShownPicture];
+        if (atomic_load(&stopped)) {
+            return NULL;
         }
-        if (session != NULL) {
-            VTDecompressionSessionWaitForAsynchronousFrames(session);
+        if ([self failure] != nil) {
+            if (retried) {
+                return NULL;
+            }
+            retried = YES;
+            [self restartDecoder];
+            continue;
         }
-        CMTime start = shownCursor.presentationTimeStamp;
-        CMTime length = shownCursor.currentSampleDuration;
-        shownAll = [shownCursor stepInPresentationOrderByCount:1] != 1;
-        CMTime end = shownAll ? CMTimeAdd(start, length) : shownCursor.presentationTimeStamp;
-        end = CMTIME_IS_NUMERIC(end) ? CMTimeMinimum(end, shownEnd) : shownEnd;
-        shownAll = shownAll || CMTimeCompare(end, shownEnd) >= 0;
-        NSValue *key = [NSValue valueWithCMTime:start];
-        os_unfair_lock_lock(&lock);
-        id picture = decoded[key];
-        [decoded removeObjectForKey:key];
-        os_unfair_lock_unlock(&lock);
-        start = CMTimeMaximum(start, from);
-        if (picture != nil && CMTimeCompare(start, end) < 0) {
-            return [self copySampleOf:(__bridge CVPixelBufferRef)picture from:start to:end];
+        CMSampleBufferRef sample = [self copyShownPicture];
+        if (sample != NULL) {
+            shownAny = YES;
+            retried = NO;
+            return sample;
         }
+        if ([self failure] != nil) {
+            return NULL;
+        }
+    }
+    if (!shownAny && missingReference != nil) {
+        [self failWithError:missingReference];
     }
     return NULL;
 }
 
-- (NSError *)failure {
-    OSStatus current = [self currentStatus];
-    return current == noErr ? nil : [NSError errorWithDomain:NSOSStatusErrorDomain code:current userInfo:nil];
+- (uint64_t)resumeNs {
+    CMTime start = shownAny ? CMTimeMaximum(shownCursor.presentationTimeStamp, from) : from;
+    CMTime shownStart = CMTimeAdd(start, CMTimeSubtract(shown.target.start, shown.source.start));
+    CMTime rounded = CMTimeConvertScale(shownStart, (int32_t)BH_MAC_NS_PER_SECOND, kCMTimeRoundingMethod_RoundTowardPositiveInfinity);
+    return rounded.value > 0 ? (uint64_t)rounded.value : 0u;
+}
+
+- (void)stop {
+    atomic_store(&stopped, true);
 }
 
 - (void)dealloc {
@@ -303,20 +383,16 @@ static BhMacDirectPictures *bh_mac_media_direct_pictures(BhMacMediaFile *file, N
     pictures->shown = file->shown;
     pictures->from = from;
     pictures->shownAll = CMTimeCompare(from, CMTimeRangeGetEnd(file->shown.source)) >= 0;
+    if (pictures->shownAll) {
+        return pictures;
+    }
     pictures->pixelSettings = pixelSettings;
     pictures->decoded = [NSMutableDictionary dictionary];
     pictures->generator = [[AVSampleBufferGenerator alloc] initWithAsset:file->asset timebase:NULL];
     pictures->shownCursor = [file->video makeSampleCursorWithPresentationTimeStamp:from];
-    pictures->decodeCursor = [pictures->shownCursor copy];
+    pictures->decodeCursor = bh_mac_media_refresh_cursor(pictures->shownCursor);
     if (pictures->decodeCursor == nil) {
         return nil;
-    }
-    CMTime firstShown = pictures->shownCursor.presentationTimeStamp;
-    while (!pictures->decodeCursor.currentSampleSyncInfo.sampleIsFullSync
-        || CMTimeCompare(pictures->decodeCursor.presentationTimeStamp, firstShown) > 0) {
-        if ([pictures->decodeCursor stepInDecodeOrderByCount:-1] != -1) {
-            break;
-        }
     }
     CMFormatDescriptionRef format = [pictures->decodeCursor copyCurrentSampleFormatDescription];
     BOOL decodable = format != NULL && [pictures acceptFormat:format];
@@ -329,7 +405,9 @@ static BhMacDirectPictures *bh_mac_media_direct_pictures(BhMacMediaFile *file, N
 @interface BhMacTrackReader : NSObject {
 @public
     AVAssetReader *reader;
+    BhMacMediaFile *file;
     BhMacDirectPictures *pictures;
+    NSError *refusal;
     id<BhMacSampleOutput> output;
     NSMutableArray *samples;
     dispatch_block_t arrived;
@@ -341,22 +419,85 @@ static BhMacDirectPictures *bh_mac_media_direct_pictures(BhMacMediaFile *file, N
 }
 @end
 
+static NSDictionary *bh_mac_media_pixel_settings(BhMacMediaFile *file) {
+    OSType format = file->wantsBgra ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    return @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(format),
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES
+    };
+}
+
+static BOOL bh_mac_media_open_system_reader(BhMacTrackReader *track, AVAsset *asset, AVAssetReaderOutput *output, uint64_t from_ns) {
+    NSError *error = nil;
+    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&error];
+    if (reader == nil || ![reader canAddOutput:output]) {
+        return NO;
+    }
+    output.alwaysCopiesSampleData = NO;
+    reader.timeRange = CMTimeRangeMake(CMTimeMake((int64_t)from_ns, (int32_t)BH_MAC_NS_PER_SECOND), kCMTimePositiveInfinity);
+    [reader addOutput:output];
+    if (![reader startReading]) {
+        return NO;
+    }
+    track->reader = reader;
+    track->output = output;
+    return YES;
+}
+
+static BOOL bh_mac_media_open_system_pictures(BhMacTrackReader *track, uint64_t from_ns) {
+    AVAssetReaderTrackOutput *output =
+        [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:track->file->video
+                                                   outputSettings:bh_mac_media_pixel_settings(track->file)];
+    return bh_mac_media_open_system_reader(track, track->file->asset, output, from_ns);
+}
+
 @implementation BhMacTrackReader
-- (BOOL)readSample {
+- (BOOL)replaceRefusedPictures {
+    NSError *failure = [pictures failure];
+    if (failure == nil) {
+        return NO;
+    }
+    uint64_t resumeNs = [pictures resumeNs];
+    refusal = failure;
+    output = nil;
+    [pictures closeSession];
+    os_unfair_lock_lock(&lock);
+    pictures = nil;
+    BOOL wanted = !stopped;
+    os_unfair_lock_unlock(&lock);
+    return wanted && bh_mac_media_open_system_pictures(self, resumeNs);
+}
+
+- (CMSampleBufferRef)copySample CF_RETURNS_RETAINED {
     CMSampleBufferRef sample = [output copyNextSampleBuffer];
+    if (sample == NULL && [self replaceRefusedPictures]) {
+        sample = [output copyNextSampleBuffer];
+    }
+    if (sample != NULL) {
+        refusal = nil;
+    }
+    return sample;
+}
+
+- (BOOL)readSample {
+    CMSampleBufferRef sample = [self copySample];
     os_unfair_lock_lock(&lock);
     if (sample == NULL) {
         finished = YES;
-    } else if (CMSampleBufferGetNumSamples(sample) > 0) {
+    } else if (!stopped && CMSampleBufferGetNumSamples(sample) > 0) {
         [samples addObject:(__bridge id)sample];
     }
     filling = !finished && !stopped && samples.count < capacity;
     BOOL wantsMore = filling;
+    BOOL wanted = !stopped;
     os_unfair_lock_unlock(&lock);
     if (sample != NULL) {
         CFRelease(sample);
     }
-    arrived();
+    if (wanted) {
+        arrived();
+    }
     return wantsMore;
 }
 
@@ -412,11 +553,13 @@ static BhMacDirectPictures *bh_mac_media_direct_pictures(BhMacMediaFile *file, N
 - (void)stop {
     os_unfair_lock_lock(&lock);
     stopped = YES;
+    [pictures stop];
+    [samples removeAllObjects];
     os_unfair_lock_unlock(&lock);
 }
 
 - (NSError *)failure {
-    return pictures != nil ? [pictures failure] : reader.error;
+    return reader.error ?: refusal;
 }
 
 - (void)dealloc {
@@ -424,29 +567,11 @@ static BhMacDirectPictures *bh_mac_media_direct_pictures(BhMacMediaFile *file, N
 }
 @end
 
-static BhMacTrackReader *bh_mac_media_track_reader(id<BhMacSampleOutput> output, NSUInteger capacity) {
+static BhMacTrackReader *bh_mac_media_track_reader(NSUInteger capacity) {
     BhMacTrackReader *track = [[BhMacTrackReader alloc] init];
-    track->output = output;
     track->samples = [NSMutableArray array];
     track->capacity = capacity;
     track->lock = OS_UNFAIR_LOCK_INIT;
-    return track;
-}
-
-static BhMacTrackReader *bh_mac_media_start_reader(AVAsset *asset, AVAssetReaderOutput *output, uint64_t from_ns, NSUInteger capacity) {
-    NSError *error = nil;
-    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&error];
-    if (reader == nil || ![reader canAddOutput:output]) {
-        return nil;
-    }
-    output.alwaysCopiesSampleData = NO;
-    reader.timeRange = CMTimeRangeMake(CMTimeMake((int64_t)from_ns, (int32_t)BH_MAC_NS_PER_SECOND), kCMTimePositiveInfinity);
-    [reader addOutput:output];
-    if (![reader startReading]) {
-        return nil;
-    }
-    BhMacTrackReader *track = bh_mac_media_track_reader(output, capacity);
-    track->reader = reader;
     return track;
 }
 
@@ -454,21 +579,11 @@ static BhMacTrackReader *bh_mac_media_video_reader(BhMacMediaFile *file, uint64_
     if (file->video == nil) {
         return nil;
     }
-    OSType format = file->wantsBgra ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-    NSDictionary *settings = @{
-        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(format),
-        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
-        (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES
-    };
-    BhMacDirectPictures *pictures = bh_mac_media_direct_pictures(file, settings, from_ns);
-    if (pictures != nil) {
-        BhMacTrackReader *track = bh_mac_media_track_reader(pictures, BH_MAC_MEDIA_PICTURES_AHEAD);
-        track->pictures = pictures;
-        return track;
-    }
-    AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:file->video
-                                                                                  outputSettings:settings];
-    return bh_mac_media_start_reader(file->asset, output, from_ns, BH_MAC_MEDIA_PICTURES_AHEAD);
+    BhMacTrackReader *track = bh_mac_media_track_reader(BH_MAC_MEDIA_PICTURES_AHEAD);
+    track->file = file;
+    track->pictures = bh_mac_media_direct_pictures(file, bh_mac_media_pixel_settings(file), from_ns);
+    track->output = track->pictures;
+    return track->pictures != nil || bh_mac_media_open_system_pictures(track, from_ns) ? track : nil;
 }
 
 static BhMacTrackReader *bh_mac_media_audio_reader(BhMacMediaFile *file, uint64_t from_ns) {
@@ -486,7 +601,8 @@ static BhMacTrackReader *bh_mac_media_audio_reader(BhMacMediaFile *file, uint64_
     };
     AVAssetReaderAudioMixOutput *output =
         [AVAssetReaderAudioMixOutput assetReaderAudioMixOutputWithAudioTracks:file->audio audioSettings:settings];
-    return bh_mac_media_start_reader(file->soundAsset, output, from_ns, 1u);
+    BhMacTrackReader *track = bh_mac_media_track_reader(1u);
+    return bh_mac_media_open_system_reader(track, file->soundAsset, output, from_ns) ? track : nil;
 }
 
 static uint64_t bh_mac_media_time_ns(CMTime time) {
