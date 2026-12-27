@@ -143,6 +143,10 @@ enum {
     BH_PACKET_CONFIG = 2
 };
 
+enum {
+    BH_VENC_NO_LOW_LATENCY = 1
+};
+
 uint32_t bh_abi_version(void);
 uint32_t bh_init(const BhInit *init);
 void bh_shutdown(void);

@@ -4058,7 +4058,15 @@ fn run_native_harness(lanes: Vec<Vec<str>>) needs { Sys, std.sys.Fs, std.sys.Pro
 test "mac native harness delivers hotkey events, declines unknown hotkeys, checks render buffers, counts lost frames and presents each preview drawable once while its window is seen" {
     provide { Sys, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
-            run_native_harness([["hotkey-events", "hotkey-handler", "render-callback", "preview-drawables", "stats-sorts", "shared-conversion", "stalled-drawable", "preview-order", "unseen-preview", "missed-drawable", "preview-return-shutdown", "lost-frames", "text-timer", "png-alpha", "paced-speed", "paced-hold", "paced-overflow", "unpaced-overflow", "paced-seek", "held-encoder", "encoder-target-release", "preview-place-release"], ["loop-tail", "held-picture", "held-second-picture", "held-direct-picture", "held-sound"], ["lost-decoder", "lost-decoder-reordered", "refused-decoder", "broken-clip"], ["lost-hevc-decoder", "lost-hevc-decoder-reordered", "stopped-read", "stopped-read-reordered"]])?
+            run_native_harness([["hotkey-events", "hotkey-handler", "render-callback", "preview-drawables", "stats-sorts", "stalled-drawable", "preview-order", "unseen-preview", "missed-drawable", "preview-return-shutdown", "lost-frames", "text-timer", "png-alpha", "paced-speed", "paced-hold", "paced-overflow", "unpaced-overflow", "paced-seek", "preview-place-release"], ["loop-tail", "held-picture", "held-second-picture", "held-direct-picture", "held-sound"], ["lost-decoder", "lost-decoder-reordered", "refused-decoder", "broken-clip"], ["lost-hevc-decoder", "lost-hevc-decoder-reordered", "stopped-read", "stopped-read-reordered"]])?
+        }
+    }
+}
+
+test "mac native harness checks encoder rate control, conversion reuse, queue bounds, isolation and buffer release" {
+    provide { Sys, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            run_native_harness([["shared-conversion", "reuse-converted-frame", "reuse-bound", "encoder-isolation", "shared-pool-release", "encoder-low-latency", "held-encoder", "encoder-target-release"]])?
         }
     }
 }
@@ -4756,6 +4764,84 @@ fn decoded_center(directory: str, name: str, bytes: [u8], size: u64, frames: u32
     let pixels = loaded.unwrap_or([])
     assert pixels.len() == 12u64
     [pixels[0u64], pixels[1u64], pixels[2u64]]
+}
+
+fn decoded_frame_center(directory: str, name: str, bytes: [u8], size: u64, frame_index: u32) -> [u8; 3] needs { std.sys.Fs, std.sys.Process } {
+    let stream = "$directory/$name.h264"
+    let raw = "$directory/$name-$frame_index.rgb"
+    write_bytes(stream, bytes[0u64..size])
+    let arguments: Vec<str> = ["-v", "error", "-y", "-i", stream, "-vf", "select=eq(n\\,$frame_index),crop=2:2:320:180", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", raw.clone()]
+    run_clean("ffmpeg", arguments)
+    let loaded = try std.sys.Fs.read(raw)
+    assert loaded.is_ok()
+    let pixels = loaded.unwrap_or([])
+    assert pixels.len() == 12u64
+    [pixels[0u64], pixels[1u64], pixels[2u64]]
+}
+
+test "mac still scene reuses converted frames and decodes identical pixels" {
+    provide { Sys, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
+            let red = solid_image(210u8, 40u8, 30u8, 255u8, 1u32)
+            let blue = solid_image(30u8, 90u8, 220u8, 255u8, 1u32)
+            let canvas = canvas_target(640u32, 360u32)
+            let encoder = video_encoder(bobs.hostabi.CODEC_H264, 640u32, 360u32, 0u32)
+            let resting = gfx_stats_now()
+            let base_pts = 1_000_000_000u64
+            let step = 33_333_333u64
+            for frame in 0u64..60u64 {
+                let image = if frame < 30u64 { red } else { blue }
+                let items: Vec<bobs.hostabi.BhDrawItem> = [draw_item(image, 10.0, 5.625, 0.0, 0.0), draw_item(canvas, 1.0, 1.0, 0.0, 0.0)]
+                let pts = base_pts + frame * step
+                let enc_flags = if frame == 15u64 { bobs.hostabi.PASS_ENCODE + bobs.hostabi.PASS_KEYFRAME } else { bobs.hostabi.PASS_ENCODE }
+                if frame == 0u64 || frame == 30u64 {
+                    let passes: Vec<bobs.hostabi.BhTargetPass> = [
+                        target_pass(canvas, pts, 0u32, 1u32, bobs.hostabi.CONVERT_NONE, 0u32),
+                        target_pass(encoder, pts, 1u32, 1u32, bobs.hostabi.CONVERT_NV12, enc_flags)
+                    ]
+                    assert submit_plan(passes, items, frame) != 0u64
+                } else {
+                    let passes: Vec<bobs.hostabi.BhTargetPass> = [
+                        target_pass(encoder, pts, 1u32, 1u32, bobs.hostabi.CONVERT_NV12, enc_flags)
+                    ]
+                    assert submit_plan(passes, items, frame) != 0u64
+                }
+                if frame % 10u64 == 9u64 && frame != 59u64 {
+                    assert Sys.venc_control(encoder, VENC_FLUSH, 0u64) == 1u32
+                }
+            }
+            assert Sys.venc_control(encoder, VENC_FLUSH, 0u64) == 1u32
+            let heads = packet_heads(80u64)
+            let bytes = zero_bytes(4_000_000u64)
+            let count = Sys.packets_read(0u32, mut heads, mut bytes)
+            assert count == 60u64
+            let size = 0u64
+            for index in 0u64..60u64 {
+                assert heads[index].pts_ns == (base_pts + index * step).to_i64()
+                if index == 0u64 || index == 15u64 {
+                    assert heads[index].flags == PACKET_KEYFRAME
+                }
+                size += heads[index].size.to_u64()
+            }
+            for index in [0u32, 15u32, 29u32] {
+                let c = decoded_frame_center(directory, "still_reuse", bytes, size, index)
+                let texel = c[0].to_u32() * 65536u32 + c[1].to_u32() * 256u32 + c[2].to_u32()
+                assert color_close(texel, 210u8, 40u8, 30u8)
+            }
+            for index in [30u32, 59u32] {
+                let c = decoded_frame_center(directory, "still_reuse", bytes, size, index)
+                let texel = c[0].to_u32() * 65536u32 + c[1].to_u32() * 256u32 + c[2].to_u32()
+                assert color_close(texel, 30u8, 90u8, 220u8)
+            }
+            Sys.enc_close(encoder)
+            let finished = gfx_stats_now()
+            assert finished.skipped == resting.skipped && finished.readback_bytes == 0u64
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
 }
 
 test "mac matching encoders share a converted frame and keep their own packets, timestamps and keyframes" {

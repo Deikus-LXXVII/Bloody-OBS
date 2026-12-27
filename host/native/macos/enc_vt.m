@@ -250,16 +250,21 @@ static void bh_mac_finish_session(VTCompressionSessionRef session, BhMacPacketRi
     BhMacPacketRing *_ring;
     uint64_t _frameNs;
     uint64_t _mostBuffers;
+    uint64_t _pendingEncodes;
     uint64_t _lastPtsNs;
     _Atomic uint32_t _keyframeRequested;
     BOOL _closed;
     BOOL _holdsActivity;
 }
 
+- (uint64_t)mostBuffers {
+    return _mostBuffers;
+}
+
 - (CVPixelBufferRef)beginGpuEncode {
     CVPixelBufferRef buffer = NULL;
     @synchronized(self) {
-        if (_closed || _session == NULL) {
+        if (_closed || _session == NULL || _pendingEncodes >= _mostBuffers) {
             return NULL;
         }
         CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(_session);
@@ -271,6 +276,24 @@ static void bh_mac_finish_session(VTCompressionSessionRef session, BhMacPacketRi
                                                                 &buffer) != kCVReturnSuccess) {
             return NULL;
         }
+        _pendingEncodes += 1u;
+        dispatch_group_enter(gpuWork);
+    }
+    return buffer;
+}
+
+- (CVPixelBufferRef)beginSharedEncodeFromPool:(CVPixelBufferPoolRef)pool limit:(uint64_t)limit {
+    CVPixelBufferRef buffer = NULL;
+    @synchronized(self) {
+        if (_closed || _session == NULL || pool == NULL || _pendingEncodes >= _mostBuffers) {
+            return NULL;
+        }
+        NSDictionary *options = @{(__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: @(limit)};
+        if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool, (__bridge CFDictionaryRef)options,
+                                                                &buffer) != kCVReturnSuccess) {
+            return NULL;
+        }
+        _pendingEncodes += 1u;
         dispatch_group_enter(gpuWork);
     }
     return buffer;
@@ -287,11 +310,35 @@ static void bh_mac_finish_session(VTCompressionSessionRef session, BhMacPacketRi
 
 - (CVPixelBufferRef)joinGpuEncode:(CVPixelBufferRef)converted {
     @synchronized(self) {
-        if (_closed || _session == NULL) {
+        if (_closed || _session == NULL || _pendingEncodes >= _mostBuffers) {
             return NULL;
         }
+        _pendingEncodes += 1u;
         dispatch_group_enter(gpuWork);
         return CVPixelBufferRetain(converted);
+    }
+}
+
+- (void)leaveGpuEncode {
+    @synchronized(self) {
+        if (_pendingEncodes > 0u) {
+            _pendingEncodes -= 1u;
+        }
+    }
+    dispatch_group_leave(gpuWork);
+}
+
+- (BhMacConvertedFrame *)copyLastConverted {
+    @synchronized(self) {
+        return _closed ? nil : lastConverted;
+    }
+}
+
+- (void)setLastConverted:(BhMacConvertedFrame *)converted {
+    @synchronized(self) {
+        if (!_closed) {
+            lastConverted = converted;
+        }
     }
 }
 
@@ -341,6 +388,7 @@ static void bh_mac_finish_session(VTCompressionSessionRef session, BhMacPacketRi
             return;
         }
         _closed = YES;
+        lastConverted = nil;
     }
     BhMacPacketRing *ring = _ring;
     dispatch_group_t pending = gpuWork;
@@ -530,13 +578,19 @@ static VTCompressionSessionRef bh_mac_create_session(
 static VTCompressionSessionRef bh_mac_open_session(const BhVideoEncDesc *desc, BhMacVideoEncoder *encoder) {
     VTCompressionSessionRef session = NULL;
     if (desc->codec == BH_MAC_CODEC_PRORES) {
+        encoder->lowLatency = NO;
         return bh_mac_create_session(desc, encoder, kCMVideoCodecType_AppleProRes422, false);
     }
     CMVideoCodecType codec = desc->codec == BH_CODEC_HEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
-    if (desc->bframes == 0u) {
+    if (desc->bframes == 0u && (desc->flags & BH_VENC_NO_LOW_LATENCY) == 0u) {
         session = bh_mac_create_session(desc, encoder, codec, true);
+        if (session != NULL) {
+            encoder->lowLatency = YES;
+            return session;
+        }
     }
-    return session != NULL ? session : bh_mac_create_session(desc, encoder, codec, false);
+    encoder->lowLatency = NO;
+    return bh_mac_create_session(desc, encoder, codec, false);
 }
 
 static uint64_t bh_mac_most_encode_buffers(const BhVideoEncDesc *desc) {
@@ -849,6 +903,7 @@ void bh_enc_close(uint64_t encoder) {
     @autoreleasepool {
         [(BhMacVideoEncoder *)bh_mac_claim(encoder, BhMacVideoEncoder.class) close];
         [(BhMacAudioEncoder *)bh_mac_claim(encoder, BhMacAudioEncoder.class) close];
+        bh_mac_shared_pools_prune();
     }
 }
 

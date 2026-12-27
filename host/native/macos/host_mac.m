@@ -358,7 +358,11 @@ void bh_mac_texture_set_frame(BhMacTexture *texture, BhMacFrame *frame) {
     BhMacFrame *previous = nil;
     os_unfair_lock_lock(&g_backing_frame_lock);
     previous = texture->backingFrame;
+    bool changed = previous != frame || (previous != nil && frame != nil && previous->sequence != frame->sequence);
     texture->backingFrame = frame;
+    if (changed) {
+        atomic_fetch_add_explicit(&texture->contentVersion, 1u, memory_order_release);
+    }
     os_unfair_lock_unlock(&g_backing_frame_lock);
     (void)previous;
 }
@@ -371,6 +375,16 @@ BhMacFrame *bh_mac_texture_retain_frame(BhMacTexture *texture) {
     BhMacFrame *frame = texture->backingFrame;
     os_unfair_lock_unlock(&g_backing_frame_lock);
     return frame;
+}
+
+uint64_t bh_mac_texture_frame_sequence(BhMacTexture *texture) {
+    if (texture == nil) {
+        return 0u;
+    }
+    os_unfair_lock_lock(&g_backing_frame_lock);
+    uint64_t sequence = texture->backingFrame != nil ? texture->backingFrame->sequence : 0u;
+    os_unfair_lock_unlock(&g_backing_frame_lock);
+    return sequence;
 }
 
 static void bh_mac_forget_textures(BhMacSource *source) {
