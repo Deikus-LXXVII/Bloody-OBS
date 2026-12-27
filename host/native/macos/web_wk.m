@@ -13,6 +13,7 @@
 #define BH_MAC_WEB_PAINT_ANSWER_SECONDS 1.0
 #define BH_MAC_WEB_PAINT_FAILURE_LIMIT 12u
 #define BH_MAC_WEB_HIDDEN_WORK_LIMIT_NS (10 * (int64_t)NSEC_PER_SEC)
+#define BH_MAC_WEB_SCREEN_TIME_SETTLE_NS (2 * (int64_t)NSEC_PER_SEC)
 
 static NSString *const BH_MAC_OBS_SHIM = @""
     "(()=>{if(window.obsstudio)return;"
@@ -217,6 +218,12 @@ static NSString *bh_mac_css_script(NSString *css) {
         @"(()=>{let s=document.getElementById('bloody-css');if(!s){s=document.createElement('style');s.id='bloody-css';"
          "(document.head||document.documentElement).appendChild(s);}s.textContent=%@[0];})()",
         literal];
+}
+
+static void bh_mac_web_release_after_screen_time_settles(WKWebView *detached) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, BH_MAC_WEB_SCREEN_TIME_SETTLE_NS), dispatch_get_main_queue(), ^{
+        (void)detached;
+    });
 }
 
 @implementation BhMacWebView
@@ -552,6 +559,11 @@ static NSString *bh_mac_css_script(NSString *css) {
     [web stopLoading];
     [window orderOut:nil];
     window.contentView = nil;
+    [web.configuration.userContentController removeAllUserScripts];
+    if (newestNavigation != nil && !crashed) {
+        [web loadHTMLString:@"" baseURL:nil];
+    }
+    bh_mac_web_release_after_screen_time_settles(web);
     web = nil;
     window = nil;
 }
