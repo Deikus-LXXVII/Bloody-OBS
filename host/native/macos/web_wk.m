@@ -106,6 +106,7 @@ typedef void (^BhMacWebDelivery)(BOOL rendered);
     uint32_t paintFailures;
     uint64_t paintEndingLoad;
     uint64_t hiddenWorkDeadline;
+    uint64_t newestLoadStart;
     BOOL active;
     BOOL loading;
     BOOL waking;
@@ -285,12 +286,7 @@ static NSString *bh_mac_css_script(NSString *css) {
     __weak BhMacWebView *pending = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, BH_MAC_WEB_HIDDEN_WORK_LIMIT_NS), dispatch_get_main_queue(), ^{
         BhMacWebView *late = pending;
-        if (late == nil || late->hiddenWorkDeadline != deadline) {
-            return;
-        }
-        if (late->parked) {
-            late->hiddenWorkDeadline = 0u;
-        } else {
+        if (late != nil && !late->parked && late->hiddenWorkDeadline == deadline) {
             [late abandonWork];
         }
     });
@@ -419,6 +415,11 @@ static NSString *bh_mac_css_script(NSString *css) {
 }
 
 - (void)beginLoading {
+    uint64_t now = bh_now_ns();
+    if (parked && now - newestLoadStart >= BH_MAC_WEB_HIDDEN_WORK_LIMIT_NS) {
+        hiddenWorkDeadline = 0u;
+    }
+    newestLoadStart = now;
     crashed = NO;
     loading = ![self hiddenWorkSpent];
     paintEndingLoad = 0u;

@@ -21,6 +21,10 @@
 #define HARNESS_LOOP_PICTURES 20u
 #define HARNESS_OPEN_PAINTS 1u
 #define HARNESS_SLOW_RETRIES 4u
+#define HARNESS_HIDDEN_WORK_SECONDS 10.0
+#define HARNESS_REFRESH_SECONDS 1u
+#define HARNESS_REFRESH_REST_SECONDS 2.0
+#define HARNESS_REFRESH_RESTS 2u
 #define HARNESS_COLOR_ROUNDING 2
 
 #define EXPECT(condition) \
@@ -313,13 +317,13 @@ static void harness_fail_paints(uint32_t count) {
     g_failing_paints = count;
 }
 
-static NSURL *harness_write_looping_pages(void) {
+static NSURL *harness_write_looping_pages(uint32_t delay) {
     NSURL *directory = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
         URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
     EXPECT([NSFileManager.defaultManager createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:nil]);
     for (NSArray<NSString *> *page in @[@[@"first.html", @"second.html", @"64"], @[@"second.html", @"first.html", @"128"]]) {
-        NSString *text = [NSString stringWithFormat:@"<html><head><meta http-equiv='refresh' content='0;url=%@'></head>"
-            "<body style='margin:0;background:rgb(0,%@,0)'></body></html>", page[1], page[2]];
+        NSString *text = [NSString stringWithFormat:@"<html><head><meta http-equiv='refresh' content='%u;url=%@'></head>"
+            "<body style='margin:0;background:rgb(0,%@,0)'></body></html>", delay, page[1], page[2]];
         EXPECT([text writeToURL:[directory URLByAppendingPathComponent:page[0]] atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     }
     return directory;
@@ -352,7 +356,7 @@ static void harness_expect_looping_pictures(uint64_t source) {
 static void harness_check_visible_loop(void) {
     WKWebView *web = nil;
     harness_watch_paints();
-    NSURL *directory = harness_write_looping_pages();
+    NSURL *directory = harness_write_looping_pages(0u);
     uint64_t source = harness_open([directory URLByAppendingPathComponent:@"first.html"].absoluteString, &web);
     harness_expect_looping_pictures(source);
     EXPECT(bh_source_active(source, 0u) == 1u);
@@ -366,7 +370,7 @@ static void harness_check_visible_loop(void) {
 static void harness_check_hidden_loop(void) {
     WKWebView *web = nil;
     harness_watch_paints();
-    NSURL *directory = harness_write_looping_pages();
+    NSURL *directory = harness_write_looping_pages(0u);
     uint64_t source = harness_open_painted(&web);
     EXPECT(bh_source_active(source, 0u) == 1u);
     EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
@@ -382,6 +386,33 @@ static void harness_check_hidden_loop(void) {
     EXPECT(g_most_open_paints <= HARNESS_OPEN_PAINTS);
     EXPECT(bh_source_active(source, 1u) == 1u);
     harness_expect_looping_pictures(source);
+    bh_source_close(source);
+    EXPECT([NSFileManager.defaultManager removeItemAtURL:directory error:nil]);
+}
+
+static void harness_check_hidden_refreshes(void) {
+    WKWebView *web = nil;
+    NSURL *directory = harness_write_looping_pages(HARNESS_REFRESH_SECONDS);
+    uint64_t source = harness_open_painted(&web);
+    EXPECT(bh_source_active(source, 0u) == 1u);
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return web.hidden;
+    }));
+    harness_navigate(source, [directory URLByAppendingPathComponent:@"first.html"].absoluteString);
+    uint64_t limit = bh_now_ns() + (uint64_t)(HARNESS_HIDDEN_WORK_SECONDS * 1e9);
+    __block uint32_t rests = 0u;
+    __block BOOL rested = NO;
+    EXPECT(harness_wait(HARNESS_LIMIT_SECONDS, ^BOOL {
+        rests += web.hidden && !rested ? 1u : 0u;
+        rested = web.hidden;
+        return bh_now_ns() >= limit && web.hidden;
+    }));
+    EXPECT(rests >= HARNESS_REFRESH_RESTS);
+    harness_wait(HARNESS_REFRESH_REST_SECONDS, ^BOOL {
+        EXPECT(web.hidden);
+        return NO;
+    });
+    EXPECT(harness_shows_looping_page(source));
     bh_source_close(source);
     EXPECT([NSFileManager.defaultManager removeItemAtURL:directory error:nil]);
 }
@@ -660,6 +691,8 @@ int main(int argc, char **argv) {
             harness_check_visible_loop();
         } else if (strcmp(argv[1], "hidden-loop") == 0) {
             harness_check_hidden_loop();
+        } else if (strcmp(argv[1], "hidden-refreshes") == 0) {
+            harness_check_hidden_refreshes();
         } else if (strcmp(argv[1], "failing-paints") == 0) {
             harness_check_failing_paints();
         } else if (strcmp(argv[1], "old-failure") == 0) {
