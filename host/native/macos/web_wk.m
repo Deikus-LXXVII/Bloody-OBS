@@ -107,6 +107,7 @@ typedef void (^BhMacWebDelivery)(BOOL rendered);
     uint32_t paintFailures;
     uint64_t paintEndingLoad;
     uint64_t hiddenWorkDeadline;
+    uint64_t hiddenWorkQuietSince;
     BOOL active;
     BOOL loading;
     BOOL waking;
@@ -268,6 +269,9 @@ static void bh_mac_web_release_after_screen_time_settles(WKWebView *detached) {
     if (parked) {
         [self forgetPaints];
         layersStale = YES;
+        if ([self hiddenWorkSpent]) {
+            hiddenWorkQuietSince = bh_now_ns();
+        }
         web.hidden = YES;
     } else {
         waking = !crashed;
@@ -292,12 +296,7 @@ static void bh_mac_web_release_after_screen_time_settles(WKWebView *detached) {
     __weak BhMacWebView *pending = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, BH_MAC_WEB_HIDDEN_WORK_LIMIT_NS), dispatch_get_main_queue(), ^{
         BhMacWebView *late = pending;
-        if (late == nil || late->hiddenWorkDeadline != deadline) {
-            return;
-        }
-        if (late->parked) {
-            late->hiddenWorkDeadline = 0u;
-        } else {
+        if (late != nil && !late->parked && late->hiddenWorkDeadline == deadline) {
             [late abandonWork];
         }
     });
@@ -426,6 +425,11 @@ static void bh_mac_web_release_after_screen_time_settles(WKWebView *detached) {
 }
 
 - (void)beginLoading {
+    uint64_t now = bh_now_ns();
+    if (parked && now - hiddenWorkQuietSince >= BH_MAC_WEB_HIDDEN_WORK_LIMIT_NS) {
+        hiddenWorkDeadline = 0u;
+    }
+    hiddenWorkQuietSince = now;
     crashed = NO;
     loading = ![self hiddenWorkSpent];
     paintEndingLoad = 0u;
