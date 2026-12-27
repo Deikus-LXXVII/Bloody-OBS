@@ -15,11 +15,12 @@ pub struct CaptureDesk {
     watched_since_ns: Atomic<u64>
     measured_handles: Vec<Atomic<u64>>
     measured_sizes: Vec<Atomic<u64>>
+    measured_seqs: Vec<Atomic<u64>>
     measured_count: Atomic<u64>
 }
 
 pub fn CaptureDesk.open() -> Shared<CaptureDesk> {
-    Shared.new(CaptureDesk { target: Atomic.new(0u64), watched_source: Atomic.new(0u64), watched_size: Atomic.new(NO_SIZE), watched_since_ns: Atomic.new(0u64), measured_handles: std.Vec.zeroed_atomic_u64(MAX_MEASURED_SOURCES), measured_sizes: std.Vec.zeroed_atomic_u64(MAX_MEASURED_SOURCES), measured_count: Atomic.new(0u64) })
+    Shared.new(CaptureDesk { target: Atomic.new(0u64), watched_source: Atomic.new(0u64), watched_size: Atomic.new(NO_SIZE), watched_since_ns: Atomic.new(0u64), measured_handles: std.Vec.zeroed_atomic_u64(MAX_MEASURED_SOURCES), measured_sizes: std.Vec.zeroed_atomic_u64(MAX_MEASURED_SOURCES), measured_seqs: std.Vec.zeroed_atomic_u64(MAX_MEASURED_SOURCES), measured_count: Atomic.new(0u64) })
 }
 
 priv fn aim(desk: Shared<CaptureDesk>, target: u64) {
@@ -76,18 +77,41 @@ priv fn note_frame_sizes(desk: Shared<CaptureDesk>, frames: [bobs.hostabi.BhSour
         let measured = std.num.min(frames.len(), MAX_MEASURED_SOURCES)
         for index in 0u64..measured {
             let size = packed_size(frames[index])
-            if table_entry(state.measured_handles[index]) == frames[index].source && table_entry(state.measured_sizes[index]) == size {
+            let seq = frames[index].seq
+            if table_entry(state.measured_handles[index]) == frames[index].source && table_entry(state.measured_sizes[index]) == size && table_entry(state.measured_seqs[index]) == seq {
                 continue
             }
             set_table_entry(state.measured_handles[index], 0u64)
             set_table_entry(state.measured_sizes[index], size)
+            set_table_entry(state.measured_seqs[index], seq)
             set_table_entry(state.measured_handles[index], frames[index].source)
         }
         for index in measured..std.num.max(measured, table_entry(state.measured_count)) {
             set_table_entry(state.measured_handles[index], 0u64)
             set_table_entry(state.measured_sizes[index], NO_SIZE)
+            set_table_entry(state.measured_seqs[index], 0u64)
         }
         set_table_entry(state.measured_count, measured)
+    }
+}
+
+fn live_seq(desk: Shared<CaptureDesk>, handle: u64) -> u64 {
+    if handle == 0u64 {
+        return 0u64
+    }
+    desk.with() { state =>
+        let found = 0u64
+        for index in 0u64..MAX_MEASURED_SOURCES {
+            if table_entry(state.measured_handles[index]) != handle {
+                continue
+            }
+            let seq = table_entry(state.measured_seqs[index])
+            if table_entry(state.measured_handles[index]) == handle {
+                found = seq
+                break
+            }
+        }
+        found
     }
 }
 
@@ -414,7 +438,7 @@ pub fn write_png(path: str, png: [u8]) needs { std.sys.Fs } fails { ShotError } 
     }
 }
 
-priv fn Stage.handle_of(stage: Stage, source: bobs.base.SourceId) -> u64 {
+fn Stage.handle_of(stage: Stage, source: bobs.base.SourceId) -> u64 {
     for binding in stage.bindings {
         if binding.source == source {
             return binding.handle
@@ -540,6 +564,34 @@ priv fn Stage.await_starts(stage: Stage, shown: Set<u32>) needs { bobs.port.Sour
     }
 }
 
+priv fn await_source_start(handle: u64) needs { bobs.port.Sources, std.sys.Clock } {
+    if handle == 0u64 {
+        return
+    }
+    let deadline_ns = std.sys.Clock.now() + CAPTURE_START_WAIT_NS
+    while bobs.port.Sources.is_starting(bobs.port.Handle { raw: handle }) && std.sys.Clock.now() < deadline_ns {
+        std.sys.Clock.sleep(std.time.millis(1i64))
+    }
+}
+
+priv fn Stage.known_source_size(stage: Stage, doc: bobs.doc.Document, desk: Shared<CaptureDesk>, view: bobs.compose.ProjectorView) -> Option<ShotSize> {
+    if fixed_size(doc, view) is .Some(fixed) {
+        return .Some(fixed)
+    }
+    let .Source { source } = view else {
+        return .None
+    }
+    if live_size(desk, stage.handle_of(source)) is .Some(measured) {
+        return .Some(measured)
+    }
+    for item in doc.items {
+        if item.source == source && item.source_w > 0.0f32 && item.source_h > 0.0f32 {
+            return .Some(ShotSize { width: item.source_w.to_u32(), height: item.source_h.to_u32() })
+        }
+    }
+    .None
+}
+
 priv fn read_target(target: u64, size: ShotSize) -> Vec<u8> needs { bobs.port.Snapshots } fails { ShotError } {
     let rgba = bobs.port.Snapshots.readback_rgba(bobs.port.Handle { raw: target }, size.width, size.height) catch {
         bobs.port.HostError { .. } => fail shot_error("The GPU could not read the screenshot back")
@@ -554,6 +606,7 @@ fn Stage.end_shot_view(mut stage: Stage) {
     stage.shot_view = .None
     stage.shot_clamp = ImageShotClamp {}
     stage.rebind_due = true
+    stage.hold_shot_shrink = true
 }
 
 priv fn SourceSet.repaints_on_wake(set: SourceSet, doc: bobs.doc.Document, source: bobs.base.SourceId, os: bobs.base.Os, servo_installed: bool) -> bool {
@@ -576,13 +629,19 @@ pub fn Stage.capture(mut stage: Stage, mut state: bobs.shell.ShellState, request
     if request.view is .Source { source } && shown_scene(state.doc, source) is .Some(scene) {
         view = bobs.compose.ProjectorView.Scene { scene }
     }
+    let known = stage.known_source_size(state.doc, desk, view)
+    if known is .Some(known_size) {
+        request.require_fit(known_size)?
+    }
+    let shot_w = if known is .Some(known_size) { requested_size(known_size, request.width, request.height).width } else { request.width }
+    let shot_h = if known is .Some(known_size) { requested_size(known_size, request.width, request.height).height } else { request.height }
     let held = stage.bindings.clone()
     let shown = sources_in_view(state.doc, view)
     let woken = held.filter({ binding => stage.sources.repaints_on_wake(state.doc, binding.source, os, servo_installed) && shown.contains(binding.source.raw) })
     let woken_ns = bobs.port.Clock.now_ns()
     let shot_source_id = if view is .Source { source } { source.raw } else { 0u32 }
     stage.shot_view = .Some(request.view)
-    stage.shot_clamp = ImageShotClamp { target: 0u64, width: request.width, height: request.height, source_id: shot_source_id }
+    stage.shot_clamp = ImageShotClamp { target: 0u64, width: shot_w, height: shot_h, source_id: shot_source_id }
     stage.rebind_due = true
     defer stage.end_shot_view()
     stage.publish_now(mut state, link, control_loop, os, servo_installed)?
@@ -593,28 +652,17 @@ pub fn Stage.capture(mut stage: Stage, mut state: bobs.shell.ShellState, request
     let _ = await_frames(woken, woken_ns, frames_deadline_ns, state.doc, control_loop, desk)
     let size = stage.natural_size(state.doc, view, desk, control_loop)?
     request.require_fit(size)?
-    let shot_output = requested_size(size, request.width, request.height)
     let target = create_canvas(size.width, size.height) catch {
         bobs.port.HostError { .. } => fail shot_error("The GPU could not create the screenshot target")
     }
     let failed_before = control_loop.failed.load(.Acquire)
-    let resize_started_ns = bobs.port.Clock.now_ns()
     aim(desk, target)
-    stage.shot_clamp = ImageShotClamp { target, width: shot_output.width, height: shot_output.height, source_id: shot_source_id }
+    stage.shot_clamp = ImageShotClamp { target, width: shot_w, height: shot_h, source_id: shot_source_id }
     stage.targets.projectors.push(bobs.compose.EncodeTarget { target, w: size.width, h: size.height, view })
     let rendered = try {
-        let resized = stage.sources.sync_image_sizes(state.doc, stage.targets, stage.shot_clamp, os, .Normal)
-        if !resized.is_empty() {
-            stage.await_starts(shown)
-            let latch_deadline_ns = std.sys.Clock.now() + SHOT_RESIZE_LATCH_WAIT_NS
-            for source in resized {
-                let handle = stage.handle_of(source)
-                if handle != 0u64 {
-                    let now_ns = std.sys.Clock.now()
-                    let limit_ns = if now_ns < latch_deadline_ns { latch_deadline_ns - now_ns } else { 0u64 }
-                    let _ = wait_for_source(desk, control_loop, handle, resize_started_ns, limit_ns)
-                }
-            }
+        stage.sources.sync_image_sizes(state.doc, stage.targets, stage.shot_clamp, os, .Normal)
+        if view is .Source { source } {
+            await_source_start(stage.handle_of(source))
         }
         stage.publish_now(mut state, link, control_loop, os, servo_installed)?
         wait_for_render(control_loop, stage.published_rev, failed_before)?
@@ -622,7 +670,6 @@ pub fn Stage.capture(mut stage: Stage, mut state: bobs.shell.ShellState, request
     }
     stage.shot_clamp = ImageShotClamp {}
     stage.targets.projectors.retain { projector => projector.target != target }
-    let _ = stage.sources.sync_image_sizes(state.doc, stage.targets, ImageShotClamp {}, os, .ForceShrink)
     retire_target(mut stage.retired_targets, target)
     stage.stale = true
     aim(desk, 0u64)
@@ -638,7 +685,6 @@ fn Stage.shoot(mut stage: Stage, mut state: bobs.shell.ShellState, request: Shot
 }
 
 priv const FIRST_FRAMES_WAIT_NS: u64 = 3_000_000_000u64
-priv const SHOT_RESIZE_LATCH_WAIT_NS: u64 = 500_000_000u64
 
 pub struct SceneShot {
     pub png: Vec<u8>
