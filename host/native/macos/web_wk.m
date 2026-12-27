@@ -13,6 +13,7 @@
 #define BH_MAC_WEB_PAINT_ANSWER_SECONDS 1.0
 #define BH_MAC_WEB_PAINT_FAILURE_LIMIT 12u
 #define BH_MAC_WEB_HIDDEN_WORK_LIMIT_NS (10 * (int64_t)NSEC_PER_SEC)
+#define BH_MAC_WEB_SCREEN_TIME_SETTLE_NS (2 * (int64_t)NSEC_PER_SEC)
 
 static NSString *const BH_MAC_OBS_SHIM = @""
     "(()=>{if(window.obsstudio)return;"
@@ -106,6 +107,7 @@ typedef void (^BhMacWebDelivery)(BOOL rendered);
     uint32_t paintFailures;
     uint64_t paintEndingLoad;
     uint64_t hiddenWorkDeadline;
+    uint64_t hiddenWorkQuietSince;
     BOOL active;
     BOOL loading;
     BOOL waking;
@@ -218,6 +220,12 @@ static NSString *bh_mac_css_script(NSString *css) {
         literal];
 }
 
+static void bh_mac_web_release_after_screen_time_settles(WKWebView *detached) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, BH_MAC_WEB_SCREEN_TIME_SETTLE_NS), dispatch_get_main_queue(), ^{
+        (void)detached;
+    });
+}
+
 @implementation BhMacWebView
 - (void)installScripts {
     WKUserContentController *controller = web.configuration.userContentController;
@@ -261,6 +269,9 @@ static NSString *bh_mac_css_script(NSString *css) {
     if (parked) {
         [self forgetPaints];
         layersStale = YES;
+        if ([self hiddenWorkSpent]) {
+            hiddenWorkQuietSince = bh_now_ns();
+        }
         web.hidden = YES;
     } else {
         waking = !crashed;
@@ -285,12 +296,7 @@ static NSString *bh_mac_css_script(NSString *css) {
     __weak BhMacWebView *pending = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, BH_MAC_WEB_HIDDEN_WORK_LIMIT_NS), dispatch_get_main_queue(), ^{
         BhMacWebView *late = pending;
-        if (late == nil || late->hiddenWorkDeadline != deadline) {
-            return;
-        }
-        if (late->parked) {
-            late->hiddenWorkDeadline = 0u;
-        } else {
+        if (late != nil && !late->parked && late->hiddenWorkDeadline == deadline) {
             [late abandonWork];
         }
     });
@@ -419,6 +425,11 @@ static NSString *bh_mac_css_script(NSString *css) {
 }
 
 - (void)beginLoading {
+    uint64_t now = bh_now_ns();
+    if (parked && now - hiddenWorkQuietSince >= BH_MAC_WEB_HIDDEN_WORK_LIMIT_NS) {
+        hiddenWorkDeadline = 0u;
+    }
+    hiddenWorkQuietSince = now;
     crashed = NO;
     loading = ![self hiddenWorkSpent];
     paintEndingLoad = 0u;
@@ -551,6 +562,11 @@ static NSString *bh_mac_css_script(NSString *css) {
     [web stopLoading];
     [window orderOut:nil];
     window.contentView = nil;
+    [web.configuration.userContentController removeAllUserScripts];
+    if (newestNavigation != nil && !crashed) {
+        [web loadHTMLString:@"" baseURL:nil];
+    }
+    bh_mac_web_release_after_screen_time_settles(web);
     web = nil;
     window = nil;
 }
