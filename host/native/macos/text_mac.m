@@ -443,6 +443,7 @@ bool bh_mac_text_attach(BhMacSource *source, const BhSourceDesc *desc, NSDiction
 
 static _Atomic uint64_t g_live_image_frames;
 static _Atomic uint64_t g_decoded_image_frames;
+static _Atomic uint64_t g_kept_image_bytes;
 static _Atomic uint64_t g_refused_image_frame = UINT64_MAX;
 static _Atomic bool g_image_decoding_held;
 static _Atomic uint32_t g_fail_next_still_resize;
@@ -453,6 +454,10 @@ uint64_t bh_mac_image_live_frames(void) {
 
 uint64_t bh_mac_image_decoded_frames(void) {
     return atomic_load_explicit(&g_decoded_image_frames, memory_order_relaxed);
+}
+
+uint64_t bh_mac_image_kept_bytes(void) {
+    return atomic_load_explicit(&g_kept_image_bytes, memory_order_relaxed);
 }
 
 void bh_mac_image_refuse_frame(uint64_t index) {
@@ -947,9 +952,11 @@ static NSData *bh_mac_read_file_bytes(NSString *path, const struct stat *expecte
         uint64_t estW = ((uint64_t)originalWidth + divisor - 1u) / divisor;
         uint64_t estH = ((uint64_t)originalHeight + divisor - 1u) / divisor;
         uint64_t estReduced = estW * estH * 4u;
-        bool worthKeeping = divisor > 1u && statted && checked.st_size > 0
-            && (uint64_t)checked.st_size <= BH_MAC_STILL_MAX_FILE_BYTES && fullBytes > estReduced
-            && (fullBytes - estReduced) > (uint64_t)checked.st_size;
+        bool worthKeeping = statted && checked.st_size > 0
+            && (uint64_t)checked.st_size <= BH_MAC_STILL_MAX_FILE_BYTES
+            && (divisor > 1u
+                ? (fullBytes > estReduced && (fullBytes - estReduced) > (uint64_t)checked.st_size)
+                : (longest > BH_MAC_STILL_FULL_THRESHOLD && (uint64_t)checked.st_size * 8u <= fullBytes));
         if (worthKeeping) {
             NSData *bytes = bh_mac_read_file_bytes(path, &checked);
             if (bytes == nil) {
@@ -978,16 +985,16 @@ static NSData *bh_mac_read_file_bytes(NSString *path, const struct stat *expecte
             uint32_t described = 0u;
             NSUInteger usedDivisor = 1u;
             atomic_fetch_add_explicit(&g_decoded_image_frames, 1u, memory_order_relaxed);
-            CVPixelBufferRef buffer = memDivisor > 1u
-                ? bh_mac_decode_still_buffer(
-                    memorySource, memOrient, memLongest, memOrigW, memOrigH, memRate, memDivisor, mayHaveAlpha,
-                    &usedDivisor, &described)
-                : NULL;
+            CVPixelBufferRef buffer = bh_mac_decode_still_buffer(
+                memorySource, memOrient, memLongest, memOrigW, memOrigH, memRate, memDivisor, mayHaveAlpha,
+                &usedDivisor, &described);
             CFRelease(memorySource);
             if (buffer != NULL) {
-                uint64_t actualReduced = bh_mac_pixel_bytes(buffer);
-                if (usedDivisor > 1u && memFullBytes > actualReduced
-                    && (memFullBytes - actualReduced) > (uint64_t)bytes.length) {
+                uint64_t actualBytes = bh_mac_pixel_bytes(buffer);
+                bool keepBytes = usedDivisor > 1u
+                    ? (memFullBytes > actualBytes && (memFullBytes - actualBytes) > (uint64_t)bytes.length)
+                    : (memLongest > BH_MAC_STILL_FULL_THRESHOLD && (uint64_t)bytes.length * 8u <= memFullBytes);
+                if (keepBytes || usedDivisor == 1u) {
                     [self releaseDecoder];
                     count = 1u;
                     orientation = memOrient;
@@ -997,7 +1004,10 @@ static NSData *bh_mac_read_file_bytes(NSString *path, const struct stat *expecte
                     originalHeight = memOrigH;
                     decodedDivisor = usedDivisor;
                     flags[0] = described;
-                    compressedBytes = bytes;
+                    if (keepBytes) {
+                        compressedBytes = bytes;
+                        atomic_fetch_add_explicit(&g_kept_image_bytes, (uint64_t)bytes.length, memory_order_relaxed);
+                    }
                     [ready addObject:[[BhMacImageFrame alloc] initWithBuffer:buffer flags:described number:0u]];
                     return self;
                 }
@@ -1189,6 +1199,9 @@ static NSData *bh_mac_read_file_bytes(NSString *path, const struct stat *expecte
 }
 
 - (void)dealloc {
+    if (compressedBytes != nil) {
+        atomic_fetch_sub_explicit(&g_kept_image_bytes, (uint64_t)compressedBytes.length, memory_order_relaxed);
+    }
     if (refill != nil) {
         dispatch_source_cancel(refill);
     }
