@@ -720,6 +720,17 @@ static dispatch_queue_t bh_mac_still_decode_queue(void) {
     return queue;
 }
 
+static dispatch_queue_t bh_mac_image_preload_queue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t background =
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        queue = dispatch_queue_create("bloody.image.preload", background);
+    });
+    return queue;
+}
+
 static CGImageRef bh_mac_decode_frame(CGImageSourceRef file, size_t index, NSUInteger orientation, NSUInteger longest)
     CF_RETURNS_RETAINED {
     if (orientation <= 1u) {
@@ -1222,6 +1233,7 @@ static NSData *bh_mac_read_file_bytes(NSString *path, const struct stat *expecte
     NSUInteger shownDivisor;
     NSUInteger pendingDivisor;
     uint64_t generation;
+    BOOL opening;
     BOOL decodingResize;
     uint64_t startedNs;
     uint64_t pausedAtNs;
@@ -1293,9 +1305,9 @@ static BhMacResizeDecoded bh_mac_decode_resized_bytes(
 }
 
 @implementation BhMacImageSource
-- (BOOL)isDecodingResize {
+- (BOOL)isStarting {
     os_unfair_lock_lock(&playback);
-    BOOL busy = decodingResize;
+    BOOL busy = opening || decodingResize;
     os_unfair_lock_unlock(&playback);
     return busy;
 }
@@ -1304,6 +1316,8 @@ static BhMacResizeDecoded bh_mac_decode_resized_bytes(
     @synchronized(self) {
         bool hasPath = update[@"path"] != nil;
         bool hasSizing = bh_mac_has_sizing_keys(update);
+        bool asyncOpen = bh_mac_setting_flag(update, @"async_open", false);
+        bool preload = bh_mac_setting_flag(update, @"preload", false);
         BhMacImageSizing parsed = {0};
         if (hasSizing && !bh_mac_parse_image_sizing(update, &parsed)) {
             return NO;
@@ -1314,9 +1328,91 @@ static BhMacResizeDecoded bh_mac_decode_resized_bytes(
         os_unfair_lock_lock(&playback);
         NSString *requested = hasPath ? bh_mac_setting_path(update, @"path") : [path copy];
         BOOL isClosed = closed;
+        BOOL initialOpen = image == nil;
         os_unfair_lock_unlock(&playback);
         BhMacImageSizing activeSizing = hasSizing ? parsed : (BhMacImageSizing){0};
         BhMacSource *target = source;
+        if (asyncOpen && hasPath && initialOpen && !isClosed && requested != nil && requested.length > 0u && target != nil) {
+            os_unfair_lock_lock(&playback);
+            if (closed) {
+                os_unfair_lock_unlock(&playback);
+                return NO;
+            }
+            path = [requested copy];
+            sizing = activeSizing;
+            generation += 1u;
+            uint64_t wantGen = generation;
+            opening = YES;
+            os_unfair_lock_unlock(&playback);
+            __weak BhMacImageSource *weakSelf = self;
+            dispatch_queue_t queue = preload ? bh_mac_image_preload_queue() : bh_mac_still_decode_queue();
+            dispatch_async(queue, ^{
+                @autoreleasepool {
+                    BhMacImage *opened = [[BhMacImage alloc] initWithPath:requested sizing:&activeSizing];
+                    BhMacImageSource *holder = weakSelf;
+                    if (holder == nil) {
+                        return;
+                    }
+                    os_unfair_lock_lock(&holder->playback);
+                    if (holder->closed || wantGen != holder->generation) {
+                        if (wantGen == holder->generation) {
+                            holder->opening = NO;
+                        }
+                        os_unfair_lock_unlock(&holder->playback);
+                        [opened cancel];
+                        return;
+                    }
+                    holder->opening = NO;
+                    BhMacSource *activeTarget = holder->source;
+                    if (opened == nil || activeTarget == nil) {
+                        os_unfair_lock_unlock(&holder->playback);
+                        [opened cancel];
+                        bh_common_set_error("image source needs path= naming a readable PNG, JPEG, BMP, WebP or GIF file");
+                        if (activeTarget != nil) {
+                            bh_mac_push_event(BH_EV_SOURCE_STATE, EIO, activeTarget->handle, 2u, 0u);
+                        }
+                        return;
+                    }
+                    BhMacImageFrame *first = [opened takeFrame:0u];
+                    uint64_t now = bh_now_ns();
+                    BhMacImage *replaced = holder->image;
+                    holder->image = opened;
+                    holder->shown = first;
+                    holder->shownDivisor = opened->decodedDivisor;
+                    holder->pendingDivisor = opened->decodedDivisor;
+                    holder->startedNs = now;
+                    holder->pausedAtNs = holder->pausedAtNs != 0u ? now : 0u;
+                    [activeTarget publishPixelBuffer:first->buffer
+                                               ptsNs:now
+                                               flags:first->flags
+                                        logicalWidth:opened->count == 1u ? opened->originalWidth : 0u
+                                       logicalHeight:opened->count == 1u ? opened->originalHeight : 0u];
+                    bool startResize = false;
+                    if (opened->count == 1u && opened->compressedBytes != nil
+                        && memcmp(&holder->sizing, &activeSizing, sizeof(activeSizing)) != 0) {
+                        double rate = bh_mac_effective_rate(opened->originalWidth, opened->originalHeight, &holder->sizing);
+                        NSUInteger needed = bh_mac_decode_divisor(opened->maxEdge, rate);
+                        NSUInteger targetDivisor = bh_mac_hysteresis_divisor(
+                            holder->shownDivisor, needed, opened->maxEdge, rate, holder->sizing.holdShrink);
+                        if (targetDivisor != holder->shownDivisor) {
+                            holder->pendingDivisor = targetDivisor;
+                            if (!holder->decodingResize) {
+                                holder->decodingResize = YES;
+                                startResize = true;
+                            }
+                        }
+                    }
+                    os_unfair_lock_unlock(&holder->playback);
+                    [replaced cancel];
+                    if (startResize) {
+                        dispatch_async(bh_mac_still_decode_queue(), ^{
+                            [BhMacImageSource runResizeLoop:weakSelf];
+                        });
+                    }
+                }
+            });
+            return YES;
+        }
         BhMacImage *opened = !isClosed && requested != nil ? [[BhMacImage alloc] initWithPath:requested sizing:&activeSizing] : nil;
         if (opened == nil || target == nil) {
             bh_common_set_error("image source needs path= naming a readable PNG, JPEG, BMP, WebP or GIF file");
@@ -1479,6 +1575,7 @@ static BhMacResizeDecoded bh_mac_decode_resized_bytes(
         memset(&sizing, 0, sizeof(sizing));
     }
     generation += 1u;
+    opening = NO;
     BhMacImage *replaced = image;
     image = opened;
     shown = first;
@@ -1536,15 +1633,15 @@ bool bh_mac_image_attach(BhMacSource *source, NSDictionary<NSString *, NSString 
     BhMacImageSource *image = [[BhMacImageSource alloc] init];
     image->source = source;
     image->playback = OS_UNFAIR_LOCK_INIT;
-    if (![image apply:settings]) {
-        return false;
-    }
     bh_mac_source_on_starting(source, ^BOOL {
-        return [image isDecodingResize];
+        return [image isStarting];
     });
     bh_mac_source_on_tick(source, ^(uint64_t nowNs) {
         [image advanceTo:nowNs];
     });
+    if (![image apply:settings]) {
+        return false;
+    }
     return bh_mac_source_install(source, ^(BOOL active) {
         [image setActive:active];
     }, ^{
