@@ -24,7 +24,8 @@
 #define HARNESS_HIDDEN_WORK_SECONDS 10.0
 #define HARNESS_REFRESH_SECONDS 1u
 #define HARNESS_REFRESH_REST_SECONDS 2.0
-#define HARNESS_REFRESH_RESTS 2u
+#define HARNESS_REFRESH_PICTURES 2u
+#define HARNESS_AFTER_LIMIT_SECONDS 10.05
 #define HARNESS_COLOR_ROUNDING 2
 #define HARNESS_CLOSED_PAGE_SECONDS 1.0
 #define HARNESS_SCREEN_TIME_DELAY_NS (500 * (int64_t)NSEC_PER_MSEC)
@@ -400,16 +401,16 @@ static void harness_check_hidden_refreshes(void) {
     EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
         return web.hidden;
     }));
+    uint64_t opened = harness_picture(source).sequence;
     harness_navigate(source, [directory URLByAppendingPathComponent:@"first.html"].absoluteString);
     uint64_t limit = bh_now_ns() + (uint64_t)(HARNESS_HIDDEN_WORK_SECONDS * 1e9);
-    __block uint32_t rests = 0u;
-    __block BOOL rested = NO;
+    __block BOOL refreshed = NO;
     EXPECT(harness_wait(HARNESS_LIMIT_SECONDS, ^BOOL {
-        rests += web.hidden && !rested ? 1u : 0u;
-        rested = web.hidden;
+        refreshed = refreshed || harness_matches_color(harness_picture(source).bgra, HARNESS_SECOND_PAGE_BGRA);
         return bh_now_ns() >= limit && web.hidden;
     }));
-    EXPECT(rests >= HARNESS_REFRESH_RESTS);
+    EXPECT(refreshed);
+    EXPECT(harness_picture(source).sequence >= opened + HARNESS_REFRESH_PICTURES);
     harness_wait(HARNESS_REFRESH_REST_SECONDS, ^BOOL {
         EXPECT(web.hidden);
         return NO;
@@ -417,6 +418,41 @@ static void harness_check_hidden_refreshes(void) {
     EXPECT(harness_shows_looping_page(source));
     bh_source_close(source);
     EXPECT([NSFileManager.defaultManager removeItemAtURL:directory error:nil]);
+}
+
+static BOOL harness_polls_web_state(uint32_t state) {
+    BhEvent events[32];
+    uint64_t count = bh_events_poll(events, 32u);
+    BOOL found = NO;
+    for (uint64_t index = 0u; index < count; ++index) {
+        found = found || (events[index].kind == BH_EV_WEB_STATE && events[index].code == state);
+    }
+    return found;
+}
+
+static void harness_check_stalled_load(void) {
+    WKWebView *web = nil;
+    uint64_t source = harness_open_painted(&web);
+    EXPECT(bh_source_active(source, 0u) == 1u);
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return web.hidden && !web.loading;
+    }));
+    while (harness_polls_web_state(BH_WEB_STATE_LOADING)) {
+    }
+    HarnessServer server = harness_serve_slow_page(HARNESS_REST_SECONDS);
+    harness_navigate(source, [NSString stringWithFormat:@"http://127.0.0.1:%u/", server.port]);
+    EXPECT(harness_wait(HARNESS_REST_SECONDS, ^BOOL {
+        return harness_polls_web_state(BH_WEB_STATE_LOADING);
+    }));
+    uint64_t past = bh_now_ns() + (uint64_t)(HARNESS_AFTER_LIMIT_SECONDS * 1e9);
+    EXPECT(harness_wait(HARNESS_LIMIT_SECONDS, ^BOOL {
+        return bh_now_ns() >= past && web.hidden;
+    }));
+    [web.navigationDelegate webView:web didStartProvisionalNavigation:nil];
+    BOOL rests = web.hidden;
+    harness_stop_server(server);
+    EXPECT(rests);
+    bh_source_close(source);
 }
 
 static void harness_check_failed_paint(void) {
@@ -805,6 +841,8 @@ int main(int argc, char **argv) {
             harness_check_hidden_loop();
         } else if (strcmp(argv[1], "hidden-refreshes") == 0) {
             harness_check_hidden_refreshes();
+        } else if (strcmp(argv[1], "stalled-load") == 0) {
+            harness_check_stalled_load();
         } else if (strcmp(argv[1], "failing-paints") == 0) {
             harness_check_failing_paints();
         } else if (strcmp(argv[1], "old-failure") == 0) {
