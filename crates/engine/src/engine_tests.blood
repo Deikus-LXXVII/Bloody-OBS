@@ -11,6 +11,17 @@ layer bobs.port.Sources.Ticking: bobs.port.Sources needs { bobs.port.Sources } {
     ..
 }
 
+priv layer bobs.port.Sources.SmallPlaying: bobs.port.Sources needs { bobs.port.Sources } {
+    let sequence: Atomic<u64> = Atomic.new(0u64)
+
+    fn latch(mut frames: [bobs.hostabi.BhSourceFrame]) -> u64 {
+        let seq = sequence.fetch_add(1u64, .Relaxed) + 1u64
+        frames[0] = bobs.hostabi.BhSourceFrame { source: 100u64, texture: 1100u64, pts_ns: seq, seq, width: 640u32, height: 360u32, format: 0u32, color: 0u32, flags: 0u32, rotation: 0u32 }
+        1u64
+    }
+    ..
+}
+
 priv layer bobs.port.Sources.SmallStill: bobs.port.Sources needs { bobs.port.Sources } {
     fn latch(mut frames: [bobs.hostabi.BhSourceFrame]) -> u64 {
         frames[0] = bobs.hostabi.BhSourceFrame { source: 100u64, texture: 1100u64, pts_ns: 1u64, seq: 1u64, width: 320u32, height: 180u32, format: 0u32, color: 0u32, flags: 0u32, rotation: 0u32 }
@@ -887,7 +898,8 @@ test "the render loop on its own thread picks up edits, skips idle ticks and sto
         assert control.failed.load(.Relaxed) == 0u64
         assert control.rendered.load(.Relaxed) == 3u64
         assert bobs.port.GfxTape.submits() == 3u64
-        assert control.ticks.load(.Relaxed) == control.rendered.load(.Relaxed) + control.skipped.load(.Relaxed)
+        assert control.unwatched.load(.Relaxed) == 0u64
+        assert control.ticks.load(.Relaxed) == control.rendered.load(.Relaxed) + control.skipped.load(.Relaxed) + control.unwatched.load(.Relaxed)
     }
 }
 
@@ -1025,7 +1037,8 @@ test "the render loop drops clock demand while idle and restores it for a snapsh
         }
         assert finished
         assert control.failed.load(.Relaxed) == 0u64
-        assert control.ticks.load(.Relaxed) == control.rendered.load(.Relaxed) + control.skipped.load(.Relaxed)
+        assert control.unwatched.load(.Relaxed) == 0u64
+        assert control.ticks.load(.Relaxed) == control.rendered.load(.Relaxed) + control.skipped.load(.Relaxed) + control.unwatched.load(.Relaxed)
     }
 }
 
@@ -1518,7 +1531,8 @@ test "a playing source keeps the clock at its rate while nobody sees the canvas 
             wait_for_ticks(control, 4u64 * IDLE_GRACE_TICKS.to_u64())
             assert bobs.port.GfxTape.submits() == 0u64
             assert DemandTape.drops() == 0u64 && DemandTape.last() != 0u32
-            assert control.rendered.load(.Relaxed) >= 3u64 * IDLE_GRACE_TICKS.to_u64()
+            assert control.unwatched.load(.Relaxed) >= 3u64 * IDLE_GRACE_TICKS.to_u64()
+            assert control.rendered.load(.Relaxed) == 0u64
             assert (try switch_to(mut show, show.other)).is_ok()
             assert publish(link, show)
             control.wake_clock()
@@ -1528,5 +1542,110 @@ test "a playing source keeps the clock at its rate while nobody sees the canvas 
             task.join_ok()
         }
         assert finished
+        assert control.rendered.load(.Relaxed) == 0u64 && control.failed.load(.Relaxed) == 0u64
+        assert control.ticks.load(.Relaxed) == control.rendered.load(.Relaxed) + control.skipped.load(.Relaxed) + control.unwatched.load(.Relaxed)
+    }
+}
+
+priv fn samples_only_what_this_frame_painted(plan: bobs.compose.FramePlan) -> bool {
+    for at in 0u64..plan.passes.len() {
+        let pass = plan.passes[at]
+        for offset in 0u64..pass.item_count.to_u64() {
+            let texture = plan.items[pass.first_item.to_u64() + offset].texture
+            if texture == 0u64 || texture == 1100u64 {
+                continue
+            }
+            let painted = false
+            for earlier in 0u64..at {
+                if plan.passes[earlier].target == texture {
+                    painted = true
+                }
+            }
+            if !painted {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "a resting canvas releases its filter textures and paints every chain again on the first frame back" {
+    provide { bobs.port.Sources.Sim, bobs.port.Gfx.Sim, bobs.port.Gfx.FilterLedger, Window.Switch, PreviewReturn.Once, bobs.port.Sources.SmallStill, bobs.port.Gfx.OnScreen, bobs.port.Gfx.Returning } {
+        let show = filtered_show()?
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let renderer = Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        assert publish_and_receive(link, show, mut current)
+        assert render_tick(current, mut renderer, tick_at(0u64))? == bobs.compose.PlanOutcome.Render
+        let first_passes = renderer.plan.head.pass_count
+        let first_items = renderer.plan.head.item_count
+        let held = FilterTextureLedger.live()
+        assert held > 0u64 && first_passes > 2u32 && samples_only_what_this_frame_painted(renderer.plan)
+        Window.cover()
+        let submitted = bobs.port.GfxTape.submits()
+        let grace = bobs.compose.FILTER_TEXTURE_GRACE_TICKS.to_u64()
+        for index in 1u64..grace {
+            assert render_tick(current, mut renderer, tick_at(index))? == bobs.compose.PlanOutcome.SkipUnchanged
+        }
+        assert FilterTextureLedger.live() == held
+        for index in grace..=grace + 1u64 {
+            assert render_tick(current, mut renderer, tick_at(index))? == bobs.compose.PlanOutcome.SkipUnchanged
+        }
+        assert FilterTextureLedger.live() == 0u64 && bobs.port.GfxTape.submits() == submitted
+        Window.uncover()
+        PreviewReturn.announce()
+        assert render_tick(current, mut renderer, tick_at(grace + 2u64))? == bobs.compose.PlanOutcome.Render
+        assert renderer.plan.head.pass_count == first_passes && renderer.plan.head.item_count == first_items
+        assert samples_only_what_this_frame_painted(renderer.plan)
+        assert FilterTextureLedger.live() == held && FilterTextureLedger.created() == 2u64 * held && FilterTextureLedger.unresolved() == 0u64
+    }
+}
+
+test "a playing filtered source releases its textures during a rest and is drawn whole on return" {
+    provide { bobs.port.Sources.Sim, bobs.port.Gfx.Sim, bobs.port.Gfx.FilterLedger, Window.Switch, PreviewReturn.Once, bobs.port.Sources.SmallPlaying, bobs.port.Gfx.OnScreen, bobs.port.Gfx.Returning } {
+        let show = filtered_show()?
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let renderer = Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        assert publish_and_receive(link, show, mut current)
+        assert warm_ticks(current, mut renderer, 0u64, 2u64)? == 2u64
+        let warm_passes = renderer.plan.head.pass_count
+        assert FilterTextureLedger.live() > 0u64 && samples_only_what_this_frame_painted(renderer.plan)
+        Window.cover()
+        let grace = bobs.compose.FILTER_TEXTURE_GRACE_TICKS.to_u64()
+        for index in 2u64..=grace + 2u64 {
+            assert render_tick(current, mut renderer, tick_at(index))? == bobs.compose.PlanOutcome.Unwatched
+        }
+        assert FilterTextureLedger.live() == 0u64
+        Window.uncover()
+        PreviewReturn.announce()
+        assert render_tick(current, mut renderer, tick_at(grace + 3u64))? == bobs.compose.PlanOutcome.Render
+        assert renderer.plan.head.pass_count >= warm_passes && samples_only_what_this_frame_painted(renderer.plan)
+        assert FilterTextureLedger.live() > 0u64 && FilterTextureLedger.unresolved() == 0u64
+    }
+}
+
+test "a scene left while nobody can see the canvas gives back its filter textures" {
+    provide { bobs.port.Sources.Sim, bobs.port.Gfx.Sim, bobs.port.Gfx.FilterLedger, Window.Switch, bobs.port.Sources.SmallStill, bobs.port.Gfx.OnScreen } {
+        let show = filtered_show()?
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let renderer = Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        assert publish_and_receive(link, show, mut current)
+        assert render_tick(current, mut renderer, tick_at(0u64))? == bobs.compose.PlanOutcome.Render
+        let held = FilterTextureLedger.live()
+        assert held > 0u64
+        Window.cover()
+        switch_to(mut show, show.other)?
+        assert publish_and_receive(link, show, mut current)
+        let grace = bobs.compose.FILTER_TEXTURE_GRACE_TICKS.to_u64()
+        assert render_tick(current, mut renderer, tick_at(1u64))? == bobs.compose.PlanOutcome.Unwatched
+        for index in 2u64..=grace + 1u64 {
+            assert render_tick(current, mut renderer, tick_at(index))? == bobs.compose.PlanOutcome.SkipUnchanged
+        }
+        assert FilterTextureLedger.live() == 0u64 && FilterTextureLedger.created() == held
     }
 }
