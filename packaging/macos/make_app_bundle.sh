@@ -60,6 +60,17 @@ fi
 codesign --force --deep -s - "$bundle"
 codesign --verify --deep --strict "$bundle"
 
+out_abs="$(cd "$out_dir" && pwd)"
+zip_name="Bloody-OBS-${version}-macos-arm64.zip"
+zip_path="$out_abs/$zip_name"
+sha_path="${zip_path}.sha256"
+rm -f "$zip_path" "$sha_path"
+ditto -c -k --sequesterRsrc --keepParent "$bundle" "$zip_path"
+zip_sha="$(shasum -a 256 "$zip_path" | awk '{ print $1 }')"
+printf '%s  %s\n' "$zip_sha" "$zip_name" >"$sha_path"
+
 size_bytes="$(find "$bundle" -type f -exec stat -f %z {} + | awk '{ total += $1 } END { print total }')"
 echo "bundle=$bundle"
+echo "zip=$zip_path"
+echo "sha256=$sha_path"
 echo "size_bytes=$size_bytes"

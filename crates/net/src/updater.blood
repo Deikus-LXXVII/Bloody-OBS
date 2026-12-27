@@ -1,0 +1,913 @@
+namespace bobs.net;
+
+pub const DEFAULT_UPDATE_API_URL: str = "https://api.github.com/repos/Deikus-LXXVII/Bloody-OBS/releases/latest"
+pub const UPDATE_URL_ENV: str = "BOBS_UPDATE_URL"
+pub const MAX_UPDATE_JSON_BYTES: u64 = 1_048_576u64
+pub const MAX_UPDATE_CHECKSUM_BYTES: u64 = 4_096u64
+pub const MAX_UPDATE_ARTIFACT_BYTES: u64 = 134_217_728u64
+pub const MAX_UPDATE_REDIRECTS: u64 = 5u64
+pub const UPDATE_CHECK_TIMEOUT_MS: u64 = 15_000u64
+pub const UPDATE_DOWNLOAD_TIMEOUT_MS: u64 = 300_000u64
+
+priv const MAX_UPDATE_HEAD_BYTES: u64 = 65_536u64
+priv const MAX_RELEASE_NOTES_BYTES: u64 = 600u64
+priv const UPDATE_IDLE_SLEEP_MS: i64 = 2i64
+priv const ALLOWED_GITHUB_HOSTS: [str; 5] = [
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "codeload.github.com",
+]
+priv const LOOPBACK_HOSTS: [str; 2] = ["127.0.0.1", "localhost"]
+
+@derive(Copy, Eq, Show)
+pub enum UpdateError {
+    InvalidVersion,
+    InvalidUrl,
+    DisallowedHost,
+    InsecureRedirect,
+    TooManyRedirects,
+    NetworkFailed,
+    TlsFailed,
+    ProtocolViolation,
+    HttpError { status: u64 },
+    TooLarge,
+    InvalidJson,
+    DraftOrPrerelease,
+    MissingAsset,
+    InvalidChecksum,
+    ChecksumMismatch,
+    FileError,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SemVer {
+    pub major: u32
+    pub minor: u32
+    pub patch: u32
+}
+
+priv fn parse_semver_part(part: str) -> u32 fails { UpdateError } {
+    if part.is_empty() {
+        fail .InvalidVersion
+    }
+    if part.len() > 1u64 && part.byte(0u64) == '0' {
+        fail .InvalidVersion
+    }
+    for index in 0u64..part.len() {
+        let byte = part.byte(index)
+        if byte < '0' || byte > '9' {
+            fail .InvalidVersion
+        }
+    }
+    let parsed: Option<u32> = try std.num.parse_u32(part)
+    let .Some(number) = parsed else { fail .InvalidVersion }
+    number
+}
+
+pub fn SemVer.parse(raw: str) -> SemVer fails { UpdateError } {
+    let trimmed: str = raw.trim().clone()
+    if trimmed.is_empty() {
+        fail .InvalidVersion
+    }
+    let text = if trimmed.starts_with("v") { trimmed[1u64..trimmed.len()].clone() } else { trimmed }
+    let parts = text.split(".")
+    if parts.len() != 3u64 {
+        fail .InvalidVersion
+    }
+    SemVer {
+        major: parse_semver_part(parts[0u64])?,
+        minor: parse_semver_part(parts[1u64])?,
+        patch: parse_semver_part(parts[2u64])?,
+    }
+}
+
+pub fn SemVer.is_newer_than(candidate: SemVer, current: SemVer) -> bool {
+    if candidate.major != current.major {
+        return candidate.major > current.major
+    }
+    if candidate.minor != current.minor {
+        return candidate.minor > current.minor
+    }
+    candidate.patch > current.patch
+}
+
+pub fn SemVer.to_str(version: SemVer) -> str {
+    "${version.major}.${version.minor}.${version.patch}"
+}
+
+pub fn update_asset_name(os: bobs.base.Os, version: SemVer) -> str {
+    let text = version.to_str()
+    match os {
+        .Windows => "Bloody-OBS-Setup-$text-x64.exe"
+        .MacOs => "Bloody-OBS-$text-macos-arm64.zip"
+    }
+}
+
+pub fn update_checksum_asset_name(os: bobs.base.Os, version: SemVer) -> str {
+    "${update_asset_name(os, version)}.sha256"
+}
+
+pub fn resolve_update_url(override_url: Option<str>) -> str {
+    if override_url is .Some(raw) {
+        let trimmed: str = raw.trim().clone()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    DEFAULT_UPDATE_API_URL.clone()
+}
+
+pub struct ReleaseInfo {
+    pub version: SemVer
+    pub tag_name: str
+    pub name: str
+    pub notes_summary: str
+    pub html_url: str
+    pub asset_name: str
+    pub asset_url: str
+    pub asset_size: u64
+    pub checksum_name: str
+    pub checksum_url: str
+    pub checksum_size: u64
+}
+
+pub struct VerifiedUpdate {
+    pub path: str
+    pub sha256_hex: str
+    pub bytes: u64
+    pub version: SemVer
+}
+
+pub struct UpdateUrlPolicy {
+    pub loopback_host: Option<str>
+    pub require_https: bool
+}
+
+priv fn host_matches_any(host: str, list: [str]) -> bool {
+    for candidate in list {
+        if std.text.eq_ignore_ascii_case(host, candidate) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_update_loopback_host(host: str) -> bool {
+    host_matches_any(host, LOOPBACK_HOSTS)
+}
+
+priv fn is_allowed_github_host(host: str) -> bool {
+    host_matches_any(host, ALLOWED_GITHUB_HOSTS)
+}
+
+priv fn parse_update_url(raw: str) -> http.Url fails { UpdateError } {
+    if (try parse_web_url(raw)) is .Ok(url) {
+        if url.host.contains("@") || url.host.is_empty() {
+            fail .InvalidUrl
+        }
+        return url
+    }
+    fail .InvalidUrl
+}
+
+pub fn update_policy_for(initial_url: str) -> UpdateUrlPolicy fails { UpdateError } {
+    let url = parse_update_url(initial_url)?
+    let secure = is_secure(url)
+    if is_update_loopback_host(url.host) {
+        return UpdateUrlPolicy { loopback_host: .Some(std.text.ascii_lower_str(url.host)), require_https: secure }
+    }
+    if !secure {
+        fail .InsecureRedirect
+    }
+    if !is_allowed_github_host(url.host) {
+        fail .DisallowedHost
+    }
+    UpdateUrlPolicy { loopback_host: .None, require_https: true }
+}
+
+pub fn validate_update_url(policy: UpdateUrlPolicy, candidate: str) -> http.Url fails { UpdateError } {
+    let url = parse_update_url(candidate)?
+    let secure = is_secure(url)
+    if policy.require_https && !secure {
+        fail .InsecureRedirect
+    }
+    if policy.loopback_host is .Some(allowed) {
+        if !std.text.eq_ignore_ascii_case(url.host, allowed) {
+            fail .DisallowedHost
+        }
+        return url
+    }
+    if !secure {
+        fail .InsecureRedirect
+    }
+    if !is_allowed_github_host(url.host) {
+        fail .DisallowedHost
+    }
+    url
+}
+
+priv fn resolve_redirect_url(current: http.Url, location: str, policy: UpdateUrlPolicy) -> str fails { UpdateError } {
+    let trimmed: str = location.trim().clone()
+    if trimmed.is_empty() {
+        fail .ProtocolViolation
+    }
+    let resolved = if trimmed.contains("://") && !trimmed.starts_with("/") {
+        trimmed
+    } else if trimmed.starts_with("//") {
+        let scheme = if is_secure(current) { "https" } else { "http" }
+        "$scheme:$trimmed"
+    } else if trimmed.starts_with("/") {
+        "${web_origin(current)}$trimmed"
+    } else {
+        "${web_origin(current)}${directory_of(current.target)}$trimmed"
+    }
+    let target = validate_update_url(policy, resolved)?
+    if is_secure(current) && !is_secure(target) {
+        fail .InsecureRedirect
+    }
+    resolved
+}
+
+priv fn is_redirect_status(status: u64) -> bool {
+    status == 301u64 || status == 302u64 || status == 303u64 || status == 307u64 || status == 308u64
+}
+
+pub fn summarize_release_notes(raw: str) -> str {
+    let cleaned = raw.replace("\r\n", "\n").replace("\r", "\n")
+    let trimmed: str = cleaned.trim().clone()
+    if trimmed.len() <= MAX_RELEASE_NOTES_BYTES {
+        return trimmed
+    }
+    let cut = std.text.floor_char_boundary(trimmed, MAX_RELEASE_NOTES_BYTES)
+    "${trimmed[0u64..cut].trim()}..."
+}
+
+priv fn has_safe_asset_name(name: str) -> bool {
+    !name.is_empty() && !name.contains("/") && !name.contains("\\") && !name.contains("..") && !name.contains("\0")
+}
+
+priv fn read_cursor_opt_str(cursor: std.json.Cursor, key: str) -> str fails { UpdateError } {
+    let found = try cursor.opt_str(key)
+    match found {
+        .Ok(value) => value ?? ""
+        .Err(_) => fail .InvalidJson
+    }
+}
+
+priv fn read_cursor_opt_bool(cursor: std.json.Cursor, key: str) -> bool fails { UpdateError } {
+    let found = try cursor.opt_bool(key)
+    match found {
+        .Ok(value) => value ?? false
+        .Err(_) => fail .InvalidJson
+    }
+}
+
+priv fn read_cursor_opt_u64(cursor: std.json.Cursor, key: str) -> u64 fails { UpdateError } {
+    let found = try cursor.opt_u64(key)
+    match found {
+        .Ok(value) => value ?? 0u64
+        .Err(_) => fail .InvalidJson
+    }
+}
+
+pub fn parse_release_json(body: [u8], os: bobs.base.Os) -> ReleaseInfo fails { UpdateError } {
+    if body.len() > MAX_UPDATE_JSON_BYTES {
+        fail .TooLarge
+    }
+    let cursor = std.json.Cursor.new(body)
+    let kind = try cursor.kind()
+    if !(kind is .Ok(.Object)) {
+        fail .InvalidJson
+    }
+    if read_cursor_opt_bool(cursor, "draft")? || read_cursor_opt_bool(cursor, "prerelease")? {
+        fail .DraftOrPrerelease
+    }
+    let tag_name = read_cursor_opt_str(cursor, "tag_name")?
+    let version = SemVer.parse(tag_name)?
+    let name = read_cursor_opt_str(cursor, "name")?
+    let raw_notes = read_cursor_opt_str(cursor, "body")?
+    let html_url = read_cursor_opt_str(cursor, "html_url")?
+    let expected_asset = update_asset_name(os, version)
+    let expected_checksum = update_checksum_asset_name(os, version)
+    if !has_safe_asset_name(expected_asset) || !has_safe_asset_name(expected_checksum) {
+        fail .MissingAsset
+    }
+    let assets_found = try cursor.opt_field("assets")
+    let .Ok(.Some(assets)) = assets_found else { fail .MissingAsset }
+    let assets_kind = try assets.kind()
+    if !(assets_kind is .Ok(.Array)) {
+        fail .InvalidJson
+    }
+    let asset_url = ""
+    let asset_size: u64 = 0u64
+    let checksum_url = ""
+    let checksum_size: u64 = 0u64
+    loop {
+        let next = try assets.next_elem()
+        match next {
+            .Ok(.Some(entry)) => {
+                let entry_kind = try entry.kind()
+                if !(entry_kind is .Ok(.Object)) {
+                    fail .InvalidJson
+                }
+                let entry_name = read_cursor_opt_str(entry, "name")?
+                let entry_url = read_cursor_opt_str(entry, "browser_download_url")?
+                let entry_size = read_cursor_opt_u64(entry, "size")?
+                if entry_name == expected_asset {
+                    asset_url = entry_url
+                    asset_size = entry_size
+                } else if entry_name == expected_checksum {
+                    checksum_url = entry_url
+                    checksum_size = entry_size
+                }
+            }
+            .Ok(.None) => break
+            .Err(_) => fail .InvalidJson
+        }
+    }
+    if asset_url.is_empty() || checksum_url.is_empty() {
+        fail .MissingAsset
+    }
+    if asset_size > MAX_UPDATE_ARTIFACT_BYTES || checksum_size > MAX_UPDATE_CHECKSUM_BYTES {
+        fail .TooLarge
+    }
+    ReleaseInfo {
+        version,
+        tag_name,
+        name,
+        notes_summary: summarize_release_notes(raw_notes),
+        html_url,
+        asset_name: expected_asset,
+        asset_url,
+        asset_size,
+        checksum_name: expected_checksum,
+        checksum_url,
+        checksum_size,
+    }
+}
+
+priv fn lower_hex_digest(prefix: str) -> Option<str> {
+    if prefix.len() != 64u64 {
+        return .None
+    }
+    for index in 0u64..64u64 {
+        if hex_value(prefix.byte(index)).is_none() {
+            return .None
+        }
+    }
+    .Some(std.text.ascii_lower_str(prefix))
+}
+
+priv fn checksum_entry_matches(raw_name: str, expected_asset: str) -> bool {
+    let stripped: str = raw_name.trim().clone()
+    let cleaned = if stripped.starts_with("*") { stripped[1u64..stripped.len()].clone() } else { stripped }
+    let trimmed: str = cleaned.trim().clone()
+    let normalized = if trimmed.starts_with("./") { trimmed[2u64..trimmed.len()].clone() } else { trimmed }
+    normalized == expected_asset
+}
+
+pub fn parse_sha256_file(body: [u8], expected_asset: str) -> str fails { UpdateError } {
+    if body.len() > MAX_UPDATE_CHECKSUM_BYTES {
+        fail .TooLarge
+    }
+    let decoded = try std.text.from_utf8_slice(body)
+    let .Ok(text) = decoded else { fail .InvalidChecksum }
+    let non_empty_lines: Vec<str> = []
+    for raw_line in text.split("\n") {
+        let stripped: str = if raw_line.ends_with("\r") { raw_line[0u64..raw_line.len() - 1u64].clone() } else { raw_line.clone() }
+        let trimmed: str = stripped.trim().clone()
+        if !trimmed.is_empty() {
+            non_empty_lines.push(trimmed)
+        }
+    }
+    if non_empty_lines.is_empty() {
+        fail .InvalidChecksum
+    }
+    for line in non_empty_lines {
+        if line.len() < 64u64 {
+            continue
+        }
+        let .Some(digest) = lower_hex_digest(line[0u64..64u64].clone()) else { continue }
+        if line.len() == 64u64 {
+            if non_empty_lines.len() == 1u64 {
+                return digest
+            }
+            continue
+        }
+        let separator = line.byte(64u64)
+        if separator != ' ' && separator != '\t' {
+            continue
+        }
+        if checksum_entry_matches(line[64u64..line.len()], expected_asset) {
+            return digest
+        }
+    }
+    fail .InvalidChecksum
+}
+
+pub fn digests_equal(left: str, right: str) -> bool {
+    if left.len() != 64u64 || right.len() != 64u64 {
+        return false
+    }
+    let diff: u8 = 0u8
+    for index in 0u64..64u64 {
+        diff = diff | (left.byte(index) ^ right.byte(index))
+    }
+    diff == 0u8
+}
+
+priv fn http_get_request(url: http.Url, accept: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("GET ${url.target} HTTP/1.1\r\n")
+    push_header(mut out, "Host", web_authority(url))
+    push_header(mut out, "User-Agent", "Bloody-OBS/${bobs.base.APP_VERSION}")
+    push_header(mut out, "Accept", accept)
+    push_header(mut out, "Connection", "close")
+    out.push_str(LINE_BREAK)
+    out
+}
+
+priv fn check_identity_encoding(head: HttpHead) fails { UpdateError } {
+    if head_value(head, "Content-Encoding") is .Some(encoding) {
+        let lower = std.text.ascii_lower_str(encoding.trim())
+        if !lower.is_empty() && lower != "identity" {
+            fail .ProtocolViolation
+        }
+    }
+}
+
+@derive(Copy)
+priv enum BodyMode {
+    Identity,
+    Fixed { remaining: u64 },
+    ChunkedSize,
+    ChunkedData { remaining: u64 },
+    ChunkedDataEnd,
+    ChunkedTrailers,
+    Done,
+}
+
+priv struct StreamBodyDecoder {
+    mode: BodyMode
+    max_bytes: u64
+    written: u64
+    total_hint: u64
+    scratch: std.bytes.Bytes
+}
+
+priv fn decoder_from_head(head: HttpHead, status: u64, max_bytes: u64) -> StreamBodyDecoder fails { UpdateError } {
+    check_identity_encoding(head)?
+    if status == 204u64 || status == 304u64 {
+        return StreamBodyDecoder { mode: .Done, max_bytes, written: 0u64, total_hint: 0u64, scratch: std.bytes.Bytes.new() }
+    }
+    let has_transfer = head_value(head, "Transfer-Encoding").is_some()
+    let has_length = head_value(head, "Content-Length").is_some()
+    if has_transfer && has_length {
+        fail .ProtocolViolation
+    }
+    if has_transfer {
+        if !head_lists_token(head, "Transfer-Encoding", "chunked") {
+            fail .ProtocolViolation
+        }
+        return StreamBodyDecoder { mode: .ChunkedSize, max_bytes, written: 0u64, total_hint: 0u64, scratch: std.bytes.Bytes.new() }
+    }
+    if head_value(head, "Content-Length") is .Some(raw_len) {
+        let parsed: Option<u64> = try std.num.parse_u64(raw_len.trim())
+        let .Some(length) = parsed else { fail .ProtocolViolation }
+        if length > max_bytes {
+            fail .TooLarge
+        }
+        let mode = if length == 0u64 { BodyMode.Done } else { BodyMode.Fixed { remaining: length } }
+        return StreamBodyDecoder { mode, max_bytes, written: 0u64, total_hint: length, scratch: std.bytes.Bytes.new() }
+    }
+    StreamBodyDecoder { mode: .Identity, max_bytes, written: 0u64, total_hint: 0u64, scratch: std.bytes.Bytes.new() }
+}
+
+priv fn parse_stream_chunk_size(line: [u8]) -> u64 fails { UpdateError } {
+    if has_disallowed_control_byte(line) {
+        fail .ProtocolViolation
+    }
+    let size: u64 = 0u64
+    let digits: u64 = 0u64
+    for index in 0u64..line.len() {
+        if line[index] == ';' {
+            break
+        }
+        let .Some(value) = hex_value(line[index]) else { fail .ProtocolViolation }
+        if size > (std.u64.MAX - value) / 16u64 {
+            fail .TooLarge
+        }
+        size = size * 16u64 + value
+        digits += 1u64
+    }
+    if digits == 0u64 {
+        fail .ProtocolViolation
+    }
+    size
+}
+
+priv fn emit_body_chunk(mut decoder: StreamBodyDecoder, chunk: [u8], sink: ([u8], u64, u64) -> Result<(), UpdateError>) fails { UpdateError } {
+    if chunk.is_empty() {
+        return
+    }
+    if chunk.len() > decoder.max_bytes - decoder.written {
+        fail .TooLarge
+    }
+    match sink(chunk, decoder.written + chunk.len(), decoder.total_hint) {
+        .Ok(_) => decoder.written += chunk.len()
+        .Err(error) => fail error
+    }
+}
+
+priv fn feed_chunked(mut decoder: StreamBodyDecoder, peer_closed: bool, sink: ([u8], u64, u64) -> Result<(), UpdateError>) fails { UpdateError } {
+    let newline = std.bytes.of_str(LINE_BREAK)
+    loop {
+        match decoder.mode {
+            .ChunkedSize => {
+                let data = decoder.scratch.view_of()
+                let line_end = std.bytes.find(data, 0u64, data.len(), newline.view_of())
+                if line_end == data.len() {
+                    if data.len() > MAX_UPDATE_HEAD_BYTES {
+                        fail .ProtocolViolation
+                    }
+                    if peer_closed {
+                        fail .ProtocolViolation
+                    }
+                    return
+                }
+                let size = parse_stream_chunk_size(data[0u64..line_end])?
+                if size > decoder.max_bytes - decoder.written {
+                    fail .TooLarge
+                }
+                decoder.scratch.consume(line_end + 2u64)
+                decoder.mode = if size == 0u64 { BodyMode.ChunkedTrailers } else { BodyMode.ChunkedData { remaining: size } }
+            }
+            .ChunkedData { remaining } => {
+                if decoder.scratch.len() == 0u64 {
+                    if peer_closed {
+                        fail .ProtocolViolation
+                    }
+                    return
+                }
+                let take = std.num.min(decoder.scratch.len(), remaining)
+                emit_body_chunk(mut decoder, decoder.scratch.view_of()[0u64..take], sink)?
+                decoder.scratch.consume(take)
+                let left = remaining - take
+                decoder.mode = if left == 0u64 { BodyMode.ChunkedDataEnd } else { BodyMode.ChunkedData { remaining: left } }
+            }
+            .ChunkedDataEnd => {
+                if decoder.scratch.len() < 2u64 {
+                    if peer_closed {
+                        fail .ProtocolViolation
+                    }
+                    return
+                }
+                let data = decoder.scratch.view_of()
+                if data[0u64] != '\r' || data[1u64] != '\n' {
+                    fail .ProtocolViolation
+                }
+                decoder.scratch.consume(2u64)
+                decoder.mode = .ChunkedSize
+            }
+            .ChunkedTrailers => {
+                let data = decoder.scratch.view_of()
+                let line_end = std.bytes.find(data, 0u64, data.len(), newline.view_of())
+                if line_end == data.len() {
+                    if data.len() > MAX_UPDATE_HEAD_BYTES || peer_closed {
+                        fail .ProtocolViolation
+                    }
+                    return
+                }
+                if line_end == 0u64 {
+                    decoder.scratch.consume(2u64)
+                    decoder.mode = .Done
+                    return
+                }
+                let colon = std.bytes.find(data, 0u64, line_end, std.bytes.of_str(":").view_of())
+                if colon == line_end || !is_token(data[0u64..colon]) || has_disallowed_control_byte(data[colon..line_end]) {
+                    fail .ProtocolViolation
+                }
+                decoder.scratch.consume(line_end + 2u64)
+            }
+            _ => return
+        }
+    }
+}
+
+priv fn feed_decoder(mut decoder: StreamBodyDecoder, incoming: [u8], peer_closed: bool, sink: ([u8], u64, u64) -> Result<(), UpdateError>) fails { UpdateError } {
+    match decoder.mode {
+        .Done => return
+        .Identity => {
+            emit_body_chunk(mut decoder, incoming, sink)?
+            if peer_closed {
+                decoder.mode = .Done
+            }
+        }
+        .Fixed { remaining } => {
+            let take = std.num.min(incoming.len(), remaining)
+            emit_body_chunk(mut decoder, incoming[0u64..take], sink)?
+            let left = remaining - take
+            if left == 0u64 {
+                decoder.mode = .Done
+            } else if peer_closed {
+                fail .ProtocolViolation
+            } else {
+                decoder.mode = BodyMode.Fixed { remaining: left }
+            }
+        }
+        .ChunkedSize | .ChunkedData { .. } | .ChunkedDataEnd | .ChunkedTrailers => {
+            if !incoming.is_empty() {
+                decoder.scratch.push_bytes(incoming)
+            }
+            feed_chunked(mut decoder, peer_closed, sink)?
+        }
+    }
+}
+
+priv fn map_link_error(error: NetError) -> UpdateError {
+    match error {
+        .InvalidUrl => .InvalidUrl
+        .TlsFailed => .TlsFailed
+        .ProtocolViolation => .ProtocolViolation
+        _ => .NetworkFailed
+    }
+}
+
+priv fn pump_update_link(mut link: ClientLink, mut inbound: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { UpdateError } {
+    if (try link_pump(mut link, mut inbound)) is .Err(error) {
+        fail map_link_error(error)
+    }
+}
+
+priv struct HopOutcome {
+    redirect_url: Option<str>
+    bytes_written: u64
+}
+
+priv fn fetch_single_hop(
+    url: http.Url,
+    policy: UpdateUrlPolicy,
+    accept: str,
+    max_bytes: u64,
+    timeout_ms: u64,
+    mut trust: TrustCache,
+    sink: ([u8], u64, u64) -> Result<(), UpdateError>
+) -> HopOutcome needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { UpdateError } {
+    let request = http_get_request(url, accept)
+    let dialed = try link_dial(mut trust, dial_host(url), url.port, is_secure(url))
+    let link = match move dialed {
+        .Ok(open) => move open
+        .Err(net_error) => fail map_link_error(net_error)
+    }
+    link.outbox.push_bytes(request.view_of())
+    let inbound = std.bytes.Bytes.new()
+    let started_ns = std.sys.Clock.now()
+    let deadline_ns = deadline_after(started_ns, timeout_ms)
+    let decoder = Option<StreamBodyDecoder>.None
+    let outcome = try {
+        loop {
+            let before = inbound.len()
+            pump_update_link(mut link, mut inbound)?
+            let progressed = inbound.len() != before
+            let current_decoder = std.mem.replace(mut decoder, Option<StreamBodyDecoder>.None)
+            match move current_decoder {
+                .None => {
+                    let finished = Option<HopOutcome>.None
+                    loop {
+                        let .Some(end) = find_head_end(inbound.view_of()) else {
+                            if inbound.len() > MAX_UPDATE_HEAD_BYTES || link.peer_closed {
+                                fail .ProtocolViolation
+                            }
+                            break
+                        }
+                        let head = match try parse_head(inbound.view_of(), end) {
+                            .Ok(parsed) => parsed
+                            .Err(_) => fail .ProtocolViolation
+                        }
+                        let status = match try parse_status(head.start_line) {
+                            .Ok(code) => code
+                            .Err(_) => fail .ProtocolViolation
+                        }
+                        if status >= 100u64 && status < 200u64 {
+                            inbound.consume(head.body_start)
+                            continue
+                        }
+                        if is_redirect_status(status) {
+                            let .Some(location) = head_value(head, "Location") else { fail .ProtocolViolation }
+                            let next_url = resolve_redirect_url(url, location, policy)?
+                            finished = .Some(HopOutcome { redirect_url: .Some(next_url), bytes_written: 0u64 })
+                            break
+                        }
+                        if status != 200u64 {
+                            fail UpdateError.HttpError { status }
+                        }
+                        let next_decoder = decoder_from_head(head, status, max_bytes)?
+                        inbound.consume(head.body_start)
+                        feed_decoder(mut next_decoder, inbound.view_of(), link.peer_closed, sink)?
+                        inbound.clear()
+                        if next_decoder.mode is .Done {
+                            finished = .Some(HopOutcome { redirect_url: .None, bytes_written: next_decoder.written })
+                            break
+                        }
+                        decoder = .Some(move next_decoder)
+                        break
+                    }
+                    if move finished is .Some(done) {
+                        break done
+                    }
+                }
+                .Some(active) => {
+                    feed_decoder(mut active, inbound.view_of(), link.peer_closed, sink)?
+                    inbound.clear()
+                    if active.mode is .Done {
+                        break HopOutcome { redirect_url: .None, bytes_written: active.written }
+                    }
+                    decoder = .Some(move active)
+                }
+            }
+            if std.sys.Clock.now() >= deadline_ns {
+                fail .NetworkFailed
+            }
+            if !progressed {
+                std.sys.Clock.sleep(std.time.millis(UPDATE_IDLE_SLEEP_MS))
+            }
+        }
+    }
+    link_close(move link)
+    match outcome {
+        .Ok(done) => done
+        .Err(error) => fail error
+    }
+}
+
+pub fn stream_http_get(
+    initial_url: str,
+    policy: UpdateUrlPolicy,
+    accept: str,
+    max_bytes: u64,
+    timeout_ms: u64,
+    mut trust: TrustCache,
+    sink: ([u8], u64, u64) -> Result<(), UpdateError>
+) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { UpdateError } {
+    let current = initial_url.clone()
+    let redirects: u64 = 0u64
+    loop {
+        let parsed = validate_update_url(policy, current)?
+        let hop = fetch_single_hop(parsed, policy, accept, max_bytes, timeout_ms, mut trust, sink)?
+        if hop.redirect_url is .Some(next_url) {
+            if redirects >= MAX_UPDATE_REDIRECTS {
+                fail .TooManyRedirects
+            }
+            redirects += 1u64
+            current = next_url
+            continue
+        }
+        return hop.bytes_written
+    }
+}
+
+pub fn fetch_bounded_bytes(
+    url: str,
+    policy: UpdateUrlPolicy,
+    accept: str,
+    max_bytes: u64,
+    timeout_ms: u64,
+    mut trust: TrustCache
+) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { UpdateError } {
+    let buffer = std.bytes.Bytes.new()
+    let _ = stream_http_get(url, policy, accept, max_bytes, timeout_ms, mut trust, |chunk, _, _| {
+        buffer.push_bytes(chunk)
+        Result<(), UpdateError>.Ok(())
+    })?
+    buffer
+}
+
+pub fn check_for_update(
+    api_url: str,
+    current_version: SemVer,
+    os: bobs.base.Os,
+    mut trust: TrustCache
+) -> Option<ReleaseInfo> needs { std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { UpdateError } {
+    let policy = update_policy_for(api_url)?
+    let body = fetch_bounded_bytes(api_url, policy, "application/vnd.github+json", MAX_UPDATE_JSON_BYTES, UPDATE_CHECK_TIMEOUT_MS, mut trust)?
+    let release = parse_release_json(body.view_of(), os)?
+    if !release.version.is_newer_than(current_version) {
+        return .None
+    }
+    let _ = validate_update_url(policy, release.asset_url)?
+    let _ = validate_update_url(policy, release.checksum_url)?
+    .Some(release)
+}
+
+priv fn remove_update_file(path: str) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+priv fn ensure_update_dir(path: str) needs { std.sys.Fs } fails { UpdateError } {
+    if (try std.sys.Fs.make_dir_all(path)) is .Err(_) {
+        fail .FileError
+    }
+}
+
+priv fn join_update_path(dir: str, leaf: str) -> str {
+    if dir.ends_with("/") || dir.ends_with("\\") {
+        "$dir$leaf"
+    } else {
+        "$dir/$leaf"
+    }
+}
+
+pub fn download_and_verify_update_with_limits(
+    release: ReleaseInfo,
+    api_url: str,
+    dest_dir: str,
+    max_artifact_bytes: u64,
+    timeout_ms: u64,
+    mut trust: TrustCache,
+    on_progress: (u64, u64) -> ()
+) -> VerifiedUpdate needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { UpdateError } {
+    if !has_safe_asset_name(release.asset_name) || !has_safe_asset_name(release.checksum_name) {
+        fail .MissingAsset
+    }
+    let policy = update_policy_for(api_url)?
+    let _ = validate_update_url(policy, release.checksum_url)?
+    let _ = validate_update_url(policy, release.asset_url)?
+    let checksum_body = fetch_bounded_bytes(release.checksum_url, policy, "text/plain", MAX_UPDATE_CHECKSUM_BYTES, UPDATE_CHECK_TIMEOUT_MS, mut trust)?
+    let expected_hex = parse_sha256_file(checksum_body.view_of(), release.asset_name)?
+    ensure_update_dir(dest_dir)?
+    let final_path = join_update_path(dest_dir, release.asset_name)
+    let part_path = "$final_path.part"
+    remove_update_file(part_path)
+    let opened = try std.sys.Fs.open(part_path, .ReadWriteCreateNew)
+    let .Ok(file) = move opened else { fail .FileError }
+    let hasher = std.crypto.Sha256.new()
+    let total_hint = release.asset_size
+    let downloaded_result = try stream_http_get(release.asset_url, policy, "application/octet-stream", max_artifact_bytes, timeout_ms, mut trust, |chunk, done, header_total| {
+        if (try std.sys.Fs.write_all(file, chunk)) is .Err(_) {
+            return .Err(.FileError)
+        }
+        hasher.update(chunk)
+        let shown_total = if header_total > 0u64 { header_total } else { total_hint }
+        on_progress(done, shown_total)
+        .Ok(())
+    })
+    std.sys.Fs.close_quiet(move file)
+    let downloaded = match downloaded_result {
+        .Ok(count) => count
+        .Err(error) => {
+            remove_update_file(part_path)
+            fail error
+        }
+    }
+    if downloaded == 0u64 || (release.asset_size > 0u64 && downloaded != release.asset_size) {
+        remove_update_file(part_path)
+        fail .ProtocolViolation
+    }
+    let actual_hex = std.enc.hex_32(hasher.finish())
+    if !digests_equal(actual_hex, expected_hex) {
+        remove_update_file(part_path)
+        fail .ChecksumMismatch
+    }
+    if (try std.sys.Fs.rename(part_path, final_path)) is .Err(_) {
+        remove_update_file(part_path)
+        fail .FileError
+    }
+    VerifiedUpdate { path: final_path, sha256_hex: actual_hex, bytes: downloaded, version: release.version }
+}
+
+pub fn download_and_verify_update(
+    release: ReleaseInfo,
+    api_url: str,
+    dest_dir: str,
+    mut trust: TrustCache,
+    on_progress: (u64, u64) -> ()
+) -> VerifiedUpdate needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { UpdateError } {
+    download_and_verify_update_with_limits(release, api_url, dest_dir, MAX_UPDATE_ARTIFACT_BYTES, UPDATE_DOWNLOAD_TIMEOUT_MS, mut trust, on_progress)?
+}
+
+pub fn update_error_message(error: UpdateError) -> str {
+    match error {
+        .InvalidVersion => "Invalid release version"
+        .InvalidUrl => "Invalid update URL"
+        .DisallowedHost => "Update host is not allowed"
+        .InsecureRedirect => "Update refused an insecure redirect"
+        .TooManyRedirects => "Too many update redirects"
+        .NetworkFailed => "Could not reach the update server"
+        .TlsFailed => "Secure connection to the update server failed"
+        .ProtocolViolation => "Update server sent an invalid response"
+        .HttpError { status } => "Update server returned HTTP $status"
+        .TooLarge => "Update file exceeded the allowed size"
+        .InvalidJson => "Update metadata was invalid"
+        .DraftOrPrerelease => "Ignored draft or prerelease build"
+        .MissingAsset => "No verified installer found for this platform"
+        .InvalidChecksum => "Update checksum file was invalid"
+        .ChecksumMismatch => "Update checksum verification failed"
+        .FileError => "Could not save the update file"
+    }
+}

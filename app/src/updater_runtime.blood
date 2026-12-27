@@ -1,0 +1,673 @@
+namespace bobs.app;
+
+pub const AUTO_UPDATE_DELAY_NS: u64 = 5_000_000_000u64
+pub const UPDATE_PROGRESS_STEP_BYTES: u64 = 65_536u64
+priv const UPDATER_JOB_QUEUE: u64 = 4u64
+priv const UPDATER_EVENT_QUEUE: u64 = 32u64
+priv const MACOS_BUNDLE_SUFFIX: str = ".app"
+priv const MACOS_APP_EXECUTABLE: str = "Bloody-OBS.app/Contents/MacOS/bloody-obs"
+priv const WINDOWS_APP_EXECUTABLE: str = "bloody-obs.exe"
+priv const MACOS_STAGING_MARKER: str = "/.Bloody-OBS-update-"
+
+pub struct UpdateLaunchError {
+    pub why: str
+}
+
+priv fn launch_error(why: str) -> UpdateLaunchError {
+    UpdateLaunchError { why: why.clone() }
+}
+
+pub enum UpdaterJob {
+    Check { api_url: str, current: bobs.net.SemVer, os: bobs.base.Os }
+    Download { release: bobs.net.ReleaseInfo, api_url: str, dest_dir: str, auto_install: bool }
+}
+
+pub enum UpdaterEvent {
+    CheckUpToDate
+    CheckAvailable { release: bobs.net.ReleaseInfo }
+    CheckFailed { message: str }
+    DownloadReady { release: bobs.net.ReleaseInfo, verified_path: str, sha256_hex: str, auto_install: bool }
+    DownloadFailed { message: str }
+}
+
+pub struct UpdaterLink {
+    jobs: std.sync.Channel<UpdaterJob>
+    events: std.sync.Channel<UpdaterEvent>
+    progress_bytes: Atomic<u64>
+    progress_total: Atomic<u64>
+    in_flight: Atomic<u64>
+}
+
+pub fn UpdaterLink.new() -> UpdaterLink {
+    UpdaterLink {
+        jobs: std.sync.Channel.new(UPDATER_JOB_QUEUE),
+        events: std.sync.Channel.new(UPDATER_EVENT_QUEUE),
+        progress_bytes: Atomic.new(0u64),
+        progress_total: Atomic.new(0u64),
+        in_flight: Atomic.new(0u64),
+    }
+}
+
+pub fn UpdaterLink.is_busy(link: UpdaterLink) -> bool {
+    link.in_flight.load(.Acquire) > 0u64
+}
+
+pub fn UpdaterLink.submit_check(link: UpdaterLink, api_url: str, current: bobs.net.SemVer, os: bobs.base.Os) -> bool {
+    if link.in_flight.load(.Acquire) > 0u64 {
+        return false
+    }
+    let _ = link.in_flight.fetch_add(1u64, .AcqRel)
+    let sent = link.jobs.try_send(UpdaterJob.Check { api_url: api_url.clone(), current, os })
+    if sent is .Err(_) {
+        let _ = link.in_flight.fetch_sub(1u64, .AcqRel)
+        return false
+    }
+    true
+}
+
+pub fn UpdaterLink.submit_download(link: UpdaterLink, release: bobs.net.ReleaseInfo, api_url: str, dest_dir: str, auto_install: bool) -> bool {
+    if link.in_flight.load(.Acquire) > 0u64 {
+        return false
+    }
+    link.progress_bytes.store(0u64, .Release)
+    link.progress_total.store(release.asset_size, .Release)
+    let _ = link.in_flight.fetch_add(1u64, .AcqRel)
+    let sent = link.jobs.try_send(UpdaterJob.Download { release: release.clone(), api_url: api_url.clone(), dest_dir: dest_dir.clone(), auto_install })
+    if sent is .Err(_) {
+        let _ = link.in_flight.fetch_sub(1u64, .AcqRel)
+        return false
+    }
+    true
+}
+
+pub fn UpdaterLink.take_event(link: UpdaterLink) -> Option<UpdaterEvent> {
+    match link.events.try_recv() {
+        .Ok(event) => {
+            let _ = link.in_flight.fetch_sub(1u64, .AcqRel)
+            .Some(event)
+        }
+        .Err(_) => .None
+    }
+}
+
+pub fn UpdaterLink.stop_accepting(link: UpdaterLink) {
+    std.sync.Channel.close(link.jobs)
+}
+
+pub fn UpdaterLink.close(move link: UpdaterLink) {
+    let UpdaterLink { jobs, events, .. } = link
+    jobs.release()
+    events.release()
+}
+
+pub fn updater_worker(link: UpdaterLink) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let trust = bobs.net.TrustCache.new()
+    loop {
+        let job = link.jobs.recv() catch {
+            std.sync.ChannelClosed { .. } => return
+        }
+        match move job {
+            .Check { api_url, current, os } => {
+                let checked = try bobs.net.check_for_update(api_url, current, os, mut trust)
+                let event = match move checked {
+                    .Ok(.None) => UpdaterEvent.CheckUpToDate
+                    .Ok(.Some(release)) => UpdaterEvent.CheckAvailable { release }
+                    .Err(error) => UpdaterEvent.CheckFailed { message: bobs.net.update_error_message(error) }
+                }
+                let _ = link.events.try_send(move event)
+            }
+            .Download { release, api_url, dest_dir, auto_install } => {
+                let downloaded = try bobs.net.download_and_verify_update(release.clone(), api_url, dest_dir, mut trust, |done, total| {
+                    link.progress_bytes.store(done, .Release)
+                    link.progress_total.store(total, .Release)
+                })
+                let event = match move downloaded {
+                    .Ok(verified) => {
+                        link.progress_bytes.store(verified.bytes, .Release)
+                        link.progress_total.store(verified.bytes, .Release)
+                        UpdaterEvent.DownloadReady {
+                            release,
+                            verified_path: verified.path,
+                            sha256_hex: verified.sha256_hex,
+                            auto_install,
+                        }
+                    }
+                    .Err(error) => UpdaterEvent.DownloadFailed { message: bobs.net.update_error_message(error) }
+                }
+                let _ = link.events.try_send(move event)
+            }
+        }
+    }
+}
+
+pub fn update_outputs_blocked(shell: bobs.shell.ShellState) -> bool {
+    shell.streaming || shell.recording || shell.replay_active
+}
+
+pub fn current_executable_path() -> str needs { std.sys.Env } {
+    let raw = match std.os.argv0_bytes() {
+        .Some(bytes) => std.text.from_utf8_lossy(bytes.view_of())
+        .None => ""
+    }
+    if raw.is_empty() {
+        return ""
+    }
+    if raw.starts_with("/") || raw.starts_with("\\") || (raw.len() >= 3u64 && raw.byte(1u64) == ':') {
+        return std.path.normalize(raw)
+    }
+    if raw.contains("/") || raw.contains("\\") {
+        let cwd = environment("PWD", "")
+        if !cwd.is_empty() {
+            return std.path.normalize(std.path.join(cwd, raw))
+        }
+    }
+    raw
+}
+
+priv fn contains_control_char(text: str) -> bool {
+    for byte in std.bytes.of_str(text) {
+        if byte == 0u8 || byte == '\r' || byte == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_trailing_separators(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 {
+        let last = path.byte(end - 1u64)
+        if last != '/' && last != '\\' {
+            break
+        }
+        if end == 3u64 && path.byte(1u64) == ':' {
+            break
+        }
+        end -= 1u64
+    }
+    path[0u64..end].clone()
+}
+
+pub fn macos_app_bundle_of(exe_path: str) -> Option<str> {
+    if exe_path.is_empty() || contains_control_char(exe_path) || !exe_path.starts_with("/") {
+        return .None
+    }
+    let normalized = trim_trailing_separators(std.path.normalize(exe_path))
+    let .Some(macos_dir) = parent_of(normalized) else { return .None }
+    if !macos_dir.ends_with("/Contents/MacOS") {
+        return .None
+    }
+    let .Some(contents_dir) = parent_of(macos_dir) else { return .None }
+    if !contents_dir.ends_with("/Contents") {
+        return .None
+    }
+    let .Some(bundle_dir) = parent_of(contents_dir) else { return .None }
+    if !bundle_dir.ends_with(MACOS_BUNDLE_SUFFIX) || bundle_dir.len() <= MACOS_BUNDLE_SUFFIX.len() + 1u64 {
+        return .None
+    }
+    let parent = parent_of(bundle_dir) ?? ""
+    if parent.is_empty() {
+        return .None
+    }
+    let leaf = if parent == "/" { bundle_dir[1u64..bundle_dir.len()].clone() } else { bundle_dir[parent.len() + 1u64..bundle_dir.len()].clone() }
+    if leaf == MACOS_BUNDLE_SUFFIX || leaf.is_empty() {
+        return .None
+    }
+    .Some(bundle_dir)
+}
+
+priv fn path_has_dir_prefix(path: str, prefix: str) -> bool {
+    let cleaned_prefix = trim_trailing_separators(prefix)
+    if cleaned_prefix.is_empty() {
+        return false
+    }
+    let lower_path = std.text.ascii_lower_str(path.replace("/", "\\"))
+    let lower_prefix = std.text.ascii_lower_str(cleaned_prefix.replace("/", "\\"))
+    if !lower_path.starts_with(lower_prefix) {
+        return false
+    }
+    if lower_path.len() == lower_prefix.len() {
+        return true
+    }
+    lower_path.byte(lower_prefix.len()) == '\\'
+}
+
+pub fn windows_install_mode_flag(exe_path: str, program_files: str, program_files_x86: str) -> str {
+    let x64_root = if program_files.is_empty() { "C:\\Program Files" } else { program_files }
+    let x86_root = if program_files_x86.is_empty() { "C:\\Program Files (x86)" } else { program_files_x86 }
+    if path_has_dir_prefix(exe_path, x64_root) || path_has_dir_prefix(exe_path, x86_root) {
+        "/AllUsers"
+    } else {
+        "/CurrentUser"
+    }
+}
+
+priv fn escape_powershell_literal(text: str) -> str {
+    text.replace("'", "''")
+}
+
+pub fn build_windows_install_script(installer_path: str, exe_path: str, pid: u32, silent: bool, program_files: str, program_files_x86: str) -> str fails { UpdateLaunchError } {
+    if installer_path.is_empty() || exe_path.is_empty() || contains_control_char(installer_path) || contains_control_char(exe_path) {
+        fail launch_error("Could not save the update file")
+    }
+    let .Some(raw_dir) = parent_of(exe_path) else {
+        fail launch_error("Could not save the update file")
+    }
+    let install_dir = trim_trailing_separators(raw_dir)
+    if install_dir.is_empty() {
+        fail launch_error("Could not save the update file")
+    }
+    let relaunch_exe = if install_dir.ends_with("\\") || install_dir.ends_with("/") {
+        "$install_dir$WINDOWS_APP_EXECUTABLE"
+    } else {
+        "$install_dir\\$WINDOWS_APP_EXECUTABLE"
+    }
+    let mode_flag = windows_install_mode_flag(exe_path, program_files, program_files_x86)
+    let silent_flag = if silent { "/S " } else { "" }
+    let esc_installer = escape_powershell_literal(installer_path)
+    let esc_dir = escape_powershell_literal(install_dir)
+    let esc_relaunch = escape_powershell_literal(relaunch_exe)
+    "param()\n$$targetPid = $pid\n$$installer = '$esc_installer'\n$$installDir = '$esc_dir'\n$$relaunch = '$esc_relaunch'\n$$modeFlag = '$mode_flag'\n$$silentFlag = '$silent_flag'\n$$selfPath = $$MyInvocation.MyCommand.Path\ntry {\n    for ($$i = 0; $$i -lt 300; $$i++) {\n        if (-not (Get-Process -Id $$targetPid -ErrorAction SilentlyContinue)) { break }\n        Start-Sleep -Milliseconds 100\n    }\n    if (Get-Process -Id $$targetPid -ErrorAction SilentlyContinue) { exit 1 }\n    $$argsText = \"$$modeFlag $$silentFlag/D=$$installDir\"\n    $$proc = Start-Process -FilePath $$installer -ArgumentList $$argsText -Wait -PassThru\n    if ($$proc.ExitCode -eq 0 -and (Test-Path -LiteralPath $$relaunch)) {\n        Start-Process -FilePath $$relaunch | Out-Null\n    }\n} finally {\n    if ($$selfPath -and (Test-Path -LiteralPath $$selfPath)) {\n        Remove-Item -LiteralPath $$selfPath -Force -ErrorAction SilentlyContinue\n    }\n}\n"
+}
+
+pub fn macos_swap_script() -> str {
+    "#!/bin/sh\nset -eu\npid=\"$$1\"\ntarget=\"$$2\"\nstaged=\"$$3\"\nbackup=\"$$4\"\nstaging_dir=\"$$5\"\nzip_path=\"$$6\"\nscript_path=\"$$7\"\nrelaunch_flag=\"$$8\"\ntries=0\nwhile kill -0 \"$$pid\" 2>/dev/null; do\n    tries=$$((tries + 1))\n    if [ \"$$tries\" -ge 300 ]; then\n        rm -rf \"$$staging_dir\" \"$$script_path\"\n        exit 1\n    fi\n    sleep 0.1\ndone\nrm -rf \"$$backup\"\nif [ -d \"$$target\" ]; then\n    mv \"$$target\" \"$$backup\"\nfi\nif mv \"$$staged\" \"$$target\"; then\n    rm -rf \"$$backup\" \"$$staging_dir\" \"$$zip_path\" \"$$script_path\"\n    if [ \"$$relaunch_flag\" = \"1\" ]; then\n        open -n \"$$target\" >/dev/null 2>&1 || true\n    fi\n    exit 0\nfi\nif [ -d \"$$backup\" ] && [ ! -e \"$$target\" ]; then\n    mv \"$$backup\" \"$$target\" || true\nfi\nrm -rf \"$$staging_dir\" \"$$script_path\"\nif [ \"$$relaunch_flag\" = \"1\" ]; then\n    open -n \"$$target\" >/dev/null 2>&1 || true\nfi\nexit 1\n"
+}
+
+priv fn require_regular_non_empty_file(path: str) needs { std.sys.Fs } fails { UpdateLaunchError } {
+    let stat_result = try std.sys.Fs.stat(path)
+    let .Ok(info) = stat_result else { fail launch_error("No downloaded update is ready yet") }
+    if info.kind != std.sys.FileKind.File || info.len == 0u64 {
+        fail launch_error("No downloaded update is ready yet")
+    }
+}
+
+priv fn spawn_detached_command(cmd: std.sys.Command) needs { std.sys.Process } fails { UpdateLaunchError } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let spawned = try std.sys.spawn_io(cmd, options)
+    let child = match move spawned {
+        .Ok(started) => move started
+        .Err(_) => fail launch_error("Could not save the update file")
+    }
+    let detached = child.detach()
+    match move detached {
+        .Ok(_) => ()
+        .Err(failure) => {
+            let std.sys.IoDetachError { child: leaked, error: _ } = move failure
+            leaked.abort()
+            fail launch_error("Could not save the update file")
+        }
+    }
+}
+
+priv fn cleanup_macos_staging(staging_dir: str) needs { std.sys.Process } {
+    if !staging_dir.contains(MACOS_STAGING_MARKER) {
+        return
+    }
+    let cmd = std.sys.command("/bin/rm")
+    cmd.args = ["-rf", staging_dir.clone()]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    try {
+        let _ = std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+priv fn launch_windows_installer(artifact_path: str, current_exe: str, current_pid: u32, silent: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { UpdateLaunchError } {
+    let program_files = environment("ProgramFiles", "C:\\Program Files")
+    let program_files_x86 = environment("ProgramFiles(x86)", "C:\\Program Files (x86)")
+    let script = build_windows_install_script(artifact_path, current_exe, current_pid, silent, program_files, program_files_x86)?
+    let script_path = "$artifact_path.install.ps1"
+    if (try std.sys.Fs.write_atomic(script_path, std.bytes.of_str(script).view_of())) is .Err(_) {
+        fail launch_error("Could not save the update file")
+    }
+    let cmd = std.sys.command("powershell.exe")
+    cmd.args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", script_path.clone()]
+    let spawned = try spawn_detached_command(cmd)
+    if spawned is .Err(error) {
+        remove_if_present(script_path)
+        fail error
+    }
+}
+
+priv fn launch_macos_installer(artifact_path: str, current_exe: str, current_pid: u32) needs { std.sys.Fs, std.sys.Process } fails { UpdateLaunchError } {
+    let .Some(bundle_path) = macos_app_bundle_of(current_exe) else {
+        fail launch_error("Automatic install requires running Bloody OBS from Bloody-OBS.app")
+    }
+    let .Some(parent_dir) = parent_of(bundle_path) else {
+        fail launch_error("Automatic install requires running Bloody OBS from Bloody-OBS.app")
+    }
+    let staging_dir = "$parent_dir/.Bloody-OBS-update-$current_pid"
+    let staged_app = "$staging_dir/Bloody-OBS.app"
+    let backup_app = "$parent_dir/.Bloody-OBS-backup-$current_pid.app"
+    let script_path = "$staging_dir/apply_update.sh"
+    cleanup_macos_staging(staging_dir)
+    if (try std.sys.Fs.make_dir_all(staging_dir)) is .Err(_) {
+        fail launch_error("Could not save the update file")
+    }
+    let unzip = std.sys.command("/usr/bin/ditto")
+    unzip.args = ["-x", "-k", artifact_path.clone(), staging_dir.clone()]
+    unzip.stdout = .Null
+    unzip.stderr = .Null
+    let extracted = try std.sys.Process.run_status(unzip)
+    let ok = match extracted {
+        .Ok(out) => out.status == std.sys.Exit.Code { code: 0u8 }
+        .Err(_) => false
+    }
+    if !ok {
+        cleanup_macos_staging(staging_dir)
+        fail launch_error("Could not save the update file")
+    }
+    let staged_bin = "$staged_app/Contents/MacOS/bloody-obs"
+    let bin_stat = try std.sys.Fs.stat(staged_bin)
+    let has_bin = match bin_stat {
+        .Ok(info) => info.kind == std.sys.FileKind.File
+        .Err(_) => false
+    }
+    if !has_bin {
+        cleanup_macos_staging(staging_dir)
+        fail launch_error("No verified installer found for this platform")
+    }
+    let script = macos_swap_script()
+    if (try std.sys.Fs.write_atomic(script_path, std.bytes.of_str(script).view_of())) is .Err(_) {
+        cleanup_macos_staging(staging_dir)
+        fail launch_error("Could not save the update file")
+    }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = [
+        script_path.clone(),
+        "$current_pid",
+        bundle_path,
+        staged_app,
+        backup_app,
+        staging_dir.clone(),
+        artifact_path.clone(),
+        script_path,
+        "1",
+    ]
+    let spawned = try spawn_detached_command(cmd)
+    if spawned is .Err(error) {
+        cleanup_macos_staging(staging_dir)
+        fail error
+    }
+}
+
+pub fn launch_verified_installer(os: bobs.base.Os, artifact_path: str, current_exe: str, current_pid: u32, silent: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { UpdateLaunchError } {
+    require_regular_non_empty_file(artifact_path)?
+    match os {
+        .Windows => launch_windows_installer(artifact_path, current_exe, current_pid, silent)?
+        .MacOs => launch_macos_installer(artifact_path, current_exe, current_pid)?
+    }
+}
+
+pub struct UpdaterController {
+    pub api_url: str
+    pub download_dir: str
+    pub os: bobs.base.Os
+    pub current_version: bobs.net.SemVer
+    pub auto_check_due_ns: Option<u64>
+    pub pending_release: Option<bobs.net.ReleaseInfo> = .None
+    pub verified_path: Option<str> = .None
+    pub verified_sha256: str = ""
+    pub auto_install_when_idle: bool = false
+    pub last_check_manual: bool = false
+    pub last_progress_bytes: u64 = 0u64
+    pub last_progress_total: u64 = 0u64
+    pub restart_requested: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum AutoCheckMode {
+    Disabled,
+    Scheduled,
+}
+
+pub fn UpdaterController.new(os: bobs.base.Os, state_dir: str, api_url: str, auto_check: AutoCheckMode, started_ns: u64) -> UpdaterController {
+    let current_version = match try bobs.net.SemVer.parse(bobs.base.APP_VERSION) {
+        .Ok(parsed) => parsed
+        .Err(_) => bobs.net.SemVer { major: 0u32, minor: 1u32, patch: 0u32 }
+    }
+    let due: Option<u64> = match auto_check {
+        .Scheduled => .Some(std.u64.saturating_add(started_ns, AUTO_UPDATE_DELAY_NS))
+        .Disabled => .None
+    }
+    UpdaterController {
+        api_url: api_url.clone(),
+        download_dir: "$state_dir/updates",
+        os,
+        current_version,
+        auto_check_due_ns: due,
+    }
+}
+
+pub fn configured_update_url() -> str needs { std.sys.Env } {
+    bobs.net.resolve_update_url(std.sys.Env.var(bobs.net.UPDATE_URL_ENV))
+}
+
+priv fn UpdaterController.clear_verified(mut controller: UpdaterController) needs { std.sys.Fs } {
+    if controller.verified_path is .Some(path) {
+        remove_if_present(path)
+    }
+    controller.verified_path = .None
+    controller.verified_sha256 = ""
+    controller.auto_install_when_idle = false
+}
+
+priv fn UpdaterController.begin_check(mut controller: UpdaterController, link: UpdaterLink, mut shell: bobs.shell.ShellState, manual: bool) -> bool {
+    if link.is_busy() {
+        if manual {
+            shell.updates.message = "An update check or download is already running"
+        }
+        return false
+    }
+    controller.last_check_manual = manual
+    controller.auto_check_due_ns = .None
+    if !link.submit_check(controller.api_url, controller.current_version, controller.os) {
+        shell.updates.phase = .Failed
+        shell.updates.message = "Could not reach the update server"
+        return true
+    }
+    shell.updates.phase = .Checking
+    shell.updates.message = ""
+    true
+}
+
+priv fn UpdaterController.begin_download(mut controller: UpdaterController, link: UpdaterLink, mut shell: bobs.shell.ShellState, auto_install: bool) -> bool needs { std.sys.Fs } {
+    let .Some(release) = controller.pending_release.clone() else {
+        shell.updates.phase = .Failed
+        shell.updates.message = "No verified installer found for this platform"
+        return true
+    }
+    if link.is_busy() {
+        return false
+    }
+    controller.clear_verified()
+    if !link.submit_download(release, controller.api_url, controller.download_dir, auto_install) {
+        shell.updates.phase = .Failed
+        shell.updates.message = "Could not save the update file"
+        return true
+    }
+    controller.last_progress_bytes = 0u64
+    controller.last_progress_total = release.asset_size
+    shell.updates.phase = .Downloading
+    shell.updates.downloaded_bytes = 0u64
+    shell.updates.total_bytes = release.asset_size
+    shell.updates.message = ""
+    true
+}
+
+priv fn UpdaterController.attempt_install(mut controller: UpdaterController, mut shell: bobs.shell.ShellState, silent: bool, launch: (bobs.base.Os, str, str, u32, bool) -> Result<(), UpdateLaunchError>) -> bool needs { std.sys.Env } {
+    if update_outputs_blocked(shell) {
+        shell.updates.message = "Stop streaming, recording, and replay buffer before restarting."
+        shell.status_notice = "Stop active outputs before installing"
+        return true
+    }
+    let .Some(path) = controller.verified_path.clone() else {
+        shell.updates.phase = .Failed
+        shell.updates.message = "No downloaded update is ready yet"
+        return true
+    }
+    controller.auto_install_when_idle = false
+    let launched = launch(controller.os, path, current_executable_path(), std.os.current_pid(), silent)
+    match launched {
+        .Ok(_) => {
+            controller.restart_requested = true
+            shell.status_notice = "Restarting to install update"
+            true
+        }
+        .Err(error) => {
+            shell.updates.phase = .ReadyToInstall
+            shell.updates.message = error.why.clone()
+            shell.status_notice = error.why
+            true
+        }
+    }
+}
+
+pub fn UpdaterController.handle_intents_with(mut controller: UpdaterController, link: UpdaterLink, mut shell: bobs.shell.ShellState, launch: (bobs.base.Os, str, str, u32, bool) -> Result<(), UpdateLaunchError>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if shell.updates.phase == .Idle && controller.verified_path.is_some() {
+        controller.clear_verified()
+        controller.pending_release = .None
+    }
+    let kept: Vec<bobs.shell.ShellIntent> = []
+    let taken = shell.take_intents()
+    let changed = false
+    for intent in taken {
+        match intent {
+            .CheckForUpdates => {
+                if controller.begin_check(link, mut shell, true) {
+                    changed = true
+                }
+            }
+            .DownloadUpdate => {
+                if controller.begin_download(link, mut shell, true) {
+                    changed = true
+                }
+            }
+            .InstallUpdate => {
+                if controller.attempt_install(mut shell, false, launch) {
+                    changed = true
+                }
+            }
+            other => kept.push(other.clone())
+        }
+    }
+    shell.intents = kept
+    changed
+}
+
+pub fn UpdaterController.poll_with(mut controller: UpdaterController, link: UpdaterLink, mut shell: bobs.shell.ShellState, now_ns: u64, launch: (bobs.base.Os, str, str, u32, bool) -> Result<(), UpdateLaunchError>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let changed = false
+    if controller.auto_check_due_ns is .Some(due_ns) && now_ns >= due_ns {
+        controller.auto_check_due_ns = .None
+        if shell.profile.auto_check_updates && shell.updates.phase == .Idle {
+            if controller.begin_check(link, mut shell, false) {
+                changed = true
+            }
+        }
+    }
+    while link.take_event() is .Some(event) {
+        changed = true
+        controller.apply_event_with(link, mut shell, move event, launch)
+    }
+    if shell.updates.phase == .Downloading {
+        let done = link.progress_bytes.load(.Acquire)
+        let total = link.progress_total.load(.Acquire)
+        let stepped = done >= controller.last_progress_bytes + UPDATE_PROGRESS_STEP_BYTES || (total > 0u64 && done >= total && done != controller.last_progress_bytes) || total != controller.last_progress_total
+        if stepped {
+            controller.last_progress_bytes = done
+            controller.last_progress_total = total
+            shell.updates.downloaded_bytes = done
+            shell.updates.total_bytes = total
+            changed = true
+        }
+    }
+    if shell.updates.phase == .ReadyToInstall && controller.auto_install_when_idle && !update_outputs_blocked(shell) {
+        if controller.attempt_install(mut shell, true, launch) {
+            changed = true
+        }
+    }
+    changed
+}
+
+pub fn UpdaterController.poll(mut controller: UpdaterController, link: UpdaterLink, mut shell: bobs.shell.ShellState, now_ns: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    controller.poll_with(link, mut shell, now_ns, |os, path, exe, pid, silent| {
+        try launch_verified_installer(os, path, exe, pid, silent)
+    })
+}
+
+fn UpdaterController.apply_event_with(mut controller: UpdaterController, link: UpdaterLink, mut shell: bobs.shell.ShellState, move event: UpdaterEvent, launch: (bobs.base.Os, str, str, u32, bool) -> Result<(), UpdateLaunchError>) needs { std.sys.Fs, std.sys.Env } {
+    match move event {
+        .CheckUpToDate => {
+            controller.pending_release = .None
+            shell.updates.phase = .UpToDate
+            shell.updates.available_version = ""
+            shell.updates.release_notes = ""
+            shell.updates.message = ""
+        }
+        .CheckAvailable { release } => {
+            let version_text = release.version.to_str()
+            let is_skipped = !shell.profile.skipped_update_version.is_empty() && shell.profile.skipped_update_version == version_text
+            if !controller.last_check_manual && is_skipped {
+                controller.pending_release = .None
+                shell.updates.phase = .UpToDate
+                shell.updates.available_version = ""
+                shell.updates.release_notes = ""
+                shell.updates.message = ""
+            } else {
+                controller.pending_release = .Some(release.clone())
+                shell.updates.phase = .Available
+                shell.updates.available_version = version_text
+                shell.updates.release_notes = release.notes_summary.clone()
+                shell.updates.total_bytes = release.asset_size
+                shell.updates.downloaded_bytes = 0u64
+                shell.updates.message = ""
+                if shell.profile.auto_install_updates && !is_skipped {
+                    let _ = controller.begin_download(link, mut shell, true)
+                }
+            }
+        }
+        .CheckFailed { message } => {
+            shell.updates.phase = .Failed
+            shell.updates.message = message
+        }
+        .DownloadReady { release, verified_path, sha256_hex, auto_install } => {
+            controller.verified_path = .Some(verified_path)
+            controller.verified_sha256 = sha256_hex
+            controller.auto_install_when_idle = auto_install
+            shell.updates.phase = .ReadyToInstall
+            shell.updates.available_version = release.version.to_str()
+            shell.updates.downloaded_bytes = release.asset_size
+            shell.updates.total_bytes = release.asset_size
+            if update_outputs_blocked(shell) {
+                shell.updates.message = "Stop streaming, recording, and replay buffer before restarting."
+                shell.status_notice = "Update verified and ready; stop active outputs to install"
+            } else if auto_install {
+                let _ = controller.attempt_install(mut shell, true, launch)
+            } else {
+                shell.updates.message = "Update verified and ready to install"
+                shell.status_notice = "Update verified and ready to install"
+            }
+        }
+        .DownloadFailed { message } => {
+            controller.auto_install_when_idle = false
+            shell.updates.phase = .Failed
+            shell.updates.message = message
+        }
+    }
+}
+
+pub fn UpdaterController.handle_intents(mut controller: UpdaterController, link: UpdaterLink, mut shell: bobs.shell.ShellState) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    controller.handle_intents_with(link, mut shell, |os, path, exe, pid, silent| {
+        try launch_verified_installer(os, path, exe, pid, silent)
+    })
+}

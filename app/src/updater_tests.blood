@@ -1,0 +1,286 @@
+namespace bobs.app;
+
+priv fn sample_release(version: str, asset_url: str, checksum_url: str, size: u64) -> bobs.net.ReleaseInfo {
+    let parsed = match try bobs.net.SemVer.parse(version) {
+        .Ok(value) => value
+        .Err(_) => bobs.net.SemVer { major: 0u32, minor: 2u32, patch: 0u32 }
+    }
+    let asset = bobs.net.update_asset_name(.MacOs, parsed)
+    bobs.net.ReleaseInfo {
+        version: parsed,
+        tag_name: "v$version",
+        name: "Bloody OBS $version",
+        notes_summary: "Bug fixes",
+        html_url: "https://github.com/Deikus-LXXVII/Bloody-OBS/releases/tag/v$version",
+        asset_name: asset.clone(),
+        asset_url: asset_url.clone(),
+        asset_size: size,
+        checksum_name: "$asset.sha256",
+        checksum_url: checksum_url.clone(),
+        checksum_size: 80u64,
+    }
+}
+
+priv fn updater_http_response(status: str, headers: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status\r\n")
+    out.push_str(headers)
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn updater_serve_loop(listener: std.os.Fd, count: u64, json_body: str, zip_bytes: Vec<u8>, sha_body: str, asset_name: str) needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0u64..count {
+        let started = std.sys.Clock.now()
+        let accepted: Option<std.os.Fd> = loop {
+            if std.sys.Clock.now() - started >= 5_000_000_000u64 {
+                break Option<std.os.Fd>.None
+            }
+            match move try std.sys.Net.accept_nonblocking(listener) {
+                .Ok(fd) => break Option<std.os.Fd>.Some(move fd)
+                .Err(_) => std.sys.Clock.sleep(std.time.millis(1i64))
+            }
+        }
+        let .Some(fd) = move accepted else { return }
+        let req = std.bytes.Bytes.new()
+        loop {
+            let _ = try std.sys.Net.recv_upto(fd, mut req, 16_384u64)
+            let end = std.bytes.find(req.view_of(), 0u64, req.len(), std.bytes.of_str("\r\n\r\n").view_of())
+            if end < req.len() || std.sys.Clock.now() - started > 5_000_000_000u64 {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+        let text = std.text.from_utf8_lossy(req.view_of())
+        let first_line = text.split("\r\n")[0u64]
+        let parts = first_line.split(" ")
+        let path = if parts.len() >= 2u64 { parts[1u64].clone() } else { "" }
+        let reply = if path == "/latest" {
+            updater_http_response("200 OK", "Content-Type: application/json\r\nContent-Length: ${json_body.len()}\r\n", std.bytes.of_str(json_body).view_of())
+        } else if path == "/$asset_name.sha256" {
+            updater_http_response("200 OK", "Content-Type: text/plain\r\nContent-Length: ${sha_body.len()}\r\n", std.bytes.of_str(sha_body).view_of())
+        } else if path == "/$asset_name" {
+            updater_http_response("200 OK", "Content-Type: application/octet-stream\r\nContent-Length: ${zip_bytes.len()}\r\n", zip_bytes.view_of())
+        } else {
+            updater_http_response("404 Not Found", "Content-Length: 0\r\n", [])
+        }
+        let sent = false
+        let started_send = std.sys.Clock.now()
+        while !sent && std.sys.Clock.now() - started_send < 5_000_000_000u64 {
+            match try std.sys.Net.send(fd, reply.view_of()) {
+                .Ok(_) => sent = true
+                .Err(_) => std.sys.Clock.sleep(std.time.millis(1i64))
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn wait_updater_event(link: UpdaterLink, timeout_ns: u64) -> Option<UpdaterEvent> {
+    match link.events.recv_timeout(timeout_ns) {
+        .Ok(event) => {
+            let _ = link.in_flight.fetch_sub(1u64, .AcqRel)
+            .Some(event)
+        }
+        .Err(_) => .None
+    }
+}
+
+test "macos bundle path detection accepts .app executables and rejects bare binaries" {
+    assert macos_app_bundle_of("/Applications/Bloody-OBS.app/Contents/MacOS/bloody-obs") == .Some("/Applications/Bloody-OBS.app")
+    assert macos_app_bundle_of("/Users/dev/build/My App.app/Contents/MacOS/bloody-obs") == .Some("/Users/dev/build/My App.app")
+    assert macos_app_bundle_of("/Users/dev/target/bloody-obs") is .None
+    assert macos_app_bundle_of("bloody-obs") is .None
+    assert macos_app_bundle_of("/.app/Contents/MacOS/bloody-obs") is .None
+}
+
+test "windows install script selects install mode and keeps /D unquoted at the end" {
+    let all_users = build_windows_install_script(
+        "C:\\Temp\\Bloody-OBS-Setup-0.2.0-x64.exe",
+        "C:\\Program Files\\Bloody-OBS\\bloody-obs.exe",
+        4242u32,
+        true,
+        "C:\\Program Files",
+        "C:\\Program Files (x86)"
+    )?
+    assert all_users.contains("$$modeFlag = '/AllUsers'")
+    assert all_users.contains("$$silentFlag = '/S '")
+    assert all_users.contains("$$targetPid = 4242")
+    assert all_users.contains("$$argsText = \"$$modeFlag $$silentFlag/D=$$installDir\"")
+    assert all_users.contains("$$installDir = 'C:\\Program Files\\Bloody-OBS'")
+
+    let current_user = build_windows_install_script(
+        "C:\\Temp\\O'Brien\\setup.exe",
+        "C:\\Users\\Me\\AppData\\Local\\Programs\\Bloody-OBS\\bloody-obs.exe",
+        77u32,
+        false,
+        "C:\\Program Files",
+        "C:\\Program Files (x86)"
+    )?
+    assert current_user.contains("$$modeFlag = '/CurrentUser'")
+    assert current_user.contains("$$silentFlag = ''")
+    assert current_user.contains("O''Brien")
+}
+
+test "updater schedules auto check only in GUI mode and holds install while outputs are active" {
+    provide { std.sys.Host } {
+        let gui = UpdaterController.new(.MacOs, "/tmp/state", "http://127.0.0.1:9999/latest", .Scheduled, 100u64)
+        assert gui.auto_check_due_ns == .Some(100u64 + AUTO_UPDATE_DELAY_NS)
+        let cli = UpdaterController.new(.MacOs, "/tmp/state", "http://127.0.0.1:9999/latest", .Disabled, 100u64)
+        assert cli.auto_check_due_ns is .None
+
+        let link = UpdaterLink.new()
+        let shell = bobs.shell.ShellState.new()
+        shell.profile.auto_install_updates = true
+        let launched: u64 = 0u64
+        let rel = sample_release("0.2.0", "http://127.0.0.1:9999/a.zip", "http://127.0.0.1:9999/a.zip.sha256", 12u64)
+        let _ = link.in_flight.fetch_add(1u64, .AcqRel)
+        let _ = link.events.try_send(UpdaterEvent.DownloadReady { release: rel, verified_path: "/tmp/nonexistent-update.zip", sha256_hex: "0000", auto_install: true })
+        shell.recording = true
+        assert gui.poll_with(link, mut shell, 200u64, |_, _, _, _, _| {
+            launched += 1u64
+            .Ok(())
+        })
+        assert shell.updates.phase == .ReadyToInstall && launched == 0u64 && !gui.restart_requested
+        assert gui.auto_install_when_idle
+
+        shell.recording = false
+        shell.streaming = true
+        let _ = gui.poll_with(link, mut shell, 300u64, |_, _, _, _, _| {
+            launched += 1u64
+            .Ok(())
+        })
+        assert launched == 0u64 && !gui.restart_requested
+
+        shell.streaming = false
+        shell.replay_active = true
+        let _ = gui.poll_with(link, mut shell, 400u64, |_, _, _, _, _| {
+            launched += 1u64
+            .Ok(())
+        })
+        assert launched == 0u64 && !gui.restart_requested
+
+        shell.replay_active = false
+        let _ = gui.poll_with(link, mut shell, 500u64, |_, _, _, _, _| {
+            launched += 1u64
+            .Ok(())
+        })
+        assert launched == 1u64 && gui.restart_requested
+        link.close()
+    }
+}
+
+test "updater worker checks and verifies download over loopback and skips skipped versions on auto check" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let payload = std.bytes.of_str("verified-worker-zip-bytes")
+        let digest = std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+        let asset_name = "Bloody-OBS-0.2.0-macos-arm64.zip"
+        let json = "{\"tag_name\":\"v0.2.0\",\"name\":\"0.2.0\",\"draft\":false,\"prerelease\":false,\"body\":\"Faster\",\"assets\":[{\"name\":\"$asset_name\",\"browser_download_url\":\"http://127.0.0.1:$port/$asset_name\",\"size\":${payload.len()}},{\"name\":\"$asset_name.sha256\",\"browser_download_url\":\"http://127.0.0.1:$port/$asset_name.sha256\",\"size\":0}]}"
+        let sha_body = "$digest  $asset_name\n"
+        let temp = std.r#test.TempDir.with_prefix("bobs-updater-worker")?
+        let link = UpdaterLink.new()
+        let shell = bobs.shell.ShellState.new()
+        shell.profile.auto_install_updates = true
+        let controller = UpdaterController.new(.MacOs, temp.path(), "http://127.0.0.1:$port/latest", .Scheduled, 0u64)
+        let launched_path = ""
+        scope {
+            let server = fork { updater_serve_loop(listener, 3u64, json, payload.clone(), sha_body, asset_name) }
+            let worker = fork { updater_worker(link) }
+            assert controller.poll_with(link, mut shell, AUTO_UPDATE_DELAY_NS, |_, path, _, _, _| {
+                launched_path = path.clone()
+                .Ok(())
+            })
+            let started = std.sys.Clock.now()
+            while !controller.restart_requested && std.sys.Clock.now() - started < 5_000_000_000u64 {
+                let remaining = std.u64.saturating_sub(5_000_000_000u64, std.sys.Clock.now() - started)
+                let .Some(event) = wait_updater_event(link, remaining) else { break }
+                controller.apply_event_with(link, mut shell, move event, |_, path, _, _, _| {
+                    launched_path = path.clone()
+                    .Ok(())
+                })
+            }
+            link.stop_accepting()
+            worker.join_ok()
+            server.join_ok()
+        }
+        assert controller.restart_requested
+        assert launched_path == "${temp.path()}/updates/$asset_name"
+        let saved_bytes = try std.sys.Fs.read(launched_path)
+        assert saved_bytes is .Ok(bytes) && bytes == payload
+
+        let skipped_shell = bobs.shell.ShellState.new()
+        skipped_shell.profile.auto_install_updates = true
+        skipped_shell.profile.skipped_update_version = "0.2.0"
+        let skipped_controller = UpdaterController.new(.MacOs, temp.path(), "http://127.0.0.1:$port/latest", .Scheduled, 0u64)
+        let skipped_launched = false
+        let _ = link.in_flight.fetch_add(1u64, .AcqRel)
+        let _ = link.events.try_send(UpdaterEvent.CheckAvailable { release: sample_release("0.2.0", "http://127.0.0.1:$port/$asset_name", "http://127.0.0.1:$port/$asset_name.sha256", payload.len()) })
+        assert skipped_controller.poll_with(link, mut skipped_shell, 100u64, |_, _, _, _, _| {
+            skipped_launched = true
+            .Ok(())
+        })
+        assert skipped_shell.updates.phase == .UpToDate && !skipped_launched && !link.is_busy()
+
+        skipped_controller.last_check_manual = true
+        let _ = link.in_flight.fetch_add(1u64, .AcqRel)
+        let _ = link.events.try_send(UpdaterEvent.CheckAvailable { release: sample_release("0.2.0", "http://127.0.0.1:$port/$asset_name", "http://127.0.0.1:$port/$asset_name.sha256", payload.len()) })
+        assert skipped_controller.poll_with(link, mut skipped_shell, 200u64, |_, _, _, _, _| {
+            skipped_launched = true
+            .Ok(())
+        })
+        assert skipped_shell.updates.phase == .Available && !skipped_launched && !link.is_busy()
+        link.close()
+        temp.close()?
+    }
+}
+
+test "macos swap script atomically swaps bundles and rolls back if replacement fails" {
+    if std.os.target() != .MacOs {
+        return
+    }
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bobs-swap-test")?
+        let outcome = try {
+            let root = temp.path()
+            let target = "$root/Bloody-OBS.app"
+            let staging = "$root/.Bloody-OBS-update-999999"
+            let staged = "$staging/Bloody-OBS.app"
+            let backup = "$root/.Bloody-OBS-backup-999999.app"
+            let zip_path = "$root/update.zip"
+            let script_path = "$staging/apply_update.sh"
+            std.sys.Fs.make_dir_all("$target/Contents/MacOS")?
+            std.sys.Fs.write_atomic("$target/Contents/MacOS/bloody-obs", std.bytes.of_str("old").view_of())?
+            std.sys.Fs.make_dir_all("$staged/Contents/MacOS")?
+            std.sys.Fs.write_atomic("$staged/Contents/MacOS/bloody-obs", std.bytes.of_str("new").view_of())?
+            std.sys.Fs.write_atomic(zip_path, std.bytes.of_str("zip").view_of())?
+            std.sys.Fs.write_atomic(script_path, std.bytes.of_str(macos_swap_script()).view_of())?
+            let cmd = std.sys.command("/bin/sh")
+            cmd.args = [script_path.clone(), "999999", target.clone(), staged.clone(), backup.clone(), staging.clone(), zip_path.clone(), script_path.clone(), "0"]
+            let ran = std.sys.Process.run_status(cmd)?
+            assert ran.status == std.sys.Exit.Code { code: 0u8 }
+            assert std.sys.Fs.read("$target/Contents/MacOS/bloody-obs")? == std.bytes.of_str("new")
+            assert !std.sys.Fs.exists(zip_path)?
+            assert !std.sys.Fs.exists(staging)?
+            assert !std.sys.Fs.exists(backup)?
+
+            std.sys.Fs.make_dir_all(staging)?
+            std.sys.Fs.write_atomic(script_path, std.bytes.of_str(macos_swap_script()).view_of())?
+            let missing_staged = "$staging/Missing.app"
+            let fail_cmd = std.sys.command("/bin/sh")
+            fail_cmd.args = [script_path.clone(), "999999", target.clone(), missing_staged, backup.clone(), staging.clone(), zip_path, script_path, "0"]
+            let failed = std.sys.Process.run_status(fail_cmd)?
+            assert failed.status != std.sys.Exit.Code { code: 0u8 }
+            assert std.sys.Fs.read("$target/Contents/MacOS/bloody-obs")? == std.bytes.of_str("new")
+            assert !std.sys.Fs.exists(backup)?
+        }
+        temp.close()?
+        match outcome {
+            .Ok(_) => ()
+            .Err(err) => fail err
+        }
+    }
+}
