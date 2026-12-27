@@ -198,6 +198,50 @@ priv const SPY_OPEN_ASYNC: u64 = 4096u64
 priv const SPY_OPEN_PRELOAD: u64 = 8192u64
 priv const SPY_UPDATE_PROMOTE: u64 = 16384u64
 
+priv shareable service StepClock {
+    fn set_ns(ns: u64);
+}
+
+priv layer bobs.port.Clock.Stepped: bobs.port.Clock, StepClock {
+    let current_ns: Atomic<u64> = Atomic.new(0u64)
+
+    fn open(rate: bobs.base.Rational) -> bobs.port.ClockId fails { bobs.port.HostError } {
+        let _ = rate
+        bobs.port.ClockId { raw: 1u64 }
+    }
+
+    fn wait(clock: bobs.port.ClockId) -> bobs.hostabi.BhTick {
+        let _ = clock
+        let ns = current_ns.load(.Relaxed)
+        bobs.hostabi.BhTick { index: 0u64, target_ns: ns, woke_ns: ns, missed: 0u32, flags: 0u32 }
+    }
+
+    fn demand(clock: bobs.port.ClockId, consumers: u32) -> bool {
+        let _ = clock
+        let _ = consumers
+        true
+    }
+
+    fn follow(clock: bobs.port.ClockId, source: bobs.port.Handle, guard_ns: i64) -> bool {
+        let _ = clock
+        let _ = source
+        let _ = guard_ns
+        true
+    }
+
+    fn close(clock: bobs.port.ClockId) {
+        let _ = clock
+    }
+
+    fn now_ns() -> u64 {
+        current_ns.load(.Relaxed)
+    }
+
+    fn set_ns(ns: u64) {
+        current_ns.store(ns, .Relaxed)
+    }
+}
+
 priv shareable service ImageConfigTape {
     fn reset();
     fn opens() -> u64;
@@ -210,6 +254,7 @@ priv shareable service ImageConfigTape {
     fn is_starting_calls() -> u64;
     fn memory_bytes_calls() -> u64;
     fn configure_memory_bytes(bytes: u64);
+    fn configure_open_memory(open_ordinal: u64, bytes: u64);
     fn configure_starting_handle(handle: u64);
     fn configure_starting(always_starting: bool, polls_on_update: u64);
     fn starting_left() -> u64;
@@ -227,6 +272,9 @@ priv layer bobs.port.Sources.ImageConfigSpy: bobs.port.Sources, ImageConfigTape 
     let starting_call_count: Atomic<u64> = Atomic.new(0u64)
     let mem_call_count: Atomic<u64> = Atomic.new(0u64)
     let mem_bytes_default: Atomic<u64> = Atomic.new(0u64)
+    let special_open_ordinal: Atomic<u64> = Atomic.new(0u64)
+    let special_open_bytes: Atomic<u64> = Atomic.new(0u64)
+    let special_handle: Atomic<u64> = Atomic.new(0u64)
     let starting_handle_only: Atomic<u64> = Atomic.new(0u64)
     let seen_flags: Atomic<u64> = Atomic.new(0u64)
     let latest_flags: Atomic<u64> = Atomic.new(0u64)
@@ -241,7 +289,7 @@ priv layer bobs.port.Sources.ImageConfigSpy: bobs.port.Sources, ImageConfigTape 
     let shot_saw_start: Atomic<u64> = Atomic.new(0u64)
 
     fn open(desc: bobs.hostabi.BhSourceDesc, config: [u8]) -> bobs.port.Handle fails { bobs.port.HostError } {
-        let _ = open_count.fetch_add(1u64, .Relaxed)
+        let ordinal = open_count.fetch_add(1u64, .Relaxed) + 1u64
         let open_bits = 0u64
         if desc.kind == bobs.hostabi.SRC_IMAGE {
             let text = std.text.from_utf8_lossy(config)
@@ -267,6 +315,9 @@ priv layer bobs.port.Sources.ImageConfigSpy: bobs.port.Sources, ImageConfigTape 
         latest_open_flags.store(open_bits, .Relaxed)
         let _ = seen_flags.fetch_or(open_bits, .Relaxed)
         let raw = next_id.fetch_add(1u64, .Relaxed)
+        if ordinal == special_open_ordinal.load(.Relaxed) {
+            special_handle.store(raw, .Relaxed)
+        }
         last_opened.store(raw, .Relaxed)
         bobs.port.Handle { raw }
     }
@@ -339,8 +390,11 @@ priv layer bobs.port.Sources.ImageConfigSpy: bobs.port.Sources, ImageConfigTape 
     }
 
     fn memory_bytes(source: bobs.port.Handle) -> u64 {
-        let _ = source
         let _ = mem_call_count.fetch_add(1u64, .Relaxed)
+        let pinned = special_handle.load(.Relaxed)
+        if pinned != 0u64 && source.raw == pinned {
+            return special_open_bytes.load(.Relaxed)
+        }
         mem_bytes_default.load(.Relaxed)
     }
 
@@ -384,6 +438,9 @@ priv layer bobs.port.Sources.ImageConfigSpy: bobs.port.Sources, ImageConfigTape 
         starting_call_count.store(0u64, .Relaxed)
         mem_call_count.store(0u64, .Relaxed)
         mem_bytes_default.store(0u64, .Relaxed)
+        special_open_ordinal.store(0u64, .Relaxed)
+        special_open_bytes.store(0u64, .Relaxed)
+        special_handle.store(0u64, .Relaxed)
         starting_handle_only.store(0u64, .Relaxed)
         seen_flags.store(0u64, .Relaxed)
         latest_flags.store(0u64, .Relaxed)
@@ -436,6 +493,12 @@ priv layer bobs.port.Sources.ImageConfigSpy: bobs.port.Sources, ImageConfigTape 
 
     fn configure_memory_bytes(bytes: u64) {
         mem_bytes_default.store(bytes, .Relaxed)
+    }
+
+    fn configure_open_memory(open_ordinal: u64, bytes: u64) {
+        special_open_ordinal.store(open_ordinal, .Relaxed)
+        special_open_bytes.store(bytes, .Relaxed)
+        special_handle.store(0u64, .Relaxed)
     }
 
     fn configure_starting_handle(handle: u64) {
@@ -1091,6 +1154,9 @@ test "lazy hidden images pin all visible views, handle undo, broken files, relea
                 assert live.open_failed && live.preload_failed && live.est_bytes == 0u64
             }
         }
+        let opens_before_broken_tick = ImageConfigTape.opens()
+        stage.sources.tick_hidden_images(desktop.shell.doc, .None, stage.targets, ImageShotClamp {}, [], desk, .MacOs)
+        assert ImageConfigTape.opens() == opens_before_broken_tick + 1u64
         for _ in 0u64..55u64 {
             stage.sources.tick_hidden_images(desktop.shell.doc, .None, stage.targets, ImageShotClamp {}, [], desk, .MacOs)
         }
@@ -1137,8 +1203,8 @@ test "lazy hidden images pin all visible views, handle undo, broken files, relea
     }
 }
 
-test "hidden preload skips orphans, remembers evicted real bytes, counts host memory bytes, retries failed preloads once, promotes hidden loads, and holds non-program views" {
-    provide { bobs.port.Events.Slot, bobs.port.Hotkeys.Sim, bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ImageConfigSpy, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
+test "hidden preload skips unused orphan image sources" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ImageConfigSpy, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
         ImageConfigTape.reset()
         ImageConfigTape.configure_starting(false, 0u64)
         let desk = CaptureDesk.open()
@@ -1165,9 +1231,17 @@ test "hidden preload skips orphans, remembers evicted real bytes, counts host me
         assert ImageConfigTape.opens() == 1u64
         assert !orphan_stage.sources.preload_pending
         orphan_stage.release_all()
+    }
+}
 
+test "hidden preload remembers evicted real bytes and reloads after item shrinks" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ImageConfigSpy, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
         ImageConfigTape.reset()
+        ImageConfigTape.configure_starting(false, 0u64)
         ImageConfigTape.configure_memory_bytes(200_000_000u64)
+        let desk = CaptureDesk.open()
+        defer Shared.release(move desk)
+        let no_targets = bobs.compose.RenderTargets.none()
         let big_doc = bobs.doc.Document.new(1_920u32, 1_080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
         let _ = big_doc.apply(bobs.doc.Cmd.AddScene { name: "Hidden1" })?
         let hid1 = bobs.base.SceneId { raw: big_doc.last_created }
@@ -1194,7 +1268,7 @@ test "hidden preload skips orphans, remembers evicted real bytes, counts host me
         assert ImageConfigTape.opens() == 2u64
         assert open_image_count(big_stage.sources) == 0u64
         for live in big_stage.sources.open {
-            assert live.preload_evicted && live.known_bytes == 200_000_000u64
+            assert live.evicted_at_epoch == big_stage.sources.room_epoch && live.known_bytes == 200_000_000u64
         }
         assert !big_stage.sources.preload_pending
 
@@ -1204,9 +1278,124 @@ test "hidden preload skips orphans, remembers evicted real bytes, counts host me
         assert ImageConfigTape.opens() == 3u64
         assert image_handle_for(big_stage.sources, big1) != 0u64
         big_stage.release_all()
+    }
+}
 
+test "oversized hidden picture is evicted without dropping fitting pictures" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ImageConfigSpy, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
         ImageConfigTape.reset()
+        ImageConfigTape.configure_starting(false, 0u64)
+        ImageConfigTape.configure_memory_bytes(10_000_000u64)
+        ImageConfigTape.configure_open_memory(8u64, 200_000_000u64)
+        let desk = CaptureDesk.open()
+        defer Shared.release(move desk)
+        let no_targets = bobs.compose.RenderTargets.none()
+        let (doc, _, photos) = make_collection_of_photos(8u64, 8u64)?
+        let state = bobs.shell.ShellState.with_document(doc)
+        let stage = Stage.open(state.doc)?
+        stage.sources.lazy_images = true
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let control_loop = bobs.engine.LoopControl.new()
+        let current = link.reader_buffer()
+        turn(mut stage, mut state, link, control_loop, current.rev)
+        for _ in 0u64..10u64 {
+            stage.sources.tick_hidden_images(state.doc, .None, no_targets, ImageShotClamp {}, [], desk, .MacOs)
+        }
+        assert ImageConfigTape.opens() == 8u64
+        assert image_handle_for(stage.sources, photos[7u64]) == 0u64
+        for idx in 0u64..7u64 {
+            assert image_handle_for(stage.sources, photos[idx]) != 0u64
+        }
+        for _ in 0u64..5u64 {
+            stage.sources.tick_hidden_images(state.doc, .None, no_targets, ImageShotClamp {}, [], desk, .MacOs)
+        }
+        assert ImageConfigTape.opens() == 8u64
+        stage.release_all()
+    }
+}
+
+test "oversized visible picture leaving screen is evicted without dropping fitting hidden pictures" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ImageConfigSpy, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
+        ImageConfigTape.reset()
+        ImageConfigTape.configure_starting(false, 0u64)
+        ImageConfigTape.configure_memory_bytes(10_000_000u64)
+        ImageConfigTape.configure_open_memory(1u64, 200_000_000u64)
+        let desk = CaptureDesk.open()
+        defer Shared.release(move desk)
+        let no_targets = bobs.compose.RenderTargets.none()
+        let (doc, scenes, photos) = make_collection_of_photos(8u64, 7u64)?
+        let state = bobs.shell.ShellState.with_document(doc)
+        let stage = Stage.open(state.doc)?
+        stage.sources.lazy_images = true
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let control_loop = bobs.engine.LoopControl.new()
+        let current = link.reader_buffer()
+        turn(mut stage, mut state, link, control_loop, current.rev)
+        for _ in 0u64..10u64 {
+            stage.sources.tick_hidden_images(state.doc, .None, no_targets, ImageShotClamp {}, [], desk, .MacOs)
+        }
+        assert open_image_count(stage.sources) == 7u64
+        let _ = state.doc.apply(bobs.doc.Cmd.SetProgram { scene: scenes[7u64], kind: .Cut, dur_ns: 0u64 })?
+        turn(mut stage, mut state, link, control_loop, current.rev)
+        assert image_handle_for(stage.sources, photos[0u64]) == 0u64
+        for idx in 1u64..7u64 {
+            assert image_handle_for(stage.sources, photos[idx]) != 0u64
+        }
+        let opens_after_leave = ImageConfigTape.opens()
+        for _ in 0u64..5u64 {
+            stage.sources.tick_hidden_images(state.doc, .None, no_targets, ImageShotClamp {}, [], desk, .MacOs)
+        }
+        assert ImageConfigTape.opens() == opens_after_leave
+        stage.release_all()
+    }
+}
+
+test "evicted hidden picture reloads when room frees after deletion" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ImageConfigSpy, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
+        ImageConfigTape.reset()
+        ImageConfigTape.configure_starting(false, 0u64)
+        ImageConfigTape.configure_memory_bytes(90_000_000u64)
+        let desk = CaptureDesk.open()
+        defer Shared.release(move desk)
+        let no_targets = bobs.compose.RenderTargets.none()
+        let (doc, _, photos) = make_collection_of_photos(3u64, 3u64)?
+        let state = bobs.shell.ShellState.with_document(doc)
+        let stage = Stage.open(state.doc)?
+        stage.sources.lazy_images = true
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let control_loop = bobs.engine.LoopControl.new()
+        let current = link.reader_buffer()
+        turn(mut stage, mut state, link, control_loop, current.rev)
+        for _ in 0u64..10u64 {
+            stage.sources.tick_hidden_images(state.doc, .None, no_targets, ImageShotClamp {}, [], desk, .MacOs)
+        }
+        assert image_handle_for(stage.sources, photos[1u64]) == 0u64
+        assert image_handle_for(stage.sources, photos[2u64]) != 0u64
+        let opens_before_delete = ImageConfigTape.opens()
+        for _ in 0u64..5u64 {
+            stage.sources.tick_hidden_images(state.doc, .None, no_targets, ImageShotClamp {}, [], desk, .MacOs)
+        }
+        assert ImageConfigTape.opens() == opens_before_delete
+        let _ = state.doc.apply(bobs.doc.Cmd.RemoveSource { source: photos[2u64] })?
+        turn(mut stage, mut state, link, control_loop, current.rev)
+        stage.sources.tick_hidden_images(state.doc, .None, no_targets, ImageShotClamp {}, [], desk, .MacOs)
+        assert image_handle_for(stage.sources, photos[1u64]) != 0u64
+        assert ImageConfigTape.opens() == opens_before_delete + 1u64
+        stage.release_all()
+    }
+}
+
+test "hidden preload enforces real memory budget across animated gifs" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ImageConfigSpy, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
+        ImageConfigTape.reset()
+        ImageConfigTape.configure_starting(false, 0u64)
         ImageConfigTape.configure_memory_bytes(133_000_000u64)
+        let desk = CaptureDesk.open()
+        defer Shared.release(move desk)
+        let no_targets = bobs.compose.RenderTargets.none()
         let (gif_doc, gif_scenes, gif_sources) = make_collection_of_photos(3u64, 3u64)?
         let gif_state = bobs.shell.ShellState.with_document(gif_doc)
         let gif_stage = Stage.open(gif_state.doc)?
@@ -1225,9 +1414,17 @@ test "hidden preload skips orphans, remembers evicted real bytes, counts host me
         assert image_handle_for(gif_stage.sources, gif_sources[2u64]) != 0u64
         gif_stage.release_all()
         assert gif_scenes.len() == 3u64
+    }
+}
 
+test "hidden preload retries failed image once when shown and emits notice on visible failure" {
+    provide { bobs.port.Events.Slot, bobs.port.Hotkeys.Sim, bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ImageConfigSpy, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
         ImageConfigTape.reset()
+        ImageConfigTape.configure_starting(false, 0u64)
         ImageConfigTape.configure_memory_bytes(8_000_000u64)
+        let desk = CaptureDesk.open()
+        defer Shared.release(move desk)
+        let no_targets = bobs.compose.RenderTargets.none()
         let (fail_doc, fail_scenes, fail_sources) = make_collection_of_photos(2u64, 2u64)?
         let fail_desktop = Desktop.new(bobs.shell.ShellState.with_document(fail_doc))
         let fail_stage = Stage.open(fail_desktop.shell.doc)?
@@ -1259,9 +1456,179 @@ test "hidden preload skips orphans, remembers evicted real bytes, counts host me
         turn(mut fail_stage, mut fail_desktop.shell, fail_link, fail_loop, fail_cur.rev)
         assert ImageConfigTape.opens() == opens_after_hidden_fail + 1u64
         fail_stage.release_all()
+    }
+}
 
+test "hidden preload failure after tick clears preloading stays silent and retries when shown" {
+    provide { bobs.port.Events.Slot, bobs.port.Hotkeys.Sim, bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ImageConfigSpy, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
+        ImageConfigTape.reset()
+        ImageConfigTape.configure_starting(false, 0u64)
+        ImageConfigTape.configure_memory_bytes(8_000_000u64)
+        let desk = CaptureDesk.open()
+        defer Shared.release(move desk)
+        let no_targets = bobs.compose.RenderTargets.none()
+        let (doc, scenes, photos) = make_collection_of_photos(2u64, 2u64)?
+        let desktop = Desktop.new(bobs.shell.ShellState.with_document(doc))
+        let stage = Stage.open(desktop.shell.doc)?
+        stage.sources.lazy_images = true
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let control_loop = bobs.engine.LoopControl.new()
+        let current = link.reader_buffer()
+        let events = HostEvents.new(.MacOs, false, bobs.studio.SafeModePolicy.normal())
+        turn(mut stage, mut desktop.shell, link, control_loop, current.rev)
+        stage.sources.tick_hidden_images(desktop.shell.doc, .None, no_targets, ImageShotClamp {}, [], desk, .MacOs)
+        let dead_preload = image_handle_for(stage.sources, photos[1u64])
+        assert dead_preload != 0u64
+        stage.sources.tick_hidden_images(desktop.shell.doc, .None, no_targets, ImageShotClamp {}, [], desk, .MacOs)
+        for live in stage.sources.open {
+            if live.source == photos[1u64] {
+                assert !live.preloading && live.opened_as_preload
+            }
+        }
+        EventFeed.send(bobs.hostabi.EV_SOURCE_STATE, 5u32, dead_preload, 2u64)
+        assert !events.tick(mut desktop, mut stage, OutputFlags {}, 1u64)
+        assert desktop.shell.status_notice == ""
+        let _ = desktop.shell.doc.apply(bobs.doc.Cmd.SetProgram { scene: scenes[1u64], kind: .Cut, dur_ns: 0u64 })?
+        turn(mut stage, mut desktop.shell, link, control_loop, current.rev)
+        let retried = image_handle_for(stage.sources, photos[1u64])
+        assert retried != 0u64 && retried != dead_preload
+        stage.release_all()
+    }
+}
+
+test "visible-but-inactive projector retry failure emits open error notice" {
+    provide { bobs.port.Events.Slot, bobs.port.Hotkeys.Sim, bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ImageConfigSpy, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
+        ImageConfigTape.reset()
+        ImageConfigTape.configure_starting(false, 0u64)
+        ImageConfigTape.configure_memory_bytes(8_000_000u64)
+        let desk = CaptureDesk.open()
+        defer Shared.release(move desk)
+        let no_targets = bobs.compose.RenderTargets.none()
+        let (doc, scenes, photos) = make_collection_of_photos(2u64, 2u64)?
+        let desktop = Desktop.new(bobs.shell.ShellState.with_document(doc))
+        let stage = Stage.open(desktop.shell.doc)?
+        stage.sources.lazy_images = true
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let control_loop = bobs.engine.LoopControl.new()
+        let current = link.reader_buffer()
+        let events = HostEvents.new(.MacOs, false, bobs.studio.SafeModePolicy.normal())
+        turn(mut stage, mut desktop.shell, link, control_loop, current.rev)
+        stage.sources.tick_hidden_images(desktop.shell.doc, .None, no_targets, ImageShotClamp {}, [], desk, .MacOs)
+        let dead_preload = image_handle_for(stage.sources, photos[1u64])
+        assert dead_preload != 0u64
+        EventFeed.send(bobs.hostabi.EV_SOURCE_STATE, 5u32, dead_preload, 2u64)
+        assert !events.tick(mut desktop, mut stage, OutputFlags {}, 1u64)
+        assert desktop.shell.status_notice == ""
+
+        stage.targets.projectors.push(bobs.compose.EncodeTarget { target: 941u64, w: 640u32, h: 360u32, view: bobs.compose.ProjectorView.Scene { scene: scenes[1u64] } })
+        stage.rebind_due = true
+        turn(mut stage, mut desktop.shell, link, control_loop, current.rev)
+        let retried = image_handle_for(stage.sources, photos[1u64])
+        assert retried != 0u64 && retried != dead_preload
+        for live in stage.sources.open {
+            if live.source == photos[1u64] {
+                assert !live.active && !live.opened_as_preload
+            }
+        }
+        EventFeed.send(bobs.hostabi.EV_SOURCE_STATE, 5u32, retried, 2u64)
+        assert events.tick(mut desktop, mut stage, OutputFlags {}, 2u64)
+        assert desktop.shell.status_notice == "A source could not be opened"
+        stage.release_all()
+    }
+}
+
+test "eviction in reconcile never leaves a closed handle in published bindings" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ImageConfigSpy, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
+        ImageConfigTape.reset()
+        ImageConfigTape.configure_starting(false, 0u64)
+        ImageConfigTape.configure_memory_bytes(10_000_000u64)
+        ImageConfigTape.configure_open_memory(2u64, 200_000_000u64)
+        let desk = CaptureDesk.open()
+        defer Shared.release(move desk)
+        let no_targets = bobs.compose.RenderTargets.none()
+        let (doc, _, photos) = make_collection_of_photos(3u64, 3u64)?
+        let state = bobs.shell.ShellState.with_document(doc)
+        let stage = Stage.open(state.doc)?
+        stage.sources.lazy_images = true
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let control_loop = bobs.engine.LoopControl.new()
+        let current = link.reader_buffer()
+        turn(mut stage, mut state, link, control_loop, current.rev)
+        stage.sources.tick_hidden_images(state.doc, .None, no_targets, ImageShotClamp {}, [], desk, .MacOs)
+        let victim_handle = image_handle_for(stage.sources, photos[1u64])
+        assert victim_handle != 0u64
+        let closes_before = ImageConfigTape.closes()
+        let _ = state.doc.apply(bobs.doc.Cmd.AddScene { name: "TriggerReconcile" })?
+        turn(mut stage, mut state, link, control_loop, current.rev)
+        assert image_handle_for(stage.sources, photos[1u64]) == 0u64
+        assert ImageConfigTape.closes() == closes_before + 1u64
+        for binding in stage.bindings {
+            assert binding.handle != victim_handle
+        }
+        stage.release_all()
+    }
+}
+
+test "program switch image hold ignores unrelated edits up to five seconds" {
+    provide { bobs.port.Clock.Stepped, bobs.port.Devices.Sim, bobs.port.Sources.ImageConfigSpy, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
+        ImageConfigTape.reset()
+        ImageConfigTape.configure_starting(false, 0u64)
+        StepClock.set_ns(1_000_000_000u64)
+        let (doc, scenes, _) = make_collection_of_photos(3u64, 3u64)?
+        let state = bobs.shell.ShellState.with_document(doc)
+        let stage = Stage.open(state.doc)?
+        stage.sources.lazy_images = true
+        let link = bobs.engine.SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer bobs.engine.SnapshotLink.close(move link)
+        let control_loop = bobs.engine.LoopControl.new()
+        let current = link.reader_buffer()
+        turn(mut stage, mut state, link, control_loop, current.rev)
+        assert stage.published_program_scene == .Some(scenes[0u64])
+
+        ImageConfigTape.configure_starting(true, 0u64)
+        let _ = state.doc.apply(bobs.doc.Cmd.SetProgram { scene: scenes[1u64], kind: .Cut, dur_ns: 0u64 })?
+        turn(mut stage, mut state, link, control_loop, current.rev)
+        assert stage.held.is_some()
+        assert stage.stale
+        assert stage.published_program_scene == .Some(scenes[0u64])
+
+        StepClock.set_ns(1_300_000_000u64)
+        let _ = state.doc.apply(bobs.doc.Cmd.AddScene { name: "UnrelatedEdit" })?
+        turn(mut stage, mut state, link, control_loop, current.rev)
+        assert stage.held.is_some()
+        assert stage.stale
+        assert stage.published_program_scene == .Some(scenes[0u64])
+
+        StepClock.set_ns(6_100_000_000u64)
+        turn(mut stage, mut state, link, control_loop, current.rev)
+        assert stage.held.is_none()
+        assert !stage.stale
+        assert stage.published_program_scene == .Some(scenes[1u64])
+        let _ = bobs.engine.latest_snapshot(link, mut current)
+
+        StepClock.set_ns(10_000_000_000u64)
+        let _ = state.doc.apply(bobs.doc.Cmd.SetPreview { scene: .Some(scenes[2u64]) })?
+        turn(mut stage, mut state, link, control_loop, current.rev)
+        assert stage.held.is_some()
+        StepClock.set_ns(10_300_000_000u64)
+        let _ = state.doc.apply(bobs.doc.Cmd.AddScene { name: "UnrelatedPreviewEdit" })?
+        turn(mut stage, mut state, link, control_loop, current.rev)
+        assert stage.held.is_none()
+        assert !stage.stale
+        stage.release_all()
+    }
+}
+
+test "hidden preload holds program and projector views and promotes queued loads" {
+    provide { bobs.port.Clock.Sim, bobs.port.Devices.Sim, bobs.port.Sources.ImageConfigSpy, bobs.port.Web.Sim, bobs.port.Preview.Sim, bobs.port.Gfx.Sim } {
         ImageConfigTape.reset()
         ImageConfigTape.configure_starting(true, 0u64)
+        let desk = CaptureDesk.open()
+        defer Shared.release(move desk)
+        let no_targets = bobs.compose.RenderTargets.none()
         let (view_doc, view_scenes, view_sources) = make_collection_of_photos(4u64, 4u64)?
         let view_state = bobs.shell.ShellState.with_document(view_doc)
         let view_stage = Stage.open(view_state.doc)?

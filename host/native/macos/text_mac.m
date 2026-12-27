@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <os/lock.h>
 #include <pthread.h>
+#include <mach/mach.h>
 #include <pthread/qos.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -453,6 +454,11 @@ static _Atomic uint64_t g_promoted_image_opens;
 static _Atomic bool g_preload_blocked;
 static dispatch_semaphore_t g_preload_gate;
 static os_unfair_lock g_preload_gate_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic bool g_preload_decode_pause;
+static _Atomic int32_t g_last_preload_priority;
+static dispatch_semaphore_t g_preload_decode_entered;
+static dispatch_semaphore_t g_preload_decode_release;
+static os_unfair_lock g_preload_decode_lock = OS_UNFAIR_LOCK_INIT;
 static dispatch_queue_t bh_mac_image_preload_queue(void);
 
 uint64_t bh_mac_image_live_frames(void) {
@@ -510,6 +516,42 @@ void bh_mac_image_block_preload(uint32_t blocked) {
     if (gate != nil) {
         dispatch_semaphore_signal(gate);
     }
+}
+
+void bh_mac_image_arm_decode_pause(uint32_t armed) {
+    if (armed != 0u) {
+        atomic_store_explicit(&g_last_preload_priority, 0, memory_order_release);
+        dispatch_semaphore_t entered = dispatch_semaphore_create(0);
+        dispatch_semaphore_t release = dispatch_semaphore_create(0);
+        os_unfair_lock_lock(&g_preload_decode_lock);
+        g_preload_decode_entered = entered;
+        g_preload_decode_release = release;
+        os_unfair_lock_unlock(&g_preload_decode_lock);
+        atomic_store_explicit(&g_preload_decode_pause, true, memory_order_release);
+        return;
+    }
+    atomic_store_explicit(&g_preload_decode_pause, false, memory_order_release);
+    os_unfair_lock_lock(&g_preload_decode_lock);
+    dispatch_semaphore_t release = g_preload_decode_release;
+    g_preload_decode_entered = nil;
+    g_preload_decode_release = nil;
+    os_unfair_lock_unlock(&g_preload_decode_lock);
+    if (release != nil) {
+        dispatch_semaphore_signal(release);
+    }
+}
+
+void bh_mac_image_wait_decode_entered(void) {
+    os_unfair_lock_lock(&g_preload_decode_lock);
+    dispatch_semaphore_t entered = g_preload_decode_entered;
+    os_unfair_lock_unlock(&g_preload_decode_lock);
+    if (entered != nil) {
+        dispatch_semaphore_wait(entered, DISPATCH_TIME_FOREVER);
+    }
+}
+
+int32_t bh_mac_image_last_preload_priority(void) {
+    return atomic_load_explicit(&g_last_preload_priority, memory_order_acquire);
 }
 
 @interface BhMacImageFrame : NSObject {
@@ -1154,23 +1196,26 @@ static NSData *bh_mac_read_file_bytes(NSString *path, const struct stat *expecte
         NSData *pixels = nil;
         if (streaming && pool != NULL) {
             if (packingRoom == nil) {
-                packingRoom = [NSMutableData dataWithLength:bh_mac_pixel_bytes(buffer) / 2u];
-                packingRoomBytes = (uint64_t)packingRoom.length;
+                NSMutableData *room = [NSMutableData dataWithLength:bh_mac_pixel_bytes(buffer) / 2u];
+                packingRoom = room;
+                os_unfair_lock_lock(&lock);
+                packingRoomBytes = (uint64_t)room.length;
+                os_unfair_lock_unlock(&lock);
             }
             pixels = bh_mac_pack_pixels(buffer, packingRoom);
         }
-        if (pixels != nil) {
-            cacheBytes += (uint64_t)pixels.length;
-            entry = pixels;
-        } else {
-            cacheBytes += bh_mac_pixel_bytes(buffer);
-            entry = (__bridge id)buffer;
-        }
+        uint64_t added = pixels != nil ? (uint64_t)pixels.length : bh_mac_pixel_bytes(buffer);
+        os_unfair_lock_lock(&lock);
+        cacheBytes += added;
+        os_unfair_lock_unlock(&lock);
+        entry = pixels != nil ? (id)pixels : (__bridge id)buffer;
     }
     [cache addObject:entry];
     if (cache.count == count) {
         packingRoom = nil;
+        os_unfair_lock_lock(&lock);
         packingRoomBytes = 0u;
+        os_unfair_lock_unlock(&lock);
         [self releaseDecoder];
     }
 }
@@ -1418,9 +1463,26 @@ static BhMacResizeDecoded bh_mac_decode_resized_bytes(
                 os_unfair_lock_unlock(&holder->playback);
                 return;
             }
+            BOOL isPreloadDecode = holder->preloading;
             holder->decodingStarted = YES;
             holder->decodingThread = pthread_self();
             os_unfair_lock_unlock(&holder->playback);
+            if (isPreloadDecode && atomic_load_explicit(&g_preload_decode_pause, memory_order_acquire)) {
+                os_unfair_lock_lock(&g_preload_decode_lock);
+                dispatch_semaphore_t entered = g_preload_decode_entered;
+                dispatch_semaphore_t release = g_preload_decode_release;
+                os_unfair_lock_unlock(&g_preload_decode_lock);
+                if (entered != nil && release != nil) {
+                    dispatch_semaphore_signal(entered);
+                    dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER);
+                }
+                thread_extended_info_data_t info;
+                mach_msg_type_number_t infoCount = THREAD_EXTENDED_INFO_COUNT;
+                if (thread_info(pthread_mach_thread_np(pthread_self()), THREAD_EXTENDED_INFO,
+                                (thread_info_t)&info, &infoCount) == KERN_SUCCESS) {
+                    atomic_store_explicit(&g_last_preload_priority, info.pth_priority, memory_order_release);
+                }
+            }
             BhMacImage *opened = [[BhMacImage alloc] initWithPath:requested sizing:&activeSizing];
             holder = weakSelf;
             if (holder == nil) {

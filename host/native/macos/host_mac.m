@@ -494,6 +494,7 @@ void bh_source_close(uint64_t handle) {
         source->closeHandler = nil;
         source->activeHandler = nil;
         source->startingHandler = nil;
+        source->memoryBytesHandler = nil;
         source->updateHandler = nil;
         source->tickHandler = nil;
         os_unfair_lock_unlock(&g_source_lock);

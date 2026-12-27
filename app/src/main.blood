@@ -793,9 +793,11 @@ pub struct LiveSource {
     path_min_seq: u64 = 0u64
     awaits_first_frame: bool = false
     preloading: bool = false
+    opened_as_preload: bool = false
     open_failed: bool = false
     preload_failed: bool = false
-    preload_evicted: bool = false
+    evicted_at_epoch: u64 = 0u64
+    in_hidden_pool: bool = false
     last_used_seq: u64 = 0u64
     est_bytes: u64 = 0u64
     known_bytes: u64 = 0u64
@@ -1040,6 +1042,7 @@ pub struct SourceSet {
     preload_checked_mv_target: u64 = 0u64
     preload_checked_shot: bool = false
     image_use_clock: u64 = 1u64
+    room_epoch: u64 = 1u64
 }
 
 priv struct RetiredSource {
@@ -1233,9 +1236,13 @@ pub fn SourceSet.update_image_path(mut set: SourceSet, source: bobs.base.SourceI
                 set.open[index].held_pending = false
                 set.open[index].open_failed = false
                 set.open[index].preload_failed = false
-                set.open[index].preload_evicted = false
+                set.open[index].opened_as_preload = false
+                set.open[index].evicted_at_epoch = 0u64
                 set.open[index].known_bytes = 0u64
                 set.open[index].known_hint = ImageDecodeHint {}
+                if set.open[index].in_hidden_pool {
+                    set.room_epoch += 1u64
+                }
                 set.open[index].awaiting_new_path = true
                 set.open[index].path_min_seq = set.open[index].last_frame_seq + 1u64
                 set.preload_dirty = true
@@ -1381,11 +1388,12 @@ fn SourceSet.overdue_ns(set: SourceSet) -> Option<u64> {
 fn SourceSet.note_image_open_failed(mut set: SourceSet, handle: u64) -> bool {
     for live in mut set.open {
         if handle != 0u64 && live.handle.raw == handle && live.kind_tag == bobs.hostabi.SRC_IMAGE.to_u8() {
-            let was_hidden_preload = live.preloading && !live.active
+            let was_hidden_preload = live.opened_as_preload && !live.active
             live.open_failed = true
             live.preload_failed = was_hidden_preload
             live.awaits_first_frame = false
             live.preloading = false
+            live.opened_as_preload = false
             live.decode_sent = false
             live.decode_retry_pending = false
             live.est_bytes = 0u64
@@ -1616,6 +1624,8 @@ priv fn reset_evicted_image(mut live: LiveSource) {
     live.awaits_start = true
     live.awaits_first_frame = false
     live.preloading = false
+    live.opened_as_preload = false
+    live.in_hidden_pool = false
     live.decode_hint = ImageDecodeHint {}
     live.decode_sent = false
     live.decode_retries = 0u32
@@ -1635,6 +1645,41 @@ priv fn hidden_image_cost(live: LiveSource) -> u64 {
 }
 
 priv fn SourceSet.evict_hidden_images(mut set: SourceSet, visible: Set<u32>, prev_handles: Set<u64>, os: bobs.base.Os) -> (u64, u64) needs { bobs.port.Sources, bobs.port.Web } {
+    for index in 0u64..set.open.len() {
+        if set.open[index].kind_tag != bobs.hostabi.SRC_IMAGE.to_u8() || set.open[index].handle.raw == 0u64 {
+            continue
+        }
+        if visible.contains(set.open[index].source.raw) {
+            set.open[index].in_hidden_pool = false
+            continue
+        }
+        if !set.open[index].open_failed {
+            let real = bobs.port.Sources.memory_bytes(set.open[index].handle)
+            if real > 0u64 {
+                set.open[index].est_bytes = real
+                set.open[index].known_bytes = real
+                set.open[index].known_hint = set.open[index].decode_hint
+            }
+        }
+        let cost = hidden_image_cost(set.open[index])
+        if cost > HIDDEN_IMAGE_BUDGET_BYTES {
+            let handle = set.open[index].handle
+            if cost > set.open[index].known_bytes {
+                set.open[index].known_bytes = cost
+                set.open[index].known_hint = set.open[index].decode_hint
+            }
+            set.open[index].evicted_at_epoch = set.room_epoch
+            if set.preload_busy_handle == handle.raw {
+                set.preload_busy_handle = 0u64
+            }
+            if prev_handles.contains(handle.raw) || set.open[index].active {
+                retire_source(mut set.retired, set.open[index], os)
+            } else {
+                bobs.port.Sources.close(handle)
+            }
+            reset_evicted_image(mut set.open[index])
+        }
+    }
     loop {
         let hidden_bytes = 0u64
         let hidden_count = 0u64
@@ -1647,6 +1692,7 @@ priv fn SourceSet.evict_hidden_images(mut set: SourceSet, visible: Set<u32>, pre
             if visible.contains(set.open[index].source.raw) {
                 continue
             }
+            set.open[index].in_hidden_pool = true
             hidden_bytes += hidden_image_cost(set.open[index])
             hidden_count += 1u64
             if set.open[index].last_used_seq < victim_seq {
@@ -1666,7 +1712,7 @@ priv fn SourceSet.evict_hidden_images(mut set: SourceSet, visible: Set<u32>, pre
             set.open[drop_at].known_bytes = cost
             set.open[drop_at].known_hint = set.open[drop_at].decode_hint
         }
-        set.open[drop_at].preload_evicted = true
+        set.open[drop_at].evicted_at_epoch = set.room_epoch
         if set.preload_busy_handle == handle.raw {
             set.preload_busy_handle = 0u64
         }
@@ -1683,12 +1729,17 @@ priv fn SourceSet.refresh_image_bytes(mut set: SourceSet, index: u64, hint: Imag
     if set.open[index].known_bytes > 0u64 && !ImageDecodeHint.same_target(hint, set.open[index].known_hint) {
         set.open[index].known_bytes = 0u64
         set.open[index].known_hint = ImageDecodeHint {}
-        set.open[index].preload_evicted = false
+        set.open[index].evicted_at_epoch = 0u64
     }
     let handle = set.open[index].handle
     if handle.raw != 0u64 && !set.open[index].open_failed {
+        let prev_known = set.open[index].known_bytes
         let real = bobs.port.Sources.memory_bytes(handle)
         if real > 0u64 {
+            if prev_known > 0u64 && real < prev_known {
+                set.room_epoch += 1u64
+                set.preload_dirty = true
+            }
             set.open[index].est_bytes = real
             set.open[index].known_bytes = real
             set.open[index].known_hint = hint
@@ -1791,7 +1842,7 @@ fn SourceSet.tick_hidden_images(mut set: SourceSet, doc: bobs.doc.Document, shot
         return
     }
     for index in 0u64..set.open.len() {
-        if set.open[index].kind_tag != bobs.hostabi.SRC_IMAGE.to_u8() || set.open[index].handle.raw != 0u64 || set.open[index].open_failed || set.open[index].preload_evicted {
+        if set.open[index].kind_tag != bobs.hostabi.SRC_IMAGE.to_u8() || set.open[index].handle.raw != 0u64 || set.open[index].open_failed || set.open[index].evicted_at_epoch == set.room_epoch {
             continue
         }
         if visible.contains(set.open[index].source.raw) {
@@ -1819,6 +1870,7 @@ fn SourceSet.tick_hidden_images(mut set: SourceSet, doc: bobs.doc.Document, shot
             set.open[index].awaits_start = true
             set.open[index].awaits_first_frame = true
             set.open[index].preloading = true
+            set.open[index].opened_as_preload = true
             set.open[index].decode_hint = hint
             set.open[index].decode_sent = true
             set.open[index].last_used_seq = 1u64
@@ -1870,23 +1922,35 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
                 let signature = signature_of(request)
                 let tag = kind_tag_of(request)
                 if signature == live.signature && tag == live.kind_tag {
-                    kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature: live.signature.clone(), refusal_shown: live.refusal_shown, min_scan_generation: live.min_scan_generation, frame_wait: live.frame_wait, awaits_start: live.awaits_start, decode_hint: live.decode_hint, decode_sent: live.decode_sent, decode_retries: live.decode_retries, decode_retry_pending: live.decode_retry_pending, held_pending: live.held_pending, awaiting_new_path: live.awaiting_new_path, last_frame_seq: live.last_frame_seq, path_min_seq: live.path_min_seq, awaits_first_frame: live.awaits_first_frame, preloading: live.preloading, open_failed: live.open_failed, preload_failed: live.preload_failed, preload_evicted: live.preload_evicted, last_used_seq: live.last_used_seq, est_bytes: live.est_bytes, known_bytes: live.known_bytes, known_hint: live.known_hint })
+                    kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature: live.signature.clone(), refusal_shown: live.refusal_shown, min_scan_generation: live.min_scan_generation, frame_wait: live.frame_wait, awaits_start: live.awaits_start, decode_hint: live.decode_hint, decode_sent: live.decode_sent, decode_retries: live.decode_retries, decode_retry_pending: live.decode_retry_pending, held_pending: live.held_pending, awaiting_new_path: live.awaiting_new_path, last_frame_seq: live.last_frame_seq, path_min_seq: live.path_min_seq, awaits_first_frame: live.awaits_first_frame, preloading: live.preloading, opened_as_preload: live.opened_as_preload, open_failed: live.open_failed, preload_failed: live.preload_failed, evicted_at_epoch: live.evicted_at_epoch, in_hidden_pool: live.in_hidden_pool, last_used_seq: live.last_used_seq, est_bytes: live.est_bytes, known_bytes: live.known_bytes, known_hint: live.known_hint })
                 } else if tag == live.kind_tag && is_updatable_kind(tag) && live.handle.raw != 0u64 {
                     let is_image = os == bobs.base.Os.MacOs && tag == bobs.hostabi.SRC_IMAGE.to_u8()
                     let update_bytes = config_of(request)
                     if bobs.port.Sources.update(live.handle, update_bytes) {
+                        if is_image && live.in_hidden_pool {
+                            set.room_epoch += 1u64
+                        }
                         kept.push(LiveSource { source: live.source, handle: live.handle, kind_tag: live.kind_tag, active: live.active, signature, frame_wait: live.frame_wait, awaits_start: live.awaits_start, decode_hint: if is_image { ImageDecodeHint.full() } else { ImageDecodeHint {} }, decode_sent: is_image, awaiting_new_path: is_image, last_frame_seq: live.last_frame_seq, path_min_seq: if is_image { live.last_frame_seq + 1u64 } else { 0u64 }, last_used_seq: live.last_used_seq, est_bytes: if is_image { 0u64 } else { live.est_bytes } })
                         change.changed = true
                     } else {
+                        if live.in_hidden_pool {
+                            set.room_epoch += 1u64
+                        }
                         retire_source(mut set.retired, live, os)
                         change.changed = true
                     }
                 } else {
+                    if live.in_hidden_pool {
+                        set.room_epoch += 1u64
+                    }
                     retire_source(mut set.retired, live, os)
                     change.changed = true
                 }
             }
             .None => {
+                if live.kind_tag == bobs.hostabi.SRC_IMAGE.to_u8() {
+                    set.room_epoch += 1u64
+                }
                 retire_source(mut set.retired, live, os)
                 change.changed = true
             }
@@ -1928,7 +1992,12 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
         if image_needed {
             set.image_use_clock += 1u64
             set.open[index].last_used_seq = set.image_use_clock
-            set.open[index].preload_evicted = false
+            set.open[index].evicted_at_epoch = 0u64
+            set.open[index].opened_as_preload = false
+            if set.open[index].in_hidden_pool {
+                set.open[index].in_hidden_pool = false
+                set.room_epoch += 1u64
+            }
             if set.open[index].preload_failed {
                 retry_failed_preload = true
                 set.open[index].preload_failed = false
@@ -2002,20 +2071,40 @@ pub fn SourceSet.reconcile(mut set: SourceSet, doc: bobs.doc.Document, view: Opt
                     let _ = bobs.port.Sources.update(handle, media_restart_config())
                 }
             }
-            bindings.push(bobs.compose.SourceBinding { source, handle: handle.raw, animated: false })
         }
     }
     if use_lazy_images {
         let _ = set.evict_hidden_images(visible_images, prev_handles, os)
         set.preload_dirty = true
         for live in set.open {
-            if live.kind_tag == bobs.hostabi.SRC_IMAGE.to_u8() && live.handle.raw == 0u64 && !live.open_failed && !live.preload_evicted && sizes.lookup(live.source.raw).is_some() {
+            if live.kind_tag == bobs.hostabi.SRC_IMAGE.to_u8() && live.handle.raw == 0u64 && !live.open_failed && live.evicted_at_epoch != set.room_epoch && sizes.lookup(live.source.raw).is_some() {
                 set.preload_pending = true
                 break
             }
         }
     }
+    for live in set.open {
+        if live.handle.raw != 0u64 {
+            bindings.push(bobs.compose.SourceBinding { source: live.source, handle: live.handle.raw, animated: false })
+        }
+    }
     change
+}
+
+fn SourceSet.program_image_is_starting(mut set: SourceSet, doc: bobs.doc.Document) -> bool needs { bobs.port.Sources } {
+    for index in 0u64..set.open.len() {
+        if set.open[index].kind_tag != bobs.hostabi.SRC_IMAGE.to_u8() || set.open[index].handle.raw == 0u64 || !set.open[index].awaits_start || !set.open[index].awaits_first_frame {
+            continue
+        }
+        if !set.activity.program_shows(doc, set.open[index].source) {
+            continue
+        }
+        if bobs.port.Sources.is_starting(set.open[index].handle) {
+            return true
+        }
+        set.open[index].awaits_first_frame = false
+    }
+    false
 }
 
 fn SourceSet.views_are_starting(mut set: SourceSet, doc: bobs.doc.Document, render_targets: bobs.compose.RenderTargets, program_only: bool) -> bool needs { bobs.port.Sources } {
@@ -3106,7 +3195,8 @@ priv fn Stage.holds_publish(mut stage: Stage, doc: bobs.doc.Document) -> bool ne
     }
     let now_ns = bobs.port.Clock.now_ns()
     let held = stage.held ?? HeldPublish { rev: doc.rev, since_ns: now_ns }
-    let limit_ns = if held.rev == doc.rev { CAPTURE_START_WAIT_NS } else { EDITED_HOLD_NS }
+    let hold_for_program_image = program_switched && stage.sources.program_image_is_starting(doc)
+    let limit_ns = if held.rev == doc.rev || hold_for_program_image { CAPTURE_START_WAIT_NS } else { EDITED_HOLD_NS }
     let holds = now_ns < held.since_ns + limit_ns
     stage.held = if holds { .Some(held) } else { .None }
     if !holds {
