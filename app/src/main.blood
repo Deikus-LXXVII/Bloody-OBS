@@ -2316,6 +2316,7 @@ struct WindowActivity {
     control_live: bool = false
     events_polling: bool = false
     remux_busy: bool = false
+    updater_busy: bool = false
     has_meters: bool = false
     follows_targets: bool = false
     target_wait_ms: Option<u64> = .None
@@ -2326,7 +2327,7 @@ struct WindowActivity {
 fn window_wait_ms(os: bobs.base.Os, activity: WindowActivity, now_ns: u64) -> u64 {
     let wait_ms = if activity.outputs_pending || activity.control_live {
         CONTROL_WAIT_MS
-    } else if activity.events_polling || activity.remux_busy {
+    } else if activity.events_polling || activity.remux_busy || activity.updater_busy {
         EVENT_WAIT_MS
     } else if activity.has_meters {
         METER_WAIT_MS
@@ -2728,7 +2729,7 @@ priv fn output_worker(os: bobs.base.Os, link: OutputLink, audio: AudioLink, cont
     output_loop(os, link, audio, control_loop, places)
 }
 
-priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, audio: AudioLink, mut desktop: Desktop, outputs: OutputLink, mut control: ControlRuntime, mut store: SettingsStore, saves: SaveLink, desk: Shared<CaptureDesk>, remux: RemuxLink, targets: TargetLink, mut filters: FxCache, mut safety: SafetySession, mut events: HostEvents, places: OutputPlaces, os: bobs.base.Os, servo_installed: bool) needs { bobs.port.Devices, bobs.port.Events, bobs.port.Hotkeys, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx, bobs.port.AudioIo, bobs.port.Packets, bobs.port.Snapshots, bobs.port.Telemetry, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { AppError } {
+priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, audio: AudioLink, mut desktop: Desktop, outputs: OutputLink, mut control: ControlRuntime, mut store: SettingsStore, saves: SaveLink, desk: Shared<CaptureDesk>, remux: RemuxLink, updater_link: UpdaterLink, mut updater: UpdaterController, targets: TargetLink, mut filters: FxCache, mut safety: SafetySession, mut events: HostEvents, places: OutputPlaces, os: bobs.base.Os, servo_installed: bool) needs { bobs.port.Devices, bobs.port.Events, bobs.port.Hotkeys, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx, bobs.port.AudioIo, bobs.port.Packets, bobs.port.Snapshots, bobs.port.Telemetry, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { AppError } {
     let runner = ui.app.Runner.open<ui.app.Main, bobs.shell.ShellMsg>()
     defer runner.close()
     runner.wake_now()
@@ -2765,6 +2766,9 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             desktop.requests.push(request.clone())
         }
         let pages = stage.sources.live_pages()
+        if updater.handle_intents(updater_link, mut desktop.shell) {
+            redraw = true
+        }
         if drain_intents(
             mut desktop,
             mut store,
@@ -2779,6 +2783,12 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         }
         if show_finished_remux(remux, mut desktop.shell) {
             redraw = true
+        }
+        if updater.poll(updater_link, mut desktop.shell, now_ns) {
+            redraw = true
+        }
+        if updater.restart_requested {
+            break
         }
         if needs_redraw(control, mark_before, desktop, os) {
             redraw = true
@@ -2890,11 +2900,12 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             control_live: control.is_live() || control.is_behind(desktop, panel.confirmed_flags())
             events_polling: events.needs_polling(stage.sources)
             remux_busy: remux.is_busy()
+            updater_busy: updater_link.is_busy()
             has_meters: !desktop.shell.meters.is_empty()
             follows_targets: stage.sources.awaits_targets(desktop.shell.doc) || follows_audio_apps(desktop.shell.doc)
             target_wait_ms: scanner.wait_ms(now_ns)
             websocket: watches.wakes_of(control, now_ns < traffic_until_ns, ended_ns)
-            deadline_ns: earliest(store.save_due_ns(now_ns), stage.idle_targets_due_ns(now_ns))
+            deadline_ns: earliest(earliest(store.save_due_ns(now_ns), stage.idle_targets_due_ns(now_ns)), updater.auto_check_due_ns)
         }
         let wake = finish_transition_wake(mut stage, desktop.shell.doc, control_loop, web_settled_rev, os, activity, desk, mut transition_watch, socket_wait_ms, now_ns)
         if wake.wake_now {
@@ -3110,6 +3121,19 @@ fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.Sys, 
     defer Shared.release(move desk)
     let audio = AudioLink.new()
     let remux = RemuxLink.new()
+    let updater_link = UpdaterLink.new()
+    let auto_check_mode = if shell.profile.auto_check_updates && options.ws_port == 0u16 {
+        AutoCheckMode.Scheduled
+    } else {
+        AutoCheckMode.Disabled
+    }
+    let updater = UpdaterController.new(
+        os,
+        places.state_dir,
+        configured_update_url(),
+        auto_check_mode,
+        std.sys.Clock.now()
+    )
     let saves = SaveLink.new()
     let targets = TargetLink.new()
     let platform = match os {
@@ -3138,13 +3162,15 @@ fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.Sys, 
         let render = fork { render_thread(link, control_loop, desk) }
         let mixing = fork { audio_worker(audio, audio_policy) }
         let remuxing = fork { remux_worker(remux) }
+        let updating = fork { updater_worker(updater_link) }
         let saving = fork { save_worker(saves) }
         let scanning = fork { target_worker(os, targets) }
         let encoding = fork { output_worker(os, outputs, audio, control_loop, places) }
-        let driven = try drive_window(mut stage, link, control_loop, audio, mut desktop, outputs, mut control, mut store, saves, desk, remux, targets, mut filters, mut safety, mut events, places, os, servo_installed)
+        let driven = try drive_window(mut stage, link, control_loop, audio, mut desktop, outputs, mut control, mut store, saves, desk, remux, updater_link, mut updater, targets, mut filters, mut safety, mut events, places, os, servo_installed)
         control_loop.request_stop()
         audio.request_stop()
         remux.stop_accepting()
+        updater_link.stop_accepting()
         targets.stop_accepting()
         let finished = render.join_ok()
         let _ = mixing.join_ok()
@@ -3158,6 +3184,7 @@ fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.Sys, 
             std.sys.Stdio.eprintln("bloody-obs: $notice")
         }
         remuxing.join_ok()
+        updating.join_ok()
         scanning.join_ok()
         if driven is .Err(refused) {
             refusal = refused.stage.clone()
@@ -3170,6 +3197,7 @@ fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.Sys, 
         std.sys.Stdio.eprintln("bloody-obs: $notice")
     }
     remux.close()
+    updater_link.close()
     saves.close()
     targets.close()
     events.close()
