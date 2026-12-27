@@ -10,6 +10,11 @@
 #import "mac_internal.h"
 
 #define BH_MAC_STILL_MAX_EDGE 16384u
+#define BH_MAC_STILL_FULL_THRESHOLD 512u
+#define BH_MAC_STILL_MIN_DECODED_EDGE 16u
+#define BH_MAC_STILL_MAX_DIVISOR 1024u
+#define BH_MAC_STILL_MAX_FILE_BYTES (256ull * 1024ull * 1024ull)
+#define BH_MAC_STILL_SHRINK_HYSTERESIS 0.85
 #define BH_MAC_ANIMATION_MAX_FRAMES 256u
 #define BH_MAC_ANIMATION_MAX_BYTES 536870912ull
 #define BH_MAC_ANIMATION_WINDOW_FRAMES 4u
@@ -438,8 +443,10 @@ bool bh_mac_text_attach(BhMacSource *source, const BhSourceDesc *desc, NSDiction
 
 static _Atomic uint64_t g_live_image_frames;
 static _Atomic uint64_t g_decoded_image_frames;
+static _Atomic uint64_t g_kept_image_bytes;
 static _Atomic uint64_t g_refused_image_frame = UINT64_MAX;
 static _Atomic bool g_image_decoding_held;
+static _Atomic uint32_t g_fail_next_still_resize;
 
 uint64_t bh_mac_image_live_frames(void) {
     return atomic_load_explicit(&g_live_image_frames, memory_order_relaxed);
@@ -449,12 +456,20 @@ uint64_t bh_mac_image_decoded_frames(void) {
     return atomic_load_explicit(&g_decoded_image_frames, memory_order_relaxed);
 }
 
+uint64_t bh_mac_image_kept_bytes(void) {
+    return atomic_load_explicit(&g_kept_image_bytes, memory_order_relaxed);
+}
+
 void bh_mac_image_refuse_frame(uint64_t index) {
     atomic_store_explicit(&g_refused_image_frame, index, memory_order_relaxed);
 }
 
 void bh_mac_image_hold_decoding(uint32_t held) {
     atomic_store_explicit(&g_image_decoding_held, held != 0u, memory_order_relaxed);
+}
+
+void bh_mac_image_fail_next_resize(uint32_t armed) {
+    atomic_store_explicit(&g_fail_next_still_resize, armed != 0u ? 1u : 0u, memory_order_relaxed);
 }
 
 @interface BhMacImageFrame : NSObject {
@@ -519,6 +534,192 @@ static size_t bh_mac_animation_frames(CGImageSourceRef file, NSUInteger width, N
     return MIN(MIN(CGImageSourceGetCount(file), affordable), (size_t)BH_MAC_ANIMATION_MAX_FRAMES);
 }
 
+typedef struct BhMacImageSizing {
+    bool hasScale;
+    bool hasFit;
+    bool holdShrink;
+    double scale;
+    uint32_t fitMode;
+    double fitBw;
+    double fitBh;
+    double fitSx;
+    double fitSy;
+    double fitGain;
+    double fitKw;
+    double fitKh;
+} BhMacImageSizing;
+
+static bool bh_mac_orientation_swaps_axes(NSUInteger orientation) {
+    return orientation >= 5u && orientation <= 8u;
+}
+
+static bool bh_mac_image_may_have_alpha(CGImageSourceRef file, NSDictionary *properties) {
+    NSNumber *hasAlpha = properties[(__bridge NSString *)kCGImagePropertyHasAlpha];
+    if (hasAlpha != nil) {
+        return hasAlpha.boolValue;
+    }
+    CFStringRef type = CGImageSourceGetType(file);
+    return type == NULL || !CFEqual(type, CFSTR("public.jpeg"));
+}
+
+static bool bh_mac_parse_strict_double(NSDictionary<NSString *, NSString *> *settings, NSString *key, double *out) {
+    NSString *value = settings[key];
+    if (value == nil) {
+        return false;
+    }
+    NSScanner *scanner = [NSScanner scannerWithString:value];
+    double number = 0.0;
+    if (![scanner scanDouble:&number] || !scanner.atEnd || !isfinite(number)) {
+        return false;
+    }
+    *out = number;
+    return true;
+}
+
+static bool bh_mac_has_sizing_keys(NSDictionary<NSString *, NSString *> *settings) {
+    return settings[@"decode_scale"] != nil || settings[@"fit_mode"] != nil || settings[@"hold_shrink"] != nil;
+}
+
+static bool bh_mac_parse_image_sizing(NSDictionary<NSString *, NSString *> *settings, BhMacImageSizing *out) {
+    memset(out, 0, sizeof(*out));
+    out->holdShrink = bh_mac_setting_flag(settings, @"hold_shrink", false);
+    if (settings[@"decode_scale"] != nil) {
+        double scale = 0.0;
+        if (!bh_mac_parse_strict_double(settings, @"decode_scale", &scale) || scale < 0.0 || scale > 1024.0) {
+            bh_common_set_error("image decode_scale must be a finite number between 0 and 1024");
+            return false;
+        }
+        if (scale > 0.0) {
+            out->hasScale = true;
+            out->scale = scale;
+        }
+    }
+    if (settings[@"fit_mode"] != nil) {
+        double mode = 0.0;
+        if (!bh_mac_parse_strict_double(settings, @"fit_mode", &mode) || mode < 0.0 || mode > 6.0 || floor(mode) != mode) {
+            bh_common_set_error("image fit_mode must be an integer between 0 and 6");
+            return false;
+        }
+        if (mode > 0.0) {
+            if (!bh_mac_parse_strict_double(settings, @"fit_bw", &out->fitBw)
+                || !bh_mac_parse_strict_double(settings, @"fit_bh", &out->fitBh)
+                || !bh_mac_parse_strict_double(settings, @"fit_sx", &out->fitSx)
+                || !bh_mac_parse_strict_double(settings, @"fit_sy", &out->fitSy)
+                || !bh_mac_parse_strict_double(settings, @"fit_gain", &out->fitGain)
+                || !bh_mac_parse_strict_double(settings, @"fit_kw", &out->fitKw)
+                || !bh_mac_parse_strict_double(settings, @"fit_kh", &out->fitKh)
+                || out->fitBw <= 0.0 || out->fitBh <= 0.0 || out->fitSx <= 0.0 || out->fitSy <= 0.0
+                || out->fitGain <= 0.0 || out->fitKw <= 0.0 || out->fitKh <= 0.0) {
+                bh_common_set_error("image fit bounds require positive finite values");
+                return false;
+            }
+            out->hasFit = true;
+            out->fitMode = (uint32_t)mode;
+        }
+    }
+    return true;
+}
+
+static double bh_mac_fit_rate(uint32_t originalWidth, uint32_t originalHeight, const BhMacImageSizing *sizing) {
+    double cropW = (double)originalWidth * sizing->fitKw;
+    double cropH = (double)originalHeight * sizing->fitKh;
+    if (!(cropW > 0.0 && cropH > 0.0)) {
+        return 1.0;
+    }
+    if (sizing->fitMode == 1u) {
+        return MAX(sizing->fitBw / cropW, sizing->fitBh / cropH) * sizing->fitGain;
+    }
+    double width = cropW * sizing->fitSx;
+    double height = cropH * sizing->fitSy;
+    bool boundsNarrower = (sizing->fitBw / sizing->fitBh) < (width / height);
+    double toWidth = sizing->fitBw / width;
+    double toHeight = sizing->fitBh / height;
+    double factor = 1.0;
+    switch (sizing->fitMode) {
+        case 2u:
+            factor = boundsNarrower ? toWidth : toHeight;
+            break;
+        case 3u:
+            factor = boundsNarrower ? toHeight : toWidth;
+            break;
+        case 4u:
+            factor = toWidth;
+            break;
+        case 5u:
+            factor = toHeight;
+            break;
+        case 6u:
+            factor = (width > sizing->fitBw || height > sizing->fitBh) ? (boundsNarrower ? toWidth : toHeight) : 1.0;
+            break;
+        default:
+            factor = 1.0;
+            break;
+    }
+    return MAX(sizing->fitSx, sizing->fitSy) * factor * sizing->fitGain;
+}
+
+static double bh_mac_effective_rate(uint32_t originalWidth, uint32_t originalHeight, const BhMacImageSizing *sizing) {
+    if (sizing == NULL || (!sizing->hasScale && !sizing->hasFit)) {
+        return 1.0;
+    }
+    double rate = sizing->hasScale ? sizing->scale : 0.0;
+    if (sizing->hasFit) {
+        rate = MAX(rate, bh_mac_fit_rate(originalWidth, originalHeight, sizing));
+    }
+    return rate > 0.0 && isfinite(rate) ? rate : 1.0;
+}
+
+static NSUInteger bh_mac_decode_divisor(NSUInteger longest, double rate) {
+    if (longest <= BH_MAC_STILL_FULL_THRESHOLD || !(rate > 0.0) || !isfinite(rate) || rate > 0.5) {
+        return 1u;
+    }
+    NSUInteger divisor = 1u;
+    while (divisor < BH_MAC_STILL_MAX_DIVISOR && (1.0 / (double)(divisor * 2u)) >= rate
+           && (longest + divisor * 2u - 1u) / (divisor * 2u) >= BH_MAC_STILL_MIN_DECODED_EDGE) {
+        divisor *= 2u;
+    }
+    return divisor;
+}
+
+static NSUInteger bh_mac_hysteresis_divisor(
+    NSUInteger currentDivisor,
+    NSUInteger neededDivisor,
+    NSUInteger longest,
+    double rate,
+    bool holdShrink
+) {
+    if (longest <= BH_MAC_STILL_FULL_THRESHOLD) {
+        return 1u;
+    }
+    if (currentDivisor == 0u || neededDivisor < currentDivisor) {
+        return neededDivisor;
+    }
+    if (neededDivisor == currentDivisor || holdShrink) {
+        return currentDivisor;
+    }
+    NSUInteger candidate = currentDivisor;
+    while (candidate < neededDivisor) {
+        NSUInteger next = candidate * 2u;
+        if (rate <= BH_MAC_STILL_SHRINK_HYSTERESIS / (double)next) {
+            candidate = next;
+        } else {
+            break;
+        }
+    }
+    return candidate;
+}
+
+static dispatch_queue_t bh_mac_still_decode_queue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t background =
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+        queue = dispatch_queue_create("bloody.image.still", background);
+    });
+    return queue;
+}
+
 static CGImageRef bh_mac_decode_frame(CGImageSourceRef file, size_t index, NSUInteger orientation, NSUInteger longest)
     CF_RETURNS_RETAINED {
     if (orientation <= 1u) {
@@ -573,6 +774,61 @@ static CVPixelBufferRef bh_mac_new_image_buffer(CGImageRef image, CVPixelBufferP
     return buffer;
 }
 
+static CVPixelBufferRef bh_mac_decode_still_buffer(
+    CGImageSourceRef file,
+    NSUInteger orientation,
+    NSUInteger longest,
+    uint32_t originalWidth,
+    uint32_t originalHeight,
+    double rate,
+    NSUInteger divisor,
+    bool mayHaveAlpha,
+    NSUInteger *usedDivisor,
+    uint32_t *flagsOut
+) CF_RETURNS_RETAINED {
+    while (divisor > 1u) {
+        NSUInteger targetLongest = (longest + divisor - 1u) / divisor;
+        NSDictionary *options = @{
+            (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(targetLongest)
+        };
+        CGImageRef image = CGImageSourceCreateThumbnailAtIndex(file, 0u, (__bridge CFDictionaryRef)options);
+        if (image == NULL) {
+            return NULL;
+        }
+        size_t decodedW = CGImageGetWidth(image);
+        size_t decodedH = CGImageGetHeight(image);
+        double neededW = ceil((double)originalWidth * rate - 1e-5);
+        double neededH = ceil((double)originalHeight * rate - 1e-5);
+        if ((double)decodedW < neededW || (double)decodedH < neededH) {
+            CGImageRelease(image);
+            divisor /= 2u;
+            continue;
+        }
+        CVPixelBufferRef buffer = bh_mac_new_image_buffer(image, NULL);
+        CGImageRelease(image);
+        if (buffer != NULL && flagsOut != NULL) {
+            bool opaque = !mayHaveAlpha && bh_mac_every_pixel_is_opaque(buffer);
+            *flagsOut = BH_MAC_FRAME_PREMULTIPLIED | (opaque ? BH_MAC_FRAME_OPAQUE : 0u);
+        }
+        if (usedDivisor != NULL) {
+            *usedDivisor = divisor;
+        }
+        return buffer;
+    }
+    CGImageRef image = bh_mac_decode_frame(file, 0u, orientation, longest);
+    CVPixelBufferRef buffer = image != NULL ? bh_mac_new_image_buffer(image, NULL) : NULL;
+    CGImageRelease(image);
+    if (buffer != NULL && flagsOut != NULL) {
+        *flagsOut = BH_MAC_FRAME_PREMULTIPLIED | (bh_mac_every_pixel_is_opaque(buffer) ? BH_MAC_FRAME_OPAQUE : 0u);
+    }
+    if (usedDivisor != NULL) {
+        *usedDivisor = 1u;
+    }
+    return buffer;
+}
+
 static CVPixelBufferPoolRef bh_mac_new_frame_pool(size_t width, size_t height) CF_RETURNS_RETAINED {
     NSDictionary *attributes = @{
         (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
@@ -616,6 +872,28 @@ static CVPixelBufferRef bh_mac_new_unpacked_buffer(NSData *packed, CVPixelBuffer
     return buffer;
 }
 
+static NSData *bh_mac_read_file_bytes(NSString *path, const struct stat *expected) {
+    int descriptor = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (descriptor < 0) {
+        return nil;
+    }
+    struct stat before = {0};
+    if (fstat(descriptor, &before) != 0 || !S_ISREG(before.st_mode) || before.st_size <= 0
+        || (uint64_t)before.st_size > BH_MAC_STILL_MAX_FILE_BYTES
+        || (expected != NULL && !bh_mac_same_file(expected, &before))) {
+        close(descriptor);
+        return nil;
+    }
+    NSData *data = bh_mac_read_at(descriptor, 0, (NSUInteger)before.st_size);
+    uint8_t extra = 0u;
+    ssize_t tail = pread(descriptor, &extra, 1u, before.st_size);
+    struct stat after = {0};
+    bool intact = data.length == (NSUInteger)before.st_size && tail == 0 && fstat(descriptor, &after) == 0
+        && bh_mac_same_file(&before, &after);
+    close(descriptor);
+    return intact ? data : nil;
+}
+
 @interface BhMacImage : NSObject {
     CGImageSourceRef file;
     CVPixelBufferPoolRef pool;
@@ -635,14 +913,20 @@ static CVPixelBufferRef bh_mac_new_unpacked_buffer(NSData *packed, CVPixelBuffer
 @public
     NSUInteger count;
     uint64_t cycleNs;
+    uint32_t originalWidth;
+    uint32_t originalHeight;
+    NSUInteger decodedDivisor;
+    NSUInteger maxEdge;
+    NSData *compressedBytes;
 }
 @end
 
 @implementation BhMacImage
-- (instancetype)initWithPath:(NSString *)path {
+- (instancetype)initWithPath:(NSString *)path sizing:(const BhMacImageSizing *)sizing {
     self = [super init];
     lock = OS_UNFAIR_LOCK_INIT;
     ready = [NSMutableArray array];
+    decodedDivisor = 1u;
     struct stat checked = {0};
     BOOL statted = stat(path.fileSystemRepresentation, &checked) == 0;
     file = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
@@ -654,10 +938,84 @@ static CVPixelBufferRef bh_mac_new_unpacked_buffer(NSData *packed, CVPixelBuffer
     NSUInteger height = [properties[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntegerValue];
     orientation = [properties[(__bridge NSString *)kCGImagePropertyOrientation] unsignedIntegerValue];
     longest = MAX(width, height);
+    maxEdge = longest;
+    originalWidth = (uint32_t)(bh_mac_orientation_swaps_axes(orientation) ? height : width);
+    originalHeight = (uint32_t)(bh_mac_orientation_swaps_axes(orientation) ? width : height);
     if (width == 0u || height == 0u || longest > BH_MAC_STILL_MAX_EDGE) {
         return nil;
     }
-    [self measureFrames:bh_mac_animation_frames(file, width, height)];
+    size_t limit = bh_mac_animation_frames(file, width, height);
+    if (limit == 1u) {
+        double rate = bh_mac_effective_rate(originalWidth, originalHeight, sizing);
+        NSUInteger divisor = bh_mac_decode_divisor(longest, rate);
+        uint64_t fullBytes = (uint64_t)originalWidth * (uint64_t)originalHeight * 4u;
+        uint64_t estW = ((uint64_t)originalWidth + divisor - 1u) / divisor;
+        uint64_t estH = ((uint64_t)originalHeight + divisor - 1u) / divisor;
+        uint64_t estReduced = estW * estH * 4u;
+        bool worthKeeping = statted && checked.st_size > 0
+            && (uint64_t)checked.st_size <= BH_MAC_STILL_MAX_FILE_BYTES
+            && (divisor > 1u
+                ? (fullBytes > estReduced && (fullBytes - estReduced) > (uint64_t)checked.st_size)
+                : (longest > BH_MAC_STILL_FULL_THRESHOLD && (uint64_t)checked.st_size * 8u <= fullBytes));
+        if (worthKeeping) {
+            NSData *bytes = bh_mac_read_file_bytes(path, &checked);
+            if (bytes == nil) {
+                return nil;
+            }
+            CGImageSourceRef memorySource = CGImageSourceCreateWithData((__bridge CFDataRef)bytes, NULL);
+            if (memorySource == NULL) {
+                return nil;
+            }
+            NSDictionary *memProps = (__bridge_transfer NSDictionary *)CGImageSourceCopyPropertiesAtIndex(memorySource, 0, NULL);
+            NSUInteger memW = [memProps[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedIntegerValue];
+            NSUInteger memH = [memProps[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntegerValue];
+            NSUInteger memOrient = [memProps[(__bridge NSString *)kCGImagePropertyOrientation] unsignedIntegerValue];
+            if (memW == 0u || memH == 0u || MAX(memW, memH) > BH_MAC_STILL_MAX_EDGE
+                || bh_mac_animation_frames(memorySource, memW, memH) != 1u) {
+                CFRelease(memorySource);
+                return nil;
+            }
+            NSUInteger memLongest = MAX(memW, memH);
+            uint32_t memOrigW = (uint32_t)(bh_mac_orientation_swaps_axes(memOrient) ? memH : memW);
+            uint32_t memOrigH = (uint32_t)(bh_mac_orientation_swaps_axes(memOrient) ? memW : memH);
+            double memRate = bh_mac_effective_rate(memOrigW, memOrigH, sizing);
+            NSUInteger memDivisor = bh_mac_decode_divisor(memLongest, memRate);
+            uint64_t memFullBytes = (uint64_t)memOrigW * (uint64_t)memOrigH * 4u;
+            bool mayHaveAlpha = bh_mac_image_may_have_alpha(memorySource, memProps);
+            uint32_t described = 0u;
+            NSUInteger usedDivisor = 1u;
+            atomic_fetch_add_explicit(&g_decoded_image_frames, 1u, memory_order_relaxed);
+            CVPixelBufferRef buffer = bh_mac_decode_still_buffer(
+                memorySource, memOrient, memLongest, memOrigW, memOrigH, memRate, memDivisor, mayHaveAlpha,
+                &usedDivisor, &described);
+            CFRelease(memorySource);
+            if (buffer != NULL) {
+                uint64_t actualBytes = bh_mac_pixel_bytes(buffer);
+                bool keepBytes = usedDivisor > 1u
+                    ? (memFullBytes > actualBytes && (memFullBytes - actualBytes) > (uint64_t)bytes.length)
+                    : (memLongest > BH_MAC_STILL_FULL_THRESHOLD && (uint64_t)bytes.length * 8u <= memFullBytes);
+                if (keepBytes || usedDivisor == 1u) {
+                    [self releaseDecoder];
+                    count = 1u;
+                    orientation = memOrient;
+                    longest = memLongest;
+                    maxEdge = memLongest;
+                    originalWidth = memOrigW;
+                    originalHeight = memOrigH;
+                    decodedDivisor = usedDivisor;
+                    flags[0] = described;
+                    if (keepBytes) {
+                        compressedBytes = bytes;
+                        atomic_fetch_add_explicit(&g_kept_image_bytes, (uint64_t)bytes.length, memory_order_relaxed);
+                    }
+                    [ready addObject:[[BhMacImageFrame alloc] initWithBuffer:buffer flags:described number:0u]];
+                    return self;
+                }
+                CVPixelBufferRelease(buffer);
+            }
+        }
+    }
+    [self measureFrames:limit];
     cache = count > 1u ? [NSMutableArray arrayWithCapacity:count] : nil;
     streaming = cache != nil && statted
         && bh_mac_animation_streams(count, bh_mac_animation_frame_bytes(file, width, height), (uint64_t)checked.st_size);
@@ -841,6 +1199,9 @@ static CVPixelBufferRef bh_mac_new_unpacked_buffer(NSData *packed, CVPixelBuffer
 }
 
 - (void)dealloc {
+    if (compressedBytes != nil) {
+        atomic_fetch_sub_explicit(&g_kept_image_bytes, (uint64_t)compressedBytes.length, memory_order_relaxed);
+    }
     if (refill != nil) {
         dispatch_source_cancel(refill);
     }
@@ -857,37 +1218,279 @@ static CVPixelBufferRef bh_mac_new_unpacked_buffer(NSData *packed, CVPixelBuffer
     os_unfair_lock playback;
     BhMacImage *image;
     BhMacImageFrame *shown;
+    BhMacImageSizing sizing;
+    NSUInteger shownDivisor;
+    NSUInteger pendingDivisor;
+    uint64_t generation;
+    BOOL decodingResize;
     uint64_t startedNs;
     uint64_t pausedAtNs;
 }
 @end
 
+typedef struct BhMacResizeDecoded {
+    CVPixelBufferRef buffer;
+    uint32_t originalWidth;
+    uint32_t originalHeight;
+    NSUInteger maxEdge;
+    NSUInteger usedDivisor;
+    uint32_t flags;
+    int errorCode;
+} BhMacResizeDecoded;
+
+static BhMacResizeDecoded bh_mac_decode_resized_bytes(
+    NSData *bytes,
+    const BhMacImageSizing *sizing,
+    NSUInteger requestedDivisor
+) {
+    BhMacResizeDecoded result = {0};
+    if (atomic_exchange_explicit(&g_fail_next_still_resize, 0u, memory_order_relaxed) != 0u) {
+        result.errorCode = ENOMEM;
+        return result;
+    }
+    if (bytes == nil || bytes.length == 0u) {
+        result.errorCode = EIO;
+        return result;
+    }
+    CGImageSourceRef file = CGImageSourceCreateWithData((__bridge CFDataRef)bytes, NULL);
+    if (file == NULL) {
+        result.errorCode = EIO;
+        return result;
+    }
+    NSDictionary *properties = (__bridge_transfer NSDictionary *)CGImageSourceCopyPropertiesAtIndex(file, 0, NULL);
+    NSUInteger width = [properties[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedIntegerValue];
+    NSUInteger height = [properties[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntegerValue];
+    NSUInteger orientation = [properties[(__bridge NSString *)kCGImagePropertyOrientation] unsignedIntegerValue];
+    NSUInteger longest = MAX(width, height);
+    if (width == 0u || height == 0u || longest > BH_MAC_STILL_MAX_EDGE
+        || bh_mac_animation_frames(file, width, height) != 1u) {
+        CFRelease(file);
+        result.errorCode = EIO;
+        return result;
+    }
+    result.originalWidth = (uint32_t)(bh_mac_orientation_swaps_axes(orientation) ? height : width);
+    result.originalHeight = (uint32_t)(bh_mac_orientation_swaps_axes(orientation) ? width : height);
+    result.maxEdge = longest;
+    double rate = bh_mac_effective_rate(result.originalWidth, result.originalHeight, sizing);
+    NSUInteger divisor = requestedDivisor;
+    NSUInteger needed = bh_mac_decode_divisor(longest, rate);
+    if (needed < divisor) {
+        divisor = needed;
+    }
+    if (longest <= BH_MAC_STILL_FULL_THRESHOLD) {
+        divisor = 1u;
+    }
+    bool mayHaveAlpha = bh_mac_image_may_have_alpha(file, properties);
+    atomic_fetch_add_explicit(&g_decoded_image_frames, 1u, memory_order_relaxed);
+    result.buffer = bh_mac_decode_still_buffer(
+        file, orientation, longest, result.originalWidth, result.originalHeight, rate, divisor, mayHaveAlpha,
+        &result.usedDivisor, &result.flags);
+    CFRelease(file);
+    if (result.buffer == NULL) {
+        result.errorCode = EIO;
+    }
+    return result;
+}
+
 @implementation BhMacImageSource
+- (BOOL)isDecodingResize {
+    os_unfair_lock_lock(&playback);
+    BOOL busy = decodingResize;
+    os_unfair_lock_unlock(&playback);
+    return busy;
+}
+
 - (BOOL)apply:(NSDictionary<NSString *, NSString *> *)update {
     @synchronized(self) {
-        NSString *requested = update[@"path"] != nil ? bh_mac_setting_path(update, @"path") : path;
+        bool hasPath = update[@"path"] != nil;
+        bool hasSizing = bh_mac_has_sizing_keys(update);
+        BhMacImageSizing parsed = {0};
+        if (hasSizing && !bh_mac_parse_image_sizing(update, &parsed)) {
+            return NO;
+        }
+        if (!hasPath && hasSizing) {
+            return [self updateSizing:&parsed];
+        }
+        os_unfair_lock_lock(&playback);
+        NSString *requested = hasPath ? bh_mac_setting_path(update, @"path") : [path copy];
+        BOOL isClosed = closed;
+        os_unfair_lock_unlock(&playback);
+        BhMacImageSizing activeSizing = hasSizing ? parsed : (BhMacImageSizing){0};
         BhMacSource *target = source;
-        BhMacImage *opened = !closed && requested != nil ? [[BhMacImage alloc] initWithPath:requested] : nil;
+        BhMacImage *opened = !isClosed && requested != nil ? [[BhMacImage alloc] initWithPath:requested sizing:&activeSizing] : nil;
         if (opened == nil || target == nil) {
             bh_common_set_error("image source needs path= naming a readable PNG, JPEG, BMP, WebP or GIF file");
             return NO;
         }
-        path = requested;
-        [self play:opened on:target];
+        [self play:opened on:target sizing:&activeSizing path:requested];
         return YES;
     }
 }
 
-- (void)play:(BhMacImage *)opened on:(BhMacSource *)target {
+- (BOOL)updateSizing:(const BhMacImageSizing *)nextSizing {
+    bool startWorker = false;
+    os_unfair_lock_lock(&playback);
+    if (closed) {
+        os_unfair_lock_unlock(&playback);
+        return NO;
+    }
+    sizing = *nextSizing;
+    if (image == nil || image->count > 1u || image->compressedBytes == nil) {
+        os_unfair_lock_unlock(&playback);
+        return YES;
+    }
+    double rate = bh_mac_effective_rate(image->originalWidth, image->originalHeight, &sizing);
+    NSUInteger needed = bh_mac_decode_divisor(image->maxEdge, rate);
+    NSUInteger target = bh_mac_hysteresis_divisor(shownDivisor, needed, image->maxEdge, rate, sizing.holdShrink);
+    if (target == shownDivisor) {
+        pendingDivisor = shownDivisor;
+    } else {
+        pendingDivisor = target;
+        if (!decodingResize) {
+            decodingResize = YES;
+            startWorker = true;
+        }
+    }
+    os_unfair_lock_unlock(&playback);
+    if (startWorker) {
+        __weak BhMacImageSource *weakSelf = self;
+        dispatch_async(bh_mac_still_decode_queue(), ^{
+            [BhMacImageSource runResizeLoop:weakSelf];
+        });
+    }
+    return YES;
+}
+
++ (void)runResizeLoop:(__weak BhMacImageSource *)weakSelf {
+    for (;;) {
+        NSData *bytes = nil;
+        BhMacImageSizing wantSizing = {0};
+        NSUInteger wantDivisor = 0u;
+        uint64_t wantGen = 0u;
+        @autoreleasepool {
+            BhMacImageSource *holder = weakSelf;
+            if (holder == nil) {
+                return;
+            }
+            os_unfair_lock_lock(&holder->playback);
+            if (holder->closed || holder->image == nil || holder->image->count > 1u
+                || holder->image->compressedBytes == nil || holder->pendingDivisor == holder->shownDivisor) {
+                holder->decodingResize = NO;
+                os_unfair_lock_unlock(&holder->playback);
+                return;
+            }
+            bytes = holder->image->compressedBytes;
+            wantSizing = holder->sizing;
+            wantDivisor = holder->pendingDivisor;
+            wantGen = holder->generation;
+            os_unfair_lock_unlock(&holder->playback);
+        }
+        BhMacResizeDecoded decoded = {0};
+        @autoreleasepool {
+            decoded = bh_mac_decode_resized_bytes(bytes, &wantSizing, wantDivisor);
+        }
+        BOOL keepGoing = NO;
+        BhMacSource *failedTarget = nil;
+        int failedCode = 0;
+        bool failedGrow = false;
+        @autoreleasepool {
+            BhMacImageSource *holder = weakSelf;
+            if (holder == nil) {
+                CVPixelBufferRelease(decoded.buffer);
+                return;
+            }
+            os_unfair_lock_lock(&holder->playback);
+            if (holder->closed) {
+                holder->decodingResize = NO;
+                os_unfair_lock_unlock(&holder->playback);
+                CVPixelBufferRelease(decoded.buffer);
+                return;
+            }
+            if (wantGen != holder->generation) {
+                os_unfair_lock_unlock(&holder->playback);
+                CVPixelBufferRelease(decoded.buffer);
+                continue;
+            }
+            if (decoded.buffer == NULL) {
+                failedGrow = wantDivisor < holder->shownDivisor;
+                if (holder->pendingDivisor == wantDivisor) {
+                    holder->pendingDivisor = holder->shownDivisor;
+                }
+                keepGoing = holder->pendingDivisor != holder->shownDivisor;
+                holder->decodingResize = keepGoing;
+                failedTarget = holder->source;
+                failedCode = decoded.errorCode != 0 ? decoded.errorCode : EIO;
+                os_unfair_lock_unlock(&holder->playback);
+                bh_common_set_error("image resize decode failed");
+                if (failedTarget != nil) {
+                    bh_mac_push_event(BH_EV_SOURCE_STATE, (uint32_t)failedCode, failedTarget->handle, failedGrow ? 1u : 0u, 0u);
+                }
+                if (!keepGoing) {
+                    return;
+                }
+                continue;
+            }
+            if (holder->pendingDivisor != wantDivisor
+                && (holder->pendingDivisor < wantDivisor || holder->pendingDivisor == holder->shownDivisor)) {
+                os_unfair_lock_unlock(&holder->playback);
+                CVPixelBufferRelease(decoded.buffer);
+                continue;
+            }
+            BhMacSource *target = holder->source;
+            if (target == nil || holder->image == nil || holder->image->count > 1u) {
+                holder->decodingResize = NO;
+                os_unfair_lock_unlock(&holder->playback);
+                CVPixelBufferRelease(decoded.buffer);
+                return;
+            }
+            BhMacImageFrame *next = [[BhMacImageFrame alloc] initWithBuffer:decoded.buffer flags:decoded.flags number:0u];
+            holder->image->originalWidth = decoded.originalWidth;
+            holder->image->originalHeight = decoded.originalHeight;
+            holder->image->maxEdge = decoded.maxEdge;
+            holder->image->decodedDivisor = decoded.usedDivisor;
+            holder->shown = next;
+            holder->shownDivisor = decoded.usedDivisor;
+            if (holder->pendingDivisor == wantDivisor) {
+                holder->pendingDivisor = decoded.usedDivisor;
+            }
+            [target publishPixelBuffer:next->buffer
+                                 ptsNs:bh_now_ns()
+                                 flags:next->flags
+                          logicalWidth:decoded.originalWidth
+                         logicalHeight:decoded.originalHeight];
+            keepGoing = holder->pendingDivisor != holder->shownDivisor;
+            holder->decodingResize = keepGoing;
+            os_unfair_lock_unlock(&holder->playback);
+        }
+        if (!keepGoing) {
+            return;
+        }
+    }
+}
+
+- (void)play:(BhMacImage *)opened on:(BhMacSource *)target sizing:(const BhMacImageSizing *)nextSizing path:(NSString *)nextPath {
     BhMacImageFrame *first = [opened takeFrame:0u];
     uint64_t now = bh_now_ns();
     os_unfair_lock_lock(&playback);
+    path = [nextPath copy];
+    if (nextSizing != NULL) {
+        sizing = *nextSizing;
+    } else {
+        memset(&sizing, 0, sizeof(sizing));
+    }
+    generation += 1u;
     BhMacImage *replaced = image;
     image = opened;
     shown = first;
+    shownDivisor = opened->decodedDivisor;
+    pendingDivisor = opened->decodedDivisor;
     startedNs = now;
     pausedAtNs = pausedAtNs != 0u ? now : 0u;
-    [target publishPixelBuffer:first->buffer ptsNs:now flags:first->flags];
+    [target publishPixelBuffer:first->buffer
+                         ptsNs:now
+                         flags:first->flags
+                  logicalWidth:opened->count == 1u ? opened->originalWidth : 0u
+                 logicalHeight:opened->count == 1u ? opened->originalHeight : 0u];
     os_unfair_lock_unlock(&playback);
     [replaced cancel];
 }
@@ -920,7 +1523,10 @@ static CVPixelBufferRef bh_mac_new_unpacked_buffer(NSData *packed, CVPixelBuffer
 
 - (void)close {
     @synchronized(self) {
+        os_unfair_lock_lock(&playback);
         closed = YES;
+        generation += 1u;
+        os_unfair_lock_unlock(&playback);
         [image cancel];
     }
 }
@@ -933,6 +1539,9 @@ bool bh_mac_image_attach(BhMacSource *source, NSDictionary<NSString *, NSString 
     if (![image apply:settings]) {
         return false;
     }
+    bh_mac_source_on_starting(source, ^BOOL {
+        return [image isDecodingResize];
+    });
     bh_mac_source_on_tick(source, ^(uint64_t nowNs) {
         [image advanceTo:nowNs];
     });

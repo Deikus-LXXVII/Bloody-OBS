@@ -1834,8 +1834,11 @@ extern service MacRawSource {
 extern service MacImage {
     fn live_frames() -> u64 = "bh_mac_image_live_frames";
     fn decoded_frames() -> u64 = "bh_mac_image_decoded_frames";
+    fn kept_bytes() -> u64 = "bh_mac_image_kept_bytes";
     fn refuse_frame(index: u64) = "bh_mac_image_refuse_frame";
     fn hold_decoding(held: u32) = "bh_mac_image_hold_decoding";
+    fn fail_next_resize(armed: u32) = "bh_mac_image_fail_next_resize";
+    fn decoded_size(source: u64, mut width: u32, mut height: u32) -> u32 = "bh_mac_source_decoded_size";
 }
 
 extern service MacFx {
@@ -5368,10 +5371,446 @@ test "mac web pages show when paints fail, ignore old failed loads and rest afte
     }
 }
 
+fn decoded_size_of(source: u64) -> (u32, u32) needs { MacImage } {
+    let width = 0u32
+    let height = 0u32
+    assert MacImage.decoded_size(source, mut width, mut height) == 1u32
+    (width, height)
+}
+
+fn exif_rotated_jpeg(source_jpeg: [u8], orientation: u8) -> Vec<u8> {
+    assert source_jpeg.len() >= 4u64 && source_jpeg[0u64] == 0xffu8 && source_jpeg[1u64] == 0xd8u8
+    let insert_at = 2u64
+    if source_jpeg[2u64] == 0xffu8 && source_jpeg[3u64] == 0xe0u8 && source_jpeg.len() >= 6u64 {
+        let app0_len = (source_jpeg[4u64].to_u64() << 8u64) | source_jpeg[5u64].to_u64()
+        insert_at = 4u64 + app0_len
+    }
+    let out: Vec<u8> = Vec.with_capacity(source_jpeg.len() + 36u64)
+    for index in 0u64..insert_at {
+        out.push(source_jpeg[index])
+    }
+    let marker: [u8; 36] = [
+        0xffu8, 0xe1u8, 0x00u8, 0x22u8,
+        0x45u8, 0x78u8, 0x69u8, 0x66u8, 0x00u8, 0x00u8,
+        0x4du8, 0x4du8, 0x00u8, 0x2au8, 0x00u8, 0x00u8, 0x00u8, 0x08u8,
+        0x00u8, 0x01u8,
+        0x01u8, 0x12u8, 0x00u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, orientation, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8
+    ]
+    for byte in marker {
+        out.push(byte)
+    }
+    for index in insert_at..source_jpeg.len() {
+        out.push(source_jpeg[index])
+    }
+    out
+}
+
+fn wait_for_decoded_size(clock: u64, source: u64, expected_w: u32, expected_h: u32, mut frame: bobs.hostabi.BhSourceFrame) needs { Sys, MacImage } {
+    for _ in 0u64..240u64 {
+        if wait_for_frame(clock, source, 0u64, mut frame) {
+            let (dw, dh) = decoded_size_of(source)
+            if dw == expected_w && dh == expected_h {
+                return
+            }
+        }
+    }
+    assert false
+}
+
+fn wait_for_queue_marker(clock: u64, marker_path: str) needs { Sys, MacImage } {
+    let marker = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$marker_path\ndecode_scale=0.125")
+    assert marker != 0u64
+    let frame = empty_frame()
+    wait_for_newer(clock, marker, 0u64, mut frame)
+    assert source_update_with(marker, "decode_scale=1.0") == 1u32
+    wait_for_decoded_size(clock, marker, 1024u32, 768u32, mut frame)
+    Sys.source_close(marker)
+}
+
+fn push_u32_le(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xffu32).to_u8())
+    out.push(((value >> 8u32) & 0xffu32).to_u8())
+    out.push(((value >> 16u32) & 0xffu32).to_u8())
+    out.push(((value >> 24u32) & 0xffu32).to_u8())
+}
+
+fn write_bmp(path: str, width: u32, height: u32) needs { std.sys.Fs } {
+    let pixel_bytes = width.to_u64() * height.to_u64() * 4u64
+    let file_size = (54u64 + pixel_bytes).to_u32()
+    let data: Vec<u8> = Vec.with_capacity(file_size.to_u64())
+    data.push(0x42u8)
+    data.push(0x4du8)
+    push_u32_le(mut data, file_size)
+    push_u32_le(mut data, 0u32)
+    push_u32_le(mut data, 54u32)
+    push_u32_le(mut data, 40u32)
+    push_u32_le(mut data, width)
+    push_u32_le(mut data, height)
+    data.push(1u8)
+    data.push(0u8)
+    data.push(32u8)
+    data.push(0u8)
+    push_u32_le(mut data, 0u32)
+    push_u32_le(mut data, pixel_bytes.to_u32())
+    push_u32_le(mut data, 2835u32)
+    push_u32_le(mut data, 2835u32)
+    push_u32_le(mut data, 0u32)
+    push_u32_le(mut data, 0u32)
+    for _ in 0u64..width.to_u64() * height.to_u64() {
+        data.push(0x20u8)
+        data.push(0x90u8)
+        data.push(0xD0u8)
+        data.push(0xFFu8)
+    }
+    write_bytes(path, data)
+}
+
+test "mac still images decode to power-of-two size, regrow asynchronously, keep original size, and use hysteresis" {
+    provide { Sys, MacImage, Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
+            let photo = "$directory/large.jpg"
+            let marker = "$directory/marker.jpg"
+            make_image(photo, 2048u32, 1536u32, 0xD03020FFu32, 0x2060D0FFu32)
+            make_image(marker, 1024u32, 768u32, 0x4080C0FFu32, 0x4080C0FFu32)
+            let clock = Sys.clock_open(60u32, 1u32)
+            let baseline_live = MacImage.live_frames()
+            let before_decodes = MacImage.decoded_frames()
+            let source = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$photo\ndecode_scale=0.125")
+            assert source != 0u64
+            let frame = empty_frame()
+            wait_for_newer(clock, source, 0u64, mut frame)
+            assert frame.width == 2048u32 && frame.height == 1536u32
+            let (dw, dh) = decoded_size_of(source)
+            assert dw == 256u32 && dh == 192u32
+            assert MacImage.decoded_frames() - before_decodes == 1u64
+            assert frame.flags == (bobs.hostabi.FRAME_PREMULTIPLIED | bobs.hostabi.FRAME_OPAQUE)
+
+            let canvas = canvas_target(256u32, 192u32)
+            assert canvas != 0u64
+            let item = draw_item(frame.texture, 0.125f32, 0.125f32, 0.0f32, 0.0f32)
+            let pass = probing_pass(canvas, 32u32, 96u32)
+            assert submit_plan([pass], [item], 0u64) != 0u64
+            assert color_close(probed_texel(canvas), 208u8, 48u8, 32u8)
+            let right_pass = probing_pass(canvas, 224u32, 96u32)
+            assert submit_plan([right_pass], [item], 0u64) != 0u64
+            assert color_close(probed_texel(canvas), 32u8, 96u8, 208u8)
+            Sys.gfx_release(canvas)
+
+            let stable_decodes = MacImage.decoded_frames()
+            assert source_update_with(source, "decode_scale=0.125") == 1u32
+            wait_for_queue_marker(clock, marker)
+            assert MacImage.decoded_frames() == stable_decodes + 2u64
+
+            let grow_before = MacImage.decoded_frames()
+            assert source_update_with(source, "decode_scale=0.26") == 1u32
+            let grown = empty_frame()
+            wait_for_decoded_size(clock, source, 1024u32, 768u32, mut grown)
+            assert grown.width == 2048u32 && grown.height == 1536u32
+            assert MacImage.decoded_frames() == grow_before + 1u64
+
+            let hyster_before = MacImage.decoded_frames()
+            assert source_update_with(source, "decode_scale=0.23") == 1u32
+            wait_for_queue_marker(clock, marker)
+            assert decoded_size_of(source) == (1024u32, 768u32)
+            assert MacImage.decoded_frames() == hyster_before + 2u64
+
+            let hold_before = MacImage.decoded_frames()
+            assert source_update_with(source, "decode_scale=0.10\nhold_shrink=1") == 1u32
+            wait_for_queue_marker(clock, marker)
+            assert decoded_size_of(source) == (1024u32, 768u32)
+            assert MacImage.decoded_frames() == hold_before + 2u64
+
+            assert source_update_with(source, "decode_scale=0.12\nhold_shrink=0") == 1u32
+            let mid_shrunk = empty_frame()
+            wait_for_decoded_size(clock, source, 512u32, 384u32, mut mid_shrunk)
+            assert mid_shrunk.width == 2048u32 && mid_shrunk.height == 1536u32
+
+            assert source_update_with(source, "decode_scale=0.10\nhold_shrink=0") == 1u32
+            let shrunk = empty_frame()
+            wait_for_decoded_size(clock, source, 256u32, 192u32, mut shrunk)
+            assert shrunk.width == 2048u32 && shrunk.height == 1536u32
+
+            assert source_update_with(source, "decode_scale=-1") == 0u32
+            assert source_update_with(source, "decode_scale=notanumber") == 0u32
+
+            let slide2 = "$directory/slide2.jpg"
+            make_image(slide2, 1024u32, 768u32, 0x20C040FFu32, 0x20C040FFu32)
+            assert source_update_with(source, "path=$slide2") == 1u32
+            let slid = empty_frame()
+            wait_for_newer(clock, source, shrunk.seq, mut slid)
+            assert slid.width == 1024u32 && slid.height == 768u32
+            assert decoded_size_of(source) == (1024u32, 768u32)
+            assert color_close(texel_at(slid.texture, 512u32, 384u32), 32u8, 192u8, 64u8)
+
+            make_image(photo, 1536u32, 1024u32, 0xE0C010FFu32, 0xE0C010FFu32)
+            assert source_update_with(source, "path=$photo\ndecode_scale=0.25") == 1u32
+            let reopened = empty_frame()
+            wait_for_newer(clock, source, slid.seq, mut reopened)
+            assert reopened.width == 1536u32 && reopened.height == 1024u32
+            assert decoded_size_of(source) == (384u32, 256u32)
+
+            let moved = "$directory/large.moved"
+            assert (try std.sys.Fs.rename(photo, moved)) is .Ok(_)
+            assert source_update_with(source, "decode_scale=1.0") == 1u32
+            let from_bytes = empty_frame()
+            wait_for_decoded_size(clock, source, 1536u32, 1024u32, mut from_bytes)
+            assert color_close(texel_at(from_bytes.texture, 768u32, 512u32), 224u8, 192u8, 16u8)
+
+            assert source_update_with(source, "decode_scale=0.20") == 1u32
+            let after_shrink = empty_frame()
+            wait_for_decoded_size(clock, source, 384u32, 256u32, mut after_shrink)
+            let replacement = "$directory/replacement.jpg"
+            make_image(replacement, 1536u32, 1024u32, 0x1020E0FFu32, 0x1020E0FFu32)
+            assert (try std.sys.Fs.rename(replacement, photo)) is .Ok(_)
+            assert source_update_with(source, "decode_scale=1.0") == 1u32
+            let after_rename = empty_frame()
+            wait_for_decoded_size(clock, source, 1536u32, 1024u32, mut after_rename)
+            assert color_close(texel_at(after_rename.texture, 768u32, 512u32), 224u8, 192u8, 16u8)
+
+            assert source_update_with(source, "decode_scale=0.20") == 1u32
+            wait_for_decoded_size(clock, source, 384u32, 256u32, mut after_shrink)
+            let larger_blue = "$directory/larger_blue.jpg"
+            make_image(larger_blue, 2048u32, 1536u32, 0x1030E8FFu32, 0x1030E8FFu32)
+            let cp_args: Vec<str> = [larger_blue.clone(), photo.clone()]
+            run_clean("/bin/cp", cp_args)
+            assert source_update_with(source, "decode_scale=1.0") == 1u32
+            let after_inplace = empty_frame()
+            wait_for_decoded_size(clock, source, 1536u32, 1024u32, mut after_inplace)
+            assert color_close(texel_at(after_inplace.texture, 768u32, 512u32), 224u8, 192u8, 16u8)
+
+            assert source_update_with(source, "decode_scale=0.20") == 1u32
+            wait_for_decoded_size(clock, source, 384u32, 256u32, mut after_shrink)
+            let trunc_200k: Vec<str> = ["-s", "200000", photo.clone()]
+            run_clean("/usr/bin/truncate", trunc_200k)
+            assert source_update_with(source, "decode_scale=1.0") == 1u32
+            let after_cut = empty_frame()
+            wait_for_decoded_size(clock, source, 1536u32, 1024u32, mut after_cut)
+            assert color_close(texel_at(after_cut.texture, 768u32, 512u32), 224u8, 192u8, 16u8)
+
+            assert source_update_with(source, "decode_scale=0.20") == 1u32
+            wait_for_decoded_size(clock, source, 384u32, 256u32, mut after_shrink)
+            let trunc_5: Vec<str> = ["-s", "5", photo.clone()]
+            run_clean("/usr/bin/truncate", trunc_5)
+            assert source_update_with(source, "decode_scale=1.0") == 1u32
+            wait_for_decoded_size(clock, source, 1536u32, 1024u32, mut after_cut)
+            assert color_close(texel_at(after_cut.texture, 768u32, 512u32), 224u8, 192u8, 16u8)
+
+            assert source_update_with(source, "decode_scale=0.20") == 1u32
+            wait_for_decoded_size(clock, source, 384u32, 256u32, mut after_shrink)
+            let failed_grow_seq = latest_seq(clock, source)
+            MacImage.fail_next_resize(1u32)
+            assert source_update_with(source, "decode_scale=1.0") == 1u32
+            let grow_fail = bobs.hostabi.BhEvent { kind: 0u32, code: 0u32, subject: 0u64, a: 0u64, b: 0u64, t_ns: 0u64 }
+            assert wait_for_host_event(clock, bobs.hostabi.EV_SOURCE_STATE, source, mut grow_fail)
+            assert grow_fail.a == 1u64
+            wait_for_queue_marker(clock, marker)
+            assert latest_seq(clock, source) == failed_grow_seq
+            assert decoded_size_of(source) == (384u32, 256u32)
+
+            assert source_update_with(source, "decode_scale=1.0") == 1u32
+            wait_for_decoded_size(clock, source, 1536u32, 1024u32, mut after_cut)
+
+            let failed_shrink_seq = latest_seq(clock, source)
+            MacImage.fail_next_resize(1u32)
+            assert source_update_with(source, "decode_scale=0.10") == 1u32
+            let shrink_fail = bobs.hostabi.BhEvent { kind: 0u32, code: 0u32, subject: 0u64, a: 0u64, b: 0u64, t_ns: 0u64 }
+            assert wait_for_host_event(clock, bobs.hostabi.EV_SOURCE_STATE, source, mut shrink_fail)
+            assert shrink_fail.a == 0u64
+            wait_for_queue_marker(clock, marker)
+            assert latest_seq(clock, source) == failed_shrink_seq
+            assert decoded_size_of(source) == (1536u32, 1024u32)
+
+            assert source_update_with(source, "decode_scale=0.20") == 1u32
+            wait_for_decoded_size(clock, source, 384u32, 256u32, mut after_shrink)
+            assert source_update_with(source, "decode_scale=1.0") == 1u32
+            Sys.source_close(source)
+            wait_for_queue_marker(clock, marker)
+            assert MacImage.live_frames() == baseline_live
+
+            let bmp_path = "$directory/uncompressed.bmp"
+            write_bmp(bmp_path, 1024u32, 768u32)
+            let baseline_kept = MacImage.kept_bytes()
+            let bmp_src = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$bmp_path\ndecode_scale=0.125")
+            assert bmp_src != 0u64
+            let bframe = empty_frame()
+            wait_for_newer(clock, bmp_src, 0u64, mut bframe)
+            assert bframe.width == 1024u32 && bframe.height == 768u32
+            assert decoded_size_of(bmp_src) == (1024u32, 768u32)
+            assert MacImage.kept_bytes() == baseline_kept
+            Sys.source_close(bmp_src)
+            wait_for_queue_marker(clock, marker)
+            assert MacImage.live_frames() == baseline_live
+
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
+test "mac still images opened full or by path only still shrink and regrow from kept bytes" {
+    provide { Sys, MacImage, Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
+            let first_path = "$directory/full_first.jpg"
+            let second_path = "$directory/full_second.jpg"
+            let bmp_path = "$directory/full_uncompressed.bmp"
+            let marker = "$directory/marker.jpg"
+            make_image(first_path, 2048u32, 1536u32, 0xD03020FFu32, 0xD03020FFu32)
+            make_image(second_path, 2048u32, 1536u32, 0x20B050FFu32, 0x20B050FFu32)
+            make_image(marker, 1024u32, 768u32, 0x4080C0FFu32, 0x4080C0FFu32)
+            write_bmp(bmp_path, 1024u32, 768u32)
+            let clock = Sys.clock_open(60u32, 1u32)
+            let baseline_live = MacImage.live_frames()
+            let baseline_kept = MacImage.kept_bytes()
+
+            let full_open = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$first_path\ndecode_scale=1.0")
+            assert full_open != 0u64
+            let frame = empty_frame()
+            wait_for_newer(clock, full_open, 0u64, mut frame)
+            assert frame.width == 2048u32 && frame.height == 1536u32
+            assert decoded_size_of(full_open) == (2048u32, 1536u32)
+            assert MacImage.kept_bytes() > baseline_kept
+
+            assert source_update_with(full_open, "decode_scale=0.10") == 1u32
+            let shrunk = empty_frame()
+            wait_for_decoded_size(clock, full_open, 256u32, 192u32, mut shrunk)
+            assert shrunk.width == 2048u32 && shrunk.height == 1536u32
+
+            assert source_update_with(full_open, "decode_scale=1.0") == 1u32
+            let regrown = empty_frame()
+            wait_for_decoded_size(clock, full_open, 2048u32, 1536u32, mut regrown)
+            assert color_close(texel_at(regrown.texture, 1024u32, 768u32), 208u8, 48u8, 32u8)
+
+            let path_only = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$second_path")
+            assert path_only != 0u64
+            let pframe = empty_frame()
+            wait_for_newer(clock, path_only, 0u64, mut pframe)
+            assert decoded_size_of(path_only) == (2048u32, 1536u32)
+            assert source_update_with(path_only, "decode_scale=0.10") == 1u32
+            wait_for_decoded_size(clock, path_only, 256u32, 192u32, mut shrunk)
+            assert source_update_with(path_only, "decode_scale=1.0") == 1u32
+            wait_for_decoded_size(clock, path_only, 2048u32, 1536u32, mut regrown)
+            assert color_close(texel_at(regrown.texture, 1024u32, 768u32), 32u8, 176u8, 80u8)
+
+            assert source_update_with(full_open, "path=$second_path") == 1u32
+            let switched = empty_frame()
+            wait_for_newer(clock, full_open, regrown.seq, mut switched)
+            assert decoded_size_of(full_open) == (2048u32, 1536u32)
+            assert source_update_with(full_open, "decode_scale=0.10") == 1u32
+            wait_for_decoded_size(clock, full_open, 256u32, 192u32, mut shrunk)
+            assert source_update_with(full_open, "decode_scale=1.0") == 1u32
+            wait_for_decoded_size(clock, full_open, 2048u32, 1536u32, mut regrown)
+            assert color_close(texel_at(regrown.texture, 1024u32, 768u32), 32u8, 176u8, 80u8)
+
+            Sys.source_close(full_open)
+            Sys.source_close(path_only)
+            wait_for_queue_marker(clock, marker)
+            assert MacImage.kept_bytes() == baseline_kept
+            assert MacImage.live_frames() == baseline_live
+
+            let bmp_full = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$bmp_path\ndecode_scale=1.0")
+            assert bmp_full != 0u64
+            let bframe = empty_frame()
+            wait_for_newer(clock, bmp_full, 0u64, mut bframe)
+            assert decoded_size_of(bmp_full) == (1024u32, 768u32)
+            assert MacImage.kept_bytes() == baseline_kept
+            Sys.source_close(bmp_full)
+            wait_for_queue_marker(clock, marker)
+            assert MacImage.live_frames() == baseline_live
+
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
+        }
+    }
+}
+
 test "mac web pages closed before Screen Time answers keep their web view until the answer arrives" {
     provide { Sys, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemProcess } {
         if start_mac_host() {
             run_web_harness(["close-before-screen-time"])?
+        }
+    }
+}
+
+test "mac reduced still images preserve exif orientation, opacity soundness, and full-path parity" {
+    provide { Sys, MacImage, Live, std.sys.SystemFs, std.sys.SystemProcess } {
+        if start_mac_host() {
+            let workspace = mac_workspace()?
+            let directory = workspace.path().clone()
+            let clock = Sys.clock_open(60u32, 1u32)
+
+            let raw_jpeg = "$directory/raw.jpg"
+            make_image(raw_jpeg, 1024u32, 768u32, 0xFF2020FFu32, 0x2020FFFFu32)
+            let raw_bytes = try std.sys.Fs.read(raw_jpeg)
+            assert raw_bytes.is_ok()
+            if raw_bytes is .Ok(content) {
+                let rotated_path = "$directory/exif6.jpg"
+                write_bytes(rotated_path, exif_rotated_jpeg(content, 6u8))
+                let rotated = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$rotated_path\ndecode_scale=0.25")
+                assert rotated != 0u64
+                let rframe = empty_frame()
+                wait_for_newer(clock, rotated, 0u64, mut rframe)
+                assert rframe.width == 768u32 && rframe.height == 1024u32
+                assert decoded_size_of(rotated) == (192u32, 256u32)
+                assert color_close(texel_at(rframe.texture, 384u32, 128u32), 255u8, 32u8, 32u8)
+                assert color_close(texel_at(rframe.texture, 384u32, 896u32), 32u8, 32u8, 255u8)
+                Sys.source_close(rotated)
+            }
+
+            let one_alpha = "$directory/one_alpha.png"
+            write_png(one_alpha, 1024u32, 1024u32, .Some(512u64 * 1024u64 + 512u64), 254u8)
+            let alpha_src = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$one_alpha\ndecode_scale=0.125")
+            assert alpha_src != 0u64
+            let aframe = empty_frame()
+            wait_for_newer(clock, alpha_src, 0u64, mut aframe)
+            assert aframe.width == 1024u32 && aframe.height == 1024u32
+            assert decoded_size_of(alpha_src) == (128u32, 128u32)
+            assert aframe.flags == bobs.hostabi.FRAME_PREMULTIPLIED
+            Sys.source_close(alpha_src)
+
+            let zero_alpha = "$directory/zero_alpha.png"
+            write_png(zero_alpha, 1024u32, 1024u32, .Some(512u64 * 1024u64 + 512u64), 0u8)
+            let zsrc = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$zero_alpha\ndecode_scale=0.125")
+            assert zsrc != 0u64
+            let zframe = empty_frame()
+            wait_for_newer(clock, zsrc, 0u64, mut zframe)
+            assert decoded_size_of(zsrc) == (128u32, 128u32)
+            assert zframe.flags == bobs.hostabi.FRAME_PREMULTIPLIED
+            Sys.source_close(zsrc)
+
+            let full_png = "$directory/full.png"
+            write_png(full_png, 1024u32, 768u32, .None, 255u8)
+            let ref_src = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$full_png")
+            let full_src = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$full_png\ndecode_scale=1.0")
+            let ref_frame = empty_frame()
+            let full_frame = empty_frame()
+            wait_for_newer(clock, ref_src, 0u64, mut ref_frame)
+            wait_for_newer(clock, full_src, 0u64, mut full_frame)
+            assert decoded_size_of(full_src) == (1024u32, 768u32)
+            assert full_frame.flags == ref_frame.flags
+            assert full_frame.flags == (bobs.hostabi.FRAME_PREMULTIPLIED | bobs.hostabi.FRAME_OPAQUE)
+            assert texel_at(full_frame.texture, 300u32, 200u32) == texel_at(ref_frame.texture, 300u32, 200u32)
+            Sys.source_close(ref_src)
+            Sys.source_close(full_src)
+
+            let tiny_png = "$directory/tiny.png"
+            write_png(tiny_png, 64u32, 32u32, .None, 255u8)
+            let tiny_src = open_content(bobs.hostabi.SRC_IMAGE, 0u32, 0u32, "path=$tiny_png\ndecode_scale=0.05")
+            let tframe = empty_frame()
+            wait_for_newer(clock, tiny_src, 0u64, mut tframe)
+            assert decoded_size_of(tiny_src) == (64u32, 32u32)
+            assert tframe.flags == (bobs.hostabi.FRAME_PREMULTIPLIED | bobs.hostabi.FRAME_OPAQUE)
+            Sys.source_close(tiny_src)
+
+            Sys.clock_close(clock)
+            Sys.shutdown()
+            discard_workspace(workspace)?
         }
     }
 }

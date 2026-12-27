@@ -1,0 +1,424 @@
+namespace bobs.app;
+
+priv const MAX_DECODE_SCALE: f32 = 1.0f32
+priv const MIN_DECODE_SCALE: f32 = 0.0005f32
+priv const SCALE_CHANGE_EPSILON: f32 = 0.0001f32
+
+@derive(Copy, Eq)
+pub enum ResizeMode {
+    Normal
+    HoldShrink
+}
+
+@derive(Copy, Eq)
+pub struct ImageShotClamp {
+    pub target: u64 = 0u64
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub source_id: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct ImageFitHint {
+    pub mode: u32 = 0u32
+    pub bounds_w: f32 = 0.0f32
+    pub bounds_h: f32 = 0.0f32
+    pub scale_x: f32 = 1.0f32
+    pub scale_y: f32 = 1.0f32
+    pub gain: f32 = 1.0f32
+    pub keep_w: f32 = 1.0f32
+    pub keep_h: f32 = 1.0f32
+}
+
+@derive(Copy, Eq)
+pub struct ImageDecodeHint {
+    pub has_scale: bool = false
+    pub scale: f32 = 1.0f32
+    pub fit: ImageFitHint = ImageFitHint {}
+}
+
+pub fn ImageDecodeHint.full() -> ImageDecodeHint {
+    ImageDecodeHint { has_scale: true, scale: MAX_DECODE_SCALE, fit: ImageFitHint {} }
+}
+
+fn ImageDecodeHint.is_full(hint: ImageDecodeHint) -> bool {
+    hint.has_scale && hint.scale >= MAX_DECODE_SCALE
+}
+
+fn ImageDecodeHint.same_target(left: ImageDecodeHint, right: ImageDecodeHint) -> bool {
+    if left.has_scale != right.has_scale {
+        return false
+    }
+    if left.has_scale && std.f32.abs(left.scale - right.scale) > SCALE_CHANGE_EPSILON {
+        return false
+    }
+    left.fit.mode == right.fit.mode
+        && std.f32.abs(left.fit.bounds_w - right.fit.bounds_w) <= SCALE_CHANGE_EPSILON
+        && std.f32.abs(left.fit.bounds_h - right.fit.bounds_h) <= SCALE_CHANGE_EPSILON
+        && std.f32.abs(left.fit.scale_x - right.fit.scale_x) <= SCALE_CHANGE_EPSILON
+        && std.f32.abs(left.fit.scale_y - right.fit.scale_y) <= SCALE_CHANGE_EPSILON
+        && std.f32.abs(left.fit.gain - right.fit.gain) <= SCALE_CHANGE_EPSILON
+        && std.f32.abs(left.fit.keep_w - right.fit.keep_w) <= SCALE_CHANGE_EPSILON
+        && std.f32.abs(left.fit.keep_h - right.fit.keep_h) <= SCALE_CHANGE_EPSILON
+}
+
+fn ImageDecodeHint.shrinks_from(next: ImageDecodeHint, previous: ImageDecodeHint) -> bool {
+    if next.is_full() {
+        return false
+    }
+    if previous.is_full() {
+        return true
+    }
+    if next.has_scale && previous.has_scale && next.fit.mode == 0u32 && previous.fit.mode == 0u32 {
+        return next.scale + SCALE_CHANGE_EPSILON < previous.scale
+    }
+    false
+}
+
+priv fn bounds_mode_code(mode: bobs.doc.BoundsType) -> u32 {
+    match mode {
+        .None => 0u32
+        .Stretch => 1u32
+        .ScaleInner => 2u32
+        .ScaleOuter => 3u32
+        .ScaleToWidth => 4u32
+        .ScaleToHeight => 5u32
+        .MaxOnly => 6u32
+    }
+}
+
+priv fn affine_singular_max(xform: bobs.base.Affine) -> f32 {
+    let half_sum = (xform.a * xform.a + xform.b * xform.b + xform.c * xform.c + xform.d * xform.d) * 0.5f32
+    let det = std.f32.abs(xform.a * xform.d - xform.b * xform.c)
+    let disc = std.num.max(0.0f32, half_sum * half_sum - det * det)
+    std.f32.sqrt(std.num.max(0.0f32, half_sum + std.f32.sqrt(disc)))
+}
+
+priv fn fitted_scale(canvas_w: u32, canvas_h: u32, box_w: f32, box_h: f32) -> f32 {
+    if canvas_w == 0u32 || canvas_h == 0u32 || !(box_w > 0.0f32) || !(box_h > 0.0f32) {
+        return 1.0f32
+    }
+    std.num.min(box_w / canvas_w.to_f32(), box_h / canvas_h.to_f32())
+}
+
+priv fn clamp_projector_size(projector: bobs.compose.EncodeTarget, shot: ImageShotClamp) -> (u32, u32) {
+    if shot.target != 0u64 && projector.target == shot.target && (shot.width > 0u32 || shot.height > 0u32) {
+        let width = if shot.width > 0u32 { std.num.min(projector.w, shot.width) } else { projector.w }
+        let height = if shot.height > 0u32 { std.num.min(projector.h, shot.height) } else { projector.h }
+        return (width, height)
+    }
+    (projector.w, projector.h)
+}
+
+priv fn build_scene_slots(doc: bobs.doc.Document) -> Map<u32, u64> {
+    let slots: Map<u32, u64> = Map.with_capacity(doc.scenes.len())
+    for index in 0u64..doc.scenes.len() {
+        let _ = slots.ensure(doc.scenes[index].id.raw, index)
+    }
+    slots
+}
+
+priv fn raise_scene_gain(mut gains: Vec<f32>, slots: Map<u32, u64>, scene: bobs.base.SceneId, candidate: f32) -> bool {
+    if !(candidate > 0.0f32) || !std.f32.is_finite(candidate) {
+        return false
+    }
+    let .Some(slot) = slots.lookup(scene.raw) else {
+        return false
+    }
+    if candidate > gains[slot] + SCALE_CHANGE_EPSILON {
+        gains[slot] = candidate
+        return true
+    }
+    false
+}
+
+priv fn scene_gains_with_slots(doc: bobs.doc.Document, slots: Map<u32, u64>, targets: bobs.compose.RenderTargets, shot: ImageShotClamp) -> Vec<f32> {
+    let gains: Vec<f32> = Vec.filled(doc.scenes.len(), 1.0f32)
+    for projector in targets.projectors {
+        if projector.target == 0u64 {
+            continue
+        }
+        let (box_w, box_h) = clamp_projector_size(projector, shot)
+        let scale = fitted_scale(doc.canvas_w, doc.canvas_h, box_w.to_f32(), box_h.to_f32())
+        match projector.view {
+            .Program => {}
+            .Preview => {
+                if doc.preview_scene is .Some(scene) {
+                    let _ = raise_scene_gain(mut gains, slots, scene, scale)
+                }
+            }
+            .Scene { scene } => {
+                let _ = raise_scene_gain(mut gains, slots, scene, scale)
+            }
+            .Source { .. } => {}
+        }
+    }
+    if targets.multiview is .Some(grid) && grid.target != 0u64 {
+        let preview_scale = fitted_scale(doc.canvas_w, doc.canvas_h, grid.w.to_f32() * 0.5f32, grid.h.to_f32() * 0.5f32)
+        if doc.preview_scene is .Some(scene) {
+            let _ = raise_scene_gain(mut gains, slots, scene, preview_scale)
+        }
+        let tile_scale = fitted_scale(doc.canvas_w, doc.canvas_h, grid.w.to_f32() * 0.25f32, grid.h.to_f32() * 0.25f32)
+        let tiles = std.num.min(bobs.compose.MULTIVIEW_SCENE_TILES, doc.scenes.len())
+        for index in 0u64..tiles {
+            let _ = raise_scene_gain(mut gains, slots, doc.scenes[index].id, tile_scale)
+        }
+    }
+    let source_nested: Map<u32, u32> = Map.with_capacity(doc.sources.len())
+    for source in doc.sources {
+        if source.kind is .Nested { scene } {
+            let _ = source_nested.ensure(source.id.raw, scene.raw)
+        }
+    }
+    if source_nested.is_empty() {
+        return gains
+    }
+    for _ in 0u32..bobs.compose.MAX_NEST_DEPTH {
+        let changed = false
+        for item in doc.items {
+            let .Some(inner_raw) = source_nested.lookup(item.source.raw) else {
+                continue
+            }
+            let .Some(host_slot) = slots.lookup(item.scene.raw) else {
+                continue
+            }
+            let xform = if !(item.source_w > 0.0f32) && !item.has_raw_xform && item.transform.bounds_type != bobs.doc.BoundsType.None {
+                bobs.compose.affine_compose(doc.parent_frame(item.parent_group), item.transform.to_affine(doc.canvas_w.to_f32(), doc.canvas_h.to_f32()))
+            } else {
+                item.xform
+            }
+            let candidate = gains[host_slot] * affine_singular_max(xform)
+            if raise_scene_gain(mut gains, slots, bobs.base.SceneId { raw: inner_raw }, candidate) {
+                changed = true
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    gains
+}
+
+priv fn sampling_allows_reduced_pixels(sampling: bobs.fx.Sampling) -> bool {
+    match sampling {
+        .Point => true
+        .Volume => true
+        .Masked => true
+        .Neighborhood => false
+        .Geometry => false
+        .Resample => false
+        .Fields => false
+    }
+}
+
+priv fn filter_needs_full_pixels(effect: str) -> bool {
+    match filter_kind(effect) {
+        .Some(kind) => !sampling_allows_reduced_pixels(kind.sampling())
+        .None => true
+    }
+}
+
+priv fn merge_scale(mut hint: ImageDecodeHint, rate: f32) {
+    if !(rate > 0.0f32) || !std.f32.is_finite(rate) {
+        return
+    }
+    let clamped = std.num.clamp(rate, MIN_DECODE_SCALE, MAX_DECODE_SCALE)
+    if !hint.has_scale || clamped > hint.scale {
+        hint.has_scale = true
+        hint.scale = clamped
+    }
+}
+
+priv fn merge_fit(mut hint: ImageDecodeHint, fit: ImageFitHint) {
+    if hint.is_full() {
+        return
+    }
+    if hint.fit.mode == 0u32 {
+        hint.fit = fit
+    } else {
+        hint = ImageDecodeHint.full()
+    }
+}
+
+priv fn merge_shot_constraint(mut hint: ImageDecodeHint, known_w: f32, known_h: f32, box_w: u32, box_h: u32) {
+    if box_w == 0u32 && box_h == 0u32 {
+        merge_scale(mut hint, MAX_DECODE_SCALE)
+        return
+    }
+    if known_w > 0.0f32 && known_h > 0.0f32 {
+        let rate = if box_w > 0u32 && box_h > 0u32 {
+            std.num.max(box_w.to_f32() / known_w, box_h.to_f32() / known_h)
+        } else if box_w > 0u32 {
+            box_w.to_f32() / known_w
+        } else {
+            box_h.to_f32() / known_h
+        }
+        merge_scale(mut hint, rate)
+        return
+    }
+    if box_w > 0u32 && box_h > 0u32 {
+        merge_fit(mut hint, ImageFitHint { mode: 3u32, bounds_w: box_w.to_f32(), bounds_h: box_h.to_f32(), scale_x: 1.0f32, scale_y: 1.0f32, gain: 1.0f32, keep_w: 1.0f32, keep_h: 1.0f32 })
+    } else if box_w > 0u32 {
+        merge_fit(mut hint, ImageFitHint { mode: 4u32, bounds_w: box_w.to_f32(), bounds_h: box_w.to_f32(), scale_x: 1.0f32, scale_y: 1.0f32, gain: 1.0f32, keep_w: 1.0f32, keep_h: 1.0f32 })
+    } else {
+        merge_fit(mut hint, ImageFitHint { mode: 5u32, bounds_w: box_h.to_f32(), bounds_h: box_h.to_f32(), scale_x: 1.0f32, scale_y: 1.0f32, gain: 1.0f32, keep_w: 1.0f32, keep_h: 1.0f32 })
+    }
+}
+
+@derive(Copy)
+priv struct SourceHintAcc {
+    hint: ImageDecodeHint = ImageDecodeHint {}
+    known_w: f32 = 0.0f32
+    known_h: f32 = 0.0f32
+    used: bool = false
+    force_full: bool = false
+}
+
+pub struct ImageHintTable {
+    priv entries: Map<u32, SourceHintAcc>
+    priv full: Set<u32>
+}
+
+fn ImageHintTable.hint_for(table: ImageHintTable, source: bobs.base.SourceId) -> ImageDecodeHint {
+    if table.full.contains(source.raw) {
+        return ImageDecodeHint.full()
+    }
+    let .Some(acc) = table.entries.lookup(source.raw) else {
+        return ImageDecodeHint.full()
+    }
+    if acc.force_full || !acc.used || (!acc.hint.has_scale && acc.hint.fit.mode == 0u32) {
+        return ImageDecodeHint.full()
+    }
+    acc.hint
+}
+
+priv fn ImageHintTable.note_source(mut table: ImageHintTable, raw: u32) -> SourceHintAcc {
+    match table.entries.lookup(raw) {
+        .Some(existing) => existing
+        .None => SourceHintAcc {}
+    }
+}
+
+priv fn build_image_hints(doc: bobs.doc.Document, targets: bobs.compose.RenderTargets, shot: ImageShotClamp) -> ImageHintTable {
+    let image_sources: Set<u32> = []
+    for source in doc.sources {
+        if source.kind is .Image { .. } {
+            let _ = image_sources.insert(source.id.raw)
+        }
+    }
+    let full: Set<u32> = []
+    let entries: Map<u32, SourceHintAcc> = Map.with_capacity(image_sources.len())
+    if image_sources.is_empty() {
+        return ImageHintTable { entries, full }
+    }
+    for filter in doc.filters {
+        if filter.enabled && image_sources.contains(filter.source.raw) && filter_needs_full_pixels(filter.effect) {
+            let _ = full.insert(filter.source.raw)
+        }
+    }
+    let slots = build_scene_slots(doc)
+    let gains = scene_gains_with_slots(doc, slots, targets, shot)
+    let table = ImageHintTable { entries, full }
+    for item in doc.items {
+        let raw = item.source.raw
+        if !image_sources.contains(raw) || table.full.contains(raw) {
+            continue
+        }
+        let acc = table.note_source(raw)
+        acc.used = true
+        if item.source_w > 0.0f32 && item.source_h > 0.0f32 {
+            acc.known_w = item.source_w
+            acc.known_h = item.source_h
+        }
+        if slots.lookup(item.scene.raw) is .Some(slot) {
+            let gain = gains[slot]
+            if item.source_w > 0.0f32 && item.source_h > 0.0f32 {
+                merge_scale(mut acc.hint, gain * affine_singular_max(item.xform))
+            } else if item.has_raw_xform || item.transform.bounds_type == bobs.doc.BoundsType.None {
+                merge_scale(mut acc.hint, gain * affine_singular_max(item.xform))
+            } else if !item.transform.is_uncropped() {
+                acc.force_full = true
+            } else {
+                let keep_w = 1.0f32 - item.crop.left - item.crop.right
+                let keep_h = 1.0f32 - item.crop.top - item.crop.bottom
+                let parent_gain = affine_singular_max(doc.parent_frame(item.parent_group))
+                let sx = std.f32.abs(item.transform.scale_x)
+                let sy = std.f32.abs(item.transform.scale_y)
+                let bw = item.transform.bounds_w
+                let bh = item.transform.bounds_h
+                if !(keep_w > 0.0f32 && keep_h > 0.0f32 && sx > 0.0f32 && sy > 0.0f32 && bw > 0.0f32 && bh > 0.0f32) {
+                    acc.force_full = true
+                } else {
+                    merge_fit(mut acc.hint, ImageFitHint { mode: bounds_mode_code(item.transform.bounds_type), bounds_w: bw, bounds_h: bh, scale_x: sx, scale_y: sy, gain: gain * parent_gain, keep_w, keep_h })
+                }
+            }
+            if acc.force_full || acc.hint.is_full() {
+                let _ = table.full.insert(raw)
+                continue
+            }
+        }
+        let _ = table.entries.insert(raw, acc)
+    }
+    for projector in targets.projectors {
+        if projector.target == 0u64 {
+            continue
+        }
+        if projector.view is .Source { source: shown_source } {
+            let raw = shown_source.raw
+            if !image_sources.contains(raw) || table.full.contains(raw) {
+                continue
+            }
+            let (box_w, box_h) = if shot.target != 0u64 && projector.target == shot.target && shot.source_id == raw {
+                (shot.width, shot.height)
+            } else {
+                (projector.w, projector.h)
+            }
+            let acc = table.note_source(raw)
+            acc.used = true
+            merge_shot_constraint(mut acc.hint, acc.known_w, acc.known_h, box_w, box_h)
+            if acc.hint.is_full() {
+                let _ = table.full.insert(raw)
+            } else {
+                let _ = table.entries.insert(raw, acc)
+            }
+        }
+    }
+    if shot.target == 0u64 && shot.source_id != 0u32 && image_sources.contains(shot.source_id) && !table.full.contains(shot.source_id) {
+        let acc = table.note_source(shot.source_id)
+        acc.used = true
+        merge_shot_constraint(mut acc.hint, acc.known_w, acc.known_h, shot.width, shot.height)
+        if acc.hint.is_full() {
+            let _ = table.full.insert(shot.source_id)
+        } else {
+            let _ = table.entries.insert(shot.source_id, acc)
+        }
+    }
+    table
+}
+
+pub fn image_sizing_fields(hint: ImageDecodeHint, resize_mode: ResizeMode) -> str {
+    let out = if hint.has_scale {
+        "\"decode_scale\":${hint.scale}"
+    } else {
+        "\"decode_scale\":0"
+    }
+    if hint.fit.mode != 0u32 {
+        out.push(",\"fit_mode\":${hint.fit.mode},\"fit_bw\":${hint.fit.bounds_w},\"fit_bh\":${hint.fit.bounds_h},\"fit_sx\":${hint.fit.scale_x},\"fit_sy\":${hint.fit.scale_y},\"fit_gain\":${hint.fit.gain},\"fit_kw\":${hint.fit.keep_w},\"fit_kh\":${hint.fit.keep_h}")
+    }
+    match resize_mode {
+        .Normal => {}
+        .HoldShrink => out.push(",\"hold_shrink\":true")
+    }
+    out
+}
+
+pub fn image_source_sized_config(path: str, hint: ImageDecodeHint) -> Vec<u8> {
+    if !hint.has_scale && hint.fit.mode == 0u32 {
+        return image_source_config(path)
+    }
+    std.bytes.of_str("{\"path\":${std.json.encode(path)},${image_sizing_fields(hint, .Normal)}}")
+}
+
+pub fn image_resize_config(hint: ImageDecodeHint, resize_mode: ResizeMode) -> Vec<u8> {
+    std.bytes.of_str("{${image_sizing_fields(hint, resize_mode)}}")
+}

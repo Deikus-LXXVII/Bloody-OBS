@@ -251,12 +251,22 @@ BhMacFrame *bh_mac_frame_create(CVPixelBufferRef buffer) {
 }
 
 - (void)publishPixelBuffer:(CVPixelBufferRef)buffer ptsNs:(uint64_t)ptsNs flags:(uint32_t)flags {
+    [self publishPixelBuffer:buffer ptsNs:ptsNs flags:flags logicalWidth:0u logicalHeight:0u];
+}
+
+- (void)publishPixelBuffer:(CVPixelBufferRef)buffer
+                     ptsNs:(uint64_t)ptsNs
+                     flags:(uint32_t)flags
+              logicalWidth:(uint32_t)logicalWidth
+             logicalHeight:(uint32_t)logicalHeight {
     BhMacFrame *frame = bh_mac_frame_create(buffer);
     if (frame == nil) {
         return;
     }
     frame->ptsNs = ptsNs;
     frame->flags = CVPixelBufferGetPlaneCount(buffer) == 2u ? flags | BH_MAC_FRAME_OPAQUE : flags;
+    frame->logicalWidth = logicalWidth;
+    frame->logicalHeight = logicalHeight;
     frame->sequence = atomic_fetch_add_explicit(&_sequence, 1u, memory_order_relaxed) + 1u;
     void *replaced = atomic_exchange_explicit(&_pending, (__bridge_retained void *)frame, memory_order_acq_rel);
     if (replaced != NULL) {
@@ -376,11 +386,13 @@ static void bh_mac_forget_textures(BhMacSource *source) {
 
 static uint64_t bh_mac_source_texture(BhMacSource *source, BhMacFrame *frame) {
     IOSurfaceRef surface = CVPixelBufferGetIOSurface(frame->pixelBuffer);
+    uint32_t width = (uint32_t)IOSurfaceGetWidth(surface);
+    uint32_t height = (uint32_t)IOSurfaceGetHeight(surface);
     NSNumber *key = @(IOSurfaceGetID(surface));
     NSNumber *existing = source->textureHandles[key];
     BhMacTexture *texture = existing == nil ? nil : bh_mac_lookup(existing.unsignedLongLongValue, BhMacTexture.class);
-    if (texture == nil || texture->width != IOSurfaceGetWidth(surface) || texture->height != IOSurfaceGetHeight(surface)) {
-        if (source->textureHandles.count >= 12u) {
+    if (texture == nil || texture->width != width || texture->height != height) {
+        if ((source->kind == BH_SRC_IMAGE && frame->logicalWidth != 0u) || source->textureHandles.count >= 12u) {
             bh_mac_forget_textures(source);
         }
         texture = bh_mac_texture_from_surface(surface);
@@ -397,6 +409,8 @@ static uint64_t bh_mac_source_texture(BhMacSource *source, BhMacFrame *frame) {
         source->currentTexture = texture;
     }
     bh_mac_texture_set_frame(texture, frame);
+    texture->logicalWidth = frame->logicalWidth;
+    texture->logicalHeight = frame->logicalHeight;
     texture->premultiplied = (frame->flags & BH_MAC_FRAME_PREMULTIPLIED) != 0u;
     texture->flippedVertically = (frame->flags & BH_MAC_FRAME_FLIP_Y) != 0u;
     return existing.unsignedLongLongValue;
@@ -429,8 +443,8 @@ uint64_t bh_sources_latch(BhSourceFrame *frames, size_t cap) {
                 .texture = texture,
                 .pts_ns = frame->ptsNs,
                 .seq = frame->sequence,
-                .width = (uint32_t)CVPixelBufferGetWidth(frame->pixelBuffer),
-                .height = (uint32_t)CVPixelBufferGetHeight(frame->pixelBuffer),
+                .width = frame->logicalWidth != 0u ? frame->logicalWidth : (uint32_t)CVPixelBufferGetWidth(frame->pixelBuffer),
+                .height = frame->logicalHeight != 0u ? frame->logicalHeight : (uint32_t)CVPixelBufferGetHeight(frame->pixelBuffer),
                 .format = CVPixelBufferGetPixelFormatType(frame->pixelBuffer),
                 .color = 0u,
                 .flags = frame->flags & (BH_MAC_FRAME_PREMULTIPLIED | BH_MAC_FRAME_OPAQUE),
@@ -555,6 +569,28 @@ uint32_t bh_source_active(uint64_t source, uint32_t active) {
             activate(active != 0u);
         }
         return 1u;
+    }
+}
+
+uint32_t bh_mac_source_decoded_size(uint64_t source, uint32_t *w_out, uint32_t *h_out) {
+    if (w_out == NULL || h_out == NULL) {
+        return 0u;
+    }
+    *w_out = 0u;
+    *h_out = 0u;
+    @autoreleasepool {
+        BhMacSource *found = bh_mac_source_find(source);
+        if (found == nil) {
+            return 0u;
+        }
+        os_unfair_lock_lock(&g_source_lock);
+        BhMacFrame *frame = found->latched;
+        if (frame != nil && frame->pixelBuffer != NULL) {
+            *w_out = (uint32_t)CVPixelBufferGetWidth(frame->pixelBuffer);
+            *h_out = (uint32_t)CVPixelBufferGetHeight(frame->pixelBuffer);
+        }
+        os_unfair_lock_unlock(&g_source_lock);
+        return *w_out != 0u && *h_out != 0u ? 1u : 0u;
     }
 }
 

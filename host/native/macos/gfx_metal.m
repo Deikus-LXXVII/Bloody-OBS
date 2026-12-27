@@ -616,6 +616,8 @@ static NSMutableArray<BhMacTexture *> *bh_mac_replace_scratch(NSMutableArray<BhM
         texture = bh_mac_owned_texture(primary, width, height, NO);
     }
     if (texture != nil) {
+        texture->logicalWidth = 0u;
+        texture->logicalHeight = 0u;
         [leased addObject:texture];
     } else {
         atomic_fetch_add_explicit(&g_lost_frames, 1u, memory_order_relaxed);
@@ -651,11 +653,21 @@ static id<MTLRenderCommandEncoder> bh_mac_overwrite_encoder(id<MTLCommandBuffer>
     return [commands renderCommandEncoderWithDescriptor:descriptor];
 }
 
+static uint32_t bh_mac_logical_width(BhMacTexture *texture) {
+    return texture->logicalWidth != 0u ? texture->logicalWidth : texture->width;
+}
+
+static uint32_t bh_mac_logical_height(BhMacTexture *texture) {
+    return texture->logicalHeight != 0u ? texture->logicalHeight : texture->height;
+}
+
 static BhMacTexture *bh_mac_straighten(BhMacFrameWork *work, BhMacTexture *source) {
     BhMacTexture *output = [work->scratch leaseWidth:source->width height:source->height];
     if (output == nil) {
         return nil;
     }
+    output->logicalWidth = source->logicalWidth;
+    output->logicalHeight = source->logicalHeight;
     BhMacItemUniforms uniforms = {
         .linear = {1.0f, 0.0f, 0.0f, 1.0f},
         .source_size = {(float)source->width, (float)source->height},
@@ -744,6 +756,8 @@ static id bh_mac_run_effect(BhMacFrameWork *work, const BhDrawItem *item) {
     if (output == nil) {
         return NSNull.null;
     }
+    output->logicalWidth = input->logicalWidth;
+    output->logicalHeight = input->logicalHeight;
     id<MTLRenderCommandEncoder> render = bh_mac_overwrite_encoder(work->commands, output->primary);
     bh_mac_encode_effect(work, render, draw->effect->pipeline, draw, input);
     [render endEncoding];
@@ -760,8 +774,8 @@ static bool bh_mac_covers_target(const BhDrawItem *item, BhMacTexture *texture, 
     return item->blend == 0u && item->opacity == 1.0f && unclipped
         && item->uv[0] == 0.0f && item->uv[1] == 0.0f && item->uv[2] == 1.0f && item->uv[3] == 1.0f
         && item->xform[1] == 0.0f && item->xform[2] == 0.0f && item->xform[4] == 0.0f && item->xform[5] == 0.0f
-        && fabsf(item->xform[0] * (float)texture->width - (float)width) < 0.5f
-        && fabsf(item->xform[3] * (float)texture->height - (float)height) < 0.5f;
+        && fabsf(item->xform[0] * (float)bh_mac_logical_width(texture) - (float)width) < 0.5f
+        && fabsf(item->xform[3] * (float)bh_mac_logical_height(texture) - (float)height) < 0.5f;
 }
 
 static BhMacEffectDraw *bh_mac_direct_effect(BhMacFrameWork *work, id<MTLTexture> target, const BhDrawItem *item) {
@@ -769,7 +783,9 @@ static BhMacEffectDraw *bh_mac_direct_effect(BhMacFrameWork *work, id<MTLTexture
     if (draw == nil) {
         return nil;
     }
-    bool direct = draw->source->width == target.width && draw->source->height == target.height
+    bool unscaled = bh_mac_logical_width(draw->source) == draw->source->width
+        && bh_mac_logical_height(draw->source) == draw->source->height;
+    bool direct = unscaled && draw->source->width == target.width && draw->source->height == target.height
         && item->xform[0] == 1.0f && item->xform[3] == 1.0f
         && bh_mac_covers_target(item, draw->source, draw->source->width, draw->source->height)
         && draw->source->primary != target && (draw->aux == nil || draw->aux->primary != target);
@@ -798,8 +814,8 @@ static void bh_mac_draw_item(
     if ((!solid && texture == nil) || !bh_mac_apply_scissor(render, item->scissor, target.width, target.height)) {
         return;
     }
-    float source_width = solid ? (float)target.width : (float)texture->width;
-    float source_height = solid ? (float)target.height : (float)texture->height;
+    float source_width = solid ? (float)target.width : (float)bh_mac_logical_width(texture);
+    float source_height = solid ? (float)target.height : (float)bh_mac_logical_height(texture);
     BhMacItemUniforms uniforms = {
         .linear = {item->xform[0], item->xform[1], item->xform[2], item->xform[3]},
         .translate = {item->xform[4], item->xform[5]},
@@ -872,7 +888,9 @@ static BhMacTexture *bh_mac_passthrough_source(BhMacFrameWork *work, const BhMac
     }
     BhMacTexture *texture = bh_mac_hold_texture(item->texture, work->held);
     bool readable = texture != nil && texture->chroma == nil && texture->premultiplied;
-    return readable && bh_mac_covers_target(item, texture, encoder->width, encoder->height) ? texture : nil;
+    bool unscaled = texture != nil && bh_mac_logical_width(texture) == texture->width
+        && bh_mac_logical_height(texture) == texture->height;
+    return readable && unscaled && bh_mac_covers_target(item, texture, encoder->width, encoder->height) ? texture : nil;
 }
 
 static id<MTLTexture> bh_mac_cached_plane(CVPixelBufferRef buffer, MTLPixelFormat format, size_t plane) {
