@@ -146,6 +146,10 @@ priv layer bobs.port.Gfx.FilterLedger: bobs.port.Gfx, FilterTextureLedger needs 
         bobs.port.Gfx.take_preview_return()
     }
 
+    fn preview_shown(preview: bobs.port.Handle) -> bool {
+        bobs.port.Gfx.preview_shown(preview)
+    }
+
     fn lost_frames() -> u64 {
         bobs.port.Gfx.lost_frames()
     }
@@ -1108,6 +1112,10 @@ priv layer bobs.port.Gfx.Gated: bobs.port.Gfx, GfxGate needs { bobs.port.Gfx } {
         bobs.port.Gfx.take_preview_return()
     }
 
+    fn preview_shown(preview: bobs.port.Handle) -> bool {
+        bobs.port.Gfx.preview_shown(preview)
+    }
+
     fn lost_frames() -> u64 {
         bobs.port.Gfx.lost_frames()
     }
@@ -1342,6 +1350,181 @@ test "the clock keeps its rate while a source plays below a cover and parks when
             assert DemandTape.last() == 0u32
             assert bobs.port.GfxTape.submits() == 1u64
             control.stop.store(true, .Release)
+            task.join_ok()
+        }
+        assert finished
+    }
+}
+
+priv shareable service Window {
+    fn cover();
+    fn uncover();
+    fn covered() -> bool;
+}
+
+priv layer Window.Switch: Window {
+    let hidden: Atomic<bool> = Atomic.new(false)
+
+    fn cover() {
+        hidden.store(true, .Release)
+    }
+
+    fn uncover() {
+        hidden.store(false, .Release)
+    }
+
+    fn covered() -> bool {
+        hidden.load(.Acquire)
+    }
+}
+
+priv layer bobs.port.Gfx.OnScreen: bobs.port.Gfx needs { bobs.port.Gfx, Window } {
+    fn preview_shown(preview: bobs.port.Handle) -> bool {
+        let _ = preview
+        !Window.covered()
+    }
+    ..
+}
+
+priv fn passes_into(plan: bobs.compose.FramePlan, target: u64) -> u64 {
+    let found: u64 = 0u64
+    for pass in plan.passes {
+        if pass.target == target {
+            found += 1u64
+        }
+    }
+    found
+}
+
+priv fn switch_to(mut show: Show, scene: bobs.base.SceneId) fails { bobs.doc.Rejected } {
+    let _ = show.doc.apply(bobs.doc.Cmd.SetProgram { scene, kind: .Cut, dur_ns: 0u64 })?
+}
+
+priv fn publish_and_receive(link: SnapshotLink, show: Show, mut current: bobs.compose.SceneSnapshot) -> bool {
+    publish(link, show) && latest_snapshot(link, mut current)
+}
+
+test "a canvas nobody can see is not drawn and is drawn whole on the first tick after the window returns" {
+    provide { bobs.port.Sources.Sim, bobs.port.Gfx.Sim, Window.Switch, bobs.port.Sources.SmallStill, bobs.port.Gfx.OnScreen } {
+        let show = show()?
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let renderer = Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        assert publish_and_receive(link, show, mut current)
+        assert render_tick(current, mut renderer, tick_at(0u64))? == bobs.compose.PlanOutcome.Render
+        let canvas_items = renderer.plan.passes[0u64].item_count
+        assert renderer.plan.items[renderer.plan.passes[0u64].first_item.to_u64()].texture == 1100u64
+        Window.cover()
+        let submitted = bobs.port.GfxTape.submits()
+        switch_to(mut show, show.other)?
+        assert publish_and_receive(link, show, mut current)
+        let first_hidden = render_tick(current, mut renderer, tick_at(1u64))?
+        let still_hidden = render_tick(current, mut renderer, tick_at(2u64))?
+        assert bobs.port.GfxTape.submits() == submitted
+        assert first_hidden == bobs.compose.PlanOutcome.Unwatched
+        assert still_hidden == bobs.compose.PlanOutcome.SkipUnchanged
+        Window.uncover()
+        assert render_tick(current, mut renderer, tick_at(3u64))? == bobs.compose.PlanOutcome.Render
+        assert bobs.port.GfxTape.submits() == submitted + 1u64
+        let canvas = renderer.plan.passes[0u64]
+        assert canvas.target == show.targets.canvas && canvas.item_count == canvas_items
+        assert renderer.plan.items[canvas.first_item.to_u64()].texture != 1100u64
+        assert passes_into(renderer.plan, show.targets.preview) == 1u64
+        assert render_tick(current, mut renderer, tick_at(4u64))? == bobs.compose.PlanOutcome.SkipUnchanged
+    }
+}
+
+test "each reader of the canvas wakes it for a whole frame and leaving lets it rest again" {
+    provide { bobs.port.Sources.Sim, bobs.port.Gfx.Sim, Window.Switch, bobs.port.Sources.Ticking, bobs.port.Gfx.OnScreen } {
+        let show = show()?
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let renderer = Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        Window.cover()
+        let index: u64 = 0u64
+        for reader in 0u64..3u64 {
+            let resting = show.targets.clone()
+            assert publish_and_receive(link, show, mut current)
+            let submitted = bobs.port.GfxTape.submits()
+            for _ in 0u64..3u64 {
+                let outcome = render_tick(current, mut renderer, tick_at(index))?
+                index += 1u64
+                assert outcome == bobs.compose.PlanOutcome.Unwatched
+            }
+            assert bobs.port.GfxTape.submits() == submitted
+            if reader == 0u64 {
+                show.targets.encoders.push(bobs.compose.EncodeTarget { target: 50u64, w: 1280u32, h: 720u32 })
+            } else if reader == 1u64 {
+                show.targets.projectors.push(bobs.compose.EncodeTarget { target: 51u64, w: 640u32, h: 360u32 })
+            } else {
+                show.targets.multiview = .Some(bobs.compose.EncodeTarget { target: 52u64, w: 1280u32, h: 720u32 })
+            }
+            assert publish_and_receive(link, show, mut current)
+            assert render_tick(current, mut renderer, tick_at(index))? == bobs.compose.PlanOutcome.Render
+            index += 1u64
+            let canvas = renderer.plan.passes[0u64]
+            assert canvas.target == show.targets.canvas && canvas.item_count == 1u32
+            assert passes_into(renderer.plan, 50u64 + reader) == 1u64
+            show.targets = move resting
+        }
+    }
+}
+
+test "a transition is drawn to its end although nobody can see the canvas" {
+    provide { bobs.port.Sources.Sim, bobs.port.Gfx.Sim, Window.Switch, bobs.port.Sources.SmallStill, bobs.port.Gfx.OnScreen } {
+        let show = show()?
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let current = link.reader_buffer()
+        let renderer = Renderer.with_capacity(bobs.compose.PlanCapacity {})
+        assert publish_and_receive(link, show, mut current)
+        assert render_tick(current, mut renderer, tick_at(0u64))? == bobs.compose.PlanOutcome.Render
+        Window.cover()
+        let _ = show.doc.apply(bobs.doc.Cmd.SetProgram { scene: show.other, kind: .Fade, dur_ns: 100_000_000u64 })?
+        assert publish_and_receive(link, show, mut current)
+        let submitted = bobs.port.GfxTape.submits()
+        let drawn: u64 = 0u64
+        let index: u64 = 1u64
+        let outcome = render_tick(current, mut renderer, tick_at(index))?
+        while outcome == bobs.compose.PlanOutcome.Render && index < 30u64 {
+            assert passes_into(renderer.plan, show.targets.canvas) == 1u64
+            drawn += 1u64
+            index += 1u64
+            outcome = render_tick(current, mut renderer, tick_at(index))?
+        }
+        assert drawn >= 5u64 && drawn <= 7u64
+        assert !renderer.planner.program.transition.is_running()
+        assert outcome == bobs.compose.PlanOutcome.Unwatched
+        assert render_tick(current, mut renderer, tick_at(index + 1u64))? == bobs.compose.PlanOutcome.SkipUnchanged
+        assert bobs.port.GfxTape.submits() == submitted + drawn
+        Window.uncover()
+        assert render_tick(current, mut renderer, tick_at(index + 2u64))? == bobs.compose.PlanOutcome.Render
+        assert passes_into(renderer.plan, show.targets.canvas) == 1u64
+    }
+}
+
+test "a playing source keeps the clock at its rate while nobody sees the canvas and a still one lets it rest" {
+    provide { std.tasks.PoolTasks, bobs.port.Clock.Taped, bobs.port.Sources.Sim, bobs.port.Gfx.Sim, Window.Switch, bobs.port.Sources.Ticking, bobs.port.Gfx.OnScreen } {
+        let show = show()?
+        let link = SnapshotLink.open(bobs.compose.SnapshotCapacity {})
+        defer SnapshotLink.close(move link)
+        let control = LoopControl.new()
+        Window.cover()
+        assert publish(link, show)
+        let finished = scope {
+            let task = fork { loop_finished_cleanly(link, control) }
+            wait_for_ticks(control, 4u64 * IDLE_GRACE_TICKS.to_u64())
+            assert bobs.port.GfxTape.submits() == 0u64
+            assert DemandTape.drops() == 0u64 && DemandTape.last() != 0u32
+            assert control.rendered.load(.Relaxed) >= 3u64 * IDLE_GRACE_TICKS.to_u64()
+            assert (try switch_to(mut show, show.other)).is_ok()
+            assert publish(link, show)
+            control.wake_clock()
+            assert wait_for_drops(1u64)
+            assert bobs.port.GfxTape.submits() == 0u64
+            control.request_stop()
             task.join_ok()
         }
         assert finished

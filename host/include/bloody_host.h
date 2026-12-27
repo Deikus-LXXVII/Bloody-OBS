@@ -190,6 +190,7 @@ uint64_t bh_preview_open(uint64_t ui_host, const BhRect *rect_px);
 uint32_t bh_preview_place(uint64_t preview, const BhRect *rect_px, uint32_t visible);
 void bh_preview_close(uint64_t preview);
 uint32_t bh_preview_seen(uint64_t preview);
+uint32_t bh_preview_shown(uint64_t preview);
 uint32_t bh_gfx_take_preview_return(void);
 
 uint64_t bh_audio_open(const BhAudioDesc *desc, const uint8_t *device_uid, size_t uid_len);
