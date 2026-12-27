@@ -160,6 +160,11 @@ uint32_t bh_preview_place(uint64_t preview_handle, const BhRect *rect_px, uint32
     return placed;
 }
 
+uint32_t bh_preview_shown(uint64_t preview_handle) {
+    (void)preview_handle;
+    return 1u;
+}
+
 uint32_t bh_preview_seen(uint64_t preview_handle) {
     (void)preview_handle;
     return 1u;

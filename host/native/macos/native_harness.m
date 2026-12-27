@@ -607,6 +607,7 @@ static void harness_check_unseen_preview(void) {
     EXPECT(preview != 0u && projector != 0u && standalone != 0u);
     EXPECT(bh_preview_seen(preview) == 1u && bh_preview_seen(projector) == 1u);
     EXPECT(bh_preview_seen(standalone) == 1u && bh_preview_seen(standalone + 1000u) == 1u);
+    EXPECT(bh_preview_shown(preview) == 1u && bh_preview_shown(standalone) == 1u && bh_preview_shown(standalone + 1000u) == 1u);
 
     BhTargetDesc desc = {.kind = BH_TARGET_CANVAS, .w = 640u, .h = 640u};
     uint64_t canvas = bh_gfx_target(&desc);
@@ -627,6 +628,7 @@ static void harness_check_unseen_preview(void) {
     EXPECT(bh_gfx_take_preview_return() == 0u);
 
     harness_show(main_window, false);
+    EXPECT(bh_preview_shown(preview) == 0u && bh_preview_shown(projector) == 1u);
     EXPECT(bh_preview_seen(preview) == 0u && bh_preview_seen(projector) == 1u);
     for (uint32_t frame = 0; frame < 5u; ++frame) {
         EXPECT(harness_draws(both, 2u, items, 2u, 1u));
@@ -638,6 +640,7 @@ static void harness_check_unseen_preview(void) {
     EXPECT(bh_gfx_take_preview_return() == 0u);
 
     harness_show(main_window, true);
+    EXPECT(bh_preview_shown(preview) == 1u && bh_preview_shown(projector) == 0u);
     EXPECT(bh_preview_seen(preview) == 1u && bh_preview_seen(projector) == 0u);
     EXPECT(bh_gfx_take_preview_return() == 1u);
     EXPECT(bh_gfx_take_preview_return() == 0u);
@@ -701,6 +704,17 @@ static void harness_check_unseen_preview(void) {
     harness_show(main_window, true);
     EXPECT(bh_preview_seen(preview) == 1u && bh_gfx_take_preview_return() == 1u);
     EXPECT(harness_draws(both, 2u, items, 2u, 2u));
+
+    EXPECT(bh_preview_shown(preview) == 1u && bh_gfx_take_preview_return() == 0u);
+    EXPECT(bh_preview_place(preview, &rect, 0u) == 1u);
+    EXPECT(bh_preview_shown(preview) == 0u && bh_gfx_take_preview_return() == 0u);
+    harness_wait_on_clock_ns(clock);
+    bh_clock_demand(clock, 0u);
+    EXPECT(bh_preview_place(preview, &rect, 1u) == 1u);
+    EXPECT(harness_wait_on_clock_ns(clock) < BH_MAC_NS_PER_SECOND / 2u);
+    EXPECT(bh_preview_shown(preview) == 1u && bh_gfx_take_preview_return() == 1u);
+    EXPECT(bh_preview_place(preview, &rect, 1u) == 1u);
+    EXPECT(bh_gfx_take_preview_return() == 0u);
 
     bh_preview_close(preview);
     bh_preview_close(projector);

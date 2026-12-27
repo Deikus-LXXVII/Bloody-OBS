@@ -127,11 +127,25 @@ uint32_t bh_preview_place(uint64_t preview, const BhRect *rect_px, uint32_t visi
         }
         BhRect rect = *rect_px;
         bh_mac_on_main(^{
-            atomic_store_explicit(&found->visible, visible != 0u ? 1u : 0u, memory_order_release);
+            uint32_t was_visible = atomic_exchange_explicit(&found->visible, visible != 0u ? 1u : 0u, memory_order_acq_rel);
             found->view.hidden = visible == 0u;
             bh_mac_place_preview(found, &rect);
+            if (was_visible == 0u && visible != 0u) {
+                bh_mac_announce_preview_return();
+            }
         });
         return 1u;
+    }
+}
+
+uint32_t bh_preview_shown(uint64_t preview) {
+    @autoreleasepool {
+        BhMacPreview *found = bh_mac_lookup(preview, BhMacPreview.class);
+        if (found == nil) {
+            return 1u;
+        }
+        bool on_screen = atomic_load_explicit(&found->visible, memory_order_acquire) != 0u && atomic_load_explicit(&found->unseen, memory_order_acquire) == 0u;
+        return on_screen ? 1u : 0u;
     }
 }
 
