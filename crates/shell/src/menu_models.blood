@@ -1,0 +1,896 @@
+namespace bobs.shell;
+
+priv const SWATCH_NAMES: [str; 8] = ["Red", "Yellow", "Green", "Cyan", "Blue", "Magenta", "Gray", "White"]
+priv const BLEND_MENU_LABELS: [str; 7] = ["Normal", "Add", "Subtract", "Screen", "Multiply", "Lighten", "Darken"]
+priv const SCALE_FILTER_LABELS: [str; 5] = ["Point", "Bilinear", "Bicubic", "Lanczos", "Area"]
+priv const SCALE_FILTERS: [bobs.base.ScaleFilter; 5] = [bobs.base.ScaleFilter.Point, bobs.base.ScaleFilter.Bilinear, bobs.base.ScaleFilter.Bicubic, bobs.base.ScaleFilter.Lanczos, bobs.base.ScaleFilter.Area]
+priv const DEINTERLACE_LABELS: [str; 8] = ["Discard", "Retro", "Blend", "Blend 2x", "Linear", "Linear 2x", "Yadif", "Yadif 2x"]
+priv const MIN_CANVAS_EDGE: u32 = 32u32
+priv const MAX_CANVAS_EDGE: u32 = 16384u32
+
+@derive(Copy, Eq)
+priv enum SourceMenu { Preview, List }
+
+priv struct ComboList {
+    keys: Vec<str>
+    labels: Vec<str>
+    active: Option<u64>
+    picks: Vec<ShellMsg>
+}
+
+priv fn shortcut_text(os: bobs.base.Os, mac: str, windows: str) -> str {
+    if os == bobs.base.Os.MacOs { mac.clone() } else { windows.clone() }
+}
+
+priv fn hot_entry(label: str, shortcut: str, enabled: bool, move msg: ShellMsg) -> MenuEntry {
+    MenuEntry.Command { label: label.clone(), shortcut: shortcut.clone(), checked: .None, enabled, msg }
+}
+
+priv fn entry(label: str, move msg: ShellMsg) -> MenuEntry {
+    hot_entry(label, "", true, move msg)
+}
+
+priv fn gated_entry(label: str, enabled: bool, move msg: ShellMsg) -> MenuEntry {
+    hot_entry(label, "", enabled, move msg)
+}
+
+priv fn toggle_entry(label: str, checked: bool, enabled: bool, move msg: ShellMsg) -> MenuEntry {
+    MenuEntry.Command { label: label.clone(), shortcut: "", checked: .Some(checked), enabled, msg }
+}
+
+priv fn unavailable_entry(label: str) -> MenuEntry {
+    hot_entry(label, "", false, ShellMsg.ClosePopups)
+}
+
+priv fn unavailable_hot_entry(label: str, shortcut: str) -> MenuEntry {
+    hot_entry(label, shortcut, false, ShellMsg.ClosePopups)
+}
+
+priv fn unavailable_toggle(label: str, checked: bool) -> MenuEntry {
+    toggle_entry(label, checked, false, ShellMsg.ClosePopups)
+}
+
+priv fn append_span(mut arena: Vec<MenuEntry>, move rows: Vec<MenuEntry>) -> MenuSpan {
+    let first = arena.len().to_u32()
+    let count = rows.len().to_u32()
+    for row in rows {
+        arena.push(row.clone())
+    }
+    MenuSpan { first, count }
+}
+
+priv fn submenu(mut arena: Vec<MenuEntry>, label: str, enabled: bool, move rows: Vec<MenuEntry>) -> MenuEntry {
+    let span = append_span(mut arena, move rows)
+    MenuEntry.Submenu { label: label.clone(), enabled, span }
+}
+
+priv fn unavailable_submenu(mut arena: Vec<MenuEntry>, label: str) -> MenuEntry {
+    submenu(mut arena, label, false, [unavailable_entry("New window")])
+}
+
+pub fn menu_model(s: ShellState, target: MenuTarget) -> MenuModel {
+    let arena: Vec<MenuEntry> = []
+    let rows: Vec<MenuEntry> = match target {
+        .Preview { item } => source_rows(s, mut arena, SourceMenu.Preview, item)
+        .ItemRow { item } => source_rows(s, mut arena, SourceMenu.List, .Some(item))
+        .SourcesEmpty => source_rows(s, mut arena, SourceMenu.List, .None)
+        .SceneRow { scene } => scene_rows(s, mut arena, scene)
+        .ScenesEmpty => scenes_empty_rows(s)
+        .MixerStrip { source } => strip_rows(s, source)
+        .MixerEmpty => mixer_rows(s)
+        .DockTitle { dock } => dock_title_rows(s, dock)
+        .FilterRow { source, index } => filter_rows(s, source, index)
+        .Bar { menu } => bar_rows(s, mut arena, menu)
+        .Combo { combo } => combo_rows(s, combo.id)
+    }
+    let root = append_span(mut arena, move rows)
+    MenuModel { entries: arena, root }
+}
+
+priv fn combo_rows(s: ShellState, id: str) -> Vec<MenuEntry> {
+    let list = combo_list(s, id)
+    let rows: Vec<MenuEntry> = []
+    for index in 0u64..list.keys.len() {
+        let chosen = list.active == .Some(index)
+        rows.push(MenuEntry.Command { label: list.labels[index].clone(), shortcut: "", checked: .Some(chosen), enabled: true, msg: list.picks[index].clone() })
+    }
+    rows
+}
+
+priv fn empty_combo() -> ComboList {
+    ComboList { keys: [], labels: [], active: .None, picks: [] }
+}
+
+priv fn fixed_combo(locale: UiLocale, keys: [str], labels: [str], active: Option<u64>, pick: |u64| -> ShellMsg) -> ComboList {
+    let list = ComboList { keys: [], labels: [], active, picks: [] }
+    for index in 0u64..keys.len() {
+        list.keys.push(keys[index].clone())
+        list.labels.push(tr(locale, labels[index]))
+        list.picks.push(pick(index))
+    }
+    list
+}
+
+priv fn device_combo(locale: UiLocale, devices: PickerList, current: str, pick: |str| -> ShellMsg) -> ComboList {
+    let list = ComboList { keys: [], labels: [], active: value_position(devices.values, current), picks: [] }
+    for index in 0u64..devices.keys.len() {
+        list.keys.push(devices.keys[index].clone())
+        list.labels.push(tr(locale, devices.labels[index]))
+        list.picks.push(pick(devices.values[index]))
+    }
+    list
+}
+
+priv fn selected_item_at(s: ShellState) -> Option<u64> {
+    let .Some(item) = s.selected_item else {
+        return .None
+    }
+    s.doc.item_index(item)
+}
+
+priv fn combo_list(s: ShellState, id: str) -> ComboList {
+    let locale = s.ui_locale
+    let p = s.profile
+    let streaming_tab = s.settings_tab == SettingsTab.Stream
+    match id {
+        "base" => fixed_combo(locale, BASE_KEYS, SIZE_LABELS, size_position(p.base_w, p.base_h), |index: u64| -> ShellMsg { ShellMsg.SetBaseResolution { width: SIZE_WIDTHS[index], height: SIZE_HEIGHTS[index] } })
+        "output" => fixed_combo(locale, BASE_KEYS, SIZE_LABELS, size_position(p.output_w, p.output_h), |index: u64| -> ShellMsg { ShellMsg.SetOutputResolution { width: SIZE_WIDTHS[index], height: SIZE_HEIGHTS[index] } })
+        "downscale" => fixed_combo(locale, DOWNSCALE_KEYS, DOWNSCALE_LABELS, position_of(DOWNSCALE_CHOICES, p.downscale), |index: u64| -> ShellMsg { ShellMsg.SetDownscaleFilter { filter: DOWNSCALE_CHOICES[index] } })
+        "fps" => fixed_combo(locale, FPS_KEYS, FPS_LABELS, fps_position(p.fps_num, p.fps_den), |index: u64| -> ShellMsg { ShellMsg.SetProfileFps { fps: FPS_CHOICES[index] } })
+        "format" => fixed_combo(locale, FORMAT_KEYS, FORMAT_LABELS, position_of(FORMAT_CHOICES, p.color_format), |index: u64| -> ShellMsg { ShellMsg.SetColorFormat { format: FORMAT_CHOICES[index] } })
+        "space" => fixed_combo(locale, SPACE_KEYS, SPACE_LABELS, position_of(SPACE_CHOICES, p.color_space), |index: u64| -> ShellMsg { ShellMsg.SetColorSpace { space: SPACE_CHOICES[index] } })
+        "container" => fixed_combo(locale, CONTAINER_KEYS, CONTAINER_LABELS, position_of(CONTAINER_CHOICES, p.record.format), |index: u64| -> ShellMsg { ShellMsg.SetRecordFormat { format: CONTAINER_CHOICES[index] } })
+        "encoder" => if streaming_tab {
+            fixed_combo(locale, ENCODER_KEYS, ENCODER_LABELS, position_of(ENCODER_CHOICES, p.stream.encoder), |index: u64| -> ShellMsg { ShellMsg.SetStreamEncoder { encoder: ENCODER_CHOICES[index] } })
+        } else {
+            fixed_combo(locale, ENCODER_KEYS, ENCODER_LABELS, position_of(ENCODER_CHOICES, p.record.encoder), |index: u64| -> ShellMsg { ShellMsg.SetRecordEncoder { encoder: ENCODER_CHOICES[index] } })
+        }
+        "rate_control" => if streaming_tab {
+            fixed_combo(locale, RATE_CONTROL_KEYS, RATE_CONTROL_LABELS, position_of(RATE_CONTROL_CHOICES, p.stream.rate_control), |index: u64| -> ShellMsg { ShellMsg.SetStreamRateControl { control: RATE_CONTROL_CHOICES[index] } })
+        } else {
+            fixed_combo(locale, RATE_CONTROL_KEYS, RATE_CONTROL_LABELS, position_of(RATE_CONTROL_CHOICES, p.record.rate_control), |index: u64| -> ShellMsg { ShellMsg.SetRecordRateControl { control: RATE_CONTROL_CHOICES[index] } })
+        }
+        "service" => fixed_combo(locale, SERVICE_KEYS, SERVICE_LABELS, service_position(p.stream.service), |index: u64| -> ShellMsg { ShellMsg.SetStreamService { service: SERVICE_CHOICES[index].clone() } })
+        "rate" => fixed_combo(locale, RATE_KEYS, RATE_LABELS, position_of(RATE_CHOICES, p.sample_rate), |index: u64| -> ShellMsg { ShellMsg.SetSampleRate { hz: RATE_CHOICES[index] } })
+        "locale" => fixed_combo(locale, LOCALE_KEYS, LOCALE_LABELS, position_of(LOCALE_CHOICES, locale), |index: u64| -> ShellMsg { ShellMsg.SetUiLocale { locale: LOCALE_CHOICES[index] } })
+        "action" => fixed_combo(locale, ACTION_KEYS, ACTION_LABELS, position_of(ACTION_CHOICES, s.hotkey_edits.action), |index: u64| -> ShellMsg { ShellMsg.SetNewHotkeyAction { action: ACTION_CHOICES[index] } })
+        _ => selection_combo_list(s, id)
+    }
+}
+
+priv fn selection_combo_list(s: ShellState, id: str) -> ComboList {
+    let locale = s.ui_locale
+    match id {
+        "engine" => {
+            let active: Option<u64> = if selected_engine(s) is .Some(engine) { position_of(ENGINE_CHOICES, engine) } else { .None }
+            fixed_combo(locale, ENGINE_KEYS, ENGINE_LABELS, active, |index: u64| -> ShellMsg { ShellMsg.SetBrowserEngine { engine: ENGINE_CHOICES[index] } })
+        }
+        "blend" => {
+            let .Some(at) = selected_item_at(s) else {
+                return empty_combo()
+            }
+            fixed_combo(locale, BLEND_KEYS, BLEND_LABELS, position_of(BLEND_CHOICES, s.doc.items[at].blend), |index: u64| -> ShellMsg { ShellMsg.SetItemBlendMode { blend: BLEND_CHOICES[index] } })
+        }
+        "override" => {
+            let .Some(at) = s.doc.scene_index(s.selected_scene) else {
+                return empty_combo()
+            }
+            fixed_combo(locale, OVERRIDE_KEYS, OVERRIDE_LABELS, override_position(s.doc.scenes[at].transition_override), |index: u64| -> ShellMsg { ShellMsg.SetSceneOverride { kind: override_choice(index) } })
+        }
+        "bounds" => {
+            let .Some(at) = selected_item_at(s) else {
+                return empty_combo()
+            }
+            fixed_combo(locale, BOUNDS_KEYS, BOUNDS_LABELS, position_of(BOUNDS_CHOICES, s.doc.items[at].transform.bounds_type), |index: u64| -> ShellMsg { ShellMsg.SetSelectedBounds { bounds: BOUNDS_CHOICES[index] } })
+        }
+        "alignment" => {
+            let .Some(at) = selected_item_at(s) else {
+                return empty_combo()
+            }
+            fixed_combo(locale, ALIGN_KEYS, ALIGN_LABELS, position_of(ALIGN_CHOICES, s.doc.items[at].transform.align), |index: u64| -> ShellMsg { ShellMsg.SetSelectedAlignment { align: ALIGN_CHOICES[index] } })
+        }
+        "bounds_alignment" => {
+            let .Some(at) = selected_item_at(s) else {
+                return empty_combo()
+            }
+            fixed_combo(locale, ALIGN_KEYS, ALIGN_LABELS, position_of(ALIGN_CHOICES, s.doc.items[at].transform.bounds_align), |index: u64| -> ShellMsg { ShellMsg.SetSelectedBoundsAlignment { align: ALIGN_CHOICES[index] } })
+        }
+        _ => device_or_strip_combo_list(s, id)
+    }
+}
+
+priv fn device_or_strip_combo_list(s: ShellState, id: str) -> ComboList {
+    let locale = s.ui_locale
+    match id {
+        "desktop_pick" => {
+            let devices = picker_list(s, PickerSource.GlobalOutputs)
+            device_combo(locale, devices, s.profile.devices.desktop_1 ?? "", |value: str| -> ShellMsg { ShellMsg.SetDesktopDevice { device: value.clone() } })
+        }
+        "mic_pick" => {
+            let devices = picker_list(s, PickerSource.GlobalInputs)
+            device_combo(locale, devices, s.profile.devices.mic_1 ?? "", |value: str| -> ShellMsg { ShellMsg.SetMicDevice { device: value.clone() } })
+        }
+        "target_pick" => target_combo_list(s)
+        _ => monitor_combo_list(s, id)
+    }
+}
+
+priv fn target_combo_list(s: ShellState) -> ComboList {
+    let .Some(source) = s.selected_source else {
+        return empty_combo()
+    }
+    let .Some(at) = s.doc.source_index(source) else {
+        return empty_combo()
+    }
+    let kind: bobs.doc.SourceKind = s.doc.sources[at].kind.clone()
+    let current = target_value(s, property_rows(kind))
+    let .Some((field, devices)) = property_picker(s, kind) else {
+        return empty_combo()
+    }
+    device_combo(s.ui_locale, devices, current, |value: str| -> ShellMsg { ShellMsg.SetPropertyDraft { field, text: value.clone() } })
+}
+
+priv fn monitor_combo_list(s: ShellState, id: str) -> ComboList {
+    for strip in s.doc.audio_strips {
+        let source = strip.source
+        if id == "monitor_${source.raw}" {
+            return fixed_combo(s.ui_locale, MONITOR_KEYS, MONITOR_LABELS, position_of(MONITOR_CHOICES, strip.monitor), |index: u64| -> ShellMsg { ShellMsg.SetStripMonitor { source, monitor: MONITOR_CHOICES[index] } })
+        }
+    }
+    empty_combo()
+}
+
+priv fn item_kind(s: ShellState, at: u64) -> Option<bobs.doc.SourceKind> {
+    let .Some(source_at) = s.doc.source_index(s.doc.items[at].source) else {
+        return .None
+    }
+    .Some(s.doc.sources[source_at].kind.clone())
+}
+
+priv fn has_video(kind: bobs.doc.SourceKind) -> bool {
+    match kind {
+        .AudioInput { .. } | .AudioOutput { .. } | .AppAudio { .. } => false
+        _ => true
+    }
+}
+
+priv fn is_async_video(kind: bobs.doc.SourceKind) -> bool {
+    match kind {
+        .Camera { .. } | .Media { .. } => true
+        _ => false
+    }
+}
+
+priv fn scaling_rows(s: ShellState) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let scaling = s.preview_view.scaling
+    let zoomable = scaling != bobs.doc.PreviewScaling.Window
+    let canvas = "${tr(locale, "Canvas")} (${s.doc.canvas_w}x${s.doc.canvas_h})"
+    let output = "${tr(locale, "Output")} (${s.profile.output_w}x${s.profile.output_h})"
+    [
+        toggle_entry(tr(locale, "Scale to Window"), !zoomable, false, ShellMsg.PreviewView(bobs.shell.PreviewViewMsg.SetScaling { scaling: bobs.doc.PreviewScaling.Window })),
+        toggle_entry(canvas, scaling == bobs.doc.PreviewScaling.Canvas, false, ShellMsg.PreviewView(bobs.shell.PreviewViewMsg.SetScaling { scaling: bobs.doc.PreviewScaling.Canvas })),
+        toggle_entry(output, scaling == bobs.doc.PreviewScaling.Output, false, ShellMsg.PreviewView(bobs.shell.PreviewViewMsg.SetScaling { scaling: bobs.doc.PreviewScaling.Output })),
+        .Separator,
+        gated_entry(tr(locale, "Zoom In"), false, ShellMsg.PreviewView(bobs.shell.PreviewViewMsg.ZoomIn)),
+        gated_entry(tr(locale, "Zoom Out"), false, ShellMsg.PreviewView(bobs.shell.PreviewViewMsg.ZoomOut)),
+        gated_entry(tr(locale, "Reset Zoom"), false, ShellMsg.PreviewView(bobs.shell.PreviewViewMsg.ResetZoom)),
+    ]
+}
+
+priv fn preview_head_rows(s: ShellState, mut arena: Vec<MenuEntry>) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let rows: Vec<MenuEntry> = [
+        unavailable_toggle(tr(locale, "Enable Preview"), s.preview_view.enabled),
+        toggle_entry(tr(locale, "Lock Preview"), s.preview_locked, true, ShellMsg.TogglePreviewLocked),
+    ]
+    rows.push(submenu(mut arena, tr(locale, "Preview Scaling"), true, scaling_rows(s)))
+    rows
+}
+
+priv fn source_rows(s: ShellState, mut arena: Vec<MenuEntry>, menu: SourceMenu, item: Option<bobs.base.ItemId>) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let preview = menu == SourceMenu.Preview
+    let at: Option<u64> = if item is .Some(found) { s.doc.item_index(found) } else { .None }
+    if preview && !s.preview_view.enabled {
+        return [unavailable_toggle(tr(locale, "Enable Preview"), false), unavailable_submenu(mut arena, tr(locale, "Open Preview Projector"))]
+    }
+    let rows: Vec<MenuEntry> = [entry(tr(locale, "Add Source"), ShellMsg.SetSourcesView { view: SourcesView.Add })]
+    if !preview && at.is_none() {
+        rows.push(entry(tr(locale, "New Group"), ShellMsg.AddGroupSource))
+    }
+    if preview {
+        for row in preview_head_rows(s, mut arena) {
+            rows.push(row.clone())
+        }
+    }
+    rows.push(.Separator)
+    let kind: Option<bobs.doc.SourceKind> = if at is .Some(found) { item_kind(s, found) } else { .None }
+    let visual = if kind is .Some(shown) { has_video(shown) } else { false }
+    if preview {
+        rows.push(unavailable_submenu(mut arena, tr(locale, "Open Preview Projector")))
+    }
+    if visual {
+        rows.push(unavailable_submenu(mut arena, tr(locale, "Open Source Projector")))
+    }
+    if preview || visual {
+        rows.push(.Separator)
+    }
+    if preview {
+        rows.push(entry(tr(locale, "Save Preview Screenshot"), ShellMsg.SaveScreenshot))
+    }
+    if visual {
+        rows.push(unavailable_entry(tr(locale, "Save Source Screenshot")))
+    }
+    if preview || visual {
+        rows.push(.Separator)
+    }
+    let .Some(found) = at else {
+        rows.push(unavailable_entry(tr(locale, "Paste (Reference)")))
+        rows.push(unavailable_entry(tr(locale, "Paste (Duplicate)")))
+        return rows
+    }
+    for row in item_rows(s, mut arena, menu, found) {
+        rows.push(row.clone())
+    }
+    rows
+}
+
+priv fn color_rows(s: ShellState) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let rows: Vec<MenuEntry> = [unavailable_entry(tr(locale, "Clear")), unavailable_entry(tr(locale, "Custom Color")), .Separator]
+    for index in 0u64..8u64 {
+        rows.push(unavailable_entry(tr(locale, SWATCH_NAMES[index])))
+    }
+    rows
+}
+
+priv fn scale_filter_rows(s: ShellState, at: u64) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let current = s.doc.items[at].scale
+    let rows: Vec<MenuEntry> = [unavailable_toggle(tr(locale, "Disable"), false)]
+    for index in 0u64..5u64 {
+        rows.push(unavailable_toggle(tr(locale, SCALE_FILTER_LABELS[index]), current == SCALE_FILTERS[index]))
+    }
+    rows
+}
+
+priv fn blend_mode_rows(s: ShellState, at: u64) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let current = s.doc.items[at].blend
+    let rows: Vec<MenuEntry> = []
+    for index in 0u64..BLEND_CHOICES.len() {
+        let blend = BLEND_CHOICES[index]
+        rows.push(toggle_entry(tr(locale, BLEND_MENU_LABELS[index]), current == blend, true, ShellMsg.SetItemBlendMode { blend }))
+    }
+    rows
+}
+
+priv fn deinterlace_rows(s: ShellState) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let rows: Vec<MenuEntry> = [unavailable_toggle(tr(locale, "Disable"), true)]
+    for index in 0u64..8u64 {
+        rows.push(unavailable_toggle(tr(locale, DEINTERLACE_LABELS[index]), false))
+    }
+    rows.push(.Separator)
+    rows.push(unavailable_toggle(tr(locale, "Top Field First"), true))
+    rows.push(unavailable_toggle(tr(locale, "Bottom Field First"), false))
+    rows
+}
+
+priv fn transition_rows(s: ShellState, chosen: Option<bobs.doc.TransitionKind>, milliseconds: u32) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let rows: Vec<MenuEntry> = [unavailable_toggle(tr(locale, "None"), chosen.is_none())]
+    for index in 0u64..KIND_CHOICES.len() {
+        rows.push(unavailable_toggle(tr(locale, KIND_LABELS[index]), chosen == .Some(KIND_CHOICES[index])))
+    }
+    rows.push(.Separator)
+    rows.push(unavailable_entry("${tr(locale, "Duration")}: ${milliseconds} ms"))
+    rows.push(.Separator)
+    rows.push(unavailable_entry(tr(locale, "Copy")))
+    rows.push(unavailable_entry(tr(locale, "Paste")))
+    rows
+}
+
+priv fn item_transition_rows(s: ShellState, spec: Option<bobs.doc.TransitionSpec>) -> Vec<MenuEntry> {
+    if spec is .Some(chosen) {
+        return transition_rows(s, .Some(chosen.kind), (chosen.dur_ns / 1000000u64).to_u32())
+    }
+    transition_rows(s, .None, s.transition_ms)
+}
+
+priv fn order_rows(s: ShellState, at: u64) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let os = s.os
+    let item = s.doc.items[at].id
+    let up = neighbour_position(s.doc, at, ListDirection.Up).is_some()
+    let down = neighbour_position(s.doc, at, ListDirection.Down).is_some()
+    [
+        hot_entry(tr(locale, "Move Up"), shortcut_text(os, "⌘↑", "Ctrl+Up"), up, ShellMsg.MoveItemUp { item }),
+        hot_entry(tr(locale, "Move Down"), shortcut_text(os, "⌘↓", "Ctrl+Down"), down, ShellMsg.MoveItemDown { item }),
+        .Separator,
+        unavailable_hot_entry(tr(locale, "Move to Top"), shortcut_text(os, "⌘Home", "Ctrl+Home")),
+        unavailable_hot_entry(tr(locale, "Move to Bottom"), shortcut_text(os, "⌘End", "Ctrl+End")),
+    ]
+}
+
+priv fn transform_rows(s: ShellState, unlocked: bool) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let os = s.os
+    [
+        hot_entry(tr(locale, "Edit Transform"), shortcut_text(os, "⌘E", "Ctrl+E"), true, ShellMsg.ShowPanel { panel: ActivePanel.Transform }),
+        unavailable_hot_entry(tr(locale, "Copy Transform"), shortcut_text(os, "⌘⇧C", "Ctrl+Shift+C")),
+        unavailable_hot_entry(tr(locale, "Paste Transform"), shortcut_text(os, "⌘⇧V", "Ctrl+Shift+V")),
+        hot_entry(tr(locale, "Reset Transform"), shortcut_text(os, "⌘R", "Ctrl+R"), unlocked, ShellMsg.ResetSelectedTransform),
+        .Separator,
+        gated_entry(tr(locale, "Rotate 90 degrees CW"), unlocked, ShellMsg.RotateSelected { deg: 90.0f32 }),
+        gated_entry(tr(locale, "Rotate 90 degrees CCW"), unlocked, ShellMsg.RotateSelected { deg: 0.0f32 - 90.0f32 }),
+        gated_entry(tr(locale, "Rotate 180 degrees"), unlocked, ShellMsg.RotateSelected { deg: 180.0f32 }),
+        .Separator,
+        gated_entry(tr(locale, "Flip Horizontal"), unlocked, ShellMsg.ToggleSelectedFlipH),
+        gated_entry(tr(locale, "Flip Vertical"), unlocked, ShellMsg.ToggleSelectedFlipV),
+        .Separator,
+        hot_entry(tr(locale, "Fit to screen"), shortcut_text(os, "⌘F", "Ctrl+F"), unlocked, ShellMsg.FitSelectedToCanvas),
+        hot_entry(tr(locale, "Stretch to screen"), shortcut_text(os, "⌘S", "Ctrl+S"), unlocked, ShellMsg.StretchSelectedToCanvas),
+        hot_entry(tr(locale, "Center to screen"), shortcut_text(os, "⌘D", "Ctrl+D"), unlocked, ShellMsg.CenterSelectedOnCanvas),
+        unavailable_entry(tr(locale, "Center Vertically")),
+        unavailable_entry(tr(locale, "Center Horizontally")),
+    ]
+}
+
+priv fn engine_rows(s: ShellState, current: bobs.base.EngineChoice) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let rows: Vec<MenuEntry> = []
+    for index in 0u64..ENGINE_CHOICES.len() {
+        let engine = ENGINE_CHOICES[index]
+        rows.push(toggle_entry(tr(locale, ENGINE_LABELS[index]), current == engine, true, ShellMsg.SetBrowserEngine { engine }))
+    }
+    rows
+}
+
+priv fn resize_output_entry(s: ShellState, at: u64) -> MenuEntry {
+    let width = (s.doc.items[at].source_w + 0.5f32).to_u32()
+    let height = (s.doc.items[at].source_h + 0.5f32).to_u32()
+    let fits = width >= MIN_CANVAS_EDGE && height >= MIN_CANVAS_EDGE && width <= MAX_CANVAS_EDGE && height <= MAX_CANVAS_EDGE
+    gated_entry(tr(s.ui_locale, "Resize output (source size)"), fits && !outputs_running(s), ShellMsg.SetBaseResolution { width, height })
+}
+
+priv fn video_rows(s: ShellState, mut arena: Vec<MenuEntry>, at: u64, kind: bobs.doc.SourceKind) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let rows: Vec<MenuEntry> = []
+    rows.push(submenu(mut arena, tr(locale, "Scale Filtering"), true, scale_filter_rows(s, at)))
+    rows.push(submenu(mut arena, tr(locale, "Blending Mode"), true, blend_mode_rows(s, at)))
+    rows.push(submenu(mut arena, tr(locale, "Blending Method"), true, [unavailable_toggle(tr(locale, "Default"), true), unavailable_toggle(tr(locale, "SRGB Off"), false)]))
+    if is_async_video(kind) {
+        rows.push(submenu(mut arena, tr(locale, "Deinterlacing"), true, deinterlace_rows(s)))
+    }
+    rows.push(submenu(mut arena, tr(locale, "Show Transition"), true, item_transition_rows(s, s.doc.items[at].show_transition)))
+    rows.push(submenu(mut arena, tr(locale, "Hide Transition"), true, item_transition_rows(s, s.doc.items[at].hide_transition)))
+    rows.push(.Separator)
+    rows.push(resize_output_entry(s, at))
+    rows.push(.Separator)
+    rows
+}
+
+priv fn item_rows(s: ShellState, mut arena: Vec<MenuEntry>, menu: SourceMenu, at: u64) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let source = s.doc.items[at].source
+    let unlocked = !s.doc.item_locked(at)
+    let kind: bobs.doc.SourceKind = item_kind(s, at) ?? bobs.doc.SourceKind.Group
+    let audible = kind.has_audio()
+    let visual = has_video(kind)
+    let rows: Vec<MenuEntry> = []
+    if menu == SourceMenu.List {
+        rows.push(submenu(mut arena, tr(locale, "Set Color"), true, color_rows(s)))
+        if audible {
+            let hidden = strip_hidden(s.doc, source)
+            rows.push(toggle_entry(tr(locale, "Hide in Mixer"), hidden, true, ShellMsg.SetStripHidden { source, hidden: !hidden }))
+        }
+        rows.push(.Separator)
+    }
+    if visual {
+        for row in video_rows(s, mut arena, at, kind) {
+            rows.push(row.clone())
+        }
+    }
+    rows.push(submenu(mut arena, tr(locale, "Order"), true, order_rows(s, at)))
+    if visual {
+        rows.push(submenu(mut arena, tr(locale, "Transform"), true, transform_rows(s, unlocked)))
+    }
+    rows.push(.Separator)
+    if kind is .Group {
+        rows.push(unavailable_entry(tr(locale, "Ungroup")))
+        rows.push(.Separator)
+    }
+    rows.push(unavailable_entry(tr(locale, "Copy")))
+    rows.push(unavailable_entry(tr(locale, "Paste (Reference)")))
+    rows.push(unavailable_entry(tr(locale, "Paste (Duplicate)")))
+    rows.push(.Separator)
+    if audible || visual {
+        rows.push(unavailable_entry(tr(locale, "Copy Filters")))
+        rows.push(unavailable_entry(tr(locale, "Paste Filters")))
+        rows.push(.Separator)
+    }
+    rows.push(entry(tr(locale, "Remove"), ShellMsg.RemoveSelectedItem))
+    rows.push(entry(tr(locale, "Rename..."), ShellMsg.ShowPanel { panel: ActivePanel.Properties }))
+    rows.push(.Separator)
+    if kind is .Browser { .. } {
+        rows.push(unavailable_entry(tr(locale, "Interact")))
+    }
+    rows.push(entry(tr(locale, "Filters"), ShellMsg.ShowPanel { panel: ActivePanel.Filters }))
+    rows.push(entry(tr(locale, "Properties"), ShellMsg.ShowPanel { panel: ActivePanel.Properties }))
+    if kind is .Browser { engine, .. } {
+        rows.push(.Separator)
+        rows.push(submenu(mut arena, tr(locale, "Browser Engine"), true, engine_rows(s, engine)))
+    }
+    rows
+}
+
+priv fn scenes_empty_rows(s: ShellState) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    [
+        entry(tr(locale, "Add Scene..."), ShellMsg.AddScene),
+        .Separator,
+        unavailable_toggle(tr(locale, "Grid Mode"), false),
+    ]
+}
+
+priv fn scene_rows(s: ShellState, mut arena: Vec<MenuEntry>, scene: bobs.base.SceneId) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let os = s.os
+    let .Some(at) = s.doc.scene_index(scene) else {
+        return scenes_empty_rows(s)
+    }
+    let up = scene_destination(s.doc, scene, ListDirection.Up).is_some()
+    let down = scene_destination(s.doc, scene, ListDirection.Down).is_some()
+    let rows: Vec<MenuEntry> = [
+        entry(tr(locale, "Add Scene..."), ShellMsg.AddScene),
+        .Separator,
+        entry(tr(locale, "Duplicate..."), ShellMsg.DuplicateScene),
+        unavailable_entry(tr(locale, "Copy Filters")),
+        unavailable_entry(tr(locale, "Paste Filters")),
+        .Separator,
+        entry(tr(locale, "Rename..."), ShellMsg.OpenSceneRename { scene }),
+        gated_entry(tr(locale, "Remove"), s.doc.scenes.len() > 1u64, ShellMsg.RemoveScene),
+        .Separator,
+    ]
+    rows.push(submenu(mut arena, tr(locale, "Order"), true, [
+        gated_entry(tr(locale, "Move Up"), up, ShellMsg.MoveSceneUp { scene }),
+        gated_entry(tr(locale, "Move Down"), down, ShellMsg.MoveSceneDown { scene }),
+        .Separator,
+        unavailable_hot_entry(tr(locale, "Move to Top"), shortcut_text(os, "⌘Home", "Ctrl+Home")),
+        unavailable_hot_entry(tr(locale, "Move to Bottom"), shortcut_text(os, "⌘End", "Ctrl+End")),
+    ]))
+    rows.push(.Separator)
+    rows.push(unavailable_submenu(mut arena, tr(locale, "Open Scene Projector")))
+    rows.push(.Separator)
+    rows.push(unavailable_entry(tr(locale, "Save Scene Screenshot")))
+    rows.push(.Separator)
+    rows.push(unavailable_entry(tr(locale, "Filters")))
+    rows.push(.Separator)
+    rows.push(submenu(mut arena, tr(locale, "Transition Override"), true, override_rows(s, at)))
+    rows.push(unavailable_toggle(tr(locale, "Show in Multiview"), true))
+    rows.push(.Separator)
+    rows.push(unavailable_toggle(tr(locale, "Grid Mode"), false))
+    rows
+}
+
+priv fn override_rows(s: ShellState, at: u64) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let spec = s.doc.scenes[at].transition_override
+    let chosen = override_position(spec)
+    let rows: Vec<MenuEntry> = []
+    for index in 0u64..OVERRIDE_KEYS.len() {
+        let label = if index == 0u64 { "None" } else { OVERRIDE_LABELS[index] }
+        rows.push(toggle_entry(tr(locale, label), chosen == .Some(index), true, ShellMsg.SetSceneOverride { kind: override_choice(index) }))
+    }
+    let milliseconds = if spec is .Some(found) { (found.dur_ns / 1000000u64).to_u32() } else { s.transition_ms }
+    rows.push(.Separator)
+    rows.push(unavailable_entry("${tr(locale, "Duration")}: ${milliseconds} ms"))
+    rows
+}
+
+priv fn strip_hidden(doc: bobs.doc.Document, source: bobs.base.SourceId) -> bool {
+    for strip in doc.audio_strips {
+        if strip.source == source {
+            return strip.hidden
+        }
+    }
+    false
+}
+
+priv fn strip_pinned(doc: bobs.doc.Document, source: bobs.base.SourceId) -> bool {
+    for strip in doc.audio_strips {
+        if strip.source == source {
+            return strip.pinned
+        }
+    }
+    false
+}
+
+priv fn strip_rows(s: ShellState, source: bobs.base.SourceId) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    if s.doc.source_index(source).is_none() {
+        return []
+    }
+    let hidden = strip_hidden(s.doc, source)
+    let pinned = strip_pinned(s.doc, source)
+    let pin_label = if pinned { tr(locale, "Unpin") } else { tr(locale, "Pin") }
+    let hide_label = if hidden { tr(locale, "Unhide") } else { tr(locale, "Hide") }
+    [
+        gated_entry(tr(locale, "Unhide All"), !hidden_strip_sources(s.doc).is_empty(), ShellMsg.UnhideAllStrips),
+        .Separator,
+        unavailable_entry(pin_label),
+        gated_entry(hide_label, !pinned && !is_global_device_source(s, source), ShellMsg.SetStripHidden { source, hidden: !hidden }),
+        unavailable_toggle(tr(locale, "Lock Volume"), false),
+        .Separator,
+        unavailable_entry(tr(locale, "Copy Filters")),
+        unavailable_entry(tr(locale, "Paste Filters")),
+        .Separator,
+        entry(tr(locale, "Rename..."), ShellMsg.OpenStripPanel { source, panel: ActivePanel.Properties }),
+        .Separator,
+        entry(tr(locale, "Filters"), ShellMsg.OpenStripPanel { source, panel: ActivePanel.Filters }),
+        entry(tr(locale, "Properties"), ShellMsg.OpenStripPanel { source, panel: ActivePanel.Properties }),
+    ]
+}
+
+priv fn mixer_rows(s: ShellState) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let vertical = s.ui_layout.vertical_mixer
+    let side = if vertical { tr(locale, "to the right") } else { tr(locale, "at the bottom") }
+    let layout = if vertical { tr(locale, "Horizontal Layout") } else { tr(locale, "Vertical Layout") }
+    [
+        gated_entry(tr(locale, "Unhide All"), !hidden_strip_sources(s.doc).is_empty(), ShellMsg.UnhideAllStrips),
+        .Separator,
+        unavailable_toggle(tr(locale, "Show hidden sources"), false),
+        unavailable_toggle(tr(locale, "Show inactive sources"), false),
+        unavailable_toggle("${tr(locale, "Keep hidden sources")} ${side}", false),
+        unavailable_toggle("${tr(locale, "Keep inactive sources")} ${side}", false),
+        .Separator,
+        unavailable_entry(layout),
+        .Separator,
+        entry(tr(locale, "Advanced Audio Properties"), ShellMsg.ShowPanel { panel: ActivePanel.AdvancedAudio }),
+    ]
+}
+
+priv fn dock_toggle_rows(s: ShellState) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let rows: Vec<MenuEntry> = []
+    for index in 0u64..DOCK_KINDS.len() {
+        let dock = DOCK_KINDS[index]
+        let state = s.docks.state(dock)
+        rows.push(toggle_entry(tr(locale, DOCK_LABELS[index]), state.visible, true, ShellMsg.ToggleDockVisible { dock }))
+    }
+    rows.push(entry(tr(locale, "Stats"), ShellMsg.ShowPanel { panel: ActivePanel.Stats }))
+    rows
+}
+
+priv fn custom_dock_rows(s: ShellState) -> Vec<MenuEntry> {
+    let rows: Vec<MenuEntry> = []
+    for index in 0u64..s.docks.custom_docks.len() {
+        let title: str = s.docks.custom_docks[index].title.clone()
+        rows.push(toggle_entry(title, s.docks.custom_docks[index].visible, true, ShellMsg.ToggleCustomDockVisible { index }))
+    }
+    rows
+}
+
+priv fn dock_lock_rows(s: ShellState) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let side_docks = s.ui_layout.side_docks
+    [
+        toggle_entry(tr(locale, "Lock Docks"), s.docks.locked, true, ShellMsg.ToggleDocksLocked),
+        toggle_entry(tr(locale, "Full-Height Docks"), side_docks, false, ShellMsg.Dock(bobs.shell.DockMsg.SetSideDocks { enabled: !side_docks })),
+        gated_entry(tr(locale, "Reset Docks"), !s.docks.locked, ShellMsg.ResetDocks),
+    ]
+}
+
+priv fn dock_kind_of(dock: bobs.doc.DockId) -> Option<DockKind> {
+    match dock {
+        .Scenes => .Some(DockKind.Scenes)
+        .Sources => .Some(DockKind.Sources)
+        .Mixer => .Some(DockKind.Mixer)
+        .Transitions => .Some(DockKind.Transitions)
+        .Controls => .Some(DockKind.Controls)
+        .Stats | .Browser { .. } => .None
+    }
+}
+
+priv fn dock_title_rows(s: ShellState, dock: bobs.doc.DockId) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let rows = dock_lock_rows(s)
+    rows.push(.Separator)
+    for row in dock_toggle_rows(s) {
+        rows.push(row.clone())
+    }
+    if dock_kind_of(dock) is .Some(kind) {
+        let floating = s.docks.state(kind).floating
+        let label = if floating { tr(locale, "Dock") } else { tr(locale, "Float") }
+        rows.push(.Separator)
+        rows.push(gated_entry(label, !s.docks.locked, ShellMsg.ToggleDockFloating { dock: kind }))
+    }
+    rows
+}
+
+priv fn filter_rows(s: ShellState, source: bobs.base.SourceId, index: u32) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let .Some(filter) = filter_in_source(s.doc, source, index) else {
+        return []
+    }
+    [
+        entry(tr(locale, "Remove"), ShellMsg.RemoveFilter { filter }),
+        unavailable_entry(tr(locale, "Rename")),
+        .Separator,
+        unavailable_entry(tr(locale, "Move Up")),
+        unavailable_entry(tr(locale, "Move Down")),
+        unavailable_entry(tr(locale, "Move to Top")),
+        unavailable_entry(tr(locale, "Move to Bottom")),
+        .Separator,
+        unavailable_entry(tr(locale, "Duplicate")),
+        unavailable_entry(tr(locale, "Copy Filters")),
+        unavailable_entry(tr(locale, "Paste Filters")),
+    ]
+}
+
+priv fn bar_rows(s: ShellState, mut arena: Vec<MenuEntry>, menu: MenuBarMenu) -> Vec<MenuEntry> {
+    match menu {
+        .None => []
+        .File => file_rows(s)
+        .Edit => edit_rows(s, mut arena)
+        .View => view_rows(s, mut arena)
+        .Docks => docks_bar_rows(s)
+        .Profile => library_rows(s, LibraryKind.Profile)
+        .SceneCollection => library_rows(s, LibraryKind.Collection)
+        .Tools => tools_rows(s)
+        .Help => help_rows(s, mut arena)
+    }
+}
+
+priv fn file_rows(s: ShellState) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let os = s.os
+    [
+        unavailable_entry(tr(locale, "Show Recordings")),
+        entry(tr(locale, "Remux Recordings"), ShellMsg.ShowPanel { panel: ActivePanel.Remux }),
+        .Separator,
+        hot_entry(tr(locale, "Settings"), shortcut_text(os, "⌘,", ""), true, ShellMsg.ShowPanel { panel: ActivePanel.Settings }),
+        unavailable_entry(tr(locale, "Show Settings Folder")),
+        unavailable_entry(tr(locale, "Show Profile Folder")),
+        .Separator,
+        hot_entry(tr(locale, "Exit"), shortcut_text(os, "⌘Q", ""), true, ShellMsg.Quit),
+    ]
+}
+
+priv fn edit_rows(s: ShellState, mut arena: Vec<MenuEntry>) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let os = s.os
+    let at = selected_item_at(s)
+    let unlocked = if at is .Some(found) { !s.doc.item_locked(found) } else { false }
+    let rows: Vec<MenuEntry> = [
+        hot_entry(tr(locale, "Undo"), shortcut_text(os, "⌘Z", "Ctrl+Z"), true, ShellMsg.Undo),
+        hot_entry(tr(locale, "Redo"), shortcut_text(os, "⌘⇧Z", "Ctrl+Y"), true, ShellMsg.Redo),
+        .Separator,
+        unavailable_hot_entry(tr(locale, "Copy"), shortcut_text(os, "⌘C", "Ctrl+C")),
+        unavailable_hot_entry(tr(locale, "Paste (Reference)"), shortcut_text(os, "⌘V", "Ctrl+V")),
+        unavailable_entry(tr(locale, "Paste (Duplicate)")),
+        .Separator,
+        unavailable_entry(tr(locale, "Copy Filters")),
+        unavailable_entry(tr(locale, "Paste Filters")),
+        .Separator,
+    ]
+    let order: Vec<MenuEntry> = if at is .Some(found) { order_rows(s, found) } else { [] }
+    let transform: Vec<MenuEntry> = if at is .Some(_) { transform_rows(s, unlocked) } else { [] }
+    rows.push(submenu(mut arena, tr(locale, "Transform"), at.is_some(), move transform))
+    rows.push(submenu(mut arena, tr(locale, "Order"), at.is_some(), move order))
+    rows.push(submenu(mut arena, tr(locale, "Preview Scaling"), true, scaling_rows(s)))
+    rows.push(toggle_entry(tr(locale, "Lock Preview"), s.preview_locked, true, ShellMsg.TogglePreviewLocked))
+    rows.push(.Separator)
+    rows.push(entry(tr(locale, "Advanced Audio Properties"), ShellMsg.ShowPanel { panel: ActivePanel.AdvancedAudio }))
+    rows
+}
+
+priv fn view_rows(s: ShellState, mut arena: Vec<MenuEntry>) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let os = s.os
+    let rows: Vec<MenuEntry> = [
+        gated_entry(tr(locale, "Reset UI"), !s.docks.locked, ShellMsg.ResetDocks),
+        .Separator,
+        unavailable_hot_entry(tr(locale, "Fullscreen Interface"), shortcut_text(os, "F11", "F11")),
+        .Separator,
+    ]
+    rows.push(submenu(mut arena, tr(locale, "Scene List Mode"), true, [unavailable_toggle(tr(locale, "List"), true), unavailable_toggle(tr(locale, "Grid"), false)]))
+    rows.push(unavailable_toggle(tr(locale, "Dock Toolbars"), s.ui_prefs.show_listbox_toolbars))
+    rows.push(toggle_entry(tr(locale, "Source Toolbar"), s.show_source_toolbar, true, ShellMsg.ToggleSourceToolbar))
+    rows.push(unavailable_toggle(tr(locale, "Source Icons"), s.ui_prefs.show_source_icons))
+    rows.push(unavailable_toggle(tr(locale, "Status Bar"), s.ui_prefs.show_status_bar))
+    rows.push(.Separator)
+    rows.push(entry(tr(locale, "Stats"), ShellMsg.ShowPanel { panel: ActivePanel.Stats }))
+    rows.push(.Separator)
+    rows.push(unavailable_submenu(mut arena, tr(locale, "Open Multiview")))
+    rows.push(.Separator)
+    rows.push(unavailable_toggle(tr(locale, "Always On Top"), false))
+    rows
+}
+
+priv fn docks_bar_rows(s: ShellState) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let rows = dock_lock_rows(s)
+    rows.push(.Separator)
+    rows.push(entry(tr(locale, "Custom Browser Docks..."), ShellMsg.ShowPanel { panel: ActivePanel.Docks }))
+    rows.push(.Separator)
+    for row in dock_toggle_rows(s) {
+        rows.push(row.clone())
+    }
+    for row in custom_dock_rows(s) {
+        rows.push(row.clone())
+    }
+    rows
+}
+
+priv fn library_rows(s: ShellState, kind: LibraryKind) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let manage = ShellMsg.OpenSettingsTab { tab: SettingsTab.General }
+    let dots = if kind == LibraryKind.Profile { "..." } else { "" }
+    let rows: Vec<MenuEntry> = [
+        entry("${tr(locale, "New")}${dots}", manage.clone()),
+        unavailable_entry(tr(locale, "Duplicate")),
+        entry(tr(locale, "Rename"), move manage),
+        unavailable_entry(tr(locale, "Remove")),
+        unavailable_entry("${tr(locale, "Import")}${dots}"),
+        unavailable_entry("${tr(locale, "Export")}${dots}"),
+    ]
+    if kind == LibraryKind.Collection {
+        rows.push(.Separator)
+        rows.push(entry(tr(locale, "Check for Missing Files"), ShellMsg.ShowMissingFiles))
+        rows.push(unavailable_entry(tr(locale, "Reset Base Resolution")))
+    }
+    rows.push(.Separator)
+    let current = current_name(s, kind)
+    for name in known_names(s, kind) {
+        let chosen = name == current
+        rows.push(toggle_entry(name, chosen, true, switch_message(kind, name.clone())))
+    }
+    rows
+}
+
+priv fn tools_rows(s: ShellState) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    [
+        entry(tr(locale, "Auto-Configuration Wizard"), ShellMsg.ShowAutoConfiguration),
+        unavailable_entry(tr(locale, "Plugin Manager")),
+        .Separator,
+        unavailable_entry(tr(locale, "Automatic Scene Switcher")),
+        unavailable_entry(tr(locale, "Output Timer")),
+        unavailable_entry(tr(locale, "Scripts")),
+        unavailable_entry(tr(locale, "WebSocket Server Settings")),
+    ]
+}
+
+priv fn help_rows(s: ShellState, mut arena: Vec<MenuEntry>) -> Vec<MenuEntry> {
+    let locale = s.ui_locale
+    let rows: Vec<MenuEntry> = [
+        unavailable_entry(tr(locale, "Help Portal")),
+        unavailable_entry(tr(locale, "Visit Website")),
+        unavailable_entry(tr(locale, "Join Discord Server")),
+        .Separator,
+    ]
+    rows.push(submenu(mut arena, tr(locale, "Log Files"), true, [
+        unavailable_entry(tr(locale, "Show Log Files")),
+        unavailable_entry(tr(locale, "Upload Current Log File")),
+        unavailable_entry(tr(locale, "Upload Previous Log File")),
+        unavailable_entry(tr(locale, "View Current Log")),
+    ]))
+    rows.push(submenu(mut arena, tr(locale, "Crash Reports"), true, [
+        unavailable_entry(tr(locale, "Show Crash Reports")),
+        unavailable_entry(tr(locale, "Upload Previous Crash Report")),
+    ]))
+    rows.push(.Separator)
+    rows.push(entry(tr(locale, "Check For Updates"), ShellMsg.OpenUpdates))
+    rows.push(unavailable_entry(tr(locale, "Restart in Safe Mode")))
+    if s.os == bobs.base.Os.MacOs {
+        rows.push(unavailable_entry(tr(locale, "Review App Permissions...")))
+    }
+    rows.push(.Separator)
+    rows.push(unavailable_entry(tr(locale, "What's New")))
+    rows.push(entry(tr(locale, "About"), ShellMsg.ShowPanel { panel: ActivePanel.About }))
+    rows
+}
