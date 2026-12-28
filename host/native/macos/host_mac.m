@@ -658,6 +658,8 @@ uint32_t bh_init(const BhInit *init) {
 
 void bh_shutdown(void) {
     @autoreleasepool {
+        bh_tray_close();
+        bh_mac_chrome_close_all();
         bh_mac_hotkey_close_all();
         bh_mac_web_close_all();
         bh_mac_source_close_all();

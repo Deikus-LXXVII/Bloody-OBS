@@ -244,6 +244,8 @@ void bh_mac_audio_finish_passive(uint64_t port);
 uint64_t bh_mac_web_engines_mask(void);
 void bh_mac_web_close_all(void);
 void bh_mac_preview_close_all(void);
+void bh_mac_chrome_close_all(void);
+uint64_t bh_mac_primary_ui_host(void);
 
 NSDictionary<NSString *, NSString *> *bh_mac_parse_settings(const uint8_t *config, size_t length);
 bool bh_mac_holds_nul(NSString *text);
