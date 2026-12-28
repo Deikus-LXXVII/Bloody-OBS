@@ -1,0 +1,338 @@
+namespace bobs.doc;
+
+priv const STATE_MAGIC: u32 = 0x000000ffu32
+priv const STATE_VERSION: u32 = 0u32
+priv const DOCK_AREAS_MARKER: u8 = 0xfdu8
+priv const FLOATING_GROUP_MARKER: u8 = 0xf9u8
+priv const TOOLBARS_MARKER: u8 = 0xfeu8
+priv const EXTENDED_TOOLBARS_MARKER: u8 = 0xfcu8
+priv const TABBED_MARKER: u8 = 0xfau8
+priv const WIDGET_MARKER: u8 = 0xfbu8
+priv const SEQUENCE_MARKER: u8 = 0xfcu8
+priv const VISIBLE_FLAG: u8 = 1u8
+priv const FLOATING_FLAG: u8 = 2u8
+priv const HORIZONTAL_ORIENTATION: u8 = 1u8
+priv const VERTICAL_ORIENTATION: u8 = 2u8
+priv const DOCK_AREA_COUNT: u64 = 4u64
+priv const MAX_DOCK_NESTING: u32 = 16u32
+priv const NULL_STRING_BYTES: u32 = 0xffffffffu32
+priv const MAX_DOCK_NAME_BYTES: u64 = 64u64
+priv const MAX_FLOAT_EXTENT: i64 = 65535i64
+
+@derive(Copy)
+priv struct CorruptDockState {}
+
+@derive(Copy, Eq)
+pub struct ObsDockToggles {
+    pub side_docks: bool
+    pub locked: bool
+    pub vertical_mixer: bool
+}
+
+priv struct StateReader {
+    bytes: Vec<u8>
+    at: u64
+}
+
+priv struct DockLeaf {
+    docks: Vec<DockId>
+    active: u32
+    span: f32
+}
+
+priv struct DockHarvest {
+    leaves: Vec<DockLeaf>
+    floats: Vec<FloatRect>
+    hidden: Vec<DockId>
+}
+
+priv fn claim_bytes(mut reader: StateReader, count: u64) -> u64 fails { CorruptDockState } {
+    if count > reader.bytes.len() - reader.at {
+        fail CorruptDockState {}
+    }
+    let start = reader.at
+    reader.at += count
+    start
+}
+
+priv fn read_byte(mut reader: StateReader) -> u8 fails { CorruptDockState } {
+    let at = claim_bytes(mut reader, 1u64)?
+    reader.bytes[at]
+}
+
+priv fn read_word(mut reader: StateReader) -> u32 fails { CorruptDockState } {
+    let at = claim_bytes(mut reader, 4u64)?
+    std.bytes.load_u32_be(reader.bytes, at)
+}
+
+priv fn read_int(mut reader: StateReader) -> i32 fails { CorruptDockState } {
+    read_word(mut reader)?.cast_signed()
+}
+
+priv fn read_count(mut reader: StateReader) -> u64 fails { CorruptDockState } {
+    let count = read_int(mut reader)?
+    if count < 0i32 || count.to_u64() > reader.bytes.len() - reader.at {
+        fail CorruptDockState {}
+    }
+    count.to_u64()
+}
+
+priv fn dock_named(name: str) -> Option<DockId> {
+    match name {
+        "scenesDock" => .Some(DockId.Scenes)
+        "sourcesDock" => .Some(DockId.Sources)
+        "mixerDock" => .Some(DockId.Mixer)
+        "transitionsDock" => .Some(DockId.Transitions)
+        "controlsDock" => .Some(DockId.Controls)
+        "statsDock" => .Some(DockId.Stats)
+        _ => .None
+    }
+}
+
+priv fn read_dock_name(mut reader: StateReader) -> Option<DockId> fails { CorruptDockState } {
+    let length = read_word(mut reader)?
+    if length == NULL_STRING_BYTES {
+        return .None
+    }
+    if length % 2u32 != 0u32 {
+        fail CorruptDockState {}
+    }
+    let start = claim_bytes(mut reader, length.to_u64())?
+    if length.to_u64() > MAX_DOCK_NAME_BYTES {
+        return .None
+    }
+    let name = ""
+    loop (at: u64 = start) {
+        if at >= reader.at {
+            break
+        }
+        let high = reader.bytes[at]
+        let low = reader.bytes[at + 1u64]
+        if high != 0u8 || low >= 128u8 {
+            return .None
+        }
+        std.text.push_byte(mut name, low)
+        continue(at + 2u64)
+    }
+    dock_named(name)
+}
+
+priv fn read_widget(mut reader: StateReader, mut harvest: DockHarvest) fails { CorruptDockState } {
+    let dock = read_dock_name(mut reader)?
+    let flags = read_byte(mut reader)?
+    let first = read_int(mut reader)?
+    let second = read_int(mut reader)?
+    let third = read_int(mut reader)?
+    let fourth = read_int(mut reader)?
+    let .Some(id) = dock else {
+        return
+    }
+    if (flags & VISIBLE_FLAG) == 0u8 {
+        harvest.hidden.push(id)
+    } else if (flags & FLOATING_FLAG) != 0u8 {
+        harvest.floats.push(FloatRect { dock: id, x: first, y: second, w: std.num.max(third, 0i32).to_u32(), h: std.num.max(fourth, 0i32).to_u32() })
+    } else {
+        harvest.leaves.push(DockLeaf { docks: [id], active: 0u32, span: second.to_f32() })
+    }
+}
+
+priv fn merge_tabs(mut leaves: Vec<DockLeaf>, start: u64, shown: u64, span: f32) {
+    let docks: Vec<DockId> = []
+    let active = 0u32
+    for leaf_at in start..leaves.len() {
+        if leaf_at == shown {
+            active = docks.len().to_u32()
+        }
+        for dock in leaves[leaf_at].docks {
+            docks.push(dock)
+        }
+    }
+    leaves.truncate(start)
+    if !docks.is_empty() {
+        leaves.push(DockLeaf { docks, active, span })
+    }
+}
+
+priv fn share_span(mut leaves: Vec<DockLeaf>, start: u64, span: f32) {
+    if leaves.len() == start {
+        return
+    }
+    let share = span / (leaves.len() - start).to_f32()
+    for leaf_at in start..leaves.len() {
+        leaves[leaf_at].span = share
+    }
+}
+
+priv fn read_node(mut reader: StateReader, axis: u8, span: f32, depth: u32, mut harvest: DockHarvest) fails { CorruptDockState } {
+    if depth > MAX_DOCK_NESTING {
+        fail CorruptDockState {}
+    }
+    let marker = read_byte(mut reader)?
+    if marker != TABBED_MARKER && marker != SEQUENCE_MARKER {
+        fail CorruptDockState {}
+    }
+    let tabbed = marker == TABBED_MARKER
+    let shown_item = if tabbed { read_int(mut reader)? } else { -1i32 }
+    let orientation = read_byte(mut reader)?
+    if orientation != HORIZONTAL_ORIENTATION && orientation != VERTICAL_ORIENTATION {
+        fail CorruptDockState {}
+    }
+    let count = read_count(mut reader)?
+    let along_axis = orientation == axis
+    let start = harvest.leaves.len()
+    let shown_leaf = start
+    for item_at in 0u64..count {
+        if shown_item >= 0i32 && item_at == shown_item.to_u64() {
+            shown_leaf = harvest.leaves.len()
+        }
+        let item_marker = read_byte(mut reader)?
+        if item_marker == WIDGET_MARKER {
+            read_widget(mut reader, mut harvest)?
+        } else if item_marker == SEQUENCE_MARKER {
+            let _ = read_int(mut reader)?
+            let size = read_int(mut reader)?
+            let _ = read_int(mut reader)?
+            let _ = read_int(mut reader)?
+            let child_span = if along_axis { size.to_f32() } else { span }
+            read_node(mut reader, axis, child_span, depth + 1u32, mut harvest)?
+        } else {
+            fail CorruptDockState {}
+        }
+    }
+    if tabbed {
+        merge_tabs(mut harvest.leaves, start, shown_leaf, span)
+    } else if !along_axis {
+        share_span(mut harvest.leaves, start, span)
+    }
+}
+
+priv fn cells_from_leaves(leaves: Vec<DockLeaf>) -> Vec<DockCell> {
+    let total = 0.0f32
+    let measured: u64 = 0u64
+    for leaf in leaves {
+        if leaf.span > 0.0f32 {
+            total += leaf.span
+            measured += 1u64
+        }
+    }
+    let cells: Vec<DockCell> = []
+    for leaf in leaves {
+        let weight = if leaf.span > 0.0f32 { leaf.span * measured.to_f32() / total } else { 1.0f32 }
+        cells.push(DockCell { tabs: leaf.docks.clone(), active: leaf.active, weight })
+    }
+    cells
+}
+
+priv fn zone_of_area(area: i32) -> DockZone fails { CorruptDockState } {
+    match area {
+        0i32 => DockZone.Left
+        1i32 => DockZone.Right
+        2i32 => DockZone.Top
+        3i32 => DockZone.Bottom
+        _ => fail CorruptDockState {}
+    }
+}
+
+priv fn read_dock_areas(mut reader: StateReader, mut layout: UiLayout, mut harvest: DockHarvest) fails { CorruptDockState } {
+    let count = read_count(mut reader)?
+    if count > DOCK_AREA_COUNT {
+        fail CorruptDockState {}
+    }
+    let seen: Vec<DockZone> = []
+    for _ in 0u64..count {
+        let zone = zone_of_area(read_int(mut reader)?)?
+        if seen.contains(zone) {
+            fail CorruptDockState {}
+        }
+        seen.push(zone)
+        let width = read_int(mut reader)?
+        let height = read_int(mut reader)?
+        let stacked = zone == DockZone.Left || zone == DockZone.Right
+        let axis = if stacked { VERTICAL_ORIENTATION } else { HORIZONTAL_ORIENTATION }
+        let length = if stacked { height } else { width }
+        let thickness = if stacked { width } else { height }
+        read_node(mut reader, axis, length.to_f32(), 0u32, mut harvest)?
+        let band = band_of(layout, zone)
+        band.cells = cells_from_leaves(harvest.leaves)
+        if thickness > 0i32 && !band.cells.is_empty() {
+            band.extent_pt = thickness.to_f32()
+        }
+        put_band(mut layout, zone, move band)
+        harvest.leaves.clear()
+    }
+    for _ in 0u64..6u64 {
+        let _ = read_int(mut reader)?
+    }
+}
+
+priv fn read_floating_group(mut reader: StateReader, mut harvest: DockHarvest) fails { CorruptDockState } {
+    let left = read_int(mut reader)?
+    let top = read_int(mut reader)?
+    let right = read_int(mut reader)?
+    let bottom = read_int(mut reader)?
+    let width = std.num.clamp(right.to_i64() - left.to_i64() + 1i64, 0i64, MAX_FLOAT_EXTENT).to_u32()
+    let height = std.num.clamp(bottom.to_i64() - top.to_i64() + 1i64, 0i64, MAX_FLOAT_EXTENT).to_u32()
+    read_node(mut reader, HORIZONTAL_ORIENTATION, 1.0f32, 0u32, mut harvest)?
+    for leaf in harvest.leaves {
+        for dock in leaf.docks {
+            harvest.floats.push(FloatRect { dock, x: left, y: top, w: width, h: height })
+        }
+    }
+    harvest.leaves.clear()
+}
+
+priv fn read_toolbars(mut reader: StateReader) fails { CorruptDockState } {
+    let lines = read_count(mut reader)?
+    if lines == 0u64 && reader.at != reader.bytes.len() {
+        fail CorruptDockState {}
+    }
+}
+
+priv fn read_dock_state(mut reader: StateReader, mut layout: UiLayout) fails { CorruptDockState } {
+    if read_word(mut reader)? != STATE_MAGIC || read_word(mut reader)? != STATE_VERSION {
+        fail CorruptDockState {}
+    }
+    if read_byte(mut reader)? != DOCK_AREAS_MARKER {
+        fail CorruptDockState {}
+    }
+    let harvest = DockHarvest { leaves: [], floats: [], hidden: [] }
+    read_dock_areas(mut reader, mut layout, mut harvest)?
+    loop {
+        let marker = read_byte(mut reader)?
+        if marker == FLOATING_GROUP_MARKER {
+            read_floating_group(mut reader, mut harvest)?
+        } else if marker == TOOLBARS_MARKER || marker == EXTENDED_TOOLBARS_MARKER {
+            read_toolbars(mut reader)?
+            break
+        } else {
+            fail CorruptDockState {}
+        }
+    }
+    layout.floats = harvest.floats.clone()
+    layout.hidden = harvest.hidden.clone()
+}
+
+pub fn decode_obs_dock_state(base64_blob: str, toggles: ObsDockToggles) -> Option<UiLayout> {
+    try {
+        let encoded = std.bytes.of_str(base64_blob.trim())
+        let reader = StateReader { bytes: std.enc.base64_decode_vec(encoded, std.enc.Base64.Standard)?, at: 0u64 }
+        let layout = UiLayout {
+            version: UI_LAYOUT_VERSION
+            left: empty_band(DOCK_SIDE_EXTENT_PT)
+            right: empty_band(DOCK_SIDE_EXTENT_PT)
+            top: empty_band(DOCK_EDGE_EXTENT_PT)
+            bottom: empty_band(DOCK_EDGE_EXTENT_PT)
+            floats: []
+            hidden: []
+            side_docks: toggles.side_docks
+            locked: toggles.locked
+            vertical_mixer: toggles.vertical_mixer
+        }
+        read_dock_state(mut reader, mut layout)?
+        layout.normalize()
+        .Some(layout)
+    } catch {
+        std.Malformed { .. } => .None
+        CorruptDockState { .. } => .None
+    }
+}
