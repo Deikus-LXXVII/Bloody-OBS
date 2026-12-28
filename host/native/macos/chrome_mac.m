@@ -341,11 +341,13 @@ uint32_t bh_window_chrome(uint64_t ui_host, const BhWindowChrome *chrome) {
             if (window == nil) {
                 return;
             }
+            if ((wanted.flags & BH_WINDOW_CHROME_OWNER) != 0u && !bh_mac_apply_owner(window, wanted.owner)) {
+                return;
+            }
             if ((wanted.flags & BH_WINDOW_CHROME_DARK) != 0u) {
                 window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
             }
-            bool owned = (wanted.flags & BH_WINDOW_CHROME_OWNER) == 0u || bh_mac_apply_owner(window, wanted.owner);
-            applied = owned ? 1u : 0u;
+            applied = 1u;
         }
     });
     return applied;
@@ -406,71 +408,104 @@ void bh_mac_chrome_close_all(void) {
 }
 
 uint32_t bh_mac_chrome_probe_open(uint64_t ui_host, uint32_t full_size_content) {
-    [NSApplication sharedApplication];
-    NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
-    if (full_size_content != 0u) {
-        style |= NSWindowStyleMaskFullSizeContentView;
-    }
-    BhMacProbeWindow *window = [[BhMacProbeWindow alloc] initWithContentRect:NSMakeRect(120.0, 140.0, 320.0, 200.0)
-                                                                   styleMask:style
-                                                                     backing:NSBackingStoreBuffered
-                                                                       defer:NO];
-    window.releasedWhenClosed = NO;
-    NSView *view = [[BhMacProbeContentView alloc] initWithFrame:window.contentView.bounds];
-    view.layer = [CAMetalLayer layer];
-    view.wantsLayer = YES;
-    [window.contentView addSubview:view];
-    if (g_probe_windows == nil) {
-        g_probe_windows = [NSMutableDictionary dictionary];
-    }
-    g_probe_windows[@(ui_host)] = window;
+    bh_mac_on_main(^{
+        @autoreleasepool {
+            [NSApplication sharedApplication];
+            NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
+            if (full_size_content != 0u) {
+                style |= NSWindowStyleMaskFullSizeContentView;
+            }
+            BhMacProbeWindow *window = [[BhMacProbeWindow alloc] initWithContentRect:NSMakeRect(120.0, 140.0, 320.0, 200.0)
+                                                                           styleMask:style
+                                                                             backing:NSBackingStoreBuffered
+                                                                               defer:NO];
+            window.releasedWhenClosed = NO;
+            NSView *view = [[BhMacProbeContentView alloc] initWithFrame:window.contentView.bounds];
+            view.layer = [CAMetalLayer layer];
+            view.wantsLayer = YES;
+            [window.contentView addSubview:view];
+            if (g_probe_windows == nil) {
+                g_probe_windows = [NSMutableDictionary dictionary];
+            }
+            g_probe_windows[@(ui_host)] = window;
+        }
+    });
     return 1u;
 }
 
 void bh_mac_chrome_probe_close(uint64_t ui_host) {
-    [g_probe_windows[@(ui_host)] close];
-    [g_probe_windows removeObjectForKey:@(ui_host)];
+    bh_mac_on_main(^{
+        @autoreleasepool {
+            [g_probe_windows[@(ui_host)] close];
+            [g_probe_windows removeObjectForKey:@(ui_host)];
+        }
+    });
 }
 
 uint32_t bh_mac_chrome_probe_click(uint64_t ui_host, uint32_t type, uint32_t button, int32_t from_left, int32_t from_top) {
-    BhMacProbeWindow *window = g_probe_windows[@(ui_host)];
-    uint64_t received = window->receivedClicks;
-    NSEvent *plain = [NSEvent mouseEventWithType:(NSEventType)type
-                                       location:NSMakePoint(from_left, NSHeight(window.frame) - from_top)
-                                  modifierFlags:NSEventModifierFlagShift | NSEventModifierFlagOption
-                                      timestamp:0.0
-                                   windowNumber:window.windowNumber
-                                        context:nil
-                                    eventNumber:0
-                                     clickCount:1
-                                       pressure:1.0f];
-    CGEventRef numbered = CGEventCreateCopy(plain.CGEvent);
-    CGEventSetIntegerValueField(numbered, kCGMouseEventButtonNumber, button);
-    [NSApp sendEvent:[NSEvent eventWithCGEvent:numbered]];
-    CFRelease(numbered);
-    return window->receivedClicks == received ? 1u : 0u;
+    __block uint32_t consumed = 0u;
+    bh_mac_on_main(^{
+        @autoreleasepool {
+            BhMacProbeWindow *window = g_probe_windows[@(ui_host)];
+            if (window == nil) {
+                return;
+            }
+            uint64_t received = window->receivedClicks;
+            NSEvent *plain = [NSEvent mouseEventWithType:(NSEventType)type
+                                               location:NSMakePoint(from_left, NSHeight(window.frame) - from_top)
+                                          modifierFlags:NSEventModifierFlagShift | NSEventModifierFlagOption
+                                              timestamp:0.0
+                                           windowNumber:window.windowNumber
+                                                context:nil
+                                            eventNumber:0
+                                             clickCount:1
+                                               pressure:1.0f];
+            CGEventRef numbered = CGEventCreateCopy(plain.CGEvent);
+            CGEventSetIntegerValueField(numbered, kCGMouseEventButtonNumber, button);
+            [NSApp sendEvent:[NSEvent eventWithCGEvent:numbered]];
+            CFRelease(numbered);
+            consumed = window->receivedClicks == received ? 1u : 0u;
+        }
+    });
+    return consumed;
 }
 
 uint32_t bh_mac_chrome_probe_state(uint64_t ui_host, uint64_t owner_host) {
-    NSWindow *window = g_probe_windows[@(ui_host)];
-    NSWindow *owner = g_probe_windows[@(owner_host)];
-    uint32_t dark = [window.appearance.name isEqualToString:NSAppearanceNameDarkAqua] ? 1u : 0u;
-    uint32_t owned = owner != nil && window.parentWindow == owner ? 2u : 0u;
-    uint32_t visible = window.visible ? 4u : 0u;
-    uint32_t monitored = g_click_monitor != nil ? 8u : 0u;
-    return dark | owned | visible | monitored;
+    __block uint32_t state = 0u;
+    bh_mac_on_main(^{
+        @autoreleasepool {
+            NSWindow *window = g_probe_windows[@(ui_host)];
+            NSWindow *owner = g_probe_windows[@(owner_host)];
+            uint32_t dark = [window.appearance.name isEqualToString:NSAppearanceNameDarkAqua] ? 1u : 0u;
+            uint32_t owned = owner != nil && window.parentWindow == owner ? 2u : 0u;
+            uint32_t visible = window.visible ? 4u : 0u;
+            uint32_t monitored = g_click_monitor != nil ? 8u : 0u;
+            state = dark | owned | visible | monitored;
+        }
+    });
+    return state;
 }
 
 uint32_t bh_mac_chrome_probe_title_height(uint64_t ui_host) {
-    NSWindow *window = g_probe_windows[@(ui_host)];
-    return (uint32_t)lround(NSHeight(window.frame) - NSMaxY(window.contentLayoutRect));
+    __block uint32_t height = 0u;
+    bh_mac_on_main(^{
+        @autoreleasepool {
+            NSWindow *window = g_probe_windows[@(ui_host)];
+            height = window != nil ? (uint32_t)lround(NSHeight(window.frame) - NSMaxY(window.contentLayoutRect)) : 0u;
+        }
+    });
+    return height;
 }
 
 uint64_t bh_mac_chrome_probe_post(uint64_t *host, uint64_t *kind, uint64_t *mods, int64_t *a, int64_t *b) {
-    *host = g_unlinked_post.host;
-    *kind = g_unlinked_post.kind;
-    *mods = g_unlinked_post.mods;
-    *a = g_unlinked_post.a;
-    *b = g_unlinked_post.b;
-    return g_unlinked_post.count;
+    __block BhMacUiPost snapshot;
+    bh_mac_on_main(^{
+        snapshot = g_unlinked_post;
+    });
+    *host = snapshot.host;
+    *kind = snapshot.kind;
+    *mods = snapshot.mods;
+    *a = snapshot.a;
+    *b = snapshot.b;
+    return snapshot.count;
 }

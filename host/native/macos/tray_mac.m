@@ -10,7 +10,7 @@ static void bh_mac_tray_emit(uint32_t action, uint64_t item) {
     bh_mac_push_event(BH_EV_TRAY, action, item, 0u, 0u);
     uint64_t ui_host = bh_mac_primary_ui_host();
     if (ui_host != 0u) {
-        blood_ui_post_event(ui_host, BH_MAC_UI_EVENT_WAKE, 0ull, 0, 0);
+        blood_ui_post_event(ui_host, BH_MAC_UI_EVENT_WAKE, 0ull, -1, 0);
     }
 }
 
@@ -150,27 +150,64 @@ void bh_tray_close(void) {
 }
 
 uint64_t bh_mac_tray_probe_count(void) {
-    return g_tray != nil ? (uint64_t)g_tray->statusItem.menu.numberOfItems : 0u;
+    __block uint64_t count = 0u;
+    bh_mac_on_main(^{
+        @autoreleasepool {
+            count = g_tray != nil ? (uint64_t)g_tray->statusItem.menu.numberOfItems : 0u;
+        }
+    });
+    return count;
 }
 
 uint32_t bh_mac_tray_probe_icon(void) {
-    NSImage *icon = g_tray != nil ? g_tray->statusItem.button.image : nil;
-    return icon.template && icon.TIFFRepresentation != nil ? (uint32_t)icon.size.width : 0u;
+    __block uint32_t width = 0u;
+    bh_mac_on_main(^{
+        @autoreleasepool {
+            NSImage *icon = g_tray != nil ? g_tray->statusItem.button.image : nil;
+            width = icon.template && icon.TIFFRepresentation != nil ? (uint32_t)icon.size.width : 0u;
+        }
+    });
+    return width;
 }
 
 uint32_t bh_mac_tray_probe_item(uint64_t index, uint64_t *title_bytes) {
-    NSMenuItem *item = [g_tray->statusItem.menu itemAtIndex:(NSInteger)index];
-    *title_bytes = [item.title lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-    uint32_t separator = item.separatorItem ? BH_TRAY_ITEM_SEPARATOR : 0u;
-    uint32_t disabled = !item.separatorItem && !item.enabled ? BH_TRAY_ITEM_DISABLED : 0u;
-    uint32_t checked = item.state == NSControlStateValueOn ? BH_TRAY_ITEM_CHECKED : 0u;
-    return separator | disabled | checked;
+    __block uint32_t flags = 0u;
+    __block uint64_t bytes = 0u;
+    bh_mac_on_main(^{
+        @autoreleasepool {
+            if (g_tray == nil || g_tray->statusItem.menu == nil) {
+                return;
+            }
+            NSMenuItem *item = [g_tray->statusItem.menu itemAtIndex:(NSInteger)index];
+            bytes = [item.title lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+            uint32_t separator = item.separatorItem ? BH_TRAY_ITEM_SEPARATOR : 0u;
+            uint32_t disabled = !item.separatorItem && !item.enabled ? BH_TRAY_ITEM_DISABLED : 0u;
+            uint32_t checked = item.state == NSControlStateValueOn ? BH_TRAY_ITEM_CHECKED : 0u;
+            flags = separator | disabled | checked;
+        }
+    });
+    if (title_bytes != NULL) {
+        *title_bytes = bytes;
+    }
+    return flags;
 }
 
 void bh_mac_tray_probe_select(uint64_t index) {
-    [g_tray->statusItem.menu performActionForItemAtIndex:(NSInteger)index];
+    bh_mac_on_main(^{
+        @autoreleasepool {
+            if (g_tray != nil && g_tray->statusItem.menu != nil) {
+                [g_tray->statusItem.menu performActionForItemAtIndex:(NSInteger)index];
+            }
+        }
+    });
 }
 
 void bh_mac_tray_probe_click(void) {
-    [g_tray->statusItem.button performClick:nil];
+    bh_mac_on_main(^{
+        @autoreleasepool {
+            if (g_tray != nil) {
+                [g_tray->statusItem.button performClick:nil];
+            }
+        }
+    });
 }
