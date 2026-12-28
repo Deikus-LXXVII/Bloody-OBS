@@ -297,6 +297,8 @@ void bh_clocks_close_all(void);
 
 void bh_win_hotkey_close_all(void);
 
+void bh_win_chrome_close_all(void);
+
 void bh_win_fx_close_all(void);
 
 uint32_t bh_win_av1_has_sequence_header(const uint8_t *data, size_t size);
