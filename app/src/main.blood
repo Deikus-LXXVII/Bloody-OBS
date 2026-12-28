@@ -2175,6 +2175,8 @@ pub struct Desktop {
     audio_apps_rev: Option<u64> = .None
     audio_apps_min_scan: u64 = 0u64
     mirrored_at: Option<DesktopMark> = .None
+    raises: Vec<bobs.shell.AppWindow> = []
+    main_hidden: bool = false
 }
 
 @derive(Copy, Eq)
@@ -2209,6 +2211,7 @@ pub fn update_window(mut desktop: Desktop, move msg: bobs.shell.ShellMsg, mut cm
         return
     }
     desktop.edits += 1u64
+    note_raise(mut desktop, msg)
     match msg {
         .ToggleRecording => desktop.requests.push(if desktop.shell.recording { OutputRequest.StopRecord } else { OutputRequest.StartRecord })
         .ToggleStreaming => desktop.requests.push(if desktop.shell.streaming { OutputRequest.StopStream } else { OutputRequest.StartStream })
@@ -2220,14 +2223,211 @@ pub fn update_window(mut desktop: Desktop, move msg: bobs.shell.ShellMsg, mut cm
     }
 }
 
+priv fn note_raise(mut desktop: Desktop, msg: bobs.shell.ShellMsg) {
+    match msg {
+        .Window(inner) => {
+            if inner is .Raise { window } {
+                desktop.raises.push(window)
+            }
+        }
+        .ShowPanel { panel } => {
+            if panel == desktop.shell.active_panel && bobs.shell.dialog_kind(panel) is .Some(kind) {
+                desktop.raises.push(bobs.shell.AppWindow.Dialog { kind })
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn window_spec(frame: bobs.shell.WindowFrame, visible: bool) -> ui.app.WindowSpec {
+    let min: Option<ui.app.Size> = if frame.min.w > 0.0f32 && frame.min.h > 0.0f32 {
+        .Some(ui.app.Size { w: frame.min.w, h: frame.min.h })
+    } else {
+        .None
+    }
+    ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size { w: frame.size.w, h: frame.size.h }, min, close: .Ask, visible }
+        capacity: UI_NODES
+    }
+}
+
 fn declare_window(desktop: Desktop, mut shell: ui.app.Shell<bobs.shell.AppWindow, bobs.shell.ShellMsg>) {
-    let _ = desktop
-    shell.window(bobs.shell.AppWindow.Main, "Bloody OBS", WINDOW_W, WINDOW_H)
+    for window in bobs.shell.declared_windows(desktop.shell) {
+        let frame = bobs.shell.window_frame(desktop.shell, window, ui.Size { w: WINDOW_W, h: WINDOW_H })
+        shell.window_with(window, frame.title, window_spec(frame, !desktop.main_hidden))
+        shell.on_close(bobs.shell.ShellMsg.Window(.Close { window }))
+    }
 }
 
 priv fn draw_window(window: bobs.shell.AppWindow, desktop: Desktop, mut view: ui.View<bobs.shell.ShellMsg>) {
-    let _ = window
-    bobs.shell.draw_shell(desktop.shell, mut view)
+    bobs.shell.draw_window_shell(window, desktop.shell, mut view)
+}
+
+@derive(Copy, Eq)
+struct AdoptedWindow {
+    window: bobs.shell.AppWindow
+    host: u64
+}
+
+struct NativeShell {
+    adopted: Vec<AdoptedWindow> = []
+    declared: Vec<bobs.shell.AppWindow> = []
+    tray_open: bool = false
+    tray_refused: bool = false
+    tray_shown: Vec<bobs.shell.TrayEntry> = []
+    cursor: Option<ui.PointerCursor> = .None
+}
+
+priv fn window_flags(window: bobs.shell.AppWindow) -> u32 {
+    match window {
+        .Main | .Projector { .. } => bobs.hostabi.WINDOW_CONTEXT_CLICK
+        .Dialog { .. } => bobs.hostabi.WINDOW_DIALOG | bobs.hostabi.WINDOW_CONTEXT_CLICK
+        .Dock { .. } => bobs.hostabi.WINDOW_TOOL | bobs.hostabi.WINDOW_CONTEXT_CLICK
+    }
+}
+
+priv fn window_chrome(window: bobs.shell.AppWindow, main_host: u64) -> bobs.hostabi.BhWindowChrome {
+    let yami = bobs.hostabi.WINDOW_CHROME_DARK | bobs.hostabi.WINDOW_CHROME_CAPTION | bobs.hostabi.WINDOW_CHROME_BORDER | bobs.hostabi.WINDOW_CHROME_NO_BACKDROP | bobs.hostabi.WINDOW_CHROME_ICON
+    let owned = match window {
+        .Dialog { .. } | .Dock { .. } => main_host != 0u64
+        .Main | .Projector { .. } => false
+    }
+    bobs.hostabi.BhWindowChrome {
+        caption_rgb: bobs.shell.BG_WINDOW
+        text_rgb: bobs.shell.TEXT
+        border_rgb: bobs.shell.BG_CONTROL
+        flags: if owned { yami | bobs.hostabi.WINDOW_CHROME_OWNER } else { yami }
+        owner: if owned { main_host } else { 0u64 }
+    }
+}
+
+priv fn main_host_of(live: Vec<AdoptedWindow>) -> u64 {
+    for entry in live {
+        if entry.window == bobs.shell.AppWindow.Main {
+            return entry.host
+        }
+    }
+    0u64
+}
+
+priv fn live_windows(runner: ui.app.Runner<bobs.shell.AppWindow, bobs.shell.ShellMsg>, declared: Vec<bobs.shell.AppWindow>) -> Vec<AdoptedWindow> {
+    let live: Vec<AdoptedWindow> = []
+    for window in declared {
+        let host = runner.window_handle(window)
+        if host != 0u64 {
+            live.push(AdoptedWindow { window, host })
+        }
+    }
+    live
+}
+
+fn NativeShell.sync_windows(mut native: NativeShell, live: Vec<AdoptedWindow>) needs { bobs.port.NativeWindows } {
+    let kept: Vec<AdoptedWindow> = []
+    for known in native.adopted {
+        if live.contains(known) {
+            kept.push(known)
+        } else {
+            let _ = bobs.port.NativeWindows.release(known.host)
+        }
+    }
+    let main_host = main_host_of(live)
+    for entry in live {
+        if !kept.contains(entry) && bobs.port.NativeWindows.adopt(entry.host, window_flags(entry.window)) {
+            let _ = bobs.port.NativeWindows.chrome(entry.host, window_chrome(entry.window, main_host))
+            kept.push(entry)
+        }
+    }
+    native.adopted = move kept
+}
+
+priv fn tray_item(entry: bobs.shell.TrayEntry) -> bobs.hostabi.BhTrayItem {
+    let label = [0u8; 96]
+    let bytes = std.bytes.of_str(entry.label)
+    for index in 0u64..std.num.min(bytes.len(), 95u64) {
+        label[index] = bytes[index]
+    }
+    bobs.hostabi.BhTrayItem { id: entry.id, flags: entry.flags, label }
+}
+
+fn NativeShell.close_tray(mut native: NativeShell) needs { bobs.port.Tray } {
+    if native.tray_open {
+        bobs.port.Tray.close()
+        native.tray_open = false
+        native.tray_shown = []
+    }
+}
+
+fn NativeShell.sync_tray(mut native: NativeShell, mut desktop: Desktop) needs { bobs.port.Tray } {
+    if !desktop.shell.ui_prefs.tray_enabled {
+        native.close_tray()
+        native.tray_refused = false
+        desktop.main_hidden = false
+        return
+    }
+    if !native.tray_open {
+        if native.tray_refused {
+            return
+        }
+        native.tray_open = bobs.port.Tray.open(std.bytes.of_str("Bloody OBS"))
+        native.tray_refused = !native.tray_open
+        if native.tray_refused {
+            desktop.main_hidden = false
+            return
+        }
+    }
+    let menu = bobs.shell.tray_menu(desktop.shell, desktop.main_hidden)
+    if menu == native.tray_shown {
+        return
+    }
+    let items: Vec<bobs.hostabi.BhTrayItem> = []
+    for entry in menu {
+        items.push(tray_item(entry))
+    }
+    if bobs.port.Tray.update(items) {
+        native.tray_shown = move menu
+    }
+}
+
+@derive(Copy, Eq)
+enum TrayCommand { Ignored, Raise, ToggleVisibility, ToggleStreaming, ToggleRecording, Exit }
+
+fn tray_command(event: bobs.hostabi.BhEvent) -> TrayCommand {
+    if event.code == bobs.hostabi.TRAY_ACTION_CLICK {
+        return TrayCommand.Raise
+    }
+    if event.code != bobs.hostabi.TRAY_ACTION_MENU_ITEM {
+        return TrayCommand.Ignored
+    }
+    if event.subject == bobs.shell.TRAY_SHOW_HIDE.to_u64() {
+        TrayCommand.ToggleVisibility
+    } else if event.subject == bobs.shell.TRAY_STREAM.to_u64() {
+        TrayCommand.ToggleStreaming
+    } else if event.subject == bobs.shell.TRAY_RECORD.to_u64() {
+        TrayCommand.ToggleRecording
+    } else if event.subject == bobs.shell.TRAY_EXIT.to_u64() {
+        TrayCommand.Exit
+    } else {
+        TrayCommand.Ignored
+    }
+}
+
+fn apply_tray_command(mut desktop: Desktop, command: TrayCommand) {
+    let cmds = ui.Cmds.new<bobs.shell.ShellMsg>()
+    match command {
+        .Ignored | .Exit => {}
+        .Raise => {
+            desktop.main_hidden = false
+            desktop.raises.push(bobs.shell.AppWindow.Main)
+        }
+        .ToggleVisibility => {
+            desktop.main_hidden = !desktop.main_hidden
+            if !desktop.main_hidden {
+                desktop.raises.push(bobs.shell.AppWindow.Main)
+            }
+        }
+        .ToggleStreaming => update_window(mut desktop, .ToggleStreaming, mut cmds)
+        .ToggleRecording => update_window(mut desktop, .ToggleRecording, mut cmds)
+    }
 }
 
 pub struct OutputPlaces {
@@ -2773,7 +2973,7 @@ priv fn loudness_step(level: Option<f32>) -> i64 {
 }
 
 priv fn shows_same_meter(left: bobs.shell.StripMeter, right: bobs.shell.StripMeter) -> bool {
-    left.source == right.source && left.clipped == right.clipped && level_step(left.peak_db) == level_step(right.peak_db) && level_step(left.peak_hold_db) == level_step(right.peak_hold_db) && level_step(left.magnitude_db) == level_step(right.magnitude_db) && loudness_step(left.momentary_lufs) == loudness_step(right.momentary_lufs) && loudness_step(left.integrated_lufs) == loudness_step(right.integrated_lufs) && loudness_step(left.true_peak_db) == loudness_step(right.true_peak_db)
+    left.source == right.source && left.clipped == right.clipped && level_step(left.peak_db) == level_step(right.peak_db) && level_step(left.peak_hold_db) == level_step(right.peak_hold_db) && level_step(left.magnitude_db) == level_step(right.magnitude_db) && level_step(left.peak_l_db) == level_step(right.peak_l_db) && level_step(left.peak_r_db) == level_step(right.peak_r_db) && level_step(left.hold_l_db) == level_step(right.hold_l_db) && level_step(left.hold_r_db) == level_step(right.hold_r_db) && level_step(left.mag_l_db) == level_step(right.mag_l_db) && level_step(left.mag_r_db) == level_step(right.mag_r_db) && loudness_step(left.momentary_lufs) == loudness_step(right.momentary_lufs) && loudness_step(left.integrated_lufs) == loudness_step(right.integrated_lufs) && loudness_step(left.true_peak_db) == loudness_step(right.true_peak_db)
 }
 
 fn shows_same_meters(left: Vec<bobs.shell.StripMeter>, right: Vec<bobs.shell.StripMeter>) -> bool {
@@ -3368,9 +3568,15 @@ priv fn output_worker(os: bobs.base.Os, link: OutputLink, audio: AudioLink, cont
     output_loop(os, link, audio, control_loop, places)
 }
 
-priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, audio: AudioLink, mut desktop: Desktop, outputs: OutputLink, mut control: ControlRuntime, mut store: SettingsStore, saves: SaveLink, desk: Shared<CaptureDesk>, remux: RemuxLink, updater_link: UpdaterLink, mut updater: UpdaterController, targets: TargetLink, mut filters: FxCache, mut safety: SafetySession, mut events: HostEvents, places: OutputPlaces, os: bobs.base.Os, servo_installed: bool) needs { bobs.port.Devices, bobs.port.Events, bobs.port.Hotkeys, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx, bobs.port.AudioIo, bobs.port.Packets, bobs.port.Snapshots, bobs.port.Telemetry, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { AppError } {
+priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_loop: bobs.engine.LoopControl, audio: AudioLink, mut desktop: Desktop, outputs: OutputLink, mut control: ControlRuntime, mut store: SettingsStore, saves: SaveLink, desk: Shared<CaptureDesk>, remux: RemuxLink, updater_link: UpdaterLink, mut updater: UpdaterController, targets: TargetLink, mut filters: FxCache, mut safety: SafetySession, mut events: HostEvents, places: OutputPlaces, os: bobs.base.Os, servo_installed: bool) needs { bobs.port.Devices, bobs.port.Events, bobs.port.Hotkeys, bobs.port.Clock, bobs.port.Sources, bobs.port.Web, bobs.port.Preview, bobs.port.Gfx, bobs.port.AudioIo, bobs.port.Packets, bobs.port.Snapshots, bobs.port.Telemetry, bobs.port.NativeWindows, bobs.port.Tray, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { AppError } {
     let runner = ui.app.Runner.open<bobs.shell.AppWindow, bobs.shell.ShellMsg>()
+    runner.set_quit_policy(.Explicit)
     defer runner.close()
+    let native = NativeShell {}
+    defer {
+        native.close_tray()
+        native.sync_windows([])
+    }
     stage.sources.lazy_images = os == bobs.base.Os.MacOs
     runner.wake_now()
     let opened = false
@@ -3383,6 +3589,9 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
     let transition_watch = TransitionWatch {}
     let rules = HostRules { os, record_dir: places.record_dir.clone(), catalogs: service_catalog_paths(os, places.state_dir) }
     while runner.next(mut desktop, declare_window, draw_window, update_window) {
+        if !opened && runner.has_open_error(bobs.shell.AppWindow.Main) {
+            break
+        }
         let now_ns = std.sys.Clock.now()
         let redraw = receive_outputs(mut panel, outputs, mut desktop.shell)
         let flags = panel.flags()
@@ -3452,6 +3661,14 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         if events.tick(mut desktop, mut stage, flags, now_ns) {
             redraw = true
         }
+        for event in std.mem.take(mut events.tray) {
+            let command = tray_command(event)
+            apply_tray_command(mut desktop, command)
+            if command == TrayCommand.Exit {
+                runner.request_quit()
+            }
+            redraw = true
+        }
         if submit_requests(mut panel, outputs, mut desktop, rules.catalogs) {
             redraw = true
         }
@@ -3467,10 +3684,18 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             redraw = true
         }
         push_audio_plan(mut marks, desktop, panel.shown.audio_encoder, audio)
+        let notice_before = desktop.shell.status_notice.clone()
         let meters_changed = receive_meters(mut marks, mut desktop.shell, audio)
-        if marks.meter_redraw_due(meters_changed, stage.window_sight()) {
+        if desktop.shell.status_notice != notice_before {
             redraw = true
         }
+        let meter_windows = bobs.shell.meter_windows(desktop.shell)
+        let meter_sight = if meter_windows.any({ window => window != bobs.shell.AppWindow.Main && runner.is_open(window) }) {
+            WindowSight.Seen
+        } else {
+            stage.window_sight()
+        }
+        let meters_due = marks.meter_redraw_due(meters_changed, meter_sight)
         if update_stats(mut marks, mut desktop.shell, panel.shown.stats, control_loop, now_ns) {
             redraw = true
         }
@@ -3529,8 +3754,30 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
         if notes_status(mut marks.noted, mut safety, desktop.shell.status_notice, os) {
             redraw = true
         }
+        native.sync_tray(mut desktop)
+        let declared = bobs.shell.declared_windows(desktop.shell)
+        native.sync_windows(live_windows(runner, declared))
+        if declared != native.declared {
+            native.declared = move declared
+            runner.wake_now()
+        }
+        for window in std.mem.take(mut desktop.raises) {
+            let _ = bobs.port.NativeWindows.raise(runner.window_handle(window))
+            runner.wake_now()
+        }
+        if desktop.shell.cursor_hint != native.cursor {
+            native.cursor = desktop.shell.cursor_hint
+            let shape = desktop.shell.cursor_hint ?? ui.PointerCursor.Default
+            let _ = runner.with_window(bobs.shell.AppWindow.Main, |mut window: ui.Window| {
+                let _ = window.set_cursor(shape)
+            })
+        }
         if redraw {
-            runner.invalidate(bobs.shell.AppWindow.Main)
+            runner.invalidate_all()
+        } else if meters_due {
+            for window in meter_windows {
+                runner.invalidate(window)
+            }
         }
         if (stage.stale && !stage.unfit && stage.held.is_none()) || !desktop.shell.intents.is_empty() || desktop.shell.device_request is .Wanted { .. } {
             runner.wake_now()
@@ -3726,12 +3973,13 @@ priv fn report_screenshot(path: str, collection: str) -> u8 needs { bobs.port.De
     }
 }
 
-fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.Sys, bobs.port.Events, bobs.port.Hotkeys, bobs.port.AudioPlugins, bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx, bobs.port.Web, bobs.port.Preview, bobs.port.AudioIo, bobs.port.Encoders, bobs.port.Packets, bobs.port.VirtualCam, bobs.port.Snapshots, bobs.port.Telemetry, ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { AppError } {
+fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.Sys, bobs.port.Events, bobs.port.Hotkeys, bobs.port.AudioPlugins, bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx, bobs.port.Web, bobs.port.Preview, bobs.port.AudioIo, bobs.port.Encoders, bobs.port.Packets, bobs.port.VirtualCam, bobs.port.Snapshots, bobs.port.Telemetry, bobs.port.NativeWindows, bobs.port.Tray, ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { AppError } {
     let os = host_os()
     let servo_installed = load_web_engines() || host_servo_installed()
     let shell = bobs.shell.ShellState.new()
     shell.os = os
     shell.look = bobs.shell.YamiLook.default_obs(os)
+    shell.inline_modals = false
     let places = output_places(os)
     let state_problem = ""
     if (try ensure_private_directory(places.state_dir)) is .Err(refused) {
@@ -3743,6 +3991,7 @@ fn run_window(options: WindowOptions) needs { bobs.port.Devices, bobs.host.Sys, 
         state_problem = "Another copy is running, so changes are not saved in this one"
     }
     store.load(mut shell)
+    bobs.shell.update_look_msg(mut shell, .SyncFromPrefs, mut ui.Cmds.new<bobs.shell.ShellMsg>())
     if !options.import_obs.is_empty() && import_collection_file(mut shell, options.import_obs) {
         let imported_notice = shell.status_notice.clone()
         if (try store.adopt_import(mut shell, options.import_obs)) is .Err(refused) {
@@ -4094,7 +4343,7 @@ priv fn report_headless_ui() -> u8 needs { bobs.host.Sys, ui.WindowHost, std.sys
     }
 }
 
-priv fn report_desktop(options: WindowOptions) -> u8 needs { bobs.port.Devices, bobs.host.Sys, bobs.port.Events, bobs.port.Hotkeys, bobs.port.AudioPlugins, bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx, bobs.port.Web, bobs.port.Preview, bobs.port.AudioIo, bobs.port.Encoders, bobs.port.Packets, bobs.port.VirtualCam, bobs.port.Snapshots, bobs.port.Telemetry, ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+priv fn report_desktop(options: WindowOptions) -> u8 needs { bobs.port.Devices, bobs.host.Sys, bobs.port.Events, bobs.port.Hotkeys, bobs.port.AudioPlugins, bobs.port.Clock, bobs.port.Sources, bobs.port.Gfx, bobs.port.Web, bobs.port.Preview, bobs.port.AudioIo, bobs.port.Encoders, bobs.port.Packets, bobs.port.VirtualCam, bobs.port.Snapshots, bobs.port.Telemetry, bobs.port.NativeWindows, bobs.port.Tray, ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     try {
         start_host()?
         defer bobs.host.Sys.shutdown()
