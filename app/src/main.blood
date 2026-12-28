@@ -34,6 +34,9 @@ priv const WINDOWS_AAC_PRIMING_SAMPLES: u32 = 451u32
 priv const WINDOW_W: f32 = 1280.0f32
 priv const WINDOW_H: f32 = 800.0f32
 priv const UI_NODES: u64 = 1_024u64
+priv const REDOCK_SETTLE_NS: u64 = 600_000_000u64
+priv const FLOAT_POLL_NS: u64 = 250_000_000u64
+priv const WINDOWS_MINIMIZED_AT: i32 = -32000i32
 priv const BROWSER_DEMO_URL: str = "https://example.test/overlay"
 priv const USAGE: str = "usage: bloody-obs [--ws-port N] [--ws-password-env VAR | --ws-password PW] [--safe-mode] [--import-obs FILE] [--script FILE] [--py-script FILE] [--autoconfig UPLOAD_KBPS]\n       bloody-obs --screenshot <output.png> <collection.json>\n       bloody-obs --record-test <output> [--frames N] [--width N] [--height N] [--record-format fmp4|hybrid|mkv] [--codec h264|hevc|av1]\n       bloody-obs --remux <input> <output.mp4>\n       bloody-obs --headless-ui-check"
 priv const OUTPUT_PENDING_WAIT_MS: u64 = 16u64
@@ -2203,7 +2206,12 @@ fn notes_status(mut noted: str, mut safety: SafetySession, notice: str, os: bobs
 }
 
 pub fn Desktop.new(move shell: bobs.shell.ShellState) -> Desktop {
-    Desktop { shell, requests: [], edits: 0u64, held: HeldStrips {}, passive_audio: [] }
+    let main_hidden = starts_hidden(shell.ui_prefs)
+    Desktop { shell, requests: [], edits: 0u64, held: HeldStrips {}, passive_audio: [], main_hidden }
+}
+
+pub fn starts_hidden(prefs: bobs.doc.UiPrefs) -> bool {
+    prefs.tray_enabled && prefs.tray_when_started
 }
 
 pub fn update_window(mut desktop: Desktop, move msg: bobs.shell.ShellMsg, mut cmds: ui.Cmds<bobs.shell.ShellMsg>) {
@@ -2246,7 +2254,7 @@ priv fn window_spec(frame: bobs.shell.WindowFrame, visible: bool) -> ui.app.Wind
         .None
     }
     ui.app.WindowSpec {
-        kind: .Standard { initial_size: ui.app.Size { w: frame.size.w, h: frame.size.h }, min, close: .Ask, visible }
+        kind: .Standard { initial_size: ui.app.Size { w: frame.size.w, h: frame.size.h }, initial_origin: frame.origin, min, close: .Ask, visible }
         capacity: UI_NODES
     }
 }
@@ -2428,6 +2436,261 @@ fn apply_tray_command(mut desktop: Desktop, command: TrayCommand) {
         .ToggleStreaming => update_window(mut desktop, .ToggleStreaming, mut cmds)
         .ToggleRecording => update_window(mut desktop, .ToggleRecording, mut cmds)
     }
+}
+
+priv fn is_minimized(frame: bobs.hostabi.BhRect) -> bool {
+    frame.w == 0u32 || frame.h == 0u32 || (frame.x <= WINDOWS_MINIMIZED_AT && frame.y <= WINDOWS_MINIMIZED_AT)
+}
+
+pub fn sync_float_frames(mut layout: bobs.doc.UiLayout, frames: Vec<(bobs.doc.DockId, bobs.hostabi.BhRect)>) -> bool {
+    let changed = false
+    for (dock, frame) in frames {
+        if is_minimized(frame) {
+            continue
+        }
+        let measured = bobs.doc.FloatRect { dock, x: frame.x, y: frame.y, w: frame.w, h: frame.h }
+        for float in mut layout.floats {
+            if float.dock == dock && float != measured {
+                float = measured
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+priv fn saved_float(layout: bobs.doc.UiLayout, dock: bobs.doc.DockId) -> Option<bobs.doc.FloatRect> {
+    for float in layout.floats {
+        if float.dock == dock {
+            return .Some(float)
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct MainReading {
+    pub screen: bobs.hostabi.BhRect
+    pub content: ui.Size
+    pub units_per_pt: f32 = 1.0f32
+}
+
+@derive(Copy)
+pub struct FloatReading {
+    pub dock: bobs.doc.DockId
+    pub screen: bobs.hostabi.BhRect
+    pub content: ui.Size
+    pub units_per_pt: f32 = 1.0f32
+}
+
+@derive(Copy)
+priv struct FloatSighting {
+    float: FloatReading
+    main: MainReading
+}
+
+priv struct FloatTrack {
+    seen: FloatSighting
+    first_ns: u64
+    relocated: bool
+    moved_ns: Option<u64>
+}
+
+pub struct FloatWatch {
+    priv tracks: Vec<FloatTrack> = []
+}
+
+priv fn usable_units(units_per_pt: f32) -> f32 {
+    if units_per_pt > 0.0f32 { units_per_pt } else { 1.0f32 }
+}
+
+priv fn whole_points(value: f32) -> i32 {
+    std.f32.round(value).to_i32()
+}
+
+priv fn extent_points(value: f32) -> u32 {
+    std.f32.round(std.f32.max(value, 0.0f32)).to_u32()
+}
+
+priv fn frame_in_points(screen: bobs.hostabi.BhRect, units_per_pt: f32) -> bobs.hostabi.BhRect {
+    bobs.hostabi.BhRect {
+        x: whole_points(screen.x.to_f32() / units_per_pt)
+        y: whole_points(screen.y.to_f32() / units_per_pt)
+        w: extent_points(screen.w.to_f32() / units_per_pt)
+        h: extent_points(screen.h.to_f32() / units_per_pt)
+    }
+}
+
+priv fn content_frame(outer: bobs.hostabi.BhRect, content: ui.Size) -> bobs.hostabi.BhRect {
+    let border = std.f32.max((outer.w.to_f32() - content.w) * 0.5f32, 0.0f32)
+    let caption = std.f32.max(outer.h.to_f32() - content.h - border, 0.0f32)
+    bobs.hostabi.BhRect {
+        x: outer.x + whole_points(border)
+        y: outer.y + whole_points(caption)
+        w: extent_points(content.w)
+        h: extent_points(content.h)
+    }
+}
+
+priv fn client_frame(screen: bobs.hostabi.BhRect, content: ui.Size, units_per_pt: f32) -> bobs.hostabi.BhRect {
+    content_frame(screen, ui.Size { w: content.w * units_per_pt, h: content.h * units_per_pt })
+}
+
+pub fn redock_drop_from_frame(float: FloatReading, main: MainReading, shell: bobs.shell.ShellState) -> Option<bobs.doc.DockDrop> {
+    let layout = shell.ui_layout.clone()
+    if layout.locked || saved_float(layout, float.dock).is_none() {
+        return .None
+    }
+    let look = shell.look
+    let body = bobs.shell.dock_body_area(look, main.content, shell.ui_prefs.show_status_bar)
+    let gap = bobs.shell.DOCK_GAP
+    let area = ui.Rect.new(body.x + gap, body.y + gap, std.f32.max(body.w - gap * 2.0f32, 0.0f32), std.f32.max(body.h - gap * 2.0f32, 0.0f32))
+    let float_units = usable_units(float.units_per_pt)
+    let main_units = usable_units(main.units_per_pt)
+    let float_client = client_frame(float.screen, float.content, float_units)
+    let main_client = client_frame(main.screen, main.content, main_units)
+    let title_drop = (bobs.shell.title_bar_h(shell.os) + look.dock_title_h * 0.5f32) * float_units
+    let title_x = (float_client.x.to_f32() + float_client.w.to_f32() * 0.5f32 - main_client.x.to_f32()) / main_units
+    let title_y = (float_client.y.to_f32() + title_drop - main_client.y.to_f32()) / main_units
+    bobs.shell.dock_drop_target(bobs.shell.solve_docks(layout, area, look), layout, title_x, title_y)
+}
+
+priv fn either_window_resized(before: FloatSighting, after: FloatSighting) -> bool {
+    before.float.content.w != after.float.content.w || before.float.content.h != after.float.content.h || before.main.content.w != after.main.content.w || before.main.content.h != after.main.content.h
+}
+
+priv fn moved_on_screen(before: FloatSighting, after: FloatSighting) -> bool {
+    before.float.screen.x != after.float.screen.x || before.float.screen.y != after.float.screen.y
+}
+
+priv fn moved_over_main(before: FloatSighting, after: FloatSighting) -> bool {
+    before.float.screen.x - before.main.screen.x != after.float.screen.x - after.main.screen.x || before.float.screen.y - before.main.screen.y != after.float.screen.y - after.main.screen.y
+}
+
+priv fn next_track(known: Option<FloatTrack>, sighting: FloatSighting, now_ns: u64) -> FloatTrack {
+    let .Some(track) = known else {
+        return FloatTrack { seen: sighting, first_ns: now_ns, relocated: false, moved_ns: .None }
+    }
+    let placed = now_ns - track.first_ns >= REDOCK_SETTLE_NS
+    let relocated = placed && moved_on_screen(track.seen, sighting)
+    let moved_ns: Option<u64> = if either_window_resized(track.seen, sighting) {
+        .None
+    } else if relocated && moved_over_main(track.seen, sighting) {
+        .Some(now_ns)
+    } else {
+        track.moved_ns
+    }
+    FloatTrack { seen: sighting, first_ns: track.first_ns, relocated, moved_ns }
+}
+
+priv fn saved_body(shell: bobs.shell.ShellState, track: FloatTrack) -> bobs.hostabi.BhRect {
+    let float = track.seen.float
+    let outer = frame_in_points(float.screen, usable_units(float.units_per_pt))
+    let w = extent_points(float.content.w)
+    let h = extent_points(float.content.h - bobs.shell.title_bar_h(shell.os))
+    if !track.relocated && saved_float(shell.ui_layout, float.dock) is .Some(saved) {
+        return bobs.hostabi.BhRect { x: saved.x, y: saved.y, w, h }
+    }
+    bobs.hostabi.BhRect { x: outer.x, y: outer.y, w, h }
+}
+
+priv fn FloatWatch.track_of(watch: FloatWatch, dock: bobs.doc.DockId) -> Option<FloatTrack> {
+    for track in watch.tracks {
+        if track.seen.float.dock == dock {
+            return .Some(track.clone())
+        }
+    }
+    .None
+}
+
+priv fn FloatWatch.hold_redocks(mut watch: FloatWatch) {
+    for track in mut watch.tracks {
+        track.moved_ns = .None
+    }
+}
+
+fn FloatWatch.due_ns(watch: FloatWatch, now_ns: u64) -> Option<u64> {
+    if watch.tracks.is_empty() {
+        return .None
+    }
+    let due = now_ns + FLOAT_POLL_NS
+    for track in watch.tracks {
+        if track.moved_ns is .Some(moved_ns) {
+            due = std.num.min(due, moved_ns + REDOCK_SETTLE_NS)
+        }
+    }
+    .Some(due)
+}
+
+pub fn FloatWatch.follow(mut watch: FloatWatch, mut desktop: Desktop, main: MainReading, floats: Vec<FloatReading>, now_ns: u64) -> bool {
+    if desktop.main_hidden {
+        watch.tracks = []
+        return false
+    }
+    if is_minimized(main.screen) {
+        watch.hold_redocks()
+        return false
+    }
+    let tracks: Vec<FloatTrack> = []
+    let kept: Vec<(bobs.doc.DockId, bobs.hostabi.BhRect)> = []
+    let settled: Vec<FloatSighting> = []
+    for reading in floats {
+        let known = watch.track_of(reading.dock)
+        if is_minimized(reading.screen) {
+            if known is .Some(track) {
+                let resting = track
+                resting.moved_ns = .None
+                tracks.push(resting)
+            }
+            continue
+        }
+        let track = next_track(known, FloatSighting { float: reading, main }, now_ns)
+        kept.push((reading.dock, saved_body(desktop.shell, track)))
+        if track.moved_ns is .Some(moved_ns) && now_ns - moved_ns >= REDOCK_SETTLE_NS {
+            settled.push(track.seen)
+            track.moved_ns = .None
+        }
+        tracks.push(track)
+    }
+    watch.tracks = move tracks
+    if sync_float_frames(mut desktop.shell.ui_layout, kept) {
+        desktop.edits += 1u64
+    }
+    let redocked = false
+    for sighting in settled {
+        if redock_drop_from_frame(sighting.float, sighting.main, desktop.shell) is .Some(drop) {
+            let cmds = ui.Cmds.new<bobs.shell.ShellMsg>()
+            update_window(mut desktop, bobs.shell.ShellMsg.Dock(bobs.shell.DockMsg.DropDock { dock: sighting.float.dock, drop }), mut cmds)
+            redocked = true
+        }
+    }
+    redocked
+}
+
+priv fn units_per_pt_of(os: bobs.base.Os, info: ui.WindowInfo) -> f32 {
+    if os == bobs.base.Os.Windows { info.scale } else { 1.0f32 }
+}
+
+priv fn follow_floating_docks(mut watch: FloatWatch, mut desktop: Desktop, adopted: Vec<AdoptedWindow>, runner: ui.app.Runner<bobs.shell.AppWindow, bobs.shell.ShellMsg>, now_ns: u64) -> bool needs { bobs.port.NativeWindows, ui.WindowHost } {
+    let os = desktop.shell.os
+    let floats: Vec<FloatReading> = []
+    for entry in adopted {
+        if entry.window is .Dock { dock } && bobs.port.NativeWindows.frame(entry.host) is .Some(screen) && runner.window(entry.window) is .Some(info) {
+            floats.push(FloatReading { dock, screen, content: ui.Size { w: info.w, h: info.h }, units_per_pt: units_per_pt_of(os, info) })
+        }
+    }
+    let host = main_host_of(adopted)
+    if floats.is_empty() || host == 0u64 {
+        watch.tracks = []
+        return false
+    }
+    let .Some(screen) = bobs.port.NativeWindows.frame(host) else {
+        return false
+    }
+    let .Some(info) = runner.window(bobs.shell.AppWindow.Main) else {
+        return false
+    }
+    watch.follow(mut desktop, MainReading { screen, content: ui.Size { w: info.w, h: info.h }, units_per_pt: units_per_pt_of(os, info) }, floats, now_ns)
 }
 
 pub struct OutputPlaces {
@@ -3587,6 +3850,7 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
     let marks = LoopMarks { last_ns: started_ns, fps_since_ns: started_ns }
     let scanner = TargetScanner.new()
     let transition_watch = TransitionWatch {}
+    let float_watch = FloatWatch {}
     let rules = HostRules { os, record_dir: places.record_dir.clone(), catalogs: service_catalog_paths(os, places.state_dir) }
     while runner.next(mut desktop, declare_window, draw_window, update_window) {
         if !opened && runner.has_open_error(bobs.shell.AppWindow.Main) {
@@ -3748,13 +4012,20 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             }
         }
         panel.follow(outputs, if opened && stage.targets_published { .Some(stage.published_rev) } else { .None }, marks.plan_sequence, marks.plan_encoder)
+        if follow_floating_docks(mut float_watch, mut desktop, native.adopted, runner, now_ns) {
+            redraw = true
+        }
         if store.autosave(mut desktop.shell, desktop.edits, saves, now_ns) {
             redraw = true
         }
         if notes_status(mut marks.noted, mut safety, desktop.shell.status_notice, os) {
             redraw = true
         }
+        let was_hidden = desktop.main_hidden
         native.sync_tray(mut desktop)
+        if desktop.main_hidden != was_hidden {
+            runner.wake_now()
+        }
         let declared = bobs.shell.declared_windows(desktop.shell)
         native.sync_windows(live_windows(runner, declared))
         if declared != native.declared {
@@ -3805,7 +4076,7 @@ priv fn drive_window(mut stage: Stage, link: bobs.engine.SnapshotLink, control_l
             follows_targets: stage.sources.awaits_targets(desktop.shell.doc) || follows_audio_apps(desktop.shell.doc)
             target_wait_ms: scanner.wait_ms(now_ns)
             websocket: watches.wakes_of(control, now_ns < traffic_until_ns, ended_ns)
-            deadline_ns: earliest(earliest(store.save_due_ns(now_ns), stage.idle_targets_due_ns(now_ns)), updater.auto_check_due_ns)
+            deadline_ns: earliest(earliest(store.save_due_ns(now_ns), stage.idle_targets_due_ns(now_ns)), earliest(updater.auto_check_due_ns, float_watch.due_ns(now_ns)))
         }
         let wake = finish_transition_wake(mut stage, desktop.shell.doc, control_loop, web_settled_rev, os, activity, desk, mut transition_watch, socket_wait_ms, now_ns)
         let idle_wait_ms = if stage.sources.preload_pending { std.num.min(wake.wait_ms, IMAGE_PRELOAD_WAIT_MS) } else { wake.wait_ms }
