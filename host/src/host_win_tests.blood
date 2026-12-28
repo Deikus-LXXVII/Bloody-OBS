@@ -4010,3 +4010,519 @@ test "windows encoders share one conversion only while their pictures are the sa
         Sys.shutdown()
     }
 }
+
+priv fn win_chrome_harness_source() -> str {
+    r#"#include "win_internal.h"
+#include <commctrl.h>
+#include <dwmapi.h>
+#include <math.h>
+#include <process.h>
+#include <shellapi.h>
+#include <stdio.h>
+#include <string.h>
+#include <windowsx.h>
+
+#define HARNESS_MAIN_HOST 7u
+#define HARNESS_DIALOG_HOST 8u
+#define HARNESS_WAIT_MS 10000u
+#define HARNESS_BASE_RESULT 99
+#define HARNESS_ATTRIBUTES 64u
+#define HARNESS_TRAY_ROUNDS 20u
+
+typedef struct HarnessClick {
+    uint64_t host;
+    uint64_t kind;
+    uint64_t mods;
+    int64_t x;
+    int64_t y;
+} HarnessClick;
+
+static int g_failures;
+static HWND g_main_window;
+static HWND g_dialog_window;
+static UINT g_dpi = 96u;
+static float g_ui_scale = 1.0f;
+static HarnessClick g_click;
+static uint32_t g_click_count;
+static volatile uint64_t g_woken_host;
+static uint32_t g_base_messages;
+static uint32_t g_attributes[HARNESS_ATTRIBUTES];
+static uint32_t g_attribute_mask_low;
+static uint32_t g_attribute_mask_high;
+static NOTIFYICONDATAW g_icon;
+static uint32_t g_icon_adds;
+static uint32_t g_icon_deletes;
+static bool g_shell_refuses;
+static bool g_menu_is_real;
+static int g_menu_command;
+static int g_menu_count;
+static wchar_t g_menu_labels[8][200];
+static UINT g_menu_states[8];
+static HANDLE g_menu_opened;
+static HANDLE g_event_arrived;
+static uint32_t g_event_kind;
+static uint32_t g_event_code;
+static uint64_t g_event_subject;
+
+static void harness_check(bool holds, const char *label) {
+    if (!holds) {
+        g_failures += 1;
+        printf("%s; ", label);
+    }
+}
+
+void bh_common_set_error(const char *message) {
+    (void)message;
+}
+
+uint32_t bh_win_refuse(const char *message) {
+    (void)message;
+    return 0u;
+}
+
+uint32_t bh_win_fail(const char *context, HRESULT result) {
+    (void)context;
+    (void)result;
+    return 0u;
+}
+
+void bh_win_prepare(void) {
+}
+
+int bh_win_wide(const uint8_t *utf8, size_t len, wchar_t *out, int cap) {
+    int written = MultiByteToWideChar(CP_UTF8, 0, (const char *)utf8, (int)len, out, cap - 1);
+    out[written] = L'\0';
+    return written;
+}
+
+void bh_win_event(uint32_t kind, uint32_t code, uint64_t subject, uint64_t a) {
+    (void)a;
+    g_event_kind = kind;
+    g_event_code = code;
+    g_event_subject = subject;
+}
+
+void *ui_win_hwnd_for_host(uint64_t host) {
+    return host == HARNESS_MAIN_HOST ? g_main_window : host == HARNESS_DIALOG_HOST ? g_dialog_window : NULL;
+}
+
+uint64_t ui_win_post_wake(uint64_t host) {
+    g_woken_host = host;
+    if (g_event_kind != 0u) {
+        SetEvent(g_event_arrived);
+    }
+    return 1u;
+}
+
+uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
+    HarnessClick click = {host, kind, mods, a, b};
+    g_click = click;
+    g_click_count += 1u;
+    return 1u;
+}
+
+float blood_ui_ui_scale(uint64_t host) {
+    (void)host;
+    return g_ui_scale;
+}
+
+static UINT harness_dpi(HWND window) {
+    (void)window;
+    return g_dpi;
+}
+
+static HRESULT harness_set_attribute(HWND window, DWORD attribute, const void *value, DWORD size) {
+    (void)window;
+    if (attribute < HARNESS_ATTRIBUTES && size == sizeof(uint32_t)) {
+        memcpy(&g_attributes[attribute], value, size);
+        *(attribute < 32u ? &g_attribute_mask_low : &g_attribute_mask_high) |= 1u << (attribute % 32u);
+    }
+    return E_INVALIDARG;
+}
+
+static BOOL harness_notify_icon(DWORD message, NOTIFYICONDATAW *icon) {
+    if (g_shell_refuses) {
+        return FALSE;
+    }
+    g_icon = *icon;
+    g_icon_adds += message == NIM_ADD ? 1u : 0u;
+    g_icon_deletes += message == NIM_DELETE ? 1u : 0u;
+    return TRUE;
+}
+
+static BOOL harness_track_menu(HMENU menu, UINT flags, int x, int y, HWND window, LPTPMPARAMS parameters) {
+    g_menu_count = GetMenuItemCount(menu);
+    for (int i = 0; i < g_menu_count && i < 8; ++i) {
+        g_menu_labels[i][0] = L'\0';
+        GetMenuStringW(menu, (UINT)i, g_menu_labels[i], 200, MF_BYPOSITION);
+        g_menu_states[i] = GetMenuState(menu, (UINT)i, MF_BYPOSITION);
+    }
+    SetEvent(g_menu_opened);
+    return g_menu_is_real ? TrackPopupMenuEx(menu, flags, x, y, window, parameters) : g_menu_command;
+}
+
+#define GetDpiForWindow harness_dpi
+#define DwmSetWindowAttribute harness_set_attribute
+#define Shell_NotifyIconW harness_notify_icon
+#define TrackPopupMenuEx harness_track_menu
+#include "chrome_win.c"
+#include "tray_win.c"
+#undef GetDpiForWindow
+#undef DwmSetWindowAttribute
+#undef Shell_NotifyIconW
+#undef TrackPopupMenuEx
+
+static LRESULT CALLBACK harness_procedure(HWND window, UINT message, WPARAM wide, LPARAM narrow) {
+    if (message == WM_CONTEXTMENU || message == WM_RBUTTONDOWN || message == WM_RBUTTONUP) {
+        g_base_messages += 1u;
+        return HARNESS_BASE_RESULT;
+    }
+    return DefWindowProcW(window, message, wide, narrow);
+}
+
+static HWND harness_window(void) {
+    return CreateWindowExW(0, L"BloodyObsHarness", L"bobs-harness", WS_OVERLAPPEDWINDOW, 80, 60, 400, 300, NULL, NULL,
+                           GetModuleHandleW(NULL), NULL);
+}
+
+static void harness_click_at(UINT message, UINT dpi, float ui_scale, int x, int y, int64_t wanted_x, int64_t wanted_y) {
+    char label[160];
+    g_dpi = dpi;
+    g_ui_scale = ui_scale;
+    SendMessageW(g_main_window, message, 0u, MAKELPARAM((WORD)(short)x, (WORD)(short)y));
+    snprintf(label, sizeof(label), "click %d,%d at %u dpi and %.2f lands on %lld,%lld", x, y, dpi, (double)ui_scale,
+             (long long)g_click.x, (long long)g_click.y);
+    harness_check(g_click.x == wanted_x && g_click.y == wanted_y, label);
+}
+
+static void harness_mods(int key, uint64_t wanted, const char *label) {
+    BYTE keys[256] = {0};
+    keys[key] = 0x80;
+    SetKeyboardState(keys);
+    SendMessageW(g_main_window, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(1, 1));
+    harness_check(g_click.mods == (wanted | 0x10000u), label);
+    keys[key] = 0;
+    SetKeyboardState(keys);
+    SendMessageW(g_main_window, WM_RBUTTONUP, 0u, MAKELPARAM(1, 1));
+}
+
+static void harness_clicks(void) {
+    harness_check(bh_window_adopt(HARNESS_MAIN_HOST, BH_WINDOW_CONTEXT_CLICK) == 1u, "main window adopts");
+    harness_check(bh_window_adopt(HARNESS_DIALOG_HOST, BH_WINDOW_DIALOG) == 1u, "dialog adopts");
+    SendMessageW(g_main_window, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(10, 20));
+    harness_check(g_click.host == HARNESS_MAIN_HOST && g_click.kind == 4u && g_click.mods == 0x10000u, "right press posts a down event");
+    harness_check(g_click.x == 160 && g_click.y == 320 && g_woken_host == HARNESS_MAIN_HOST, "right press lands in sixteenths and wakes");
+    harness_check(GetCapture() == g_main_window, "a held button captures the mouse");
+    SendMessageW(g_main_window, WM_RBUTTONUP, 0u, MAKELPARAM(10, 20));
+    harness_check(g_click.kind == 5u && g_click.mods == 0x10000u && GetCapture() == NULL, "right release posts an up event");
+    SendMessageW(g_main_window, WM_MBUTTONDOWN, MK_MBUTTON, MAKELPARAM(1, 2));
+    harness_check(g_click.kind == 4u && g_click.mods == 0x20000u, "middle press posts a down event");
+    SendMessageW(g_main_window, WM_MBUTTONUP, MK_LBUTTON, MAKELPARAM(1, 2));
+    harness_check(g_click.kind == 5u && g_click.mods == 0x20000u, "middle release posts an up event");
+    harness_check(GetCapture() == g_main_window, "a release keeps the capture of a held left button");
+    ReleaseCapture();
+    harness_check(g_click_count == 4u && g_base_messages == 0u, "each click posts once and stays out of the window procedure");
+    harness_click_at(WM_RBUTTONUP, 144u, 1.0f, -32, 50, -341, 533);
+    harness_click_at(WM_RBUTTONUP, 192u, 1.0f, 101, 33, 808, 264);
+    harness_click_at(WM_RBUTTONUP, 144u, 1.25f, 100, 15, 853, 128);
+    harness_click_at(WM_RBUTTONUP, 96u, 0.1f, 10, 1, 640, 64);
+    harness_click_at(WM_RBUTTONUP, 0u, 0.0f, 10, 1, 160, 16);
+    harness_mods(VK_CONTROL, 1u, "control maps to the command bit");
+    harness_mods(VK_SHIFT, 2u, "shift maps to the shift bit");
+    harness_mods(VK_MENU, 4u, "alt maps to the option bit");
+    harness_mods(VK_LWIN, 8u, "left windows key maps to the control bit");
+    harness_mods(VK_RWIN, 8u, "right windows key maps to the control bit");
+}
+
+static void harness_context_menu(void) {
+    RECT frame;
+    POINT inside = {30, 30};
+    GetWindowRect(g_main_window, &frame);
+    ClientToScreen(g_main_window, &inside);
+    g_base_messages = 0u;
+    LRESULT client = SendMessageW(g_main_window, WM_CONTEXTMENU, (WPARAM)g_main_window, MAKELPARAM(inside.x, inside.y));
+    harness_check(client == 0 && g_base_messages == 0u, "a client context menu is swallowed");
+    LRESULT title = SendMessageW(g_main_window, WM_CONTEXTMENU, (WPARAM)g_main_window, MAKELPARAM(frame.left + 60, frame.top + 6));
+    harness_check(title == HARNESS_BASE_RESULT && g_base_messages == 1u, "a title bar context menu passes through");
+}
+
+static void harness_write_icon(void) {
+    static BYTE file[22 + 40 + 16 * 16 * 4 + 16 * 4];
+    const BYTE head[22] = {0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0, (BYTE)((sizeof(file) - 22u) & 0xffu), (BYTE)((sizeof(file) - 22u) >> 8), 0, 0, 22, 0, 0, 0};
+    BITMAPINFOHEADER bitmap = {0};
+    bitmap.biSize = sizeof(bitmap);
+    bitmap.biWidth = 16;
+    bitmap.biHeight = 32;
+    bitmap.biPlanes = 1;
+    bitmap.biBitCount = 32;
+    memset(file, 0xff, sizeof(file));
+    memcpy(file, head, sizeof(head));
+    memcpy(file + sizeof(head), &bitmap, sizeof(bitmap));
+    memset(file + sizeof(file) - 64u, 0, 64u);
+    wchar_t path[1024];
+    DWORD length = GetModuleFileNameW(NULL, path, 1000u);
+    wchar_t *separator = length != 0u ? wcsrchr(path, L'\\') : NULL;
+    if (separator != NULL) {
+        wcscpy(separator + 1, L"bloody-obs.ico");
+        HANDLE output = CreateFileW(path, GENERIC_WRITE, 0u, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        DWORD written = 0u;
+        harness_check(output != INVALID_HANDLE_VALUE && WriteFile(output, file, sizeof(file), &written, NULL), "icon file written");
+        CloseHandle(output);
+    }
+}
+
+static void harness_chrome(void) {
+    BhWindowChrome chrome = {0x1d1f26u, 0xfefdfcu, 0x3c404du, 0u, 0u};
+    g_dpi = 96u;
+    harness_check(bh_window_chrome(HARNESS_MAIN_HOST, &chrome) == 1u, "empty chrome accepted");
+    harness_check((g_attribute_mask_low | g_attribute_mask_high) == 0u, "empty chrome sets nothing");
+    chrome.flags = BH_WINDOW_CHROME_DARK | BH_WINDOW_CHROME_CAPTION | BH_WINDOW_CHROME_BORDER | BH_WINDOW_CHROME_NO_BACKDROP | BH_WINDOW_CHROME_ICON;
+    harness_check(bh_window_chrome(HARNESS_MAIN_HOST, &chrome) == 1u, "chrome ignores attributes Windows 10 refuses");
+    harness_check(g_attribute_mask_low == 1u << 20 && g_attribute_mask_high == (4u | 8u | 16u | 64u), "chrome sets the five attributes");
+    harness_check(g_attributes[20] == 1u && g_attributes[38] == 1u, "dark mode is on and the backdrop is off");
+    harness_check(g_attributes[35] == 0x261f1du && g_attributes[36] == 0xfcfdfeu && g_attributes[34] == 0x4d403cu, "colors swap red and blue");
+    harness_check(SendMessageW(g_main_window, WM_GETICON, ICON_SMALL, 0) != 0 && SendMessageW(g_main_window, WM_GETICON, ICON_BIG, 0) != 0, "both window icons are set");
+    chrome.flags = BH_WINDOW_CHROME_OWNER;
+    chrome.owner = HARNESS_MAIN_HOST;
+    harness_check(bh_window_chrome(HARNESS_DIALOG_HOST, &chrome) == 1u && GetWindow(g_dialog_window, GW_OWNER) == g_main_window, "the owner is linked");
+    harness_check(bh_window_chrome(HARNESS_MAIN_HOST, &chrome) == 0u, "a window cannot own itself");
+    SetWindowLongPtrW(g_dialog_window, GWLP_HWNDPARENT, 0);
+    BhRect frame = {0};
+    harness_check(bh_window_frame(HARNESS_MAIN_HOST, &frame) == 1u && frame.x == 80 && frame.y == 60 && frame.w == 400u && frame.h == 300u, "the frame is the window rectangle");
+    ShowWindow(g_main_window, SW_SHOWMINNOACTIVE);
+    harness_check(IsIconic(g_main_window), "the window minimizes");
+    harness_check(bh_window_raise(HARNESS_MAIN_HOST) == 1u && !IsIconic(g_main_window), "raise restores a minimized window");
+}
+
+static void harness_notify(UINT input, uint32_t code, uint64_t subject, const char *label) {
+    ResetEvent(g_event_arrived);
+    g_event_kind = 0u;
+    PostMessageW(g_icon.hWnd, g_icon.uCallbackMessage, g_icon.uID, (LPARAM)input);
+    bool arrived = WaitForSingleObject(g_event_arrived, HARNESS_WAIT_MS) == WAIT_OBJECT_0;
+    harness_check(arrived && g_event_kind == BH_EV_TRAY && g_event_code == code && g_event_subject == subject, label);
+}
+
+static BhTrayItem harness_item(uint32_t id, uint32_t flags, const char *label) {
+    BhTrayItem item = {0};
+    item.id = id;
+    item.flags = flags;
+    memcpy(item.label, label, strlen(label) < sizeof(item.label) ? strlen(label) : sizeof(item.label));
+    return item;
+}
+
+static void harness_tray_menu(void) {
+    char long_label[97];
+    memset(long_label, 'x', 96u);
+    long_label[96] = '\0';
+    BhTrayItem items[4] = {harness_item(500000u, BH_TRAY_ITEM_CHECKED, "Show & hide"), harness_item(0u, BH_TRAY_ITEM_SEPARATOR, ""),
+                           harness_item(41u, BH_TRAY_ITEM_DISABLED, "\xd0\x9f"), harness_item(42u, 0u, long_label)};
+    harness_check(bh_tray_update(items, 4u) == 1u, "tray items accepted");
+    memset(items, 0, sizeof(items));
+    g_menu_command = 1;
+    harness_notify(WM_RBUTTONUP, BH_TRAY_ACTION_MENU_ITEM, 500000u, "the first menu item reports its id");
+    harness_check(g_woken_host == HARNESS_MAIN_HOST, "a tray event wakes the first adopted window");
+    harness_check(g_menu_count == 4 && wcscmp(g_menu_labels[0], L"Show && hide") == 0 && (g_menu_states[0] & MF_CHECKED) != 0u, "the checked item shows its text");
+    harness_check((g_menu_states[1] & MF_SEPARATOR) != 0u, "the separator is drawn");
+    harness_check(wcscmp(g_menu_labels[2], L"\x041f") == 0 && (g_menu_states[2] & MF_GRAYED) != 0u, "the disabled item is gray");
+    harness_check(wcslen(g_menu_labels[3]) == 96u, "a label without a terminator keeps its 96 bytes");
+    g_menu_command = 4;
+    harness_notify(WM_CONTEXTMENU, BH_TRAY_ACTION_MENU_ITEM, 42u, "the last menu item reports its id");
+    g_menu_command = 0;
+    g_event_kind = 0u;
+    ResetEvent(g_menu_opened);
+    PostMessageW(g_icon.hWnd, g_icon.uCallbackMessage, g_icon.uID, WM_RBUTTONUP);
+    WaitForSingleObject(g_menu_opened, HARNESS_WAIT_MS);
+    SendMessageW(g_icon.hWnd, WM_NULL, 0u, 0);
+    harness_check(g_event_kind == 0u, "a dismissed menu reports nothing");
+}
+
+static void harness_tray(void) {
+    char tooltip[300];
+    memset(tooltip, 'a', sizeof(tooltip));
+    memcpy(tooltip + 126, "\xf0\x9f\x8e\xa5", 4u);
+    harness_check(bh_tray_update(NULL, 0u) == 0u, "a closed tray refuses items");
+    harness_check(bh_tray_open((const uint8_t *)"", 0u) == 0u, "an empty tooltip is refused");
+    g_shell_refuses = true;
+    harness_check(bh_tray_open((const uint8_t *)"Bloody-OBS", 10u) == 0u, "a refused icon fails the open");
+    g_shell_refuses = false;
+    harness_check(bh_tray_open((const uint8_t *)tooltip, sizeof(tooltip)) == 1u && g_icon_adds == 1u, "tray opens");
+    harness_check(wcslen(g_icon.szTip) == 126u, "a long tooltip is cut before a split character");
+    harness_check(g_icon.hIcon != NULL, "the tray icon has a picture");
+    harness_check(bh_tray_open((const uint8_t *)"\xd0\x9f\xd1\x80", 4u) == 1u && g_icon_adds == 1u && wcscmp(g_icon.szTip, L"\x041f\x0440") == 0, "a second open renames the icon");
+    harness_notify(WM_LBUTTONUP, BH_TRAY_ACTION_CLICK, 0u, "a left click reports a tray click");
+    harness_tray_menu();
+    SendMessageW(g_icon.hWnd, WM_CLOSE, 0u, 0);
+    harness_notify(WM_LBUTTONUP, BH_TRAY_ACTION_CLICK, 0u, "the tray survives a close request");
+    SendMessageW(g_icon.hWnd, RegisterWindowMessageW(L"TaskbarCreated"), 0u, 0);
+    harness_check(g_icon_adds == 2u, "a restarted taskbar gets the icon again");
+    g_menu_is_real = true;
+    ResetEvent(g_menu_opened);
+    PostMessageW(g_icon.hWnd, g_icon.uCallbackMessage, g_icon.uID, WM_RBUTTONUP);
+    harness_check(WaitForSingleObject(g_menu_opened, HARNESS_WAIT_MS) == WAIT_OBJECT_0, "the native menu opens");
+    HWND closed = g_icon.hWnd;
+    bh_tray_close();
+    harness_check(g_icon_deletes == 1u && !IsWindow(closed), "close removes the icon and window under an open menu");
+    bh_tray_close();
+    harness_check(g_icon_deletes == 1u, "a second close does nothing");
+    DWORD handles_before = 0u;
+    DWORD handles_after = 0u;
+    GetProcessHandleCount(GetCurrentProcess(), &handles_before);
+    DWORD objects_before = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    for (uint32_t i = 0; i < HARNESS_TRAY_ROUNDS; ++i) {
+        harness_check(bh_tray_open((const uint8_t *)"Bloody-OBS", 10u) == 1u, "tray reopens");
+        bh_tray_close();
+    }
+    GetProcessHandleCount(GetCurrentProcess(), &handles_after);
+    harness_check(handles_after < handles_before + HARNESS_TRAY_ROUNDS, "reopening the tray leaks no handles");
+    harness_check(GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) < objects_before + HARNESS_TRAY_ROUNDS, "reopening the tray leaks no user objects");
+}
+
+static void harness_teardown(void) {
+    uint32_t clicks = g_click_count;
+    harness_check(bh_window_release(HARNESS_MAIN_HOST) == 1u && bh_window_release(HARNESS_MAIN_HOST) == 0u, "a window releases once");
+    g_base_messages = 0u;
+    SendMessageW(g_main_window, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(1, 1));
+    harness_check(g_base_messages == 1u && g_click_count == clicks, "a released window keeps its own clicks");
+    bh_win_chrome_wake_primary();
+    harness_check(g_woken_host == HARNESS_DIALOG_HOST, "the next adopted window becomes the wake target");
+    harness_check(bh_window_adopt(HARNESS_MAIN_HOST, BH_WINDOW_CONTEXT_CLICK) == 1u, "a released window adopts again");
+    DestroyWindow(g_main_window);
+    harness_check(bh_window_release(HARNESS_MAIN_HOST) == 0u, "a destroyed window is forgotten");
+    harness_check(bh_window_adopt(HARNESS_DIALOG_HOST, BH_WINDOW_CONTEXT_CLICK) == 1u, "adopting again changes the flags");
+    bh_win_chrome_close_all();
+    SendMessageW(g_dialog_window, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(1, 1));
+    harness_check(g_base_messages == 2u && g_click_count == clicks, "close all detaches every window");
+    harness_check(bh_window_release(HARNESS_DIALOG_HOST) == 0u, "close all forgets every window");
+    DestroyWindow(g_dialog_window);
+}
+
+int main(void) {
+    WNDCLASSEXW window_class = {0};
+    window_class.cbSize = sizeof(window_class);
+    window_class.lpfnWndProc = harness_procedure;
+    window_class.hInstance = GetModuleHandleW(NULL);
+    window_class.lpszClassName = L"BloodyObsHarness";
+    RegisterClassExW(&window_class);
+    g_menu_opened = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_event_arrived = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_main_window = harness_window();
+    g_dialog_window = harness_window();
+    harness_check(g_main_window != NULL && g_dialog_window != NULL, "harness windows open");
+    harness_write_icon();
+    harness_clicks();
+    harness_context_menu();
+    harness_chrome();
+    harness_tray();
+    harness_teardown();
+    printf("%s\n", g_failures == 0 ? "ok" : "failed");
+    return 0;
+}
+"#
+}
+
+priv fn win_run_chrome_harness(folder: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let source = "${folder}\\win_chrome_harness.c"
+    let program = "${folder}\\win_chrome_harness.exe"
+    if (try std.sys.Fs.write_atomic(source, win_bytes(win_chrome_harness_source()))).is_err() {
+        return "harness source not written"
+    }
+    let cmd = std.sys.command(std.os.env("BLOOD_CC") ?? "clang")
+    let flags: Vec<str> = [
+        "-O1", "-D_CRT_SECURE_NO_WARNINGS", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS",
+        "-Ihost\\include", "-Ihost\\native\\common", "-Ihost\\native\\windows", source,
+        "-luser32", "-lkernel32", "-lgdi32", "-lshell32", "-lcomctl32", "-ldwmapi", "-o", program.clone()
+    ]
+    for flag in flags {
+        std.sys.arg(mut cmd, flag)
+    }
+    std.sys.timeout(mut cmd, CHILD_TIMEOUT_NS)
+    let compiled: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if compiled.is_none() {
+        return "harness does not compile"
+    }
+    let run = std.sys.command(program)
+    std.sys.timeout(mut run, CHILD_TIMEOUT_NS)
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(run)
+    match ran {
+        .Some(output) => output.stdout.trim().clone()
+        .None => "harness does not finish"
+    }
+}
+
+priv fn win_tray_item(id: u32, flags: u32, text: str) -> bobs.hostabi.BhTrayItem {
+    let item = bobs.hostabi.BhTrayItem { id, flags, label: [0u8; 96] }
+    let bytes = win_bytes(text)
+    for i in 0u64..bytes.len() {
+        item.label[i] = bytes[i]
+    }
+    item
+}
+
+priv fn win_live_chrome(stage: WinStage, mut failures: Vec<str>) needs { WinHost, bobs.port.NativeWindows } {
+    let chrome = bobs.hostabi.BhWindowChrome {
+        caption_rgb: 0x1D1F26u32,
+        text_rgb: 0xFEFEFEu32,
+        border_rgb: 0x1D1F26u32,
+        flags: bobs.hostabi.WINDOW_CHROME_DARK | bobs.hostabi.WINDOW_CHROME_CAPTION | bobs.hostabi.WINDOW_CHROME_BORDER | bobs.hostabi.WINDOW_CHROME_NO_BACKDROP | bobs.hostabi.WINDOW_CHROME_ICON,
+        owner: 0u64
+    }
+    win_expect(mut failures, bobs.port.NativeWindows.adopt(stage.window, bobs.hostabi.WINDOW_DIALOG), "live window adopts")
+    win_expect(mut failures, !bobs.port.NativeWindows.adopt(stage.window, bobs.hostabi.WINDOW_CONTEXT_CLICK), "a window of another thread refuses context clicks")
+    win_expect(mut failures, win_last_error_is("context clicks need a window of the calling thread"), "the refusal names its cause")
+    win_expect(mut failures, bobs.port.NativeWindows.chrome(stage.window, chrome), "live window takes its chrome")
+    match bobs.port.NativeWindows.frame(stage.window) {
+        .Some(frame) => win_expect(mut failures, frame.w == STAGE_WIDTH && frame.h == STAGE_HEIGHT, "live window frame is ${frame.w}x${frame.h}")
+        .None => win_expect(mut failures, false, "live window has a frame")
+    }
+    win_expect(mut failures, bobs.port.NativeWindows.raise(stage.window), "live window raises")
+    win_expect(mut failures, bobs.port.NativeWindows.release(stage.window), "live window releases")
+    win_expect(mut failures, !bobs.port.NativeWindows.release(stage.window), "a second release is refused")
+}
+
+priv fn win_live_tray(desktop: bool, mut failures: Vec<str>) needs { bobs.port.Tray } {
+    let items: Vec<bobs.hostabi.BhTrayItem> = [win_tray_item(1u32, 0u32, "Show"), win_tray_item(0u32, bobs.hostabi.TRAY_ITEM_SEPARATOR, ""), win_tray_item(2u32, bobs.hostabi.TRAY_ITEM_CHECKED, "Exit")]
+    win_expect(mut failures, !bobs.port.Tray.update(items), "a closed tray refuses items")
+    for _ in 0u64..2u64 {
+        let opened = bobs.port.Tray.open(win_bytes("Bloody-OBS"))
+        win_expect(mut failures, opened || !desktop, "tray opens on a desktop")
+        win_expect(mut failures, bobs.port.Tray.update(items) == opened, "an open tray takes items")
+        bobs.port.Tray.close()
+        win_expect(mut failures, !bobs.port.Tray.update(items), "close empties the tray")
+    }
+}
+
+priv fn win_live_window_scenario(folder: str, mut failures: Vec<str>) needs { WinHost, std.sys.Env, std.sys.Fs, std.sys.Process, bobs.port.NativeWindows, bobs.port.Tray, bobs.port.Sources } fails { std.sys.IoError } {
+    let harness = win_run_chrome_harness(folder)
+    win_expect(mut failures, harness == "ok", "chrome and tray harness: ${harness}")
+    win_live_tray(win_has_desktop(), mut failures)
+    let program = "${folder}\\win_test_helper.exe"
+    let built = win_compile_helper(folder, program)
+    win_expect(mut failures, built, "test helper compiles")
+    if !built {
+        return
+    }
+    let stage_cmd = std.sys.command(program)
+    std.sys.arg(mut stage_cmd, "stage")
+    let helper = std.sys.spawn_io(stage_cmd, std.sys.SpawnOptions.piped())?
+    match win_stage_from(win_child_line(mut helper, CHILD_TIMEOUT_NS)) {
+        .Some(stage) => win_live_chrome(stage, mut failures)
+        .None => win_expect(mut failures, false, "stage window opens")
+    }
+    let _ = try std.sys.IoChild.write_all(mut helper, win_bytes("quit\n"))
+    let _ = std.sys.IoChild.close_exit(move helper)?
+}
+
+test "windows live window routes right clicks, wears Yami chrome and drives the tray" {
+    provide { Sys, Live, WinHost, std.sys.Host } {
+        assert Sys.init(bobs.hostabi.BhInit { abi: bobs.hostabi.ABI_VERSION, flags: 0u32, ui_host: 0u64 }) == 1u32
+        if std.os.target() is .Windows {
+            let folder = win_fixture_folder("chrome")?
+            let failures: Vec<str> = []
+            let outcome: Option<()> = try win_live_window_scenario(folder, mut failures)
+            assert win_remove_folder(folder)
+            assert outcome.is_some()
+            assert std.text.join(failures, "; ") == ""
+        }
+        Sys.shutdown()
+    }
+}
