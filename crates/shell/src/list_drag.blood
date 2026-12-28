@@ -1,5 +1,17 @@
 namespace bobs.shell;
 
+priv const DRAG_THRESHOLD_PT: f32 = 4.0f32
+priv const GROUP_HEADER_ABOVE_SHARE: f32 = 0.25f32
+priv const ROW_MIDDLE_SHARE: f32 = 0.5f32
+priv const TOOLBAR_DIVIDERS: f32 = 2.0f32
+
+@derive(Copy, Eq)
+pub struct DragRow {
+    pub item: bobs.base.ItemId
+    pub is_group: bool
+    pub parent_group: Option<bobs.base.ItemId>
+}
+
 @derive(Copy, Eq)
 pub struct DropSlot {
     pub before: Option<bobs.base.ItemId>
@@ -21,11 +33,313 @@ pub enum ListMsg {
     DropItem { item: bobs.base.ItemId, group: Option<bobs.base.ItemId>, before: Option<bobs.base.ItemId> }
     DragScene { scene: bobs.base.SceneId, dy: f32 }
     DropScene { scene: bobs.base.SceneId, position: u64 }
+    OpenItemMenu { item: bobs.base.ItemId, x: f32, y: f32 }
     CancelDrag
 }
 
+@derive(Copy)
+priv struct DropGap {
+    row: u64
+    group: Option<bobs.base.ItemId>
+}
+
+priv fn is_group_item(doc: bobs.doc.Document, index: u64) -> bool {
+    doc.source_index(doc.items[index].source) is .Some(at) && doc.sources[at].kind is .Group
+}
+
+priv fn listed_parent(doc: bobs.doc.Document, index: u64) -> Option<bobs.base.ItemId> {
+    let .Some(parent) = doc.items[index].parent_group else {
+        return .None
+    }
+    let .Some(parent_at) = doc.item_index(parent) else {
+        return .None
+    }
+    if doc.items[parent_at].scene != doc.items[index].scene || !is_group_item(doc, parent_at) {
+        return .None
+    }
+    .Some(parent)
+}
+
+priv fn append_rows(doc: bobs.doc.Document, scene: bobs.base.SceneId, parent: Option<bobs.base.ItemId>, mut rows: Vec<DragRow>) {
+    for back in 0u64..doc.items.len() {
+        let index = doc.items.len() - 1u64 - back
+        if doc.items[index].scene != scene || listed_parent(doc, index) != parent {
+            continue
+        }
+        let item = doc.items[index].id
+        let is_group = is_group_item(doc, index)
+        rows.push(DragRow { item, is_group, parent_group: parent })
+        if is_group {
+            append_rows(doc, scene, .Some(item), mut rows)
+        }
+    }
+}
+
+pub fn list_rows(doc: bobs.doc.Document, scene: bobs.base.SceneId) -> Vec<DragRow> {
+    let rows: Vec<DragRow> = []
+    append_rows(doc, scene, .None, mut rows)
+    rows
+}
+
+priv fn row_of(rows: Vec<DragRow>, item: bobs.base.ItemId) -> Option<u64> {
+    for at in 0u64..rows.len() {
+        if rows[at].item == item {
+            return .Some(at)
+        }
+    }
+    .None
+}
+
+priv fn row_within(rows: Vec<DragRow>, at: u64, ancestor: bobs.base.ItemId) -> bool {
+    let cursor = rows[at].parent_group
+    for _ in 0u64..rows.len() {
+        let .Some(parent) = cursor else {
+            return false
+        }
+        if parent == ancestor {
+            return true
+        }
+        let .Some(parent_at) = row_of(rows, parent) else {
+            return false
+        }
+        cursor = rows[parent_at].parent_group
+    }
+    false
+}
+
+priv fn subtree_end(rows: Vec<DragRow>, root: u64) -> u64 {
+    let end = root + 1u64
+    while end < rows.len() && row_within(rows, end, rows[root].item) {
+        end += 1u64
+    }
+    end
+}
+
+priv fn top_level_row(rows: Vec<DragRow>, at: u64) -> u64 {
+    let cursor = at
+    while cursor > 0u64 && rows[cursor].parent_group.is_some() {
+        cursor -= 1u64
+    }
+    cursor
+}
+
+priv fn sibling_above(rows: Vec<DragRow>, gap: u64, group: Option<bobs.base.ItemId>, moved_from: u64, moved_to: u64) -> Option<bobs.base.ItemId> {
+    for back in 0u64..gap {
+        let at = gap - 1u64 - back
+        if at >= moved_from && at < moved_to {
+            continue
+        }
+        if rows[at].parent_group == group {
+            return .Some(rows[at].item)
+        }
+    }
+    .None
+}
+
+priv fn pointer_in_rows(count: u64, pressed_row: u64, dy: f32, row_h: f32) -> f32 {
+    std.num.clamp(pressed_row.to_f32() + ROW_MIDDLE_SHARE + dy / row_h, 0.0f32, count.to_f32())
+}
+
+priv fn group_block_gap(rows: Vec<DragRow>, hovered: u64, pointer: f32) -> DropGap {
+    let top = top_level_row(rows, hovered)
+    let end = subtree_end(rows, top)
+    let middle = (top.to_f32() + end.to_f32()) * ROW_MIDDLE_SHARE
+    DropGap { row: if pointer < middle { top } else { end }, group: .None }
+}
+
+priv fn row_gap(rows: Vec<DragRow>, hovered: u64, share: f32) -> DropGap {
+    let target = rows[hovered]
+    if target.is_group {
+        if share < GROUP_HEADER_ABOVE_SHARE {
+            return DropGap { row: hovered, group: target.parent_group }
+        }
+        return DropGap { row: hovered + 1u64, group: .Some(target.item) }
+    }
+    DropGap { row: if share < ROW_MIDDLE_SHARE { hovered } else { hovered + 1u64 }, group: target.parent_group }
+}
+
+pub fn drop_slot(rows: Vec<DragRow>, pressed_row: u64, dy: f32, row_h: f32) -> Option<DropSlot> {
+    if pressed_row >= rows.len() || !(row_h > 0.0f32) || !std.f32.is_finite(dy) {
+        return .None
+    }
+    let moved = rows[pressed_row]
+    let moved_to = subtree_end(rows, pressed_row)
+    let pointer = pointer_in_rows(rows.len(), pressed_row, dy, row_h)
+    let gap = DropGap { row: rows.len(), group: .None }
+    if pointer < rows.len().to_f32() {
+        let hovered = pointer.to_u64()
+        if hovered >= pressed_row && hovered < moved_to {
+            return .None
+        }
+        gap = if moved.is_group { group_block_gap(rows, hovered, pointer) } else { row_gap(rows, hovered, pointer - hovered.to_f32()) }
+    }
+    let before = sibling_above(rows, gap.row, gap.group, pressed_row, moved_to)
+    if gap.group == moved.parent_group && before == sibling_above(rows, pressed_row, moved.parent_group, pressed_row, moved_to) {
+        return .None
+    }
+    .Some(DropSlot { before, group: gap.group, line_row: gap.row.to_u32(), indent: if gap.group.is_some() { 1u32 } else { 0u32 } })
+}
+
+pub fn scene_drop_position(count: u64, pressed_row: u64, dy: f32, row_h: f32) -> u64 {
+    if count == 0u64 {
+        return 0u64
+    }
+    if !(row_h > 0.0f32) || !std.f32.is_finite(dy) {
+        return std.num.min(pressed_row, count - 1u64)
+    }
+    std.num.min(pointer_in_rows(count, pressed_row, dy, row_h).to_u64(), count - 1u64)
+}
+
+priv fn scene_slot(count: u64, pressed_row: u64, position: u64) -> Option<DropSlot> {
+    if position == pressed_row || position >= count {
+        return .None
+    }
+    let line = if position > pressed_row { position + 1u64 } else { position }
+    .Some(DropSlot { before: .None, group: .None, line_row: line.to_u32(), indent: 0u32 })
+}
+
 pub fn update_list_msg(mut s: ShellState, move msg: ListMsg, mut cmds: ui.Cmds<ShellMsg>) {
-    let _ = s
-    let _ = msg
-    let _ = cmds
+    match msg {
+        .DragItem { item, dy } => drag_item(mut s, item, dy)
+        .DropItem { item, group, before } => {
+            s.list_drag = ListDragState {}
+            let _ = apply(mut s, bobs.doc.Cmd.ReorderItem { item, group, before })
+        }
+        .DragScene { scene, dy } => drag_scene(mut s, scene, dy)
+        .DropScene { scene, position } => drop_scene(mut s, scene, position)
+        .OpenItemMenu { item, x, y } => {
+            s.selected_item = .Some(item)
+            cmds.send(menu_msg(MenuTarget.ItemRow { item }, x, y))
+        }
+        .CancelDrag => s.list_drag = ListDragState {}
+    }
+}
+
+priv fn drag_item(mut s: ShellState, item: bobs.base.ItemId, dy: f32) {
+    let rows = list_rows(s.doc, s.selected_scene)
+    let .Some(pressed_row) = row_of(rows, item) else {
+        s.list_drag = ListDragState {}
+        return
+    }
+    s.selected_item = .Some(item)
+    s.list_drag = ListDragState { item: .Some(item), slot: drop_slot(rows, pressed_row, dy, s.look.list_row_h) }
+}
+
+priv fn drag_scene(mut s: ShellState, scene: bobs.base.SceneId, dy: f32) {
+    let .Some(pressed_row) = s.doc.scene_index(scene) else {
+        s.list_drag = ListDragState {}
+        return
+    }
+    let count = s.doc.scenes.len()
+    let position = scene_drop_position(count, pressed_row, dy, s.look.list_row_h)
+    s.list_drag = ListDragState { scene: .Some(scene), slot: scene_slot(count, pressed_row, position) }
+}
+
+priv fn drop_scene(mut s: ShellState, scene: bobs.base.SceneId, position: u64) {
+    s.list_drag = ListDragState {}
+    if s.doc.scene_index(scene) is .Some(at) && at != position {
+        let _ = apply(mut s, bobs.doc.Cmd.MoveScene { scene, position })
+    }
+}
+
+priv fn menu_msg(move target: MenuTarget, x: f32, y: f32) -> ShellMsg {
+    ShellMsg.Menu(MenuMsg.Show { window: AppWindow.Main, target, anchor: MenuAnchor.Point { x, y } })
+}
+
+priv fn context_reply(os: bobs.base.Os, event: ui.InputEvent, open: |f32, f32| -> ShellMsg) -> ui.Reply<ShellMsg> {
+    let x = event.rect.x + event.x
+    let y = event.rect.y + event.y
+    let opens_on_press = os == bobs.base.Os.MacOs
+    match event.kind {
+        .Down { button: ui.Button.Right, .. } => if opens_on_press { .Send(open(x, y)) } else { .Take }
+        .Up { button: ui.Button.Right } => if opens_on_press { .Take } else { .Send(open(x, y)) }
+        .Down { button: ui.Button.Left, .. } if opens_on_press && event.mods.ctrl => .Send(open(x, y))
+        _ => .Pass
+    }
+}
+
+priv fn drag_offset(event: ui.DragEvent) -> f32 {
+    event.y - (event.rect.y + event.rect.h * ROW_MIDDLE_SHARE)
+}
+
+priv fn past_threshold(event: ui.DragEvent) -> bool {
+    std.f32.abs(event.dy) >= DRAG_THRESHOLD_PT
+}
+
+priv fn drag_is_active(drag: ListDragState) -> bool {
+    drag.item.is_some() || drag.scene.is_some()
+}
+
+priv fn item_drag_msg(s: ShellState, rows: Vec<DragRow>, pressed_row: u64, event: ui.DragEvent) -> Option<ShellMsg> {
+    let item = rows[pressed_row].item
+    let dragging = s.list_drag.item is .Some(dragged) && dragged == item
+    match event.kind {
+        .Start => if drag_is_active(s.list_drag) { .Some(ShellMsg.List(ListMsg.CancelDrag)) } else { .None }
+        .Move => if dragging || past_threshold(event) { .Some(ShellMsg.List(ListMsg.DragItem { item, dy: drag_offset(event) })) } else { .None }
+        .End => {
+            if !dragging && !past_threshold(event) {
+                return .Some(ShellMsg.SelectItem { item })
+            }
+            match drop_slot(rows, pressed_row, drag_offset(event), s.look.list_row_h) {
+                .Some(slot) => .Some(ShellMsg.List(ListMsg.DropItem { item, group: slot.group, before: slot.before }))
+                .None => .Some(ShellMsg.List(ListMsg.CancelDrag))
+            }
+        }
+        .Cancel => if dragging { .Some(ShellMsg.List(ListMsg.CancelDrag)) } else { .None }
+    }
+}
+
+priv fn scene_drag_msg(s: ShellState, pressed_row: u64, scene: bobs.base.SceneId, event: ui.DragEvent) -> Option<ShellMsg> {
+    let dragging = s.list_drag.scene is .Some(dragged) && dragged == scene
+    match event.kind {
+        .Start => if drag_is_active(s.list_drag) { .Some(ShellMsg.List(ListMsg.CancelDrag)) } else { .None }
+        .Move => if dragging || past_threshold(event) { .Some(ShellMsg.List(ListMsg.DragScene { scene, dy: drag_offset(event) })) } else { .None }
+        .End => {
+            if !dragging && !past_threshold(event) {
+                return .Some(ShellMsg.SelectScene { scene })
+            }
+            let position = scene_drop_position(s.doc.scenes.len(), pressed_row, drag_offset(event), s.look.list_row_h)
+            .Some(ShellMsg.List(ListMsg.DropScene { scene, position }))
+        }
+        .Cancel => if dragging { .Some(ShellMsg.List(ListMsg.CancelDrag)) } else { .None }
+    }
+}
+
+priv fn insertion_edge(slot: Option<DropSlot>, row: u64, count: u64) -> Option<ui.Justify> {
+    let .Some(target) = slot else {
+        return .None
+    }
+    let line = target.line_row.to_u64()
+    if line == row {
+        return .Some(ui.Justify.Start)
+    }
+    if line == count && row + 1u64 == count {
+        return .Some(ui.Justify.End)
+    }
+    .None
+}
+
+priv fn draw_insertion_line(mut v: ui.View<ShellMsg>, edge: ui.Justify, inset: f32) {
+    v.col("insert", ui.Box { h: .Fill, justify: edge, pad: ui.Insets { left: inset, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 } }) { mut v =>
+        v.decorative()
+        draw_fill(mut v, "line", .Fill, .Fixed { pt: SEAM }, ground_style(PRIMARY_HOVER))
+    }
+}
+
+priv fn list_drag_stamp(drag: ListDragState, seed: u64) -> u64 {
+    let item = if drag.item is .Some(id) { id.raw.to_u64() + 1u64 } else { 0u64 }
+    let scene = if drag.scene is .Some(id) { id.raw.to_u64() + 1u64 } else { 0u64 }
+    let stamp = ui.stamp_mix(ui.stamp_mix(seed, item), scene)
+    let .Some(slot) = drag.slot else {
+        return stamp
+    }
+    ui.stamp_mix(ui.stamp_mix(stamp, slot.line_row.to_u64() + 1u64), slot.indent.to_u64())
+}
+
+priv fn draw_toolbar_divider(look: YamiLook, mut v: ui.View<ShellMsg>, key: str) {
+    draw_fill(mut v, key, .Fixed { pt: HAIR }, .Fixed { pt: look.icon_base }, ground_style(BG_CONTROL))
+}
+
+priv fn divided_toolbar_side(look: YamiLook, inner_w: f32, buttons: u64) -> f32 {
+    toolbar_side(look, inner_w - TOOLBAR_DIVIDERS * (HAIR + SEAM), buttons)
 }
