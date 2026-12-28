@@ -1,0 +1,211 @@
+namespace bobs.app;
+
+priv const UI_TEST_SECOND_NS: u64 = 1_000_000_000u64
+
+priv fn customized_layout() -> bobs.doc.UiLayout {
+    bobs.doc.UiLayout {
+        version: bobs.doc.UI_LAYOUT_VERSION
+        left: bobs.doc.DockBand { cells: [bobs.doc.DockCell { tabs: [.Scenes, .Sources], active: 1u32, weight: 2.5f32 }], extent_pt: 333.5f32 }
+        right: bobs.doc.DockBand { cells: [bobs.doc.DockCell { tabs: [.Browser { slot: 3u8 }], active: 0u32, weight: 1.0f32 }], extent_pt: 412.0f32 }
+        top: bobs.doc.DockBand { cells: [bobs.doc.DockCell { tabs: [.Transitions], active: 0u32, weight: 1.0f32 }], extent_pt: 96.0f32 }
+        bottom: bobs.doc.DockBand { cells: [], extent_pt: 221.0f32 }
+        floats: [bobs.doc.FloatRect { dock: .Mixer, x: -1200i32, y: 48i32, w: 640u32, h: 360u32 }]
+        hidden: [.Controls, .Stats]
+        side_docks: false
+        locked: true
+        vertical_mixer: false
+    }
+}
+
+priv fn customized_prefs() -> bobs.doc.UiPrefs {
+    bobs.doc.UiPrefs {
+        font_scale: 14u8
+        density: bobs.doc.DENSITY_COMFORTABLE
+        tray_enabled: false
+        tray_when_started: true
+        show_status_bar: false
+        show_context_toolbars: false
+        show_listbox_toolbars: false
+        show_source_icons: false
+        snapping: false
+        screen_snap: false
+        source_snap: false
+        center_snap: true
+        snap_distance: 12.5f32
+    }
+}
+
+priv fn customize(mut shell: bobs.shell.ShellState) {
+    shell.ui_layout = customized_layout()
+    shell.ui_prefs = customized_prefs()
+}
+
+priv fn shows_customization(shell: bobs.shell.ShellState) -> bool {
+    shell.ui_layout == customized_layout() && shell.ui_prefs == customized_prefs()
+}
+
+priv fn shows_defaults(shell: bobs.shell.ShellState) -> bool {
+    shell.ui_layout == bobs.doc.UiLayout.obs_default() && shell.ui_prefs == bobs.doc.UiPrefs.obs_default()
+}
+
+priv fn restarted_shell(state_dir: str) -> bobs.shell.ShellState needs { std.sys.Fs } {
+    let shell = bobs.shell.ShellState.new()
+    let store = SettingsStore.open(state_dir, true)
+    store.load(mut shell)
+    shell
+}
+
+priv fn saved_cleanly(outcome: Result<(), StoreError>) -> bool {
+    outcome is .Ok(_)
+}
+
+test "a customized layout and preferences survive a restart in a private file" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-ui-roundtrip-")?
+        defer folder.close_quiet()
+        let state_dir = folder.join("state")?
+        let shell = bobs.shell.ShellState.new()
+        let store = SettingsStore.open(state_dir, true)
+        store.load(mut shell)
+        customize(mut shell)
+        assert saved_cleanly(try store.save(mut shell))
+        let saved = std.sys.Fs.stat("$state_dir/ui.json")?
+        assert std.os.target() == .Windows || (saved.mode & 0o777u16) == 0o600u16
+        assert std.sys.Fs.list(state_dir)?.len() == 4u64
+
+        let restarted = bobs.shell.ShellState.new()
+        let reopened = SettingsStore.open(state_dir, true)
+        reopened.load(mut restarted)
+        assert reopened.writable && reopened.take_notices().is_empty()
+        assert shows_customization(restarted)
+
+        restarted.ui_layout = bobs.doc.UiLayout.obs_default()
+        restarted.ui_prefs = bobs.doc.UiPrefs.obs_default()
+        assert saved_cleanly(try reopened.save(mut restarted))
+        let reverted = restarted_shell(state_dir)
+        assert shows_defaults(reverted)
+    }
+}
+
+test "a state folder without an interface file loads defaults and gains one only after a change" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-ui-legacy-")?
+        defer folder.close_quiet()
+        std.sys.Fs.make_dir_all(folder.join("profiles")?)?
+        std.sys.Fs.make_dir_all(folder.join("collections")?)?
+        let legacy_profile = bobs.doc.Profile.new("Default")
+        legacy_profile.replay_seconds = 91u32
+        std.sys.Fs.write_atomic(folder.join("profiles/Default.json")?, std.bytes.of_str(legacy_profile.to_json()))?
+        let legacy_doc = bobs.doc.Document.new(legacy_profile.base_w, legacy_profile.base_h, legacy_profile.rate())
+        std.sys.Fs.write_atomic(folder.join("collections/Default.json")?, std.bytes.of_str(legacy_doc.to_json()))?
+        std.sys.Fs.write_atomic(folder.join("active.json")?, std.bytes.of_str(std.json.encode(ActiveSettings { transition_ms: 650u32 })))?
+        let path = folder.join("ui.json")?
+
+        let shell = bobs.shell.ShellState.new()
+        let store = SettingsStore.open(folder.path(), true)
+        store.load(mut shell)
+        assert store.writable && store.take_notices().is_empty()
+        assert shell.profile.replay_seconds == 91u32 && shell.transition_ms == 650u32
+        assert shows_defaults(shell)
+        assert saved_cleanly(try store.save(mut shell))
+        assert !std.sys.Fs.exists(path)?
+
+        shell.ui_prefs.show_status_bar = false
+        assert saved_cleanly(try store.save(mut shell))
+        assert std.sys.Fs.exists(path)?
+    }
+}
+
+test "layout changes are autosaved away from the window thread and flushed on exit" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-ui-autosave-")?
+        defer folder.close_quiet()
+        let link = SaveLink.new()
+        defer link.close()
+        let shell = bobs.shell.ShellState.new()
+        let store = SettingsStore.open(folder.path(), true)
+        store.load(mut shell)
+        let path = folder.join("ui.json")?
+        save_quietly(mut store, mut shell, 0u64, link, UI_TEST_SECOND_NS)
+        assert !std.sys.Fs.exists(path)?
+
+        customize(mut shell)
+        let _ = store.autosave(mut shell, 1u64, link, 10u64 * UI_TEST_SECOND_NS)
+        let _ = store.autosave(mut shell, 1u64, link, 12u64 * UI_TEST_SECOND_NS)
+        assert !std.sys.Fs.exists(path)?
+        assert run_pending_save(link) == 3u64
+        assert !std.sys.Fs.exists(path)? && std.sys.Fs.exists("$path.autosave.tmp")?
+        let _ = store.autosave(mut shell, 1u64, link, 12u64 * UI_TEST_SECOND_NS)
+        assert std.sys.Fs.exists(path)? && !std.sys.Fs.exists("$path.autosave.tmp")?
+        let written = std.sys.Fs.stat(path)?.inode
+        save_quietly(mut store, mut shell, 2u64, link, 20u64 * UI_TEST_SECOND_NS)
+        assert std.sys.Fs.stat(path)?.inode == written
+
+        shell.ui_layout.locked = false
+        let _ = store.autosave(mut shell, 3u64, link, 30u64 * UI_TEST_SECOND_NS)
+        assert saved_cleanly(try store.finish_saving(mut shell, link, 31u64 * UI_TEST_SECOND_NS))
+        let restarted = restarted_shell(folder.path())
+        assert !restarted.ui_layout.locked && restarted.ui_layout == shell.ui_layout
+        assert restarted.ui_prefs == customized_prefs()
+    }
+}
+
+test "a damaged interface file is kept aside and defaults take over" {
+    provide { std.sys.Host } {
+        for damaged in ["", "{broken", "{\"version\":1,\"layout\":5}", "[]"] {
+            let folder = std.r#test.TempDir.with_prefix("bobs-ui-damaged-")?
+            defer folder.close_quiet()
+            let shell = bobs.shell.ShellState.new()
+            let store = SettingsStore.open(folder.path(), true)
+            store.load(mut shell)
+            shell.profile.replay_seconds = 33u32
+            assert saved_cleanly(try store.save(mut shell))
+            let path = folder.join("ui.json")?
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(damaged))?
+
+            let restarted = bobs.shell.ShellState.new()
+            let reopened = SettingsStore.open(folder.path(), true)
+            reopened.load(mut restarted)
+            assert reopened.writable && reopened.take_notices().len() == 1u64
+            assert shows_defaults(restarted) && restarted.profile.replay_seconds == 33u32
+            assert !std.sys.Fs.exists(path)? && std.sys.Fs.read_text("$path.corrupt")? == damaged
+
+            customize(mut restarted)
+            assert saved_cleanly(try reopened.save(mut restarted))
+            assert std.sys.Fs.read_text("$path.corrupt")? == damaged
+            let recovered = restarted_shell(folder.path())
+            assert shows_customization(recovered)
+        }
+    }
+}
+
+test "an unreadable interface file is left alone and stops saving" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-ui-unreadable-")?
+        defer folder.close_quiet()
+        let path = folder.join("ui.json")?
+        std.sys.Fs.make_dir_all(path)?
+        let shell = bobs.shell.ShellState.new()
+        let store = SettingsStore.open(folder.path(), true)
+        store.load(mut shell)
+        assert !store.writable && !store.take_notices().is_empty()
+        assert shows_defaults(shell)
+        customize(mut shell)
+        assert saved_cleanly(try store.save(mut shell))
+        assert std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir
+    }
+}
+
+test "an interface file that only names its version fills the rest with defaults" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bobs-ui-sparse-")?
+        defer folder.close_quiet()
+        std.sys.Fs.write_atomic(folder.join("ui.json")?, std.bytes.of_str("{\"version\":1}"))?
+        let shell = bobs.shell.ShellState.new()
+        customize(mut shell)
+        let store = SettingsStore.open(folder.path(), true)
+        store.load(mut shell)
+        assert store.writable && store.take_notices().is_empty()
+        assert shows_defaults(shell)
+    }
+}
