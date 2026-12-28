@@ -80,7 +80,14 @@ enum {
     BH_EV_WEB_AUDIO_PORT = 6,
     BH_EV_PERMISSION = 7,
     BH_EV_XRUN = 8,
-    BH_EV_HOTKEY = 9
+    BH_EV_HOTKEY = 9,
+    BH_EV_TRAY = 10
+};
+
+enum {
+    BH_WINDOW_CONTEXT_CLICK = 1,
+    BH_WINDOW_TOOL = 2,
+    BH_WINDOW_DIALOG = 4
 };
 
 enum {
@@ -233,6 +240,16 @@ uint32_t bh_fx_process(uint64_t handle, float *pcm, size_t frames);
 uint64_t bh_fx_save_state(uint64_t handle, uint8_t *out, size_t cap);
 uint32_t bh_fx_restore_state(uint64_t handle, const uint8_t *state, size_t len);
 void bh_fx_close(uint64_t handle);
+
+uint32_t bh_window_adopt(uint64_t ui_host, uint32_t flags);
+uint32_t bh_window_release(uint64_t ui_host);
+uint32_t bh_window_chrome(uint64_t ui_host, const BhWindowChrome *chrome);
+uint32_t bh_window_frame(uint64_t ui_host, BhRect *out_screen_rect);
+uint32_t bh_window_raise(uint64_t ui_host);
+
+uint32_t bh_tray_open(const uint8_t *tooltip_utf8, size_t tooltip_len);
+uint32_t bh_tray_update(const BhTrayItem *items, size_t count);
+void bh_tray_close(void);
 
 typedef struct BhWebHost {
     uint32_t abi;

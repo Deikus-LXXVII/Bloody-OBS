@@ -450,4 +450,30 @@ _Static_assert(offsetof(BhSysStats, wall_time_ns) == 8, "BhSysStats.wall_time_ns
 _Static_assert(offsetof(BhSysStats, memory_bytes) == 16, "BhSysStats.memory_bytes: offset");
 _Static_assert(offsetof(BhSysStats, disk_free_bytes) == 24, "BhSysStats.disk_free_bytes: offset");
 
+typedef struct BhWindowChrome {
+    uint32_t caption_rgb;
+    uint32_t text_rgb;
+    uint32_t border_rgb;
+    uint32_t flags;
+    uint64_t owner;
+} BhWindowChrome;
+_Static_assert(sizeof(BhWindowChrome) == 24, "BhWindowChrome: size");
+_Static_assert(_Alignof(BhWindowChrome) == 8, "BhWindowChrome: align");
+_Static_assert(offsetof(BhWindowChrome, caption_rgb) == 0, "BhWindowChrome.caption_rgb: offset");
+_Static_assert(offsetof(BhWindowChrome, text_rgb) == 4, "BhWindowChrome.text_rgb: offset");
+_Static_assert(offsetof(BhWindowChrome, border_rgb) == 8, "BhWindowChrome.border_rgb: offset");
+_Static_assert(offsetof(BhWindowChrome, flags) == 12, "BhWindowChrome.flags: offset");
+_Static_assert(offsetof(BhWindowChrome, owner) == 16, "BhWindowChrome.owner: offset");
+
+typedef struct BhTrayItem {
+    uint32_t id;
+    uint32_t flags;
+    uint8_t label[96];
+} BhTrayItem;
+_Static_assert(sizeof(BhTrayItem) == 104, "BhTrayItem: size");
+_Static_assert(_Alignof(BhTrayItem) == 4, "BhTrayItem: align");
+_Static_assert(offsetof(BhTrayItem, id) == 0, "BhTrayItem.id: offset");
+_Static_assert(offsetof(BhTrayItem, flags) == 4, "BhTrayItem.flags: offset");
+_Static_assert(offsetof(BhTrayItem, label) == 8, "BhTrayItem.label: offset");
+
 #endif
