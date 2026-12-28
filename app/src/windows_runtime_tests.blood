@@ -1,0 +1,257 @@
+namespace bobs.app;
+
+shareable service NativeTape {
+    fn note(line: str);
+    fn taken() -> Vec<str>;
+}
+
+layer NativeTape.Recorded: NativeTape {
+    let lines: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+
+    fn note(line: str) {
+        std.sync.Mutex.with(lines) { mut kept => kept.push(line.clone()) }
+    }
+
+    fn taken() -> Vec<str> {
+        std.sync.Mutex.with(lines) { mut kept => std.mem.take(mut kept) }
+    }
+}
+
+layer bobs.port.NativeWindows.Recording: bobs.port.NativeWindows needs { NativeTape } {
+    fn adopt(ui_host: u64, flags: u32) -> bool {
+        NativeTape.note("adopt ${ui_host} ${flags}")
+        ui_host != 999u64
+    }
+
+    fn release(ui_host: u64) -> bool {
+        NativeTape.note("release ${ui_host}")
+        true
+    }
+
+    fn chrome(ui_host: u64, chrome: bobs.hostabi.BhWindowChrome) -> bool {
+        NativeTape.note("chrome ${ui_host} ${chrome.flags} ${chrome.owner} ${chrome.caption_rgb}")
+        true
+    }
+
+    fn frame(ui_host: u64) -> Option<bobs.hostabi.BhRect> {
+        let _ = ui_host
+        .None
+    }
+
+    fn raise(ui_host: u64) -> bool {
+        NativeTape.note("raise ${ui_host}")
+        true
+    }
+}
+
+priv fn tray_label(item: bobs.hostabi.BhTrayItem) -> str {
+    let bytes: Vec<u8> = []
+    for byte in item.label {
+        if byte == 0u8 {
+            break
+        }
+        bytes.push(byte)
+    }
+    try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => "<label is not UTF-8>"
+    }
+}
+
+layer bobs.port.Tray.Recording: bobs.port.Tray needs { NativeTape } {
+    fn open(tooltip: [u8]) -> bool {
+        NativeTape.note("open ${tooltip.len()}")
+        true
+    }
+
+    fn update(items: [bobs.hostabi.BhTrayItem]) -> bool {
+        let line = "update"
+        for item in items {
+            line = "${line} ${item.id}:${tray_label(item)}"
+        }
+        NativeTape.note(line)
+        true
+    }
+
+    fn close() {
+        NativeTape.note("close")
+    }
+}
+
+layer bobs.port.Tray.Unavailable: bobs.port.Tray needs { NativeTape } {
+    fn open(tooltip: [u8]) -> bool {
+        let _ = tooltip
+        NativeTape.note("refused")
+        false
+    }
+
+    fn update(items: [bobs.hostabi.BhTrayItem]) -> bool {
+        let _ = items
+        NativeTape.note("update")
+        false
+    }
+
+    fn close() {
+        NativeTape.note("close")
+    }
+}
+
+priv fn tray_desktop(enabled: bool) -> Desktop {
+    let shell = bobs.shell.ShellState.new()
+    shell.inline_modals = false
+    shell.ui_prefs.tray_enabled = enabled
+    Desktop.new(move shell)
+}
+
+priv fn tray_event(code: u32, subject: u32) -> bobs.hostabi.BhEvent {
+    bobs.hostabi.BhEvent { kind: bobs.hostabi.EV_TRAY, code, subject: subject.to_u64(), a: 0u64, b: 0u64, t_ns: 0u64 }
+}
+
+priv fn send_window_message(mut desktop: Desktop, move msg: bobs.shell.ShellMsg) {
+    let cmds = ui.Cmds.new<bobs.shell.ShellMsg>()
+    update_window(mut desktop, move msg, mut cmds)
+}
+
+priv fn settings_window() -> bobs.shell.AppWindow {
+    bobs.shell.AppWindow.Dialog { kind: bobs.shell.DialogKind.Settings }
+}
+
+priv fn scenes_window() -> bobs.shell.AppWindow {
+    bobs.shell.AppWindow.Dock { dock: bobs.doc.DockId.Scenes }
+}
+
+test "tray events map to window and output commands" {
+    assert tray_command(tray_event(bobs.hostabi.TRAY_ACTION_CLICK, 0u32)) == TrayCommand.Raise
+    assert tray_command(tray_event(bobs.hostabi.TRAY_ACTION_MENU_ITEM, bobs.shell.TRAY_SHOW_HIDE)) == TrayCommand.ToggleVisibility
+    assert tray_command(tray_event(bobs.hostabi.TRAY_ACTION_MENU_ITEM, bobs.shell.TRAY_STREAM)) == TrayCommand.ToggleStreaming
+    assert tray_command(tray_event(bobs.hostabi.TRAY_ACTION_MENU_ITEM, bobs.shell.TRAY_RECORD)) == TrayCommand.ToggleRecording
+    assert tray_command(tray_event(bobs.hostabi.TRAY_ACTION_MENU_ITEM, bobs.shell.TRAY_EXIT)) == TrayCommand.Exit
+    assert tray_command(tray_event(bobs.hostabi.TRAY_ACTION_MENU_ITEM, 77u32)) == TrayCommand.Ignored
+    assert tray_command(tray_event(9u32, bobs.shell.TRAY_EXIT)) == TrayCommand.Ignored
+}
+
+test "tray commands hide, raise and request outputs like the on-screen controls" {
+    let desktop = tray_desktop(true)
+    apply_tray_command(mut desktop, TrayCommand.ToggleVisibility)
+    assert desktop.main_hidden && desktop.raises.is_empty()
+    apply_tray_command(mut desktop, TrayCommand.ToggleVisibility)
+    assert !desktop.main_hidden && desktop.raises.len() == 1u64 && desktop.raises[0u64] == bobs.shell.AppWindow.Main
+    desktop.main_hidden = true
+    apply_tray_command(mut desktop, TrayCommand.Raise)
+    assert !desktop.main_hidden && desktop.raises.len() == 2u64
+    apply_tray_command(mut desktop, TrayCommand.ToggleStreaming)
+    apply_tray_command(mut desktop, TrayCommand.ToggleRecording)
+    apply_tray_command(mut desktop, TrayCommand.Exit)
+    apply_tray_command(mut desktop, TrayCommand.Ignored)
+    assert desktop.requests.len() == 2u64
+    assert desktop.requests[0u64] is .StartStream
+    assert desktop.requests[1u64] is .StartRecord
+}
+
+test "a blocked main click or a second open raises the dialog window" {
+    let desktop = tray_desktop(false)
+    send_window_message(mut desktop, .ShowPanel { panel: bobs.shell.ActivePanel.Settings })
+    assert desktop.raises.is_empty()
+    send_window_message(mut desktop, .ShowPanel { panel: bobs.shell.ActivePanel.Settings })
+    assert desktop.raises.len() == 1u64 && desktop.raises[0u64] == settings_window()
+    send_window_message(mut desktop, .Window(.Raise { window: settings_window() }))
+    assert desktop.raises.len() == 2u64 && desktop.raises[1u64] == settings_window()
+}
+
+test "native windows are adopted before chrome, owned by main and released when they close" {
+    provide { NativeTape.Recorded, bobs.port.NativeWindows.Recording } {
+        let native = NativeShell {}
+        let main = AdoptedWindow { window: bobs.shell.AppWindow.Main, host: 10u64 }
+        let dialog = AdoptedWindow { window: settings_window(), host: 20u64 }
+        let dock = AdoptedWindow { window: scenes_window(), host: 30u64 }
+        native.sync_windows([main, dialog, dock])
+        let caption = bobs.shell.BG_WINDOW
+        assert NativeTape.taken() == ["adopt 10 1", "chrome 10 47 0 ${caption}", "adopt 20 5", "chrome 20 63 10 ${caption}", "adopt 30 3", "chrome 30 63 10 ${caption}"]
+        native.sync_windows([main, dialog, dock])
+        assert NativeTape.taken().is_empty()
+        native.sync_windows([main, dock])
+        assert NativeTape.taken() == ["release 20"]
+        let replaced = AdoptedWindow { window: scenes_window(), host: 31u64 }
+        native.sync_windows([main, replaced])
+        assert NativeTape.taken() == ["release 30", "adopt 31 3", "chrome 31 63 10 ${caption}"]
+        native.sync_windows([])
+        assert NativeTape.taken() == ["release 10", "release 31"]
+    }
+}
+
+test "a refused adoption gets no chrome and is retried" {
+    provide { NativeTape.Recorded, bobs.port.NativeWindows.Recording } {
+        let native = NativeShell {}
+        let refused = AdoptedWindow { window: bobs.shell.AppWindow.Main, host: 999u64 }
+        native.sync_windows([refused])
+        native.sync_windows([refused])
+        assert NativeTape.taken() == ["adopt 999 1", "adopt 999 1"]
+    }
+}
+
+test "the tray opens from the preference, updates only on change and closes when disabled" {
+    provide { NativeTape.Recorded, bobs.port.Tray.Recording } {
+        let native = NativeShell {}
+        let desktop = tray_desktop(false)
+        native.sync_tray(mut desktop)
+        assert NativeTape.taken().is_empty()
+        desktop.shell.ui_prefs.tray_enabled = true
+        native.sync_tray(mut desktop)
+        assert NativeTape.taken() == ["open 10", "update 1:Hide 0: 2:Start Streaming 3:Start Recording 0: 4:Exit"]
+        native.sync_tray(mut desktop)
+        assert NativeTape.taken().is_empty()
+        desktop.main_hidden = true
+        desktop.shell.streaming = true
+        native.sync_tray(mut desktop)
+        assert NativeTape.taken() == ["update 1:Show 0: 2:Stop Streaming 3:Start Recording 0: 4:Exit"]
+        desktop.shell.ui_prefs.tray_enabled = false
+        native.sync_tray(mut desktop)
+        assert NativeTape.taken() == ["close"] && !desktop.main_hidden
+        native.close_tray()
+        assert NativeTape.taken().is_empty()
+    }
+}
+
+test "a refused tray never leaves the main window hidden and is not retried" {
+    provide { NativeTape.Recorded, bobs.port.Tray.Unavailable } {
+        let native = NativeShell {}
+        let desktop = tray_desktop(true)
+        desktop.main_hidden = true
+        native.sync_tray(mut desktop)
+        native.sync_tray(mut desktop)
+        assert !desktop.main_hidden && NativeTape.taken() == ["refused"]
+    }
+}
+
+test "the runner opens a native window for each dialog and floating dock and closes it again" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let desktop = tray_desktop(false)
+        let runner = ui.app.Runner.open_headless<bobs.shell.AppWindow, bobs.shell.ShellMsg>(.Scale1x)
+        defer runner.close()
+        runner.wake_now()
+        assert runner.next(mut desktop, declare_window, draw_window, update_window)
+        assert runner.is_open(bobs.shell.AppWindow.Main) && !runner.is_open(settings_window())
+        send_window_message(mut desktop, .ShowPanel { panel: bobs.shell.ActivePanel.Settings })
+        send_window_message(mut desktop, .Window(.Open { window: scenes_window() }))
+        runner.wake_now()
+        assert runner.next(mut desktop, declare_window, draw_window, update_window)
+        assert runner.is_open(bobs.shell.AppWindow.Main) && runner.is_open(settings_window()) && runner.is_open(scenes_window())
+        send_window_message(mut desktop, .Window(.Close { window: settings_window() }))
+        send_window_message(mut desktop, .Window(.Close { window: scenes_window() }))
+        runner.wake_now()
+        assert runner.next(mut desktop, declare_window, draw_window, update_window)
+        assert runner.is_open(bobs.shell.AppWindow.Main) && !runner.is_open(settings_window()) && !runner.is_open(scenes_window())
+    }
+}
+
+test "a change in either channel repaints the meters" {
+    let quiet = bobs.shell.StripMeter { source: bobs.base.SourceId { raw: 1u32 }, peak_db: -20.0f32, rms_db: -30.0f32 }
+    assert shows_same_meter(quiet, quiet)
+    assert !shows_same_meter(quiet, bobs.shell.StripMeter { peak_l_db: -10.0f32, ..quiet })
+    assert !shows_same_meter(quiet, bobs.shell.StripMeter { peak_r_db: -10.0f32, ..quiet })
+    assert !shows_same_meter(quiet, bobs.shell.StripMeter { hold_l_db: -10.0f32, ..quiet })
+    assert !shows_same_meter(quiet, bobs.shell.StripMeter { hold_r_db: -10.0f32, ..quiet })
+    assert !shows_same_meter(quiet, bobs.shell.StripMeter { mag_l_db: -10.0f32, ..quiet })
+    assert !shows_same_meter(quiet, bobs.shell.StripMeter { mag_r_db: -10.0f32, ..quiet })
+}
