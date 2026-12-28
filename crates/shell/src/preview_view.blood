@@ -1,5 +1,25 @@
 namespace bobs.shell;
 
+priv const SCALE_PROBE_PX: f32 = 4096.0f32
+
+@derive(Copy, Eq)
+pub enum PreviewGrab {
+    Surface { canvas_x: f32, canvas_y: f32 }
+    Grip { handle: ResizeHandle, crop: bool }
+    Pan
+}
+
+@derive(Copy)
+pub struct PreviewPointer {
+    pub grab: PreviewGrab
+    pub origin_x: f32
+    pub origin_y: f32
+    pub last_x: f32
+    pub last_y: f32
+    pub factor: f32
+    pub moved: bool
+}
+
 @derive(Copy, Eq)
 pub enum PreviewViewMsg {
     SetScaling { scaling: bobs.doc.PreviewScaling }
@@ -9,10 +29,168 @@ pub enum PreviewViewMsg {
     Pan { dx: f32, dy: f32 }
     SetEnabled { enabled: bool }
     SetLocked { locked: bool }
+    Press { grab: PreviewGrab, x: f32, y: f32, factor: f32 }
+    Motion { x: f32, y: f32, snap: bool, free_aspect: bool }
+    Release
+    Abort
+    HoldSpace { held: bool }
+}
+
+priv fn preview_keeps_gesture(msg: PreviewViewMsg) -> bool {
+    match msg {
+        .Motion { .. } | .HoldSpace { .. } => true
+        _ => false
+    }
+}
+
+priv fn preview_keeps_notice(msg: PreviewViewMsg) -> bool {
+    match msg {
+        .Release | .Abort | .HoldSpace { .. } => true
+        _ => false
+    }
 }
 
 pub fn update_preview_view_msg(mut s: ShellState, move msg: PreviewViewMsg, mut cmds: ui.Cmds<ShellMsg>) {
-    let _ = s
-    let _ = msg
-    let _ = cmds
+    match msg {
+        .SetScaling { scaling } => set_preview_scaling(mut s, scaling)
+        .ZoomIn => step_preview_zoom(mut s, 1i32)
+        .ZoomOut => step_preview_zoom(mut s, -1i32)
+        .ResetZoom => reset_preview_zoom(mut s)
+        .Pan { dx, dy } => pan_preview(mut s, dx, dy)
+        .SetEnabled { enabled } => set_preview_enabled(mut s, enabled)
+        .SetLocked { locked } => {
+            s.preview_locked = locked
+            s.preview_view.locked = locked
+        }
+        .Press { grab, x, y, factor } => press_preview(mut s, grab, x, y, factor)
+        .Motion { x, y, snap, free_aspect } => move_preview_pointer(mut s, x, y, snap, free_aspect)
+        .Release => release_preview_pointer(mut s)
+        .Abort => s.preview_pointer = .None
+        .HoldSpace { held } => s.preview_space = held
+    }
+}
+
+priv fn preview_frame(s: ShellState) -> bobs.compose.PreviewFrame {
+    bobs.compose.PreviewFrame { view: s.preview_view, output_w: s.profile.output_w, output_h: s.profile.output_h }
+}
+
+priv fn scale_of_view(s: ShellState, view: bobs.doc.PreviewView) -> f32 {
+    let pane = edit_pane_size(s)
+    let stage_w = if pane.w > 0.0f32 { pane.w } else { SCALE_PROBE_PX }
+    let stage_h = if pane.h > 0.0f32 { pane.h } else { SCALE_PROBE_PX }
+    bobs.compose.preview_xform(view, stage_w, stage_h, s.doc.canvas_w, s.doc.canvas_h, s.profile.output_w, s.profile.output_h).scale
+}
+
+priv fn edit_pane_size(s: ShellState) -> ui.Size {
+    let width = s.preview_rect.w.to_f32()
+    ui.Size { w: if s.studio_mode { width * 0.5f32 } else { width }, h: s.preview_rect.h.to_f32() }
+}
+
+priv fn clamp_preview_pan(mut s: ShellState) {
+    let pane = edit_pane_size(s)
+    if !(pane.w > 0.0f32 && pane.h > 0.0f32) {
+        return
+    }
+    let scale = scale_of_view(s, s.preview_view)
+    s.preview_view.pan_x = bobs.compose.preview_pan_limit(s.preview_view.pan_x, s.doc.canvas_w.to_f32() * scale, pane.w)
+    s.preview_view.pan_y = bobs.compose.preview_pan_limit(s.preview_view.pan_y, s.doc.canvas_h.to_f32() * scale, pane.h)
+}
+
+priv fn reframe_preview(mut s: ShellState, next: bobs.doc.PreviewView) {
+    let before = scale_of_view(s, s.preview_view)
+    let after = scale_of_view(s, next)
+    let ratio = if before > 0.0f32 && bobs.compose.preview_pannable(next) { after / before } else { 0.0f32 }
+    let view = next
+    view.pan_x = view.pan_x * ratio
+    view.pan_y = view.pan_y * ratio
+    s.preview_view = view
+    s.preview_zoom = MAX_ZOOM
+    clamp_preview_pan(mut s)
+}
+
+priv fn set_preview_scaling(mut s: ShellState, scaling: bobs.doc.PreviewScaling) {
+    let next = s.preview_view
+    next.scaling = scaling
+    next.zoom_step = 0i32
+    reframe_preview(mut s, next)
+}
+
+priv fn step_preview_zoom(mut s: ShellState, steps: i32) {
+    let next = s.preview_view
+    next.zoom_step += steps
+    if scale_of_view(s, next) != scale_of_view(s, s.preview_view) {
+        reframe_preview(mut s, next)
+    }
+}
+
+priv fn reset_preview_zoom(mut s: ShellState) {
+    s.preview_view.zoom_step = 0i32
+    s.preview_view.pan_x = 0.0f32
+    s.preview_view.pan_y = 0.0f32
+    s.preview_zoom = MAX_ZOOM
+}
+
+priv fn pan_preview(mut s: ShellState, dx: f32, dy: f32) {
+    if !bobs.compose.preview_pannable(s.preview_view) || !std.f32.is_finite(dx) || !std.f32.is_finite(dy) {
+        return
+    }
+    s.preview_view.pan_x += dx * s.preview_backing
+    s.preview_view.pan_y += dy * s.preview_backing
+    clamp_preview_pan(mut s)
+}
+
+priv fn set_preview_enabled(mut s: ShellState, enabled: bool) {
+    s.preview_view.enabled = enabled
+    if !enabled {
+        s.preview_pointer = .None
+        s.snap_guides = SnapGuides {}
+    }
+}
+
+priv fn press_preview(mut s: ShellState, grab: PreviewGrab, x: f32, y: f32, factor: f32) {
+    s.preview_pointer = .Some(PreviewPointer { grab, origin_x: x, origin_y: y, last_x: x, last_y: y, factor, moved: false })
+    if grab is .Surface { canvas_x, canvas_y } {
+        s.awaiting_selection = false
+        press_canvas_point(mut s, canvas_x, canvas_y)
+    }
+}
+
+priv fn move_preview_pointer(mut s: ShellState, x: f32, y: f32, snap: bool, free_aspect: bool) {
+    let .Some(pointer) = s.preview_pointer else {
+        return
+    }
+    let step_x = x - pointer.last_x
+    let step_y = y - pointer.last_y
+    let next = pointer
+    next.last_x = x
+    next.last_y = y
+    next.moved = true
+    s.preview_pointer = .Some(next)
+    if !(pointer.factor > 0.0f32) {
+        return
+    }
+    let total_dx = (x - pointer.origin_x) / pointer.factor
+    let total_dy = (y - pointer.origin_y) / pointer.factor
+    match pointer.grab {
+        .Surface { .. } => move_selected_within(mut s, total_dx, total_dy, snap, s.ui_prefs.snap_distance / pointer.factor)
+        .Grip { handle, crop } => {
+            if crop {
+                crop_selected_to(mut s, handle, total_dx, total_dy)
+            } else {
+                resize_selected_to(mut s, handle, total_dx, total_dy, is_corner(handle) && !free_aspect)
+            }
+        }
+        .Pan => pan_preview(mut s, step_x, step_y)
+    }
+}
+
+priv fn release_preview_pointer(mut s: ShellState) {
+    let .Some(pointer) = s.preview_pointer else {
+        return
+    }
+    s.preview_pointer = .None
+    if pointer.grab is .Surface { canvas_x, canvas_y } && !pointer.moved {
+        s.awaiting_selection = false
+        s.selected_item = hit_test_item(s.doc, s.selected_scene, canvas_x, canvas_y)
+    }
 }

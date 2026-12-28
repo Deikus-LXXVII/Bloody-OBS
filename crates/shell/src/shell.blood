@@ -147,6 +147,10 @@ pub struct ShellState {
     pub ui_layout: bobs.doc.UiLayout
     pub ui_prefs: bobs.doc.UiPrefs
     pub preview_view: bobs.doc.PreviewView = bobs.doc.PreviewView {}
+    pub preview_backing: f32 = 1.0f32
+    pub preview_pointer: Option<PreviewPointer> = .None
+    pub preview_space: bool = false
+    priv last_preview_frame: Option<bobs.compose.PreviewFrame> = .None
     pub look: YamiLook
     pub dock_drag: DockDragState = DockDragState {}
     pub list_drag: ListDragState = ListDragState {}
@@ -160,6 +164,12 @@ pub struct ShellState {
     priv gain_edit: Option<GainEdit> = .None
     priv strip_list: Option<StripList> = .None
     priv picker_catalog: Option<PickerCatalog> = .None
+    priv settings_backup: Option<SettingsBackup> = .None
+}
+
+priv struct SettingsBackup {
+    profile: bobs.doc.Profile
+    ui_prefs: bobs.doc.UiPrefs
 }
 
 @derive(Eq)
@@ -337,6 +347,7 @@ pub enum ShellMsg {
     DiscardFilters
     DiscardProperties
     ConfirmSettings
+    DiscardSettings
     ToggleStripMenu { source: bobs.base.SourceId }
     OpenStripPanel { source: bobs.base.SourceId, panel: ActivePanel }
     SetStripHidden { source: bobs.base.SourceId, hidden: bool }
@@ -445,7 +456,11 @@ priv fn device_rect(points: ui.Rect, scale: f32) -> bobs.hostabi.BhRect {
 }
 
 pub fn ShellState.place_preview(mut s: ShellState, window: ui.Size, scale: f32) -> bool {
-    let next = device_rect(zoomed(stage_rect(s, window), preview_scale(s)), scale)
+    s.preview_backing = if std.f32.is_finite(scale) && scale > 0.0f32 { scale } else { 1.0f32 }
+    let next = device_rect(zoomed(stage_rect(s, window), preview_scale(s)), s.preview_backing)
+    let shown = preview_frame(s)
+    let reframed = s.last_preview_frame != .Some(shown)
+    s.last_preview_frame = .Some(shown)
     let now = s.preview_rect
     let moved = next.x != now.x || next.y != now.y || next.w != now.w || next.h != now.h
     s.preview_rect = next
@@ -454,7 +469,7 @@ pub fn ShellState.place_preview(mut s: ShellState, window: ui.Size, scale: f32) 
     s.last_underlay_visible = visible
     refresh_strip_list(mut s)
     refresh_picker_catalog(mut s)
-    moved || flipped
+    moved || flipped || reframed
 }
 
 pub fn ShellState.underlay_visible(s: ShellState) -> bool {
@@ -468,11 +483,21 @@ pub fn ShellState.sync_preview(s: ShellState, preview: bobs.port.Handle) -> bool
 pub fn ShellState.size_preview_target(s: ShellState, mut targets: bobs.compose.RenderTargets) {
     targets.preview_w = s.preview_rect.w
     targets.preview_h = s.preview_rect.h
+    targets.preview_frame = .Some(preview_frame(s))
 }
 
 priv fn continues_gesture(msg: ShellMsg) -> bool {
     match msg {
         .DragSelectedBy { .. } | .DragSelectedTo { .. } | .ResizeSelectedHandle { .. } | .ResizeSelectedTo { .. } => true
+        .PreviewView(inner) => preview_keeps_gesture(inner)
+        _ => false
+    }
+}
+
+priv fn keeps_status_notice(msg: ShellMsg) -> bool {
+    match msg {
+        .ClearSnapGuides => true
+        .PreviewView(inner) => preview_keeps_notice(inner)
         _ => false
     }
 }
@@ -481,8 +506,12 @@ pub fn update_shell(mut s: ShellState, move msg: ShellMsg, mut cmds: ui.Cmds<She
     if msg is .ExternalWake {
         return
     }
-    if !(msg is .ClearSnapGuides) {
+    if !keeps_status_notice(msg) {
         s.status_notice = ""
+    }
+    if !(msg is .PreviewView(_) || msg is .ClearSnapGuides) {
+        s.preview_pointer = .None
+        s.preview_space = false
     }
     if !continues_gesture(msg) {
         s.preview_drag = .None
@@ -514,6 +543,7 @@ pub fn update_shell(mut s: ShellState, move msg: ShellMsg, mut cmds: ui.Cmds<She
         .ConfirmFilters => close_panel(mut s)
         .DiscardFilters | .DiscardProperties => discard_edit_session(mut s)
         .ConfirmSettings => confirm_settings(mut s)
+        .DiscardSettings => discard_settings(mut s)
         .ToggleStripMenu { source } => toggle_strip_menu(mut s, source, popups.strip)
         .OpenStripPanel { source, panel } => open_strip_panel(mut s, source, panel)
         .SetStripHidden { source, hidden } => {
@@ -601,7 +631,7 @@ pub fn update_shell(mut s: ShellState, move msg: ShellMsg, mut cmds: ui.Cmds<She
         .AddNestedSceneSource => add_nested_scene_source(mut s)
         .FitSelectedToCanvas => fit_selected(mut s)
         .ResetSelectedTransform => reset_selected(mut s)
-        .TogglePreviewLocked => s.preview_locked = !s.preview_locked
+        .TogglePreviewLocked => update_preview_view_msg(mut s, PreviewViewMsg.SetLocked { locked: !s.preview_locked }, mut cmds)
         .SetPreviewZoom { zoom } => set_preview_zoom(mut s, zoom)
         .ToggleAdvancedAudio => toggle_panel(mut s, ActivePanel.AdvancedAudio)
         .SetStripBalance { source, balance } => set_strip_balance(mut s, source, balance)
@@ -761,7 +791,16 @@ priv fn toggle_panel(mut s: ShellState, panel: ActivePanel) {
     }
 }
 
+priv fn begin_settings_session(mut s: ShellState) {
+    if s.active_panel != ActivePanel.Settings {
+        s.settings_backup = .Some(SettingsBackup { profile: s.profile.clone(), ui_prefs: s.ui_prefs })
+    }
+}
+
 priv fn open_panel(mut s: ShellState, panel: ActivePanel) {
+    if panel == ActivePanel.Settings {
+        begin_settings_session(mut s)
+    }
     s.mixer_focus = .None
     s.active_panel = panel
 }
@@ -774,6 +813,7 @@ priv fn close_panel(mut s: ShellState) {
                 return
             }
         }
+        .Settings => s.settings_backup = .None
         _ => {}
     }
     s.active_panel = ActivePanel.None
@@ -798,6 +838,7 @@ priv fn open_strip_panel(mut s: ShellState, source: bobs.base.SourceId, panel: A
 }
 
 priv fn open_settings(mut s: ShellState, tab: SettingsTab) {
+    begin_settings_session(mut s)
     s.active_panel = ActivePanel.Settings
     s.settings_tab = tab
 }
@@ -949,6 +990,8 @@ priv fn set_preview_zoom(mut s: ShellState, zoom: f32) {
         s.status_notice = "Unlock the preview to zoom"
         return
     }
+    s.preview_view.scaling = .Window
+    reset_preview_zoom(mut s)
     s.preview_zoom = std.num.clamp(zoom, MIN_ZOOM, MAX_ZOOM)
 }
 
