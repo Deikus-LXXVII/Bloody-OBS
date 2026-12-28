@@ -93,11 +93,25 @@ struct BlockLevel {
 priv const SILENT_LEVEL: BlockLevel = BlockLevel { peak: 0.0, rms: 0.0 }
 
 @derive(Copy)
+struct StereoLevel {
+    left: BlockLevel
+    right: BlockLevel
+}
+
+priv const SILENT_STEREO: StereoLevel = StereoLevel { left: SILENT_LEVEL, right: SILENT_LEVEL }
+
+@derive(Copy)
 struct Ballistics {
     held_peak_db: f32 = SILENCE_DB
     hold_quanta: u64 = 0u64
     magnitude_power: f32 = 0.0
     clip_quanta: u64 = 0u64
+}
+
+@derive(Copy)
+struct StereoBallistics {
+    left: Ballistics = Ballistics {}
+    right: Ballistics = Ballistics {}
 }
 
 struct JitterBuffer {
@@ -133,7 +147,7 @@ struct Strip {
     applied_right: f32 = 1.0
     applied_monitor_left: f32 = 0.0
     applied_monitor_right: f32 = 0.0
-    ballistics: Ballistics = Ballistics {}
+    ballistics: StereoBallistics = StereoBallistics {}
     talk_hold_frames: u64 = 0u64
     mute_hold_frames: u64 = 0u64
     loudness: Option<LoudnessMeter> = Option<LoudnessMeter>.None
@@ -147,7 +161,7 @@ pub struct Mixer {
     priv tracks: Vec<f32>
     priv monitor: Vec<f32>
     priv key_levels: Vec<f32>
-    priv track_ballistics: Vec<Ballistics>
+    priv track_ballistics: Vec<StereoBallistics>
     priv track_taps: Vec<Option<LoudnessMeter>>
     priv applied_advance_frames: u64 = 0u64
 }
@@ -157,6 +171,12 @@ struct MeterSlots {
     rms: Vec<Atomic<u32>>
     peak_hold: Vec<Atomic<u32>>
     magnitude: Vec<Atomic<u32>>
+    peak_l: Vec<Atomic<u32>>
+    peak_r: Vec<Atomic<u32>>
+    peak_hold_l: Vec<Atomic<u32>>
+    peak_hold_r: Vec<Atomic<u32>>
+    magnitude_l: Vec<Atomic<u32>>
+    magnitude_r: Vec<Atomic<u32>>
     clipped: Vec<Atomic<u32>>
     loudness_enabled: Vec<Atomic<u32>>
     momentary: Vec<Atomic<u32>>
@@ -179,6 +199,12 @@ pub struct MeterReading {
     pub magnitude_db: f32
     pub clipped: bool
     pub loudness: Option<LoudnessReading> = Option<LoudnessReading>.None
+    pub peak_l_db: f32 = SILENCE_DB
+    pub peak_r_db: f32 = SILENCE_DB
+    pub peak_hold_l_db: f32 = SILENCE_DB
+    pub peak_hold_r_db: f32 = SILENCE_DB
+    pub magnitude_l_db: f32 = SILENCE_DB
+    pub magnitude_r_db: f32 = SILENCE_DB
 }
 
 pub fn db_to_linear(db: f32) -> f32 {
@@ -217,6 +243,12 @@ priv fn zeroed_slots(count: u64) -> MeterSlots {
         rms: std.Vec.zeroed_atomic_u32(count),
         peak_hold: std.Vec.zeroed_atomic_u32(count),
         magnitude: std.Vec.zeroed_atomic_u32(count),
+        peak_l: std.Vec.zeroed_atomic_u32(count),
+        peak_r: std.Vec.zeroed_atomic_u32(count),
+        peak_hold_l: std.Vec.zeroed_atomic_u32(count),
+        peak_hold_r: std.Vec.zeroed_atomic_u32(count),
+        magnitude_l: std.Vec.zeroed_atomic_u32(count),
+        magnitude_r: std.Vec.zeroed_atomic_u32(count),
         clipped: std.Vec.zeroed_atomic_u32(count),
         loudness_enabled: std.Vec.zeroed_atomic_u32(count),
         momentary: std.Vec.zeroed_atomic_u32(count),
@@ -234,7 +266,13 @@ priv fn read_meter(slots: MeterSlots, index: u64) -> MeterReading {
         peak_hold_db: read_meter_slot(slots.peak_hold[index]),
         magnitude_db: read_meter_slot(slots.magnitude[index]),
         clipped: read_meter_flag(slots.clipped[index]),
-        loudness: read_loudness(slots, index)
+        loudness: read_loudness(slots, index),
+        peak_l_db: read_meter_slot(slots.peak_l[index]),
+        peak_r_db: read_meter_slot(slots.peak_r[index]),
+        peak_hold_l_db: read_meter_slot(slots.peak_hold_l[index]),
+        peak_hold_r_db: read_meter_slot(slots.peak_hold_r[index]),
+        magnitude_l_db: read_meter_slot(slots.magnitude_l[index]),
+        magnitude_r_db: read_meter_slot(slots.magnitude_r[index])
     }
 }
 
@@ -305,10 +343,10 @@ priv fn zeroed_samples(count: u64) -> Vec<f32> {
     samples
 }
 
-priv fn silent_ballistics(count: u64) -> Vec<Ballistics> {
-    let ballistics: Vec<Ballistics> = Vec.with_capacity(count)
+priv fn silent_ballistics(count: u64) -> Vec<StereoBallistics> {
+    let ballistics: Vec<StereoBallistics> = Vec.with_capacity(count)
     for _ in 0u64..count {
-        ballistics.push(Ballistics {})
+        ballistics.push(StereoBallistics {})
     }
     ballistics
 }
@@ -975,7 +1013,13 @@ priv fn add_squares(sums: simd<f64, 4>, lanes: [f32; 8], first: u64) -> simd<f64
     std.simd.f64x4.fma(wide, wide, sums)
 }
 
-priv fn block_level(block: [f32]) -> BlockLevel {
+priv fn channel_level(peaks: [f32; 8], squares: [f64; 4], channel: u64) -> BlockLevel {
+    let peak = std.f32.max(std.f32.max(peaks[channel], peaks[channel + 2u64]), std.f32.max(peaks[channel + 4u64], peaks[channel + 6u64]))
+    let mean_square = (squares[channel] + squares[channel + 2u64]) / QUANTUM_FRAMES.to_f64()
+    BlockLevel { peak, rms: std.f32.sqrt(mean_square.to_f32()) }
+}
+
+priv fn block_level(block: [f32]) -> StereoLevel {
     let peaks = std.simd.f32x8.splat(0.0f32)
     let low_sums = std.simd.f64x4.splat(0.0f64)
     let high_sums = std.simd.f64x4.splat(0.0f64)
@@ -988,18 +1032,37 @@ priv fn block_level(block: [f32]) -> BlockLevel {
         high_sums = add_squares(high_sums, lanes, 4u64)
         position += 8u64
     }
-    let sum_of_squares = std.simd.f64x4.reduce_add(std.simd.f64x4.add(low_sums, high_sums))
-    let rms = std.f32.sqrt((sum_of_squares / QUANTUM_SAMPLES.to_f64()).to_f32())
-    BlockLevel { peak: std.simd.f32x8.reduce_max(peaks), rms }
+    let lane_peaks = std.simd.f32x8.to_array(peaks)
+    let lane_squares = std.simd.f64x4.to_array(std.simd.f64x4.add(low_sums, high_sums))
+    StereoLevel { left: channel_level(lane_peaks, lane_squares, 0u64), right: channel_level(lane_peaks, lane_squares, 1u64) }
 }
 
-priv fn write_meter(slots: MeterSlots, index: u64, mut ballistics: Ballistics, level: BlockLevel) {
-    advance_ballistics(mut ballistics, level.peak, level.rms)
-    store_meter_slot(slots.peak[index], encode_meter_db(linear_to_db(level.peak)))
-    store_meter_slot(slots.rms[index], encode_meter_db(linear_to_db(level.rms)))
-    store_meter_slot(slots.peak_hold[index], encode_meter_db(ballistics.held_peak_db))
-    store_meter_slot(slots.magnitude[index], encode_meter_db(linear_to_db(std.f32.sqrt(ballistics.magnitude_power))))
-    store_meter_slot(slots.clipped[index], if ballistics.clip_quanta > 0u64 { 1u32 } else { 0u32 })
+priv fn magnitude_db(ballistics: Ballistics) -> f32 {
+    linear_to_db(std.f32.sqrt(ballistics.magnitude_power))
+}
+
+priv fn write_meter(slots: MeterSlots, index: u64, mut ballistics: StereoBallistics, level: StereoLevel) {
+    advance_ballistics(mut ballistics.left, level.left.peak, level.left.rms)
+    advance_ballistics(mut ballistics.right, level.right.peak, level.right.rms)
+    let peak_l_db = linear_to_db(level.left.peak)
+    let peak_r_db = linear_to_db(level.right.peak)
+    let hold_l_db = ballistics.left.held_peak_db
+    let hold_r_db = ballistics.right.held_peak_db
+    let magnitude_l_db = magnitude_db(ballistics.left)
+    let magnitude_r_db = magnitude_db(ballistics.right)
+    let rms_db = linear_to_db(std.f32.max(level.left.rms, level.right.rms))
+    let clipped = ballistics.left.clip_quanta > 0u64 || ballistics.right.clip_quanta > 0u64
+    store_meter_slot(slots.peak[index], encode_meter_db(std.f32.max(peak_l_db, peak_r_db)))
+    store_meter_slot(slots.rms[index], encode_meter_db(rms_db))
+    store_meter_slot(slots.peak_hold[index], encode_meter_db(std.f32.max(hold_l_db, hold_r_db)))
+    store_meter_slot(slots.magnitude[index], encode_meter_db(std.f32.max(magnitude_l_db, magnitude_r_db)))
+    store_meter_slot(slots.peak_l[index], encode_meter_db(peak_l_db))
+    store_meter_slot(slots.peak_r[index], encode_meter_db(peak_r_db))
+    store_meter_slot(slots.peak_hold_l[index], encode_meter_db(hold_l_db))
+    store_meter_slot(slots.peak_hold_r[index], encode_meter_db(hold_r_db))
+    store_meter_slot(slots.magnitude_l[index], encode_meter_db(magnitude_l_db))
+    store_meter_slot(slots.magnitude_r[index], encode_meter_db(magnitude_r_db))
+    store_meter_slot(slots.clipped[index], if clipped { 1u32 } else { 0u32 })
 }
 
 priv fn feed_tap(mut tap: Option<LoudnessMeter>, block: [f32]) {
@@ -1094,7 +1157,7 @@ pub fn Mixer.mix_quantum(mut mixer: Mixer, meters: MeterBank) {
     }
     for track in 0u64..TRACK_COUNT {
         let start = track * QUANTUM_SAMPLES
-        let level = if routes_to(fed_tracks, track) { block_level(mixer.tracks.view_of()[start..start + QUANTUM_SAMPLES]) } else { SILENT_LEVEL }
+        let level = if routes_to(fed_tracks, track) { block_level(mixer.tracks.view_of()[start..start + QUANTUM_SAMPLES]) } else { SILENT_STEREO }
         write_meter(meters.tracks, track, mut mixer.track_ballistics[track], level)
         feed_tap(mut mixer.track_taps[track], mixer.tracks.view_of()[start..start + QUANTUM_SAMPLES])
         write_loudness(meters.tracks, track, mixer.track_taps[track])
