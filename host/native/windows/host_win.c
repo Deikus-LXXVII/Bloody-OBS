@@ -255,6 +255,8 @@ uint32_t bh_init(const BhInit *init) {
 }
 
 void bh_shutdown(void) {
+    bh_tray_close();
+    bh_win_chrome_close_all();
     bh_win_hotkey_close_all();
     bh_clocks_close_all();
     bh_win_fx_close_all();
