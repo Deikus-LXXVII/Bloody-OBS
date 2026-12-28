@@ -1,5 +1,13 @@
 namespace bobs.shell;
 
+pub const MIN_STAGE_PT: f32 = 120.0f32
+priv const ROW_CELL_FLOOR_CONTROLS: f32 = 4.0f32
+priv const DROP_END_SHARE: f32 = 0.25f32
+priv const DROP_REACH_MAX_PT: f32 = 96.0f32
+priv const FLOAT_FROM_CELL_SHIFT: f32 = 24.0f32
+priv const UNPLACED_FLOAT_W: u32 = 320u32
+priv const UNPLACED_FLOAT_H: u32 = 360u32
+
 @derive(Copy, Eq)
 pub enum SplitterId {
     Zone { zone: bobs.doc.DockZone }
@@ -29,11 +37,13 @@ pub struct DockFrame {
 pub struct DockDragState {
     pub dock: Option<bobs.doc.DockId> = .None
     pub splitter: Option<SplitterId> = .None
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
 }
 
 @derive(Copy, Eq)
 pub enum DockMsg {
-    DragSplitter { splitter: SplitterId, delta_pt: f32 }
+    DragSplitter { splitter: SplitterId, delta_pt: f32, span_pt: f32 }
     ReleaseSplitter
     ActivateTab { zone: bobs.doc.DockZone, cell: u32, tab: u32 }
     DragDock { dock: bobs.doc.DockId, x: f32, y: f32 }
@@ -45,8 +55,377 @@ pub enum DockMsg {
     ResetLayout
 }
 
+@derive(Copy)
+priv struct BandPair {
+    near: f32
+    far: f32
+    near_seam: f32
+    far_seam: f32
+}
+
+priv fn wanted_extent(band: bobs.doc.DockBand) -> f32 {
+    if band.cells.is_empty() {
+        return 0.0f32
+    }
+    if !std.f32.is_finite(band.extent_pt) {
+        return bobs.doc.DOCK_EXTENT_MIN_PT
+    }
+    positive(band.extent_pt)
+}
+
+priv fn fit_pair(length: f32, near_want: f32, far_want: f32, seam: f32) -> BandPair {
+    let near_count = if near_want > 0.0f32 { 1.0f32 } else { 0.0f32 }
+    let far_count = if far_want > 0.0f32 { 1.0f32 } else { 0.0f32 }
+    let count = near_count + far_count
+    let thickness = if count == 0.0f32 { 0.0f32 } else { std.num.min(seam, length / count) }
+    let room = positive(length - thickness * count - MIN_STAGE_PT)
+    let wanted = near_want + far_want
+    let scale = if wanted > room { room / wanted } else { 1.0f32 }
+    BandPair { near: near_want * scale, far: far_want * scale, near_seam: thickness * near_count, far_seam: thickness * far_count }
+}
+
+priv fn zone_is_side(zone: bobs.doc.DockZone) -> bool {
+    zone == bobs.doc.DockZone.Left || zone == bobs.doc.DockZone.Right
+}
+
+priv fn usable_weight(weight: f32) -> f32 {
+    if std.f32.is_finite(weight) && weight > 0.0f32 { weight } else { 1.0f32 }
+}
+
+priv fn row_cell_floor(look: YamiLook) -> f32 {
+    look.control_h * ROW_CELL_FLOOR_CONTROLS
+}
+
+priv fn cell_lengths(band: bobs.doc.DockBand, room: f32, floor: f32) -> Vec<f32> {
+    let count = band.cells.len()
+    let lengths: Vec<f32> = []
+    if floor * count.to_f32() >= room {
+        for _ in 0u64..count {
+            lengths.push(room / count.to_f32())
+        }
+        return lengths
+    }
+    let pinned: Vec<bool> = []
+    for _ in 0u64..count {
+        pinned.push(false)
+    }
+    let free_room = room
+    let free_weight = 0.0f32
+    let settled = false
+    while !settled {
+        settled = true
+        free_room = room
+        free_weight = 0.0f32
+        for at in 0u64..count {
+            if pinned[at] {
+                free_room -= floor
+            } else {
+                free_weight += usable_weight(band.cells[at].weight)
+            }
+        }
+        for at in 0u64..count {
+            if !pinned[at] && free_room * usable_weight(band.cells[at].weight) / free_weight < floor {
+                pinned[at] = true
+                settled = false
+            }
+        }
+    }
+    for at in 0u64..count {
+        lengths.push(if pinned[at] { floor } else { free_room * usable_weight(band.cells[at].weight) / free_weight })
+    }
+    lengths
+}
+
+priv fn split_band(mut frame: DockFrame, band: bobs.doc.DockBand, zone: bobs.doc.DockZone, rect: ui.Rect, seam: f32, floor: f32) {
+    let count = band.cells.len()
+    if count == 0u64 {
+        return
+    }
+    let side = zone_is_side(zone)
+    let length = if side { rect.h } else { rect.w }
+    let joints = (count - 1u64).to_f32()
+    let gap = if count > 1u64 { std.num.min(seam, length / joints) } else { 0.0f32 }
+    let lengths = cell_lengths(band, positive(length - gap * joints), if side { 0.0f32 } else { floor })
+    let origin = if side { rect.y } else { rect.x }
+    let before = 0.0f32
+    for at in 0u64..count {
+        let shift = origin + gap * at.to_f32()
+        let start = shift + before
+        before += lengths[at]
+        let end = shift + before
+        let placed = if side { ui.Rect.new(rect.x, start, rect.w, positive(end - start)) } else { ui.Rect.new(start, rect.y, positive(end - start), rect.h) }
+        frame.cells.push(DockCellFrame { zone, cell: at.to_u32(), rect: placed })
+        if at + 1u64 < count {
+            let joint = if side { ui.Rect.new(rect.x, end, rect.w, gap) } else { ui.Rect.new(end, rect.y, gap, rect.h) }
+            frame.splitters.push(SplitterFrame { id: SplitterId.Cell { zone, after: at.to_u32() }, rect: joint })
+        }
+    }
+}
+
+priv fn zone_splitter(mut frame: DockFrame, zone: bobs.doc.DockZone, thickness: f32, rect: ui.Rect) {
+    if thickness > 0.0f32 {
+        frame.splitters.push(SplitterFrame { id: SplitterId.Zone { zone }, rect })
+    }
+}
+
+pub fn solve_docks(layout: bobs.doc.UiLayout, area: ui.Rect, look: YamiLook) -> DockFrame {
+    let width = positive(area.w)
+    let height = positive(area.h)
+    let seam = look.spacing_large
+    let across = fit_pair(width, wanted_extent(layout.left), wanted_extent(layout.right), seam)
+    let down = fit_pair(height, wanted_extent(layout.top), wanted_extent(layout.bottom), seam)
+    let inner_x = area.x + across.near + across.near_seam
+    let inner_y = area.y + down.near + down.near_seam
+    let inner_w = positive(width - across.near - across.near_seam - across.far - across.far_seam)
+    let inner_h = positive(height - down.near - down.near_seam - down.far - down.far_seam)
+    let side_y = if layout.side_docks { area.y } else { inner_y }
+    let side_h = if layout.side_docks { height } else { inner_h }
+    let edge_x = if layout.side_docks { inner_x } else { area.x }
+    let edge_w = if layout.side_docks { inner_w } else { width }
+    let right_x = area.x + width - across.far
+    let bottom_y = area.y + height - down.far
+    let frame = DockFrame { cells: [], splitters: [], center: ui.Rect.new(inner_x, inner_y, inner_w, inner_h) }
+    let floor = row_cell_floor(look)
+    split_band(mut frame, layout.left, .Left, ui.Rect.new(area.x, side_y, across.near, side_h), seam, floor)
+    split_band(mut frame, layout.right, .Right, ui.Rect.new(right_x, side_y, across.far, side_h), seam, floor)
+    split_band(mut frame, layout.top, .Top, ui.Rect.new(edge_x, area.y, edge_w, down.near), seam, floor)
+    split_band(mut frame, layout.bottom, .Bottom, ui.Rect.new(edge_x, bottom_y, edge_w, down.far), seam, floor)
+    zone_splitter(mut frame, .Left, across.near_seam, ui.Rect.new(area.x + across.near, side_y, across.near_seam, side_h))
+    zone_splitter(mut frame, .Right, across.far_seam, ui.Rect.new(right_x - across.far_seam, side_y, across.far_seam, side_h))
+    zone_splitter(mut frame, .Top, down.near_seam, ui.Rect.new(edge_x, area.y + down.near, edge_w, down.near_seam))
+    zone_splitter(mut frame, .Bottom, down.far_seam, ui.Rect.new(edge_x, bottom_y - down.far_seam, edge_w, down.far_seam))
+    frame
+}
+
+priv fn zone_cell_count(layout: bobs.doc.UiLayout, zone: bobs.doc.DockZone) -> u64 {
+    match zone {
+        .Left => layout.left.cells.len()
+        .Right => layout.right.cells.len()
+        .Top => layout.top.cells.len()
+        .Bottom => layout.bottom.cells.len()
+    }
+}
+
+priv fn band_tabs(band: bobs.doc.DockBand, cell: u32) -> Vec<bobs.doc.DockId> {
+    if cell.to_u64() < band.cells.len() { band.cells[cell.to_u64()].tabs.clone() } else { [] }
+}
+
+priv fn cell_tabs(layout: bobs.doc.UiLayout, zone: bobs.doc.DockZone, cell: u32) -> Vec<bobs.doc.DockId> {
+    match zone {
+        .Left => band_tabs(layout.left, cell)
+        .Right => band_tabs(layout.right, cell)
+        .Top => band_tabs(layout.top, cell)
+        .Bottom => band_tabs(layout.bottom, cell)
+    }
+}
+
+priv fn band_active(band: bobs.doc.DockBand, cell: u32) -> u64 {
+    if cell.to_u64() >= band.cells.len() {
+        return 0u64
+    }
+    let active = band.cells[cell.to_u64()].active.to_u64()
+    if active < band.cells[cell.to_u64()].tabs.len() { active } else { 0u64 }
+}
+
+priv fn cell_active(layout: bobs.doc.UiLayout, zone: bobs.doc.DockZone, cell: u32) -> u64 {
+    match zone {
+        .Left => band_active(layout.left, cell)
+        .Right => band_active(layout.right, cell)
+        .Top => band_active(layout.top, cell)
+        .Bottom => band_active(layout.bottom, cell)
+    }
+}
+
+priv fn active_dock(layout: bobs.doc.UiLayout, zone: bobs.doc.DockZone, cell: u32) -> Option<bobs.doc.DockId> {
+    let tabs = cell_tabs(layout, zone, cell)
+    if tabs.is_empty() {
+        return .None
+    }
+    .Some(tabs[cell_active(layout, zone, cell)])
+}
+
+priv fn holds_point(rect: ui.Rect, x: f32, y: f32) -> bool {
+    x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h
+}
+
+priv fn cell_drop(layout: bobs.doc.UiLayout, cell: DockCellFrame, x: f32, y: f32) -> Option<bobs.doc.DockDrop> {
+    let .Some(dock) = active_dock(layout, cell.zone, cell.cell) else {
+        return .None
+    }
+    let share = if zone_is_side(cell.zone) { (y - cell.rect.y) / cell.rect.h } else { (x - cell.rect.x) / cell.rect.w }
+    if share < DROP_END_SHARE {
+        return .Some(bobs.doc.DockDrop.Beside { dock, before: true })
+    }
+    if share > 1.0f32 - DROP_END_SHARE {
+        return .Some(bobs.doc.DockDrop.Beside { dock, before: false })
+    }
+    .Some(bobs.doc.DockDrop.Tab { onto: dock })
+}
+
+priv fn splitter_drop(layout: bobs.doc.UiLayout, splitter: SplitterFrame) -> Option<bobs.doc.DockDrop> {
+    match splitter.id {
+        .Zone { zone } => .Some(bobs.doc.DockDrop.Zone { zone })
+        .Cell { zone, after } => {
+            let .Some(dock) = active_dock(layout, zone, after) else {
+                return .None
+            }
+            .Some(bobs.doc.DockDrop.Beside { dock, before: false })
+        }
+    }
+}
+
+priv fn center_drop(center: ui.Rect, x: f32, y: f32) -> Option<bobs.doc.DockDrop> {
+    if !holds_point(center, x, y) {
+        return .None
+    }
+    let reach_x = std.num.min(center.w * DROP_END_SHARE, DROP_REACH_MAX_PT)
+    let reach_y = std.num.min(center.h * DROP_END_SHARE, DROP_REACH_MAX_PT)
+    let left = (x - center.x) / reach_x
+    let right = (center.x + center.w - x) / reach_x
+    let top = (y - center.y) / reach_y
+    let bottom = (center.y + center.h - y) / reach_y
+    let nearest = std.num.min(std.num.min(left, right), std.num.min(top, bottom))
+    if !(nearest < 1.0f32) {
+        return .None
+    }
+    let zone = if nearest == left {
+        bobs.doc.DockZone.Left
+    } else if nearest == right {
+        bobs.doc.DockZone.Right
+    } else if nearest == top {
+        bobs.doc.DockZone.Top
+    } else {
+        bobs.doc.DockZone.Bottom
+    }
+    .Some(bobs.doc.DockDrop.Zone { zone })
+}
+
+pub fn dock_drop_target(frame: DockFrame, layout: bobs.doc.UiLayout, x: f32, y: f32) -> Option<bobs.doc.DockDrop> {
+    for cell in frame.cells {
+        if holds_point(cell.rect, x, y) {
+            return cell_drop(layout, cell, x, y)
+        }
+    }
+    for splitter in frame.splitters {
+        if holds_point(splitter.rect, x, y) {
+            return splitter_drop(layout, splitter)
+        }
+    }
+    center_drop(frame.center, x, y)
+}
+
+priv fn floats_in(layout: bobs.doc.UiLayout, dock: bobs.doc.DockId) -> bool {
+    for float in layout.floats {
+        if float.dock == dock {
+            return true
+        }
+    }
+    false
+}
+
+priv fn band_home(dock: bobs.doc.DockId) -> Option<bobs.doc.DockZone> {
+    match dock {
+        .Scenes | .Sources => .Some(bobs.doc.DockZone.Left)
+        .Mixer | .Transitions | .Controls => .Some(bobs.doc.DockZone.Bottom)
+        .Stats | .Browser { .. } => .None
+    }
+}
+
+priv fn unfloat_zone(dock: bobs.doc.DockId) -> bobs.doc.DockZone {
+    band_home(dock) ?? bobs.doc.DockZone.Bottom
+}
+
+priv fn float_beside_cell(dock: bobs.doc.DockId, cell: ui.Rect) -> bobs.doc.FloatRect {
+    bobs.doc.FloatRect {
+        dock
+        x: (cell.x + FLOAT_FROM_CELL_SHIFT).to_i32()
+        y: (cell.y + FLOAT_FROM_CELL_SHIFT).to_i32()
+        w: positive(cell.w).to_u32()
+        h: positive(cell.h).to_u32()
+    }
+}
+
+priv fn drop_dock(mut s: ShellState, dock: bobs.doc.DockId, drop: bobs.doc.DockDrop) {
+    if s.ui_layout.locked {
+        s.status_notice = if drop is .Float { .. } { "Unlock the docks to float them" } else { "Unlock docks first" }
+        return
+    }
+    if drop is .Zone { zone } && floats_in(s.ui_layout, dock) && band_home(dock) == .Some(zone) {
+        s.ui_layout.set_hidden(dock, true)
+        s.ui_layout.set_hidden(dock, false)
+        return
+    }
+    s.ui_layout.move_dock(dock, drop)
+}
+
+priv fn toggle_floating_dock(mut s: ShellState, dock: bobs.doc.DockId) {
+    if floats_in(s.ui_layout, dock) {
+        drop_dock(mut s, dock, bobs.doc.DockDrop.Zone { zone: unfloat_zone(dock) })
+        return
+    }
+    drop_dock(mut s, dock, bobs.doc.DockDrop.Float { rect: bobs.doc.FloatRect { dock, w: UNPLACED_FLOAT_W, h: UNPLACED_FLOAT_H } })
+}
+
+priv fn cells_weight(band: bobs.doc.DockBand, after: u32) -> f32 {
+    let leading = after.to_u64()
+    if leading + 1u64 >= band.cells.len() {
+        return 0.0f32
+    }
+    band.cells[leading].weight + band.cells[leading + 1u64].weight
+}
+
+priv fn joined_weight(layout: bobs.doc.UiLayout, zone: bobs.doc.DockZone, after: u32) -> f32 {
+    match zone {
+        .Left => cells_weight(layout.left, after)
+        .Right => cells_weight(layout.right, after)
+        .Top => cells_weight(layout.top, after)
+        .Bottom => cells_weight(layout.bottom, after)
+    }
+}
+
+priv fn drag_splitter(mut s: ShellState, splitter: SplitterId, delta_pt: f32, span_pt: f32) {
+    if s.ui_layout.locked || !std.f32.is_finite(delta_pt) || !std.f32.is_finite(span_pt) {
+        return
+    }
+    s.dock_drag.splitter = .Some(splitter)
+    match splitter {
+        .Zone { zone } => {
+            if zone_cell_count(s.ui_layout, zone) > 0u64 {
+                let grows_forward = zone == bobs.doc.DockZone.Left || zone == bobs.doc.DockZone.Top
+                s.ui_layout.resize_zone(zone, if grows_forward { span_pt + delta_pt } else { span_pt - delta_pt })
+            }
+        }
+        .Cell { zone, after } => {
+            if span_pt > 0.0f32 {
+                s.ui_layout.resize_cells(zone, after, delta_pt / span_pt * joined_weight(s.ui_layout, zone, after))
+            }
+        }
+    }
+}
+
 pub fn update_dock_msg(mut s: ShellState, move msg: DockMsg, mut cmds: ui.Cmds<ShellMsg>) {
-    let _ = s
-    let _ = msg
+    match msg {
+        .DragSplitter { splitter, delta_pt, span_pt } => drag_splitter(mut s, splitter, delta_pt, span_pt)
+        .ReleaseSplitter => s.dock_drag.splitter = .None
+        .ActivateTab { zone, cell, tab } => s.ui_layout.set_active_tab(zone, cell, tab)
+        .DragDock { dock, x, y } => {
+            if !s.ui_layout.locked {
+                s.dock_drag = DockDragState { dock: .Some(dock), splitter: .None, x, y }
+            }
+        }
+        .DropDock { dock, drop } => {
+            s.dock_drag = DockDragState {}
+            drop_dock(mut s, dock, drop)
+        }
+        .CancelDrag => s.dock_drag = DockDragState {}
+        .SetHidden { dock, hidden } => {
+            s.dock_drag = DockDragState {}
+            s.ui_layout.set_hidden(dock, hidden)
+        }
+        .SetLocked { locked } => s.ui_layout.locked = locked
+        .SetSideDocks { enabled } => s.ui_layout.side_docks = enabled
+        .ResetLayout => reset_docks(mut s)
+    }
+    sync_dock_mirror(mut s)
     let _ = cmds
 }

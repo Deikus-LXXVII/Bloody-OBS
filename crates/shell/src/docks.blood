@@ -6,11 +6,18 @@ pub enum DockKind { Scenes, Sources, Mixer, Transitions, Controls }
 priv const DOCK_KINDS: [DockKind; 5] = [DockKind.Scenes, DockKind.Sources, DockKind.Mixer, DockKind.Transitions, DockKind.Controls]
 priv const DOCK_KEYS: [str; 5] = ["scenes", "sources", "mixer", "transitions", "controls"]
 priv const DOCK_LABELS: [str; 5] = ["Scenes", "Sources", "Audio Mixer", "Scene Transitions", "Controls"]
-priv const DOCK_SHARES: [f32; 5] = [0.95f32, 1.25f32, 1.55f32, 0.98f32, 1.17f32]
 priv const DOCK_BODY_INSET: f32 = SPACE_1
 priv const FLOAT_BOX_W: f32 = 104.0f32
-priv const MIN_BROWSER_COLUMN_UNIT: f32 = 176.0f32
+priv const BROWSER_COLUMN_W: f32 = 220.0f32
+priv const ROOMY_CENTER_W: f32 = 640.0f32
 priv const STACKED_BROWSER_H: f32 = 132.0f32
+priv const QTAB_MIN_W: f32 = 50.0f32
+priv const FLOAT_PANEL_MIN_W: f32 = 160.0f32
+priv const FLOAT_PANEL_MIN_H: f32 = 96.0f32
+priv const FLOAT_GRAB_X: f32 = 40.0f32
+priv const DOCK_DRAG_SLOP_PT: f32 = 6.0f32
+priv const DROP_HINT_ALPHA: f32 = 0.35f32
+priv const CONTROL_DOCK_BUTTONS: f32 = 7.0f32
 
 @derive(Copy)
 pub struct DockState {
@@ -51,28 +58,57 @@ pub fn DockLayout.state(layout: DockLayout, dock: DockKind) -> DockState {
     layout.panes[dock_slot(dock)]
 }
 
+priv fn dock_id_of(kind: DockKind) -> bobs.doc.DockId {
+    match kind {
+        .Scenes => bobs.doc.DockId.Scenes
+        .Sources => bobs.doc.DockId.Sources
+        .Mixer => bobs.doc.DockId.Mixer
+        .Transitions => bobs.doc.DockId.Transitions
+        .Controls => bobs.doc.DockId.Controls
+    }
+}
+
+priv fn dock_kind_of(dock: bobs.doc.DockId) -> Option<DockKind> {
+    match dock {
+        .Scenes => .Some(DockKind.Scenes)
+        .Sources => .Some(DockKind.Sources)
+        .Mixer => .Some(DockKind.Mixer)
+        .Transitions => .Some(DockKind.Transitions)
+        .Controls => .Some(DockKind.Controls)
+        .Stats | .Browser { .. } => .None
+    }
+}
+
+priv fn sync_dock_mirror(mut s: ShellState) {
+    for slot in 0u64..5u64 {
+        let dock = dock_id_of(DOCK_KINDS[slot])
+        s.docks.panes[slot] = DockState { visible: !s.ui_layout.is_hidden(dock), floating: floats_in(s.ui_layout, dock) }
+    }
+    s.docks.locked = s.ui_layout.locked
+}
+
 priv fn toggle_dock_visible(mut s: ShellState, dock: DockKind) {
-    let slot = dock_slot(dock)
-    s.docks.panes[slot].visible = !s.docks.panes[slot].visible
+    let id = dock_id_of(dock)
+    s.ui_layout.set_hidden(id, !s.ui_layout.is_hidden(id))
 }
 
 priv fn toggle_dock_floating(mut s: ShellState, dock: DockKind) {
-    if s.docks.locked {
+    if s.ui_layout.locked {
         s.status_notice = "Unlock the docks to float them"
         return
     }
-    let slot = dock_slot(dock)
-    s.docks.panes[slot].floating = !s.docks.panes[slot].floating
+    toggle_floating_dock(mut s, dock_id_of(dock))
 }
 
 priv fn reset_docks(mut s: ShellState) {
-    if s.docks.locked {
+    if s.ui_layout.locked {
         s.status_notice = "Unlock docks first"
         return
     }
-    for slot in 0u64..5u64 {
-        s.docks.panes[slot] = DockState {}
-    }
+    let vertical_mixer = s.ui_layout.vertical_mixer
+    s.ui_layout = bobs.doc.UiLayout.obs_default_with(s.ui_layout.side_docks)
+    s.ui_layout.vertical_mixer = vertical_mixer
+    s.dock_drag = DockDragState {}
     for dock in mut s.docks.custom_docks {
         dock.visible = true
         dock.floating = false
@@ -170,98 +206,401 @@ priv fn visible_custom_docks(layout: DockLayout) -> u64 {
     visible
 }
 
-@derive(Copy)
-priv struct DeckPlan {
-    unit: f32
-    columns: u64
-    browsers_stacked: bool
-    browsers_beside: bool
+priv struct DockPlan {
+    frame: DockFrame
+    column: ui.Rect
+    stacked: bool
 }
 
-@derive(Copy)
 priv struct DockSpan {
-    width: f32
-    body_h: f32
-    last: bool
+    origin: ui.Rect
+    rect: ui.Rect
+    zone: bobs.doc.DockZone = bobs.doc.DockZone.Left
+    cell: u32 = 0u32
+    tabs: u64 = 1u64
+    panel: bool = false
+    hosts_browsers: bool = false
+    drop: Option<bobs.doc.DockDrop> = .None
 }
 
-priv fn deck_plan(s: ShellState, window: ui.Size) -> DeckPlan {
-    let custom = visible_custom_docks(s.docks) > 0u64
-    let columns: u64 = 0u64
-    let shares = 0.0f32
-    for slot in 0u64..5u64 {
-        if s.docks.panes[slot].visible {
-            columns += 1u64
-            shares += DOCK_SHARES[slot]
+@derive(Copy)
+priv struct TitleGesture {
+    dock: bobs.doc.DockId
+    os: bobs.base.Os
+    locked: bool
+    floating: bool
+    dragging: bool
+    rect: ui.Rect
+    title_h: f32
+    drop: Option<bobs.doc.DockDrop>
+}
+
+@derive(Copy)
+priv struct SplitterGrip {
+    splitter: SplitterId
+    along_x: bool
+    middle: f32
+    span: f32
+    grow_sign: f32
+    grow_limit: f32
+    shrink_limit: f32
+}
+
+priv fn dock_body_area(look: YamiLook, window: ui.Size) -> ui.Rect {
+    ui.Rect.new(0.0f32, look.menu_bar_h, positive(window.w), positive(window.h - look.menu_bar_h - look.status_bar_h))
+}
+
+priv fn inset_rect(rect: ui.Rect, by: f32) -> ui.Rect {
+    ui.Rect.new(rect.x + by, rect.y + by, positive(rect.w - by * 2.0f32), positive(rect.h - by * 2.0f32))
+}
+
+priv fn cell_of(frame: DockFrame, layout: bobs.doc.UiLayout, dock: bobs.doc.DockId) -> Option<DockCellFrame> {
+    for cell in frame.cells {
+        if active_dock(layout, cell.zone, cell.cell) == .Some(dock) {
+            return .Some(cell)
         }
     }
-    let crowded = (window.w - DOCK_GAP * (columns.to_f32() + 2.0f32)) / (shares + 1.0f32) < MIN_BROWSER_COLUMN_UNIT
-    let browsers_stacked = custom && crowded && s.docks.panes[dock_slot(DockKind.Scenes)].visible
-    let browsers_beside = custom && !browsers_stacked
-    if browsers_beside {
-        columns += 1u64
-        shares += 1.0f32
-    }
-    let unit = if columns == 0u64 { 0.0f32 } else { positive(window.w - DOCK_GAP * (columns.to_f32() + 1.0f32)) / shares }
-    DeckPlan { unit, columns, browsers_stacked, browsers_beside }
+    .None
 }
 
-priv fn deck_height(look: YamiLook, window: ui.Size) -> f32 {
-    std.num.min(DECK_H, positive(window.h - look.menu_bar_h - look.status_bar_h))
+priv fn dock_plan(s: ShellState, window: ui.Size) -> DockPlan {
+    let look = s.look
+    let area = inset_rect(dock_body_area(look, window), DOCK_GAP)
+    let frame = solve_docks(s.ui_layout, area, look)
+    let none = ui.Rect.zero()
+    if visible_custom_docks(s.docks) == 0u64 {
+        return DockPlan { frame, column: none, stacked: false }
+    }
+    let crowded = frame.center.w - BROWSER_COLUMN_W - look.spacing_large < ROOMY_CENTER_W
+    if crowded && cell_of(frame, s.ui_layout, bobs.doc.DockId.Scenes).is_some() {
+        return DockPlan { frame, column: none, stacked: true }
+    }
+    let column_w = std.num.min(BROWSER_COLUMN_W, area.w)
+    let narrowed = ui.Rect.new(area.x, area.y, positive(area.w - column_w - look.spacing_large), area.h)
+    let column = ui.Rect.new(area.x + area.w - column_w, area.y, column_w, area.h)
+    DockPlan { frame: solve_docks(s.ui_layout, narrowed, look), column, stacked: false }
+}
+
+priv fn float_panel_rect(look: YamiLook, window: ui.Size, float: bobs.doc.FloatRect) -> ui.Rect {
+    let body = dock_body_area(look, window)
+    let width = std.num.clamp(float.w.to_f32(), std.num.min(FLOAT_PANEL_MIN_W, body.w), body.w)
+    let height = std.num.clamp(float.h.to_f32(), std.num.min(FLOAT_PANEL_MIN_H, body.h), body.h)
+    let left = std.num.clamp(float.x.to_f32(), body.x, body.x + body.w - width)
+    let top = std.num.clamp(float.y.to_f32(), body.y, body.y + body.h - height)
+    ui.Rect.new(left, top, width, height)
+}
+
+priv fn tab_bar_h(look: YamiLook, tabs: u64) -> f32 {
+    if tabs > 1u64 { look.menu_row_h } else { 0.0f32 }
 }
 
 priv fn dock_rect(s: ShellState, window: ui.Size, dock: DockKind) -> ui.Rect {
-    let look = s.look
-    let plan = deck_plan(s, window)
-    let left = DOCK_GAP
-    let wanted = dock_slot(dock)
-    for slot in 0u64..wanted {
-        if s.docks.panes[slot].visible {
-            left += plan.unit * DOCK_SHARES[slot] + DOCK_GAP
+    let plan = dock_plan(s, window)
+    let id = dock_id_of(dock)
+    for cell in plan.frame.cells {
+        let tabs = cell_tabs(s.ui_layout, cell.zone, cell.cell)
+        if tabs.contains(id) {
+            return ui.Rect.new(cell.rect.x, cell.rect.y, cell.rect.w, positive(cell.rect.h - tab_bar_h(s.look, tabs.len())))
         }
     }
-    let deck_h = deck_height(look, window)
-    ui.Rect.new(left, window.h - look.status_bar_h - deck_h, plan.unit * DOCK_SHARES[wanted], positive(deck_h - DOCK_GAP))
+    for float in s.ui_layout.floats {
+        if float.dock == id {
+            return float_panel_rect(s.look, window, float)
+        }
+    }
+    plan.frame.center
 }
 
 priv fn dock_toolbar_top(look: YamiLook, dock: ui.Rect) -> f32 {
     dock.y + dock.h - DOCK_BODY_INSET - (look.dock_toolbar_h - HAIR)
 }
 
-priv fn draw_deck(s: ShellState, mut v: ui.View<ShellMsg>, window: ui.Size) {
-    let look = s.look
-    let plan = deck_plan(s, window)
-    let deck_h = deck_height(look, window)
-    if plan.columns == 0u64 {
-        draw_fill(mut v, "deck", .Fill, .Fixed { pt: deck_h }, ground_style(BG_WINDOW))
-        return
+priv fn placement(origin: ui.Rect, rect: ui.Rect) -> ui.Box {
+    let left = positive(rect.x - origin.x)
+    let top = positive(rect.y - origin.y)
+    ui.Box { w: .Fixed { pt: left + positive(rect.w) }, h: .Fixed { pt: top + positive(rect.h) }, pad: ui.Insets { left, top, right: 0.0f32, bottom: 0.0f32 } }
+}
+
+priv fn draw_margin(mut v: ui.View<ShellMsg>, key: str, origin: ui.Rect, rect: ui.Rect) {
+    v.col(key, placement(origin, rect)) { mut v =>
+        v.decorative()
+        draw_fill(mut v, "fill", .Fill, .Fill, ground_style(BG_WINDOW))
     }
-    let ground = ui.Style { pad: ui.Insets { left: DOCK_GAP, top: 0.0f32, right: DOCK_GAP, bottom: DOCK_GAP }, ..ground_style(BG_WINDOW) }
-    v.row("deck", ui.Box { h: .Fixed { pt: deck_h }, gap: DOCK_GAP, style: v.style(ground) }) { mut v =>
-        let drawn: u64 = 0u64
-        for slot in 0u64..5u64 {
-            if s.docks.panes[slot].visible {
-                drawn += 1u64
-                let span = DockSpan { width: plan.unit * DOCK_SHARES[slot], body_h: positive(deck_h - DOCK_GAP - look.dock_title_h - DOCK_BODY_INSET * 2.0f32), last: drawn == plan.columns }
-                draw_dock(s, mut v, slot, span, plan.browsers_stacked)
+}
+
+priv fn draw_margins(mut v: ui.View<ShellMsg>, body: ui.Rect) {
+    let area = inset_rect(body, DOCK_GAP)
+    draw_margin(mut v, "margin_top", body, ui.Rect.new(body.x, body.y, body.w, area.y - body.y))
+    draw_margin(mut v, "margin_bottom", body, ui.Rect.new(body.x, area.y + area.h, body.w, positive(body.y + body.h - area.y - area.h)))
+    draw_margin(mut v, "margin_left", body, ui.Rect.new(body.x, area.y, area.x - body.x, area.h))
+    draw_margin(mut v, "margin_right", body, ui.Rect.new(area.x + area.w, area.y, positive(body.x + body.w - area.x - area.w), area.h))
+}
+
+priv fn sibling_tab(layout: bobs.doc.UiLayout, frame: DockFrame, dock: bobs.doc.DockId) -> Option<bobs.doc.DockId> {
+    for cell in frame.cells {
+        let tabs = cell_tabs(layout, cell.zone, cell.cell)
+        if tabs.contains(dock) {
+            for other in tabs {
+                if other != dock {
+                    return .Some(other)
+                }
             }
         }
-        if plan.browsers_beside {
-            draw_custom_column(s, mut v, plan.unit)
+    }
+    .None
+}
+
+priv fn drag_target(s: ShellState, frame: DockFrame) -> Option<bobs.doc.DockDrop> {
+    let .Some(dragged) = s.dock_drag.dock else {
+        return .None
+    }
+    let .Some(drop) = dock_drop_target(frame, s.ui_layout, s.dock_drag.x, s.dock_drag.y) else {
+        return .None
+    }
+    let neighbour = sibling_tab(s.ui_layout, frame, dragged) ?? dragged
+    match drop {
+        .Tab { onto } => .Some(bobs.doc.DockDrop.Tab { onto: if onto == dragged { neighbour } else { onto } })
+        .Beside { dock, before } => .Some(bobs.doc.DockDrop.Beside { dock: if dock == dragged { neighbour } else { dock }, before })
+        _ => .Some(drop)
+    }
+}
+
+priv fn holding_cell_rect(s: ShellState, frame: DockFrame, dock: bobs.doc.DockId) -> Option<DockCellFrame> {
+    for cell in frame.cells {
+        if cell_tabs(s.ui_layout, cell.zone, cell.cell).contains(dock) {
+            return .Some(cell)
+        }
+    }
+    .None
+}
+
+priv fn zone_drop_rect(center: ui.Rect, zone: bobs.doc.DockZone) -> ui.Rect {
+    let width = std.num.min(bobs.doc.DOCK_SIDE_EXTENT_PT, center.w * 0.5f32)
+    let height = std.num.min(bobs.doc.DOCK_EDGE_EXTENT_PT, center.h * 0.5f32)
+    match zone {
+        .Left => ui.Rect.new(center.x, center.y, width, center.h)
+        .Right => ui.Rect.new(center.x + center.w - width, center.y, width, center.h)
+        .Top => ui.Rect.new(center.x, center.y, center.w, height)
+        .Bottom => ui.Rect.new(center.x, center.y + center.h - height, center.w, height)
+    }
+}
+
+priv fn drop_hint_rect(s: ShellState, frame: DockFrame, drop: bobs.doc.DockDrop) -> Option<ui.Rect> {
+    match drop {
+        .Tab { onto } => {
+            let .Some(cell) = holding_cell_rect(s, frame, onto) else {
+                return .None
+            }
+            .Some(cell.rect)
+        }
+        .Beside { dock, before } => {
+            let .Some(cell) = holding_cell_rect(s, frame, dock) else {
+                return .None
+            }
+            let rect = cell.rect
+            if zone_is_side(cell.zone) {
+                let half = rect.h * 0.5f32
+                .Some(ui.Rect.new(rect.x, if before { rect.y } else { rect.y + half }, rect.w, half))
+            } else {
+                let half = rect.w * 0.5f32
+                .Some(ui.Rect.new(if before { rect.x } else { rect.x + half }, rect.y, half, rect.h))
+            }
+        }
+        .Zone { zone } => .Some(zone_drop_rect(frame.center, zone))
+        .Float { .. } => .None
+    }
+}
+
+priv fn draw_drop_hint(mut v: ui.View<ShellMsg>, origin: ui.Rect, rect: ui.Rect) {
+    let face = ui.Style { overlay: true, blocks_input: false, bg: .Some(ink(PRIMARY_HOVER).with_alpha(DROP_HINT_ALPHA)), border: .Some(ink(PRIMARY_HOVER)), border_w: HAIR }
+    v.col("drop_hint", placement(origin, rect)) { mut v =>
+        v.decorative()
+        draw_fill(mut v, "fill", .Fill, .Fill, face)
+    }
+}
+
+priv fn splitter_key(splitter: SplitterId) -> (str, u64) {
+    match splitter {
+        .Zone { zone } => {
+            match zone {
+                .Left => ("left_splitter", 0u64)
+                .Right => ("right_splitter", 0u64)
+                .Top => ("top_splitter", 0u64)
+                .Bottom => ("bottom_splitter", 0u64)
+            }
+        }
+        .Cell { zone, after } => {
+            match zone {
+                .Left => ("left_joint", after.to_u64())
+                .Right => ("right_joint", after.to_u64())
+                .Top => ("top_joint", after.to_u64())
+                .Bottom => ("bottom_joint", after.to_u64())
+            }
         }
     }
 }
 
-priv fn draw_obs_dock(look: YamiLook, mut v: ui.View<ShellMsg>, key: str, title: str, title_room: f32, width: ui.Sizing, floating: bool, body_gap: f32, buttons: |mut ui.View<ShellMsg>| -> (), body: |mut ui.View<ShellMsg>| -> ()) {
-    v.col(key, ui.Box { w: width, h: .Fill }) { mut v =>
-        v.row("title", ui.Box { h: .Fixed { pt: look.dock_title_h }, align: ui.Align.Center, style: v.style(dock_title_style(look, floating)) }) { mut v =>
-            draw_text(mut v, "heading", ellipsized(mut v, title, title_room, dock_title_font(look)), TEXT, dock_title_font(look))
-            v.spacer("push", .Fill, .Fixed { pt: HAIR })
-            buttons(mut v)
+priv fn cell_length(frame: DockFrame, zone: bobs.doc.DockZone, cell: u32, across: bool) -> f32 {
+    for placed in frame.cells {
+        if placed.zone == zone && placed.cell == cell {
+            return if across { placed.rect.w } else { placed.rect.h }
         }
-        v.col("body", ui.Box { h: .Fill, gap: body_gap, style: v.style(dock_body_style(floating)) }) { mut v =>
+    }
+    0.0f32
+}
+
+priv fn splitter_grip(frame: DockFrame, splitter: SplitterFrame, look: YamiLook) -> SplitterGrip {
+    let rect = splitter.rect
+    match splitter.id {
+        .Zone { zone } => {
+            let along_x = zone_is_side(zone)
+            let grows_forward = zone == bobs.doc.DockZone.Left || zone == bobs.doc.DockZone.Top
+            SplitterGrip {
+                splitter: splitter.id
+                along_x
+                middle: if along_x { rect.x + rect.w * 0.5f32 } else { rect.y + rect.h * 0.5f32 }
+                span: cell_length(frame, zone, 0u32, along_x)
+                grow_sign: if grows_forward { 1.0f32 } else { -1.0f32 }
+                grow_limit: positive(if along_x { frame.center.w - MIN_STAGE_PT } else { frame.center.h - MIN_STAGE_PT })
+                shrink_limit: std.f32.MAX
+            }
+        }
+        .Cell { zone, after } => {
+            let along_x = !zone_is_side(zone)
+            let floor = if along_x { row_cell_floor(look) } else { 0.0f32 }
+            let leading = cell_length(frame, zone, after, along_x)
+            let trailing = cell_length(frame, zone, after + 1u32, along_x)
+            SplitterGrip {
+                splitter: splitter.id
+                along_x
+                middle: if along_x { rect.x + rect.w * 0.5f32 } else { rect.y + rect.h * 0.5f32 }
+                span: leading + trailing
+                grow_sign: 1.0f32
+                grow_limit: positive(trailing - floor)
+                shrink_limit: positive(leading - floor)
+            }
+        }
+    }
+}
+
+priv fn splitter_drag(event: ui.DragEvent, grip: SplitterGrip) -> Option<ShellMsg> {
+    match event.kind {
+        .Start => .None
+        .Move => {
+            let pointer = if grip.along_x { event.x } else { event.y }
+            let grown = std.num.max(std.num.min((pointer - grip.middle) * grip.grow_sign, grip.grow_limit), -grip.shrink_limit)
+            if std.f32.abs(grown) < 0.5f32 {
+                return .None
+            }
+            .Some(ShellMsg.Dock(DockMsg.DragSplitter { splitter: grip.splitter, delta_pt: grown * grip.grow_sign, span_pt: grip.span }))
+        }
+        .End | .Cancel => .Some(ShellMsg.Dock(DockMsg.ReleaseSplitter))
+    }
+}
+
+priv fn draw_splitter(mut v: ui.View<ShellMsg>, origin: ui.Rect, splitter: SplitterFrame, grip: SplitterGrip, locked: bool) {
+    let (name, at) = splitter_key(splitter.id)
+    v.col_at(name, at, placement(origin, splitter.rect)) { mut v =>
+        v.rect("grip", ui.Box { w: .Fill, h: .Fill, style: v.style(ground_style(BG_WINDOW)) })
+        if !locked {
+            v.on_drag(|event: ui.DragEvent| -> Option<ShellMsg> { splitter_drag(event, grip) })
+        }
+    }
+}
+
+priv fn dock_title(s: ShellState, dock: bobs.doc.DockId) -> str {
+    match dock {
+        .Stats => tr(s.ui_locale, "Stats")
+        .Browser { slot } => {
+            if slot.to_u64() < s.docks.custom_docks.len() {
+                s.docks.custom_docks[slot.to_u64()].title.clone()
+            } else {
+                tr(s.ui_locale, "Browser Docks")
+            }
+        }
+        _ => tr(s.ui_locale, DOCK_LABELS[dock_slot(dock_kind_of(dock) ?? DockKind.Scenes)])
+    }
+}
+
+priv fn dock_key(dock: bobs.doc.DockId) -> str {
+    match dock {
+        .Stats => "stats"
+        .Browser { slot } => "browser_dock_${slot}"
+        _ => DOCK_KEYS[dock_slot(dock_kind_of(dock) ?? DockKind.Scenes)]
+    }
+}
+
+priv fn title_menu(dock: bobs.doc.DockId, event: ui.InputEvent) -> ui.Reply<ShellMsg> {
+    .Send(ShellMsg.Menu(MenuMsg.Show { window: AppWindow.Main, target: MenuTarget.DockTitle { dock }, anchor: MenuAnchor.Point { x: event.rect.x + event.x, y: event.rect.y + event.y } }))
+}
+
+priv fn float_toggle(gesture: TitleGesture) -> ShellMsg {
+    let drop = if gesture.floating {
+        bobs.doc.DockDrop.Zone { zone: unfloat_zone(gesture.dock) }
+    } else {
+        bobs.doc.DockDrop.Float { rect: float_beside_cell(gesture.dock, gesture.rect) }
+    }
+    ShellMsg.Dock(DockMsg.DropDock { dock: gesture.dock, drop })
+}
+
+priv fn title_input(event: ui.InputEvent, gesture: TitleGesture) -> ui.Reply<ShellMsg> {
+    match event.kind {
+        .Down { button: ui.Button.Right, .. } => if gesture.os == bobs.base.Os.MacOs { title_menu(gesture.dock, event) } else { .Take }
+        .Up { button: ui.Button.Right } => if gesture.os == bobs.base.Os.Windows { title_menu(gesture.dock, event) } else { .Take }
+        .Down { button: ui.Button.Left, clicks } => {
+            if gesture.os == bobs.base.Os.MacOs && event.mods.ctrl {
+                title_menu(gesture.dock, event)
+            } else if clicks >= 2u32 && !gesture.locked {
+                .Send(float_toggle(gesture))
+            } else {
+                .Pass
+            }
+        }
+        _ => .Pass
+    }
+}
+
+priv fn title_drag(event: ui.DragEvent, gesture: TitleGesture) -> Option<ShellMsg> {
+    let dock = gesture.dock
+    match event.kind {
+        .Start => .None
+        .Move => {
+            if !gesture.dragging && std.f32.abs(event.dx) + std.f32.abs(event.dy) <= DOCK_DRAG_SLOP_PT {
+                return .None
+            }
+            .Some(ShellMsg.Dock(DockMsg.DragDock { dock, x: event.x, y: event.y }))
+        }
+        .End => {
+            if !gesture.dragging {
+                return .None
+            }
+            let torn = bobs.doc.FloatRect {
+                dock
+                x: (event.x - FLOAT_GRAB_X).to_i32()
+                y: (event.y - gesture.title_h * 0.5f32).to_i32()
+                w: positive(gesture.rect.w).to_u32()
+                h: positive(gesture.rect.h).to_u32()
+            }
+            .Some(ShellMsg.Dock(DockMsg.DropDock { dock, drop: gesture.drop ?? bobs.doc.DockDrop.Float { rect: torn } }))
+        }
+        .Cancel => if gesture.dragging { .Some(ShellMsg.Dock(DockMsg.CancelDrag)) } else { .None }
+    }
+}
+
+priv fn draw_obs_dock(look: YamiLook, mut v: ui.View<ShellMsg>, key: str, title: str, title_room: f32, place: ui.Box, buttons: |mut ui.View<ShellMsg>| -> (), body: |mut ui.View<ShellMsg>| -> ()) {
+    v.col(key, place) { mut v =>
+        draw_dock_title(look, mut v, title, title_room, dock_title_style(look, false), buttons)
+        v.col("body", ui.Box { h: .Fill, style: v.style(dock_body_style(false)) }) { mut v =>
             body(mut v)
         }
+    }
+}
+
+priv fn draw_dock_title(look: YamiLook, mut v: ui.View<ShellMsg>, title: str, title_room: f32, face: ui.Style, buttons: |mut ui.View<ShellMsg>| -> ()) {
+    v.row("title", ui.Box { h: .Fixed { pt: look.dock_title_h }, align: ui.Align.Center, style: v.style(face) }) { mut v =>
+        draw_text(mut v, "heading", ellipsized(mut v, title, title_room, dock_title_font(look)), TEXT, dock_title_font(look))
+        v.spacer("push", .Fill, .Fixed { pt: HAIR })
+        buttons(mut v)
     }
 }
 
@@ -269,38 +608,115 @@ priv fn title_icon_look(look: YamiLook, active: bool) -> IconLook {
     IconLook { active, rgb: TEXT_SECONDARY, side: .Some(look.title_button), glyph: .Some(look.icon_base - look.padding_base * 2.0f32) }
 }
 
-priv fn draw_dock(s: ShellState, mut v: ui.View<ShellMsg>, slot: u64, span: DockSpan, hosts_browsers: bool) {
-    if DOCK_KINDS[slot] == DockKind.Mixer {
-        draw_dock_frame(s, mut v, slot, span, hosts_browsers)
+priv fn min_body_h(look: YamiLook, dock: bobs.doc.DockId) -> f32 {
+    match dock {
+        .Controls => look.icon_base * CONTROL_DOCK_BUTTONS + controls_gap(look) * (CONTROL_DOCK_BUTTONS - 1.0f32)
+        .Transitions => look.control_h * 3.0f32
+        .Stats => std.f32.MAX
+        _ => look.dock_toolbar_h + look.list_row_h
+    }
+}
+
+priv fn draw_dock_content(s: ShellState, mut v: ui.View<ShellMsg>, dock: bobs.doc.DockId, inner: ui.Size, hosts_browsers: bool, face: ui.Style) {
+    let look = s.look
+    let gap = if dock == bobs.doc.DockId.Controls { controls_gap(look) } else { 0.0f32 }
+    let shape = ui.Box { h: .Fill, gap, style: v.style(face) }
+    if inner.h < min_body_h(look, dock) {
+        v.scroll("body", shape) { mut v =>
+            draw_dock_body(s, mut v, dock, inner, hosts_browsers)
+        }
+    } else {
+        v.col("body", shape) { mut v =>
+            draw_dock_body(s, mut v, dock, inner, hosts_browsers)
+        }
+    }
+}
+
+pub fn draw_single_dock_body(s: ShellState, dock: bobs.doc.DockId, mut v: ui.View<ShellMsg>) {
+    let window = v.vp()
+    let inner = ui.Size { w: positive(window.w - DOCK_BODY_INSET * 2.0f32), h: positive(window.h - DOCK_BODY_INSET * 2.0f32) }
+    draw_dock_content(s, mut v, dock, inner, false, dock_body_style(false))
+}
+
+priv fn draw_dock_cell(s: ShellState, mut v: ui.View<ShellMsg>, dock: bobs.doc.DockId, span: DockSpan) {
+    if dock_kind_of(dock) is .Some(kind) && kind != DockKind.Mixer {
+        let slot = dock_slot(kind)
+        if v.begin_memo(DOCK_MEMO_KEYS[slot], dock_stamp(s, slot, span)) is .Some(group) {
+            draw_dock_frame(s, mut v, dock, span)
+            v.end_memo(move group)
+        }
         return
     }
-    if v.begin_memo(DOCK_MEMO_KEYS[slot], dock_stamp(s, slot, span, hosts_browsers)) is .Some(group) {
-        draw_dock_frame(s, mut v, slot, span, hosts_browsers)
-        v.end_memo(move group)
-    }
+    draw_dock_frame(s, mut v, dock, span)
 }
 
-priv fn draw_dock_frame(s: ShellState, mut v: ui.View<ShellMsg>, slot: u64, span: DockSpan, hosts_browsers: bool) {
+priv fn draw_dock_frame(s: ShellState, mut v: ui.View<ShellMsg>, dock: bobs.doc.DockId, span: DockSpan) {
     let look = s.look
     let locale = s.ui_locale
-    let dock = DOCK_KINDS[slot]
-    let floating = s.docks.panes[slot].floating
-    let title = tr(locale, DOCK_LABELS[slot])
-    let inner_w = positive(span.width - DOCK_BODY_INSET * 2.0f32)
-    let sizing = if span.last { ui.Sizing.Fill } else { ui.Sizing.Fixed { pt: span.width } }
-    let title_room = positive(span.width - look.title_button * 2.0f32 - look.padding_large - look.padding_base - SPACE_1 - HAIR * 2.0f32)
-    let body_gap = if dock == DockKind.Controls { controls_gap(look) } else { 0.0f32 }
-    draw_obs_dock(look, mut v, DOCK_KEYS[slot], title, title_room, sizing, floating, body_gap, |mut v: ui.View<ShellMsg>| {
-        if !s.docks.locked {
-            draw_icon_button(look, mut v, "float", "${tr(locale, "Float")} ${title}", Icon.Popout, title_icon_look(look, floating), ShellMsg.ToggleDockFloating { dock })
-            draw_icon_button(look, mut v, "close", "${tr(locale, "Close")} ${title}", Icon.Close, title_icon_look(look, false), ShellMsg.ToggleDockVisible { dock })
+    let floating = floats_in(s.ui_layout, dock)
+    let marked = dock_kind_of(dock) is .Some(kind) && s.docks.panes[dock_slot(kind)].floating
+    let edged = floating || marked
+    let locked = s.ui_layout.locked
+    let rect = span.rect
+    let title = dock_title(s, dock)
+    let title_room = positive(rect.w - look.title_button * 2.0f32 - look.padding_large - look.padding_base - SPACE_1 - HAIR * 2.0f32)
+    let inner = ui.Size { w: positive(rect.w - DOCK_BODY_INSET * 2.0f32), h: positive(rect.h - look.dock_title_h - tab_bar_h(look, span.tabs) - DOCK_BODY_INSET * 2.0f32) }
+    let gesture = TitleGesture { dock, os: s.os, locked, floating, dragging: s.dock_drag.dock == .Some(dock), rect, title_h: look.dock_title_h, drop: span.drop }
+    let title_face = if span.panel { ui.Style { overlay: true, blocks_input: true, ..dock_title_style(look, edged) } } else { dock_title_style(look, edged) }
+    let body_face = if span.panel { ui.Style { overlay: true, blocks_input: true, ..dock_body_style(edged) } } else { dock_body_style(edged) }
+    v.col(dock_key(dock), placement(span.origin, rect)) { mut v =>
+        draw_dock_title(look, mut v, title, title_room, title_face) { mut v =>
+            if !locked {
+                draw_icon_button(look, mut v, "float", "${tr(locale, "Float")} ${title}", Icon.Popout, title_icon_look(look, edged), float_toggle(gesture))
+                draw_icon_button(look, mut v, "close", "${tr(locale, "Close")} ${title}", Icon.Close, title_icon_look(look, false), ShellMsg.Dock(DockMsg.SetHidden { dock, hidden: true }))
+            }
         }
-    }) { mut v =>
-        draw_dock_body(s, mut v, dock, ui.Size { w: inner_w, h: span.body_h }, hosts_browsers)
+        v.on_input(|move event: ui.InputEvent| -> ui.Reply<ShellMsg> { title_input(event, gesture) })
+        if !locked {
+            v.on_drag(|event: ui.DragEvent| -> Option<ShellMsg> { title_drag(event, gesture) })
+        }
+        draw_dock_content(s, mut v, dock, inner, span.hosts_browsers, body_face)
+        if span.tabs > 1u64 {
+            draw_dock_tabs(s, mut v, dock, span)
+        }
     }
 }
 
-priv fn draw_dock_body(s: ShellState, mut v: ui.View<ShellMsg>, dock: DockKind, inner: ui.Size, hosts_browsers: bool) {
+priv fn dock_tab_style(look: YamiLook, active: bool) -> ui.Style {
+    let ground = ink(if active { PRIMARY } else { BG_BASE })
+    ui.Style {
+        bg: .Some(ground)
+        hover_bg: .Some(ground)
+        pressed_bg: .Some(ink(PRIMARY))
+        color: .Some(ink(if active { TEXT } else { TEXT_MUTED }))
+        border: .Some(if active { ink(PRIMARY_HOVER) } else { ui.Color.clear() })
+        border_w: HAIR
+        pad: ui.Insets.xy(look.padding_wide, 0.0f32)
+        font: control_font(look)
+        text_align: .Some(ui.TextAlign.Center)
+        radius: look.radius_small
+    }
+}
+
+priv fn draw_dock_tabs(s: ShellState, mut v: ui.View<ShellMsg>, shown: bobs.doc.DockId, span: DockSpan) {
+    let look = s.look
+    let tabs = cell_tabs(s.ui_layout, span.zone, span.cell)
+    let share = positive(span.rect.w) / tabs.len().to_f32()
+    let inset = look.padding_wide * 2.0f32 + HAIR * 2.0f32
+    v.row("tabs", ui.Box { h: .Fixed { pt: look.menu_row_h }, style: v.style(ground_style(BG_BASE)) }) { mut v =>
+        for at in 0u64..tabs.len() {
+            let tab = tabs[at]
+            let label = ellipsized(mut v, dock_title(s, tab), positive(share - inset), control_font(look))
+            let width = std.num.min(std.num.max(QTAB_MIN_W, v.measure_text(label, control_font(look)) + inset), share)
+            v.button_box(dock_key(tab), label, .Fixed { pt: width }, .Fill, v.style(dock_tab_style(look, tab == shown)), ShellMsg.Dock(DockMsg.ActivateTab { zone: span.zone, cell: span.cell, tab: at.to_u32() }))
+            if tab == shown {
+                v.describe(ui.SELECTED, "")
+            }
+        }
+    }
+}
+
+priv fn draw_dock_body(s: ShellState, mut v: ui.View<ShellMsg>, dock: bobs.doc.DockId, inner: ui.Size, hosts_browsers: bool) {
     let look = s.look
     match dock {
         .Scenes => {
@@ -316,6 +732,56 @@ priv fn draw_dock_body(s: ShellState, mut v: ui.View<ShellMsg>, dock: DockKind, 
         .Mixer => draw_mixer(s, mut v, inner.w)
         .Transitions => draw_transitions(s, mut v)
         .Controls => draw_controls(s, mut v, inner.w, inner.h)
+        .Stats => draw_stats_panel(s, mut v)
+        .Browser { slot } => draw_browser_slot(s, mut v, slot.to_u64())
+    }
+}
+
+priv fn draw_deck(s: ShellState, mut v: ui.View<ShellMsg>, window: ui.Size) {
+    let plan = dock_plan(s, window)
+    let body = dock_body_area(s.look, window)
+    let target = drag_target(s, plan.frame)
+    v.stack("deck", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        draw_margins(mut v, body)
+        for cell in plan.frame.cells {
+            if cell.rect.w < 1.0f32 || cell.rect.h < 1.0f32 {
+                continue
+            }
+            let .Some(dock) = active_dock(s.ui_layout, cell.zone, cell.cell) else {
+                continue
+            }
+            let span = DockSpan {
+                origin: body
+                rect: cell.rect
+                zone: cell.zone
+                cell: cell.cell
+                tabs: cell_tabs(s.ui_layout, cell.zone, cell.cell).len()
+                hosts_browsers: plan.stacked && dock == bobs.doc.DockId.Scenes
+                drop: if s.dock_drag.dock == .Some(dock) { target } else { .None }
+            }
+            draw_dock_cell(s, mut v, dock, span)
+        }
+        if plan.column.w > 0.0f32 {
+            draw_custom_column(s, mut v, body, plan.column)
+        }
+        for splitter in plan.frame.splitters {
+            draw_splitter(mut v, body, splitter, splitter_grip(plan.frame, splitter, s.look), s.ui_layout.locked)
+        }
+        for float in s.ui_layout.floats {
+            if !s.inline_modals && s.windows.open.contains(AppWindow.Dock { dock: float.dock }) {
+                continue
+            }
+            let span = DockSpan {
+                origin: body
+                rect: float_panel_rect(s.look, window, float)
+                panel: true
+                drop: if s.dock_drag.dock == .Some(float.dock) { target } else { .None }
+            }
+            draw_dock_cell(s, mut v, float.dock, span)
+        }
+        if target is .Some(drop) && drop_hint_rect(s, plan.frame, drop) is .Some(hint) {
+            draw_drop_hint(mut v, body, hint)
+        }
     }
 }
 
@@ -331,9 +797,9 @@ priv fn draw_toolbar(look: YamiLook, mut v: ui.View<ShellMsg>, body: |mut ui.Vie
     }
 }
 
-priv fn draw_custom_column(s: ShellState, mut v: ui.View<ShellMsg>, width: f32) {
+priv fn draw_custom_column(s: ShellState, mut v: ui.View<ShellMsg>, origin: ui.Rect, column: ui.Rect) {
     let look = s.look
-    draw_obs_dock(look, mut v, "browser_docks", tr(s.ui_locale, "Browser Docks"), positive(width - SPACE_4), .Fill, false, 0.0f32, |mut _v: ui.View<ShellMsg>| {}) { mut v =>
+    draw_obs_dock(look, mut v, "browser_docks", tr(s.ui_locale, "Browser Docks"), positive(column.w - SPACE_4), placement(origin, column), |mut _v: ui.View<ShellMsg>| {}) { mut v =>
         draw_browser_docks(s, mut v)
     }
 }
@@ -353,19 +819,29 @@ priv fn draw_dock_state(look: YamiLook, dock: CustomBrowserDock, mut v: ui.View<
     draw_gated_button(look, mut v, "reload", tr(locale, "Reload"), .Fill, dock.source_id.is_some(), control_button_style(look), ShellMsg.ReloadBrowserDock { index })
 }
 
-priv fn draw_browser_docks(s: ShellState, mut v: ui.View<ShellMsg>) {
+priv fn draw_browser_card(s: ShellState, mut v: ui.View<ShellMsg>, index: u64) {
     let look = s.look
+    let face = if s.docks.custom_docks[index].floating { floating_browser_style(look) } else { ui.Style {} }
+    v.col_ix(index, ui.Box { gap: SEAM, style: v.style(face) }) { mut v =>
+        draw_text(mut v, "title", s.docks.custom_docks[index].title, TEXT, control_font(look))
+        draw_text(mut v, "url", s.docks.custom_docks[index].url, TEXT_MUTED, small_font(look))
+        draw_dock_state(look, s.docks.custom_docks[index], mut v, s.ui_locale, index)
+    }
+}
+
+priv fn draw_browser_docks(s: ShellState, mut v: ui.View<ShellMsg>) {
     v.scroll("list", ui.Box { h: .Fill, gap: SPACE_2 }) { mut v =>
         for index in 0u64..s.docks.custom_docks.len() {
             if s.docks.custom_docks[index].visible {
-                let face = if s.docks.custom_docks[index].floating { floating_browser_style(look) } else { ui.Style {} }
-                v.col_ix(index, ui.Box { gap: SEAM, style: v.style(face) }) { mut v =>
-                    draw_text(mut v, "title", s.docks.custom_docks[index].title, TEXT, control_font(look))
-                    draw_text(mut v, "url", s.docks.custom_docks[index].url, TEXT_MUTED, small_font(look))
-                    draw_dock_state(look, s.docks.custom_docks[index], mut v, s.ui_locale, index)
-                }
+                draw_browser_card(s, mut v, index)
             }
         }
+    }
+}
+
+priv fn draw_browser_slot(s: ShellState, mut v: ui.View<ShellMsg>, slot: u64) {
+    if slot < s.docks.custom_docks.len() {
+        draw_browser_card(s, mut v, slot)
     }
 }
 
