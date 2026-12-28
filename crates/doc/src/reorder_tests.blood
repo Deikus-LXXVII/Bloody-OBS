@@ -70,3 +70,269 @@ test "reordering with no anchor inside a group stays inside the group cluster" {
     let expected: Vec<u32> = [group.raw, second.raw, first.raw, loose.raw]
     assert order_of(d) == expected
 }
+
+priv struct ReorderStage {
+    doc: Document
+    group: bobs.base.ItemId
+    child: bobs.base.ItemId
+    loose: bobs.base.ItemId
+    empty: bobs.base.ItemId
+}
+
+priv fn color_item(mut d: Document, name: str) -> bobs.base.ItemId fails { Rejected } {
+    placed_item(mut d, name, .Color { rgba: 1u32 })?
+}
+
+priv fn grouped(mut d: Document, item: bobs.base.ItemId, group: bobs.base.ItemId) fails { Rejected } {
+    let _ = d.apply(.SetItemGroup { item, group: .Some(group) })?
+}
+
+priv fn scaled_stage() -> ReorderStage fails { Rejected } {
+    let d = Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+    let group = placed_item(mut d, "Group", .Group)?
+    let child = color_item(mut d, "Child")?
+    grouped(mut d, child, group)?
+    let loose = color_item(mut d, "Loose")?
+    let empty = placed_item(mut d, "Empty", .Group)?
+    let _ = d.apply(.SetItemTransform { item: group, transform: Transform { pos_x: 100.0f32, pos_y: 50.0f32, scale_x: 2.0f32, scale_y: 2.0f32 }, source_w: 1920.0f32, source_h: 1080.0f32 })?
+    let _ = d.apply(.SetItemTransform { item: empty, transform: Transform { pos_x: -40.0f32, pos_y: 20.0f32, scale_x: 0.5f32, scale_y: 0.5f32, rot_deg: 90.0f32 }, source_w: 1920.0f32, source_h: 1080.0f32 })?
+    let _ = d.apply(.SetItemTransform { item: loose, transform: Transform { pos_x: 300.0f32, pos_y: 200.0f32 }, source_w: 640.0f32, source_h: 360.0f32 })?
+    ReorderStage { doc: d, group, child, loose, empty }
+}
+
+priv fn parent_of(d: Document, item: bobs.base.ItemId) -> Option<bobs.base.ItemId> {
+    if d.item_index(item) is .Some(at) {
+        return d.items[at].parent_group
+    }
+    .None
+}
+
+priv fn world_of(d: Document, item: bobs.base.ItemId) -> bobs.base.Affine {
+    if d.item_index(item) is .Some(at) {
+        return d.items[at].xform
+    }
+    bobs.base.Affine.identity()
+}
+
+priv fn relatively_near(left: f32, right: f32) -> bool {
+    std.f32.abs(left - right) <= 0.001f32 * std.num.max(1.0f32, std.f32.abs(left))
+}
+
+priv fn near_affine(left: bobs.base.Affine, right: bobs.base.Affine) -> bool {
+    relatively_near(left.a, right.a) && relatively_near(left.b, right.b) && relatively_near(left.c, right.c) && relatively_near(left.d, right.d) && relatively_near(left.tx, right.tx) && relatively_near(left.ty, right.ty)
+}
+
+priv fn untouched_affine(left: bobs.base.Affine, right: bobs.base.Affine) -> bool {
+    left.a == right.a && left.b == right.b && left.c == right.c && left.d == right.d && left.tx == right.tx && left.ty == right.ty
+}
+
+priv fn composed_world(d: Document, item: bobs.base.ItemId) -> bobs.base.Affine {
+    let .Some(at) = d.item_index(item) else {
+        return bobs.base.Affine.identity()
+    }
+    compose_affine(d.parent_frame(d.items[at].parent_group), d.items[at].transform.to_affine(d.items[at].source_w, d.items[at].source_h))
+}
+
+priv fn reorders_exactly_once(mut d: Document, item: bobs.base.ItemId, group: Option<bobs.base.ItemId>, before: Option<bobs.base.ItemId>, expected: Vec<u32>) fails { Rejected } {
+    let original = d.to_json()
+    let world = world_of(d, item)
+    let depth = d.undo_stack.len()
+    let _ = d.apply(.ReorderItem { item, group, before })?
+    assert order_of(d) == expected
+    assert parent_of(d, item) == group
+    assert untouched_affine(world_of(d, item), world)
+    assert d.undo_stack.len() == depth + 1u64
+    let applied = d.to_json()
+    let _ = d.apply(.Undo)?
+    assert d.to_json() == original
+    assert d.undo_stack.len() == depth
+    let _ = d.apply(.Redo)?
+    assert d.to_json() == applied
+}
+
+test "reordering into an empty group places the item right after the group header" {
+    let stage = scaled_stage()?
+    let expected: Vec<u32> = [stage.group.raw, stage.child.raw, stage.empty.raw, stage.loose.raw]
+    reorders_exactly_once(mut stage.doc, stage.loose, .Some(stage.empty), .None, expected)?
+    assert near_affine(composed_world(stage.doc, stage.loose), world_of(stage.doc, stage.loose))
+}
+
+test "reordering into a non empty group honours both anchored and trailing drops" {
+    let anchored = scaled_stage()?
+    let front: Vec<u32> = [anchored.group.raw, anchored.loose.raw, anchored.child.raw, anchored.empty.raw]
+    reorders_exactly_once(mut anchored.doc, anchored.loose, .Some(anchored.group), .Some(anchored.child), front)?
+    assert near_affine(composed_world(anchored.doc, anchored.loose), world_of(anchored.doc, anchored.loose))
+    let trailing = scaled_stage()?
+    let back: Vec<u32> = [trailing.group.raw, trailing.child.raw, trailing.loose.raw, trailing.empty.raw]
+    reorders_exactly_once(mut trailing.doc, trailing.loose, .Some(trailing.group), .None, back)?
+}
+
+test "reordering out of a group to the top level keeps the world transform" {
+    let anchored = scaled_stage()?
+    let above: Vec<u32> = [anchored.child.raw, anchored.group.raw, anchored.loose.raw, anchored.empty.raw]
+    reorders_exactly_once(mut anchored.doc, anchored.child, .None, .Some(anchored.group), above)?
+    assert near_affine(composed_world(anchored.doc, anchored.child), world_of(anchored.doc, anchored.child))
+    let trailing = scaled_stage()?
+    let last: Vec<u32> = [trailing.group.raw, trailing.loose.raw, trailing.empty.raw, trailing.child.raw]
+    reorders_exactly_once(mut trailing.doc, trailing.child, .None, .None, last)?
+    assert near_affine(composed_world(trailing.doc, trailing.child), world_of(trailing.doc, trailing.child))
+}
+
+test "moving a group carries every descendant contiguously behind its header" {
+    let d = Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+    let early = color_item(mut d, "Early")?
+    let deep = color_item(mut d, "Deep")?
+    let group = placed_item(mut d, "Group", .Group)?
+    let inner = placed_item(mut d, "Inner", .Group)?
+    let loose = color_item(mut d, "Loose")?
+    grouped(mut d, early, group)?
+    grouped(mut d, inner, group)?
+    grouped(mut d, deep, inner)?
+    let trailing: Vec<u32> = [loose.raw, group.raw, early.raw, inner.raw, deep.raw]
+    reorders_exactly_once(mut d, group, .None, .None, trailing)?
+    let leading: Vec<u32> = [group.raw, early.raw, inner.raw, deep.raw, loose.raw]
+    reorders_exactly_once(mut d, group, .None, .Some(loose), leading)?
+    let outer = placed_item(mut d, "Outer", .Group)?
+    let nested: Vec<u32> = [loose.raw, outer.raw, group.raw, early.raw, inner.raw, deep.raw]
+    reorders_exactly_once(mut d, group, .Some(outer), .None, nested)?
+}
+
+test "anchoring on a group whose child precedes it drops above the whole group" {
+    let d = Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+    let early = color_item(mut d, "Early")?
+    let group = placed_item(mut d, "Group", .Group)?
+    let loose = color_item(mut d, "Loose")?
+    grouped(mut d, early, group)?
+    let expected: Vec<u32> = [loose.raw, early.raw, group.raw]
+    reorders_exactly_once(mut d, loose, .None, .Some(group), expected)?
+}
+
+test "impossible reorders are refused and change nothing" {
+    let stage = scaled_stage()?
+    let d = stage.doc.clone()
+    let other_scene = bobs.base.SceneId { raw: added(mut d, .AddScene { name: "Other" })? }
+    let source = bobs.base.SourceId { raw: added(mut d, .AddSource { name: "Far", kind: .Color { rgba: 3u32 } })? }
+    let far = bobs.base.ItemId { raw: added(mut d, .AddItem { scene: other_scene, source })? }
+    let folder = bobs.base.SourceId { raw: added(mut d, .AddSource { name: "Far group", kind: .Group })? }
+    let far_group = bobs.base.ItemId { raw: added(mut d, .AddItem { scene: other_scene, source: folder })? }
+    let inner = placed_item(mut d, "Inner", .Group)?
+    grouped(mut d, inner, stage.group)?
+    let missing = bobs.base.ItemId { raw: 9999u32 }
+    let refused: Vec<Cmd> = [
+        .ReorderItem { item: stage.group, group: .Some(stage.group), before: .None }
+        .ReorderItem { item: stage.group, group: .Some(inner), before: .None }
+        .ReorderItem { item: stage.group, group: .None, before: .Some(stage.child) }
+        .ReorderItem { item: stage.loose, group: .None, before: .Some(far) }
+        .ReorderItem { item: stage.loose, group: .Some(far_group), before: .None }
+        .ReorderItem { item: stage.loose, group: .Some(stage.child), before: .None }
+        .ReorderItem { item: stage.loose, group: .Some(missing), before: .None }
+        .ReorderItem { item: stage.loose, group: .None, before: .Some(missing) }
+        .ReorderItem { item: stage.loose, group: .None, before: .Some(stage.child) }
+        .ReorderItem { item: stage.loose, group: .Some(stage.group), before: .Some(stage.empty) }
+        .ReorderItem { item: missing, group: .None, before: .None }
+    ]
+    let original = d.to_json()
+    let depth = d.undo_stack.len()
+    for cmd in refused {
+        assert (try d.apply(cmd.clone())).is_err()
+        assert d.to_json() == original && d.undo_stack.len() == depth
+    }
+}
+
+priv fn item_ids(d: Document) -> Vec<bobs.base.ItemId> {
+    let ids: Vec<bobs.base.ItemId> = []
+    for item in d.items {
+        ids.push(item.id)
+    }
+    ids
+}
+
+priv fn subtree_order(d: Document, root: bobs.base.ItemId, mut order: Vec<u32>) {
+    order.push(root.raw)
+    for item in d.items {
+        if item.parent_group is .Some(parent) && parent == root {
+            subtree_order(d, item.id, mut order)
+        }
+    }
+}
+
+priv fn position_in(order: Vec<u32>, raw: u32) -> u64 {
+    for at in 0u64..order.len() {
+        if order[at] == raw {
+            return at
+        }
+    }
+    order.len()
+}
+
+priv fn first_member_position(d: Document, root: bobs.base.ItemId) -> u64 {
+    for at in 0u64..d.items.len() {
+        if d.items[at].id == root || d.item_is_inside(at, root) {
+            return at
+        }
+    }
+    d.items.len()
+}
+
+priv fn random_target(mut rng: std.rand.Rng, ids: Vec<bobs.base.ItemId>) -> Option<bobs.base.ItemId> {
+    if rng.below(3u64) == 0u64 {
+        return .None
+    }
+    .Some(ids[rng.below(ids.len())])
+}
+
+test "random reorder sequences keep blocks contiguous, worlds fixed and history exact" {
+    let accepted: u64 = 0u64
+    let regrouped: u64 = 0u64
+    for seed in 0u64..24u64 {
+        let rng = std.rand.seeded(seed)
+        let d = Document.new(1920u32, 1080u32, bobs.base.Rational { num: 60u32, den: 1u32 })
+        for number in 0u64..9u64 {
+            let kind: SourceKind = if number % 2u64 == 0u64 { .Group } else { .Color { rgba: 1u32 } }
+            let item = placed_item(mut d, "Item ${number}", kind)?
+            let _ = d.apply(.SetItemTransform { item, transform: Transform { pos_x: number.to_f32() * 10.0f32, scale_x: 1.5f32, scale_y: 1.5f32 }, source_w: 320.0f32, source_h: 240.0f32 })?
+        }
+        for _ in 0u64..120u64 {
+            let ids = item_ids(d)
+            let item = ids[rng.below(ids.len())]
+            let group = random_target(mut rng, ids)
+            let before = random_target(mut rng, ids)
+            let original = d.to_json()
+            let old_parent = parent_of(d, item)
+            let worlds: Vec<bobs.base.Affine> = []
+            for id in ids {
+                worlds.push(world_of(d, id))
+            }
+            let expected_block: Vec<u32> = []
+            subtree_order(d, item, mut expected_block)
+            if (try d.apply(.ReorderItem { item, group, before })).is_err() {
+                assert d.to_json() == original
+                continue
+            }
+            accepted += 1u64
+            if old_parent != group {
+                regrouped += 1u64
+            }
+            let order = order_of(d)
+            assert order.len() == ids.len()
+            assert parent_of(d, item) == group
+            for at in 0u64..ids.len() {
+                assert order.contains(ids[at].raw)
+                assert untouched_affine(world_of(d, ids[at]), worlds[at])
+            }
+            let start = position_in(order, item.raw)
+            for offset in 0u64..expected_block.len() {
+                assert order[start + offset] == expected_block[offset]
+            }
+            if before is .Some(anchor) {
+                assert first_member_position(d, anchor) == start + expected_block.len()
+            }
+            let applied = d.to_json()
+            let _ = d.apply(.Undo)?
+            assert d.to_json() == original
+            let _ = d.apply(.Redo)?
+            assert d.to_json() == applied
+        }
+    }
+    assert accepted > 500u64 && regrouped > 200u64
+}
